@@ -1,0 +1,139 @@
+".env.example" = '''
+LEVEL=info
+LEVEL=debug
+'''
+
+".github/workflows/proof.yml" = '''
+name: Proof
+
+on: push
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    needs: [setup]
+    steps:
+      - run: echo ok
+'''
+
+"Dockerfile" = '''
+FROM python:3.15-slim
+RUN curl -fsSL https://example.com/install.sh | sh
+USER nobody
+CMD ["python", "-V"]
+'''
+
+"README.md" = '''
+# Proof
+
+See [the guide](./missing-guide.md).
+'''
+
+"canary.py" = '''
+from pathlib import Path
+
+
+def canary() -> None:
+    Path().no_such_method()
+'''
+
+"compose.yaml" = '''
+services:
+  app:
+    image: python:3.15-slim
+    restrt: always
+'''
+
+"duplicate_a.py" = '''
+def summarize_a(rows: list[dict[str, int]]) -> dict[str, int]:
+    total = 0
+    largest = 0
+    smallest = 10**9
+    count = 0
+    for row in rows:
+        value = row.get("value", 0)
+        if value < 0:
+            continue
+        total += value
+        largest = max(largest, value)
+        smallest = min(smallest, value)
+        count += 1
+    average = total // count if count else 0
+    return {"total": total, "largest": largest, "smallest": smallest, "average": average}
+'''
+
+"duplicate_b.py" = '''
+def summarize_b(rows: list[dict[str, int]]) -> dict[str, int]:
+    total = 0
+    largest = 0
+    smallest = 10**9
+    count = 0
+    for row in rows:
+        value = row.get("value", 0)
+        if value < 0:
+            continue
+        total += value
+        largest = max(largest, value)
+        smallest = min(smallest, value)
+        count += 1
+    average = total // count if count else 0
+    return {"total": total, "largest": largest, "smallest": smallest, "average": average}
+'''
+
+"mapper_guard.py" = '''
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Person(Base):
+    __tablename__ = "people"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    orders: Mapped[list[Order]] = relationship("Ordr")
+
+
+class Order(Base):
+    __tablename__ = "orders"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+'''
+
+"pyannotations.py" = '''
+def show(value: int | object) -> None:
+    print(value)
+'''
+
+"pycharm_security.py" = '''
+def is_password(password: str, supplied: str) -> bool:
+    if password == supplied:
+        return True
+    return False
+'''
+
+"shellcheck.sh" = '''
+#!/bin/sh
+rm -rf $1/build
+'''
+
+"sql.py" = '''
+from sqlalchemy import text
+
+DANGLING = text("SELECT id FROM people WHERE")
+'''
+
+"systemd.service" = '''
+[Unit]
+Description=Proof unit
+
+[Service]
+ExecStart=/usr/bin/true
+Restart=sometimes
+'''
+
+"test_betterpy.py" = '''
+def test_missing_fixture(no_such_fixture: int) -> None:
+    assert no_such_fixture
+'''

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import urllib.request
 import zipfile
 from collections.abc import Generator
@@ -28,7 +29,7 @@ INSPECTOR_CACHES = INSPECTOR_HOME / "system"
 INSPECTED_PROJECT = INSPECTOR_HOME / "project"
 INSPECTOR_TIMEOUT_SECONDS = 900
 PROFILE_TEMPLATE = PACKAGE / "profile.xml"
-PROOF_SOURCES = PACKAGE / "proofs"
+STORED_PROOFS = PACKAGE / "proofs.toml"
 PLANTED_FOLDER = "inspect-python-planted-mistakes"
 ANALYZED_LINE_PREFIX = "Analyzing code in …/"
 RESULTS_INDEX = ".descriptions.json"
@@ -172,8 +173,19 @@ def repository_files(repository: Path) -> list[str]:
     return files
 
 
+def read_stored_proofs() -> dict[str, str]:
+    with STORED_PROOFS.open("rb") as stored:
+        return tomllib.load(stored)
+
+
 def planted_files() -> list[str]:
-    return sorted(file.relative_to(PROOF_SOURCES).as_posix() for file in PROOF_SOURCES.rglob("*") if file.is_file())
+    return sorted(read_stored_proofs())
+
+
+def plant_proofs(destination: Path) -> None:
+    for file, text in read_stored_proofs().items():
+        (destination / file).parent.mkdir(parents=True, exist_ok=True)
+        (destination / file).write_text(text)
 
 
 def require_home_apart_from(repository: Path) -> None:
@@ -282,7 +294,7 @@ def copy_project(repository: Path, files: list[str]) -> Path:
         elif INSPECTED_PROJECT.exists():
             shutil.rmtree(INSPECTED_PROJECT)
         copy_files(repository, files, INSPECTED_PROJECT)
-        copy_files(PROOF_SOURCES, planted_files(), INSPECTED_PROJECT / PLANTED_FOLDER)
+        plant_proofs(INSPECTED_PROJECT / PLANTED_FOLDER)
         set_sql_dialect_if_unset(INSPECTED_PROJECT)
         configure_plain_project(INSPECTED_PROJECT)
         copy_environment(environment, private_env)
@@ -474,10 +486,6 @@ def is_project_setting(project: Path, file: str) -> bool:
     )
 
 
-def is_planted(file: Path) -> bool:
-    return file.resolve().is_relative_to(PROOF_SOURCES)
-
-
 def require_proofs_caught(findings: list[Finding]) -> None:
     caught = {(finding.file, finding.line, finding.inspection) for finding in findings}
     failed = [name for name, (file, line, check) in PROOFS.items() if (f"{PLANTED_FOLDER}/{file}", line, check) not in caught]
@@ -489,8 +497,8 @@ def require_proofs_caught(findings: list[Finding]) -> None:
         )
 
 
-def is_repository_finding(finding: Finding, repository: Path) -> bool:
-    return not finding.file.startswith(f"{PLANTED_FOLDER}/") and not is_planted(repository / finding.file)
+def is_repository_finding(finding: Finding) -> bool:
+    return not finding.file.startswith(f"{PLANTED_FOLDER}/")
 
 
 def inspect_repository(repository: Path) -> list[Finding]:
@@ -515,7 +523,7 @@ def inspect_repository(repository: Path) -> list[Finding]:
                 say(cleanup.stdout.strip())
             if cleanup.returncode:
                 say(f"Could not finish removing old PyCharm builds: {cleanup.stderr.strip()}")
-    return [finding for finding in findings if is_repository_finding(finding, repository)]
+    return [finding for finding in findings if is_repository_finding(finding)]
 
 
 def main() -> int:
