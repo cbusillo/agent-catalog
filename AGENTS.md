@@ -24,7 +24,7 @@ Rules have names, not numbers. Refer to a rule by its name.
 - **One step.** Work one step at a time. A step ends when something new can be watched running. Then stop and tell Chris what to watch. Chris says when you may run several steps before stopping.
 - **Split.** If Chris cannot tell whether a step worked by watching it, the step is too big or the wrong shape. Split it.
 - **Yours and Chris's.** How to build something is yours to choose. What a piece does, who may use it, and anything that touches a protection is Chris's. When you are unsure which one a question is, ask.
-- **Pull request.** Leave your changes uncommitted and return the task checkout path and branch in this session. The publisher commits and pushes your changes as the repository bot and opens or updates the step’s one pull request. Merge it yourself once CI is green and Chris has watched the step work. Never push to the main branch directly.
+- **Pull request.** Leave your changes uncommitted and return the task checkout path and branch in this session. The publisher commits and pushes your changes as the repository bot, opens or updates the step’s one pull request, and merges it once CI is green and Chris has watched the step work. Until agents have identities of their own, you have no GitHub write access. Never push to the main branch directly.
 - **Inspect.** Before a step ends, run this catalog's inspection tool on this repository and fix what it finds. If it returns `UNKNOWN`, report the reason and keep the step open until inspection gives an answer.
 - **Checker.** The checker reads your work after each step and reports to Chris. You do not wait for it and it does not approve you. What it finds reaches you through Chris.
 - **Lines.** With each step, report lines added and removed.
@@ -34,7 +34,7 @@ Rules have names, not numbers. Refer to a rule by its name.
 ## Issues and comments
 
 - **Step issue.** Each step has one issue in this repository: what is wanted, why, and how we will know it is done. It states what is true now. It is never a history.
-- **Status lines.** The issue's status lines are where the next session picks up: next actor, next action, last verified. Edit them in place.
+- **Status lines.** The issue's status lines are where the next session picks up: next actor, next action, last verified. Write the new lines in your handback; until agents have identities of their own, the publisher edits them in place.
 - **Comments.** A comment is permanent and every later reader pays for it. Post one only for a question, a decision, or the result when a step closes.
 - **Look it up.** Nothing a program can look up goes on an issue: who is working, whether checks passed, what merged.
 - **Facts.** A fact about how a tool behaves goes in this repository's documentation. A fact about the work goes in the issue. Keep no plan or notes file.
