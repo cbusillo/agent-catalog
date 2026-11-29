@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode
 from xml.etree import ElementTree
-from xml.sax.saxutils import quoteattr
 
 PACKAGE = Path(__file__).resolve().parent
 PYCHARM_BUILD = "263.8311.32"
@@ -328,15 +327,6 @@ def forget_earlier_inspections() -> None:
         ) from error
 
 
-def trust_projects(projects: tuple[Path, ...]) -> None:
-    entries = "".join(f'<entry key={quoteattr(str(project))} value="true" />' for project in projects)
-    INSPECTOR_OPTIONS.mkdir(parents=True, exist_ok=True)
-    (INSPECTOR_OPTIONS / "trusted-paths.xml").write_text(
-        '<application><component name="Trusted.Paths"><option name="TRUSTED_PROJECT_PATHS"><map>'
-        f"{entries}</map></option></component></application>\n"
-    )
-
-
 def set_sql_dialect_if_unset(project: Path) -> None:
     dialects = project / ".idea" / "sqldialects.xml"
     if not dialects.exists():
@@ -495,7 +485,6 @@ def inspect_copy(repository: Path, files: list[str], lock_fd: int) -> list[Findi
     interpreter = copy_project(repository, files)
     try:
         install_local_editables(repository, interpreter, lock_fd)
-        trust_projects((INSPECTED_PROJECT,))
         profile, properties = write_run_settings(python_version(interpreter))
     except OSError as error:
         raise InspectionUnknownError(f"Could not prepare PyCharm to inspect {INSPECTED_PROJECT}: {error}") from error
