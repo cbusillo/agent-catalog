@@ -15,7 +15,6 @@ import pytest
 from python_inspection import inspection
 from python_inspection.inspection import (
     PLANTED_FOLDER,
-    PROOF_SOURCES,
     PROOFS,
     Finding,
     InspectionUnknownError,
@@ -418,7 +417,7 @@ def test_module_annotations_prove_only_unambiguous_files(tmp_path: Path) -> None
 
 def test_every_proof_names_a_planted_file_and_line() -> None:
     for file, line, _ in PROOFS.values():
-        assert len((PROOF_SOURCES / file).read_text().splitlines()) >= line
+        assert len(inspection.read_stored_proofs()[file].splitlines()) >= line
 
 
 def test_every_proof_caught_as_pycharm_reports_it_passes(tmp_path: Path) -> None:
@@ -534,9 +533,15 @@ def test_a_failed_plugin_download_leaves_no_plugins_folder_behind(tmp_path: Path
     assert not (tmp_path / "plugins").exists()
 
 
-def test_planted_proofs_in_this_checkout_stay_out_of_its_own_findings() -> None:
-    assert inspection.is_planted(PROOF_SOURCES / "canary.py")
-    assert not inspection.is_planted(PROOF_SOURCES.parent / "inspection.py")
+def test_another_projects_finding_at_the_catalogs_proof_path_reaches_the_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    proof = "src/python_inspection/proofs/canary.py"
+    set_reports(tmp_path, [*planted_reports(), (proof, 1, "Example", None)])
+    repository = make_repository(tmp_path / "other", {"app.py": "x = 1\n", proof: "x = 1\n"})
+
+    assert inspection.inspect_repository(repository) == [Finding(proof, 1, "Example", "Example")]
 
 
 def test_a_checked_in_sql_dialect_is_kept(tmp_path: Path) -> None:
