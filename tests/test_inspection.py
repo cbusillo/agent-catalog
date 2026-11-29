@@ -115,9 +115,11 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: i
         "INSPECTOR": pycharm / "bin" / "inspect.sh",
         "INSPECTOR_HOME": inspector_home,
         "INSPECTOR_PLUGINS": inspector_home / "plugins",
+        "INSPECTOR_CONFIG": inspector_home / "config",
         "INSPECTOR_OPTIONS": inspector_home / "config" / "options",
         "INSPECTOR_CACHES": inspector_home / "system",
         "INSPECTED_PROJECT": inspector_home / "project",
+        "PYCHARM_USER_HOME": inspector_home / "home",
     }
     for name, path in paths.items():
         monkeypatch.setattr(inspection, name, path)
@@ -248,18 +250,17 @@ def test_a_removed_plugin_answers_unknown_naming_its_check(tmp_path: Path, monke
         inspection.inspect_repository(repository)
 
 
-def test_a_plugin_disabled_after_a_clean_run_answers_unknown_on_every_later_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ide_settings_recorded_in_an_earlier_run_do_not_reach_the_next(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
     assert inspection.inspect_repository(repository) == []
-    (inspection.INSPECTOR_HOME / "config").mkdir(exist_ok=True)
-    (inspection.INSPECTOR_HOME / "config" / "disabled_plugins.txt").write_text(f"{MAPPER_GUARD}\n")
+    inspection.INSPECTOR_OPTIONS.mkdir(parents=True, exist_ok=True)
+    (inspection.INSPECTOR_CONFIG / "disabled_plugins.txt").write_text(f"{MAPPER_GUARD}\n")
+    recorded = inspection.INSPECTOR_OPTIONS / "nodejs.xml"
+    recorded.write_text("<application />")
 
-    for _ in range(2):
-        with pytest.raises(InspectionUnknownError, match="Mapper Guard"):
-            inspection.inspect_repository(repository)
+    assert inspection.inspect_repository(repository) == []
+    assert not recorded.exists()
 
 
 def test_a_repository_finding_cannot_satisfy_a_proof(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -472,11 +473,9 @@ def test_a_repository_without_an_interpreter_answers_unknown(
     answer_unknown(capsys)
 
 
-def uv_project_under_home_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def uv_project_under_pycharm_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path.resolve()
-    home_alias = home / "home-link"
-    home_alias.symlink_to(home, target_is_directory=True)
-    monkeypatch.setattr(Path, "home", Mock(return_value=home_alias))
+    monkeypatch.setattr(inspection, "PYCHARM_USER_HOME", home)
     monkeypatch.setattr(inspection, "INSPECTOR_OPTIONS", home / "options")
     project = home / "project"
     (project / ".idea").mkdir(parents=True)
@@ -496,7 +495,7 @@ def pycharm_warmup(*, version: str | None, site_packages: str | None, selected: 
         if site_packages is not None:
             ElementTree.SubElement(classes, "root", url=f"file://{site_packages}", type="simple")
         table.write(saved)
-        misc = Path.home() / "project" / ".idea" / "misc.xml"
+        misc = inspection.PYCHARM_USER_HOME / "project" / ".idea" / "misc.xml"
         settings = ElementTree.parse(misc)  # noqa: S314 written by the code under test
         manager = settings.find("component[@name='ProjectRootManager']")
         assert manager is not None
@@ -510,7 +509,7 @@ def pycharm_warmup(*, version: str | None, site_packages: str | None, selected: 
 def test_warmup_passes_once_pycharm_has_read_the_private_interpreter_saved_under_home_macros(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project = uv_project_under_home_alias(tmp_path, monkeypatch)
+    project = uv_project_under_pycharm_home(tmp_path, monkeypatch)
     site_packages = "$USER_HOME$/project/.venv/lib/python3.15/site-packages"
     monkeypatch.setattr(inspection, "run_quietly", pycharm_warmup(version="Python 3.15.2", site_packages=site_packages))
 
@@ -529,7 +528,7 @@ def test_warmup_passes_once_pycharm_has_read_the_private_interpreter_saved_under
 def test_warmup_that_never_ran_the_private_interpreter_answers_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str | None, site_packages: str | None
 ) -> None:
-    project = uv_project_under_home_alias(tmp_path, monkeypatch)
+    project = uv_project_under_pycharm_home(tmp_path, monkeypatch)
     monkeypatch.setattr(inspection, "run_quietly", pycharm_warmup(version=version, site_packages=site_packages))
 
     with pytest.raises(InspectionUnknownError, match="without reading the private interpreter"):
@@ -539,7 +538,7 @@ def test_warmup_that_never_ran_the_private_interpreter_answers_unknown(
 def test_warmup_that_switched_the_project_to_another_interpreter_answers_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project = uv_project_under_home_alias(tmp_path, monkeypatch)
+    project = uv_project_under_pycharm_home(tmp_path, monkeypatch)
     site_packages = "$USER_HOME$/project/.venv/lib/python3.15/site-packages"
     warmup = pycharm_warmup(version="Python 3.15.2", site_packages=site_packages, selected="another interpreter")
     monkeypatch.setattr(inspection, "run_quietly", warmup)
@@ -577,13 +576,68 @@ def test_caches_that_cannot_be_cleared_answer_unknown(tmp_path: Path, monkeypatc
     (caches / "index").mkdir(parents=True)
     (caches / "index" / "stale").touch()
     monkeypatch.setattr(inspection, "INSPECTOR_CACHES", caches)
-    monkeypatch.setattr(inspection, "INSPECTOR_OPTIONS", tmp_path / "options")
+    monkeypatch.setattr(inspection, "INSPECTOR_CONFIG", tmp_path / "config")
+    monkeypatch.setattr(inspection, "PYCHARM_USER_HOME", tmp_path / "home")
     (caches / "index").chmod(0o500)
     try:
         with pytest.raises(InspectionUnknownError):
             inspection.forget_earlier_inspections()
     finally:
         (caches / "index").chmod(0o700)
+
+
+def test_personal_vm_options_and_java_settings_in_the_callers_environment_do_not_reach_pycharm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    personal = {"PYCHARM_VM_OPTIONS": "/personal/pycharm.vmoptions", "JAVA_TOOL_OPTIONS": "-Xmx16g", "HOME": "/personal"}
+    for name, value in personal.items():
+        monkeypatch.setenv(name, value)
+
+    _, settings = inspection.write_run_settings("3.15")
+
+    assert not set(settings.values()) & set(personal.values())
+    assert "JAVA_TOOL_OPTIONS" not in settings
+    assert Path(settings["PYCHARM_VM_OPTIONS"]).is_relative_to(inspection.INSPECTOR_HOME)
+
+
+def test_pycharm_resolves_its_home_and_environment_inside_the_inspection_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+
+    _, settings = inspection.write_run_settings("3.15")
+
+    vm_options = Path(settings["PYCHARM_VM_OPTIONS"]).read_text().splitlines()
+    assert f"-Duser.home={settings['HOME']}" in vm_options
+    assert "-Dij.load.shell.env=false" in vm_options
+    assert Path(settings["HOME"]).is_relative_to(inspection.INSPECTOR_HOME)
+
+
+def test_files_pycharm_left_in_its_home_are_gone_before_the_next_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    left_behind = inspection.PYCHARM_USER_HOME / "Library" / "Application Support" / "JetBrains" / "left-behind"
+    left_behind.parent.mkdir(parents=True)
+    left_behind.touch()
+
+    inspection.forget_earlier_inspections()
+
+    assert list(inspection.PYCHARM_USER_HOME.iterdir()) == []
+
+
+def test_the_editable_install_ignores_the_callers_uv_settings_and_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", "/personal")
+    monkeypatch.setenv("UV_CACHE_DIR", "/personal/uv-cache")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/personal/config")
+    listing = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="[]", stderr=""))
+    monkeypatch.setattr(inspection, "run_quietly", listing)
+
+    inspection.install_local_editables(tmp_path, Path("python"), 0)
+
+    environment = listing.call_args.args[2]
+    assert environment["HOME"] == str(inspection.PYCHARM_USER_HOME)
+    assert not {"UV_CACHE_DIR", "XDG_CONFIG_HOME"} & environment.keys()
 
 
 def test_a_home_with_plugins_is_not_reinstalled_or_downloaded_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
