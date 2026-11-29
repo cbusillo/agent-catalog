@@ -1,6 +1,5 @@
 /.venv/
 /.idea/*
-!/.idea/.gitignore
 !/.idea/*.iml
 !/.idea/modules.xml
 __pycache__/

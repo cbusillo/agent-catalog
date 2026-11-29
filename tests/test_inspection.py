@@ -4,8 +4,6 @@ import subprocess
 import sys
 import sysconfig
 import venv
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -140,13 +138,12 @@ def tree(path: Path) -> dict[str, float]:
     return {file.relative_to(path).as_posix(): file.lstat().st_mtime for file in path.rglob("*") if ".git" not in file.parts}
 
 
-def answer_unknown() -> str:
-    errors = StringIO()
-    with redirect_stderr(errors):
-        exit_code = inspection.main()
+def answer_unknown(capsys: pytest.CaptureFixture[str]) -> str:
+    exit_code = inspection.main()
+    errors = capsys.readouterr().err
     assert exit_code == 2
-    assert any(line.startswith("UNKNOWN:") for line in errors.getvalue().splitlines())
-    return errors.getvalue()
+    assert any(line.startswith("UNKNOWN:") for line in errors.splitlines())
+    return errors
 
 
 def test_results_without_the_index_are_unknown_not_clean(tmp_path: Path) -> None:
@@ -221,7 +218,9 @@ def test_one_launch_inspects_the_repository_and_the_planted_mistakes(tmp_path: P
     assert calls.read_text().split() == ["project", "project"]
 
 
-def test_failed_plain_project_warmup_preserves_unknown_before_analysis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_failed_plain_project_warmup_preserves_unknown_before_analysis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     calls = install_fake_pycharm(tmp_path, monkeypatch)
     launcher = inspection.PYCHARM / "Contents" / "MacOS" / "pycharm"
     launcher.write_text(
@@ -230,13 +229,13 @@ def test_failed_plain_project_warmup_preserves_unknown_before_analysis(tmp_path:
     )
     monkeypatch.chdir(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
 
-    details = answer_unknown().splitlines()
+    details = answer_unknown(capsys).splitlines()
     assert "warmup" in details
     assert f"--project-dir={inspection.INSPECTED_PROJECT}" in details
     assert str(inspection.INSPECTOR_HOME) in details
     assert str(inspection.INSPECTED_PROJECT / ".venv" / "bin" / "python") in details
     launcher.unlink()
-    assert str(launcher) in answer_unknown()
+    assert str(launcher) in answer_unknown(capsys)
     assert not calls.exists()
 
 
@@ -436,7 +435,9 @@ def test_an_unresolved_standard_library_import_does_not_pass_as_the_canary() -> 
         require_proofs_caught(findings)
 
 
-def test_a_finding_reaches_the_output_and_fails_the_command(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_finding_reaches_the_output_and_fails_the_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     mistake = Finding("src/app/mistake.py", 3, "PyTypeCheckerInspection", "Expected type 'int'")
 
     def inspect_with_one_mistake(_repository: Path) -> list[Finding]:
@@ -444,29 +445,31 @@ def test_a_finding_reaches_the_output_and_fails_the_command(monkeypatch: pytest.
 
     monkeypatch.setattr(inspection, "inspect_repository", inspect_with_one_mistake)
 
-    output = StringIO()
-    with redirect_stdout(output):
-        exit_code = inspection.main()
+    exit_code = inspection.main()
 
     assert exit_code == 1
-    assert "src/app/mistake.py:3: Expected type 'int'" in output.getvalue()
+    assert "src/app/mistake.py:3: Expected type 'int'" in capsys.readouterr().out
 
 
-def test_missing_pycharm_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_pycharm_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     monkeypatch.setattr(inspection, "INSPECTOR", tmp_path / "inspect.sh")
     monkeypatch.chdir(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
 
-    assert "INSPECT_PYTHON_PYCHARM" in answer_unknown()
+    assert "INSPECT_PYTHON_PYCHARM" in answer_unknown(capsys)
 
 
-def test_a_repository_without_an_interpreter_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_repository_without_an_interpreter_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
     (repository / ".venv" / "bin" / "python").unlink()
     monkeypatch.chdir(repository)
 
-    answer_unknown()
+    answer_unknown(capsys)
 
 
 def uv_project_under_home_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
