@@ -23,9 +23,12 @@ INSPECTOR_HOME = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cach
 PYCHARM = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
 INSPECTOR = PYCHARM / "Contents" / "bin" / "inspect.sh"
 INSPECTOR_PLUGINS = INSPECTOR_HOME / "plugins"
-INSPECTOR_OPTIONS = INSPECTOR_HOME / "config" / "options"
+INSPECTOR_CONFIG = INSPECTOR_HOME / "config"
+INSPECTOR_OPTIONS = INSPECTOR_CONFIG / "options"
 INSPECTOR_CACHES = INSPECTOR_HOME / "system"
 INSPECTED_PROJECT = INSPECTOR_HOME / "project"
+PYCHARM_USER_HOME = INSPECTOR_HOME / "home"
+PASSED_ENVIRONMENT = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
 INSPECTOR_TIMEOUT_SECONDS = 900
 PROFILE_TEMPLATE = PACKAGE / "profile.xml"
 STORED_PROOFS = PACKAGE / "proofs.toml"
@@ -308,22 +311,28 @@ def copy_files(source: Path, files: list[str], destination: Path) -> None:
         shutil.copy2(source / file, destination / file)
 
 
-def write_run_settings(version: str) -> tuple[Path, Path]:
-    profile, properties = INSPECTOR_HOME / "profile.xml", INSPECTOR_HOME / "idea.properties"
+def write_run_settings(version: str) -> tuple[Path, dict[str, str]]:
+    profile, properties, vm_options = (INSPECTOR_HOME / name for name in ("profile.xml", "idea.properties", "pycharm.vmoptions"))
     profile.write_text(PROFILE_TEMPLATE.read_text().replace("PYTHON_VERSION", version))
     properties.write_text("".join(f"idea.{kind}.path={INSPECTOR_HOME / kind}\n" for kind in ("config", "system", "plugins", "log")))
-    return profile, properties
+    vm_options.write_text(f"-Duser.home={PYCHARM_USER_HOME}\n-Dij.load.shell.env=false\n")
+    return profile, isolated_environment() | {"PYCHARM_PROPERTIES": str(properties), "PYCHARM_VM_OPTIONS": str(vm_options)}
+
+
+def isolated_environment() -> dict[str, str]:
+    passed = {name: os.environ[name] for name in PASSED_ENVIRONMENT if name in os.environ}
+    return passed | {"HOME": str(PYCHARM_USER_HOME), "PYTHONDONTWRITEBYTECODE": "1"}
 
 
 def forget_earlier_inspections() -> None:
     try:
-        (INSPECTOR_OPTIONS / "jdk.table.xml").unlink(missing_ok=True)
-        shutil.rmtree(INSPECTOR_CACHES)
-    except FileNotFoundError:
-        return
+        for state in (INSPECTOR_CONFIG, INSPECTOR_CACHES, PYCHARM_USER_HOME):
+            if state.exists():
+                shutil.rmtree(state)
+        PYCHARM_USER_HOME.mkdir()
     except OSError as error:
         raise InspectionUnknownError(
-            f"Could not reset PyCharm's private interpreters and caches in {INSPECTOR_HOME}: {error}."
+            f"Could not reset PyCharm's private settings, caches and home in {INSPECTOR_HOME}: {error}."
         ) from error
 
 
@@ -357,7 +366,7 @@ def configure_plain_project(project: Path) -> None:
 
 
 def install_local_editables(repository: Path, interpreter: Path, lock_fd: int) -> None:
-    env = os.environ | {"PYTHONDONTWRITEBYTECODE": "1"}
+    env = isolated_environment()
     listed = run_quietly(["uv", "pip", "list", "--editable", "--format", "json", "--python", interpreter], INSPECTED_PROJECT, env)
     if listed.returncode:
         raise InspectionUnknownError(f"Could not identify editable packages in the private environment: {listed.stderr.strip()}")
@@ -445,7 +454,7 @@ def select_project_sdk(project: Path) -> None:
 
 
 def expand_ide_path(value: str, project: Path) -> str:
-    return value.replace("$USER_HOME$", str(Path.home().resolve())).replace("$PROJECT_DIR$", str(project))
+    return value.replace("$USER_HOME$", str(PYCHARM_USER_HOME)).replace("$PROJECT_DIR$", str(project))
 
 
 def require_private_interpreter_read(project: Path) -> None:
@@ -485,14 +494,10 @@ def inspect_copy(repository: Path, files: list[str], lock_fd: int) -> list[Findi
     interpreter = copy_project(repository, files)
     try:
         install_local_editables(repository, interpreter, lock_fd)
-        profile, properties = write_run_settings(python_version(interpreter))
+        profile, settings = write_run_settings(python_version(interpreter))
     except OSError as error:
         raise InspectionUnknownError(f"Could not prepare PyCharm to inspect {INSPECTED_PROJECT}: {error}") from error
-    settings = os.environ | {"PYCHARM_PROPERTIES": str(properties), "PYTHONDONTWRITEBYTECODE": "1"}
     if is_uv_project(INSPECTED_PROJECT):
-        # Forcing the Python executable here can register a generic SDK and silence uv dependency inspections.
-        settings.pop("PYCHARM_PYTHON_PATH", None)
-        settings.pop("UV_PROJECT_ENVIRONMENT", None)
         warm_uv_project(INSPECTED_PROJECT, settings, lock_fd)
     else:
         settings["PYCHARM_PYTHON_PATH"] = str(interpreter)
