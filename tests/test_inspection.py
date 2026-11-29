@@ -9,6 +9,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
+from xml.etree import ElementTree
 
 import pytest
 
@@ -468,33 +469,104 @@ def test_a_repository_without_an_interpreter_answers_unknown(tmp_path: Path, mon
     answer_unknown()
 
 
-def test_warmup_requires_the_project_to_select_the_registered_uv_sdk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(inspection, "INSPECTOR_OPTIONS", tmp_path)
-    monkeypatch.setattr(inspection, "run_quietly", Mock(return_value=subprocess.CompletedProcess([], 0)))
-    home_alias = tmp_path / "home-link"
-    home_alias.symlink_to(tmp_path, target_is_directory=True)
+def uv_project_under_home_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path.resolve()
+    home_alias = home / "home-link"
+    home_alias.symlink_to(home, target_is_directory=True)
     monkeypatch.setattr(Path, "home", Mock(return_value=home_alias))
-    (tmp_path / "jdk.table.xml").write_text(
-        '<application><component name="ProjectJdkTable"><jdk><name value="$USER_HOME$/.venv"/><type value="Python SDK"/>'
-        '<additional IS_UV="true" UV_VENV_PATH="$USER_HOME$/.venv"/></jdk></component></application>'
-    )
-    settings = tmp_path / ".idea/misc.xml"
-    settings.parent.mkdir()
-    for selection in (
-        'project-jdk-type="Python SDK"',
-        'project-jdk-name="$PROJECT_DIR$/.venv"',
-        'project-jdk-type="JavaSDK" project-jdk-name="$PROJECT_DIR$/.venv"',
-        'project-jdk-type="Python SDK" project-jdk-name="another interpreter"',
-    ):
-        settings.write_text(f'<project><component name="ProjectRootManager" {selection}/></project>')
-        with pytest.raises(InspectionUnknownError):
-            inspection.warm_uv_project(tmp_path, {}, 0)
+    monkeypatch.setattr(inspection, "INSPECTOR_OPTIONS", home / "options")
+    project = home / "project"
+    (project / ".idea").mkdir(parents=True)
+    return project
 
-    settings.write_text(
-        '<project><component name="ProjectRootManager" project-jdk-type="Python SDK" '
-        'project-jdk-name="$PROJECT_DIR$/.venv"/></project>'
+
+def pycharm_warmup(*, version: str | None, site_packages: str | None, selected: str = "$PROJECT_DIR$/.venv") -> Mock:
+    def warm(*_: object, **__: object) -> subprocess.CompletedProcess[str]:
+        saved = inspection.INSPECTOR_OPTIONS / "jdk.table.xml"
+        table = ElementTree.parse(saved)  # noqa: S314 written by the code under test
+        sdk, name = table.find("component/jdk"), table.find("component/jdk/name")
+        classes = table.find("component/jdk/roots/classPath/root")
+        assert sdk is not None and name is not None and classes is not None
+        name.set("value", "$USER_HOME$/project/.venv")
+        if version is not None:
+            ElementTree.SubElement(sdk, "version", value=version)
+        if site_packages is not None:
+            ElementTree.SubElement(classes, "root", url=f"file://{site_packages}", type="simple")
+        table.write(saved)
+        misc = Path.home() / "project" / ".idea" / "misc.xml"
+        settings = ElementTree.parse(misc)  # noqa: S314 written by the code under test
+        manager = settings.find("component[@name='ProjectRootManager']")
+        assert manager is not None
+        manager.set("project-jdk-name", selected)
+        settings.write(misc)
+        return subprocess.CompletedProcess([], 0)
+
+    return Mock(side_effect=warm)
+
+
+def test_warmup_passes_once_pycharm_has_read_the_private_interpreter_saved_under_home_macros(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = uv_project_under_home_alias(tmp_path, monkeypatch)
+    site_packages = "$USER_HOME$/project/.venv/lib/python3.15/site-packages"
+    monkeypatch.setattr(inspection, "run_quietly", pycharm_warmup(version="Python 3.15.2", site_packages=site_packages))
+
+    inspection.warm_uv_project(project, {}, 0)
+
+
+@pytest.mark.parametrize(
+    ("version", "site_packages"),
+    [
+        (None, None),
+        (None, "$USER_HOME$/project/.venv/lib/python3.15/site-packages"),
+        ("Python 3.15.2", None),
+        ("Python 3.15.2", "/opt/python/lib/python3.15/site-packages"),
+    ],
+)
+def test_warmup_that_never_ran_the_private_interpreter_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str | None, site_packages: str | None
+) -> None:
+    project = uv_project_under_home_alias(tmp_path, monkeypatch)
+    monkeypatch.setattr(inspection, "run_quietly", pycharm_warmup(version=version, site_packages=site_packages))
+
+    with pytest.raises(InspectionUnknownError, match="without reading the private interpreter"):
+        inspection.warm_uv_project(project, {}, 0)
+
+
+def test_warmup_that_switched_the_project_to_another_interpreter_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = uv_project_under_home_alias(tmp_path, monkeypatch)
+    site_packages = "$USER_HOME$/project/.venv/lib/python3.15/site-packages"
+    warmup = pycharm_warmup(version="Python 3.15.2", site_packages=site_packages, selected="another interpreter")
+    monkeypatch.setattr(inspection, "run_quietly", warmup)
+
+    with pytest.raises(InspectionUnknownError, match="'another interpreter' selected"):
+        inspection.warm_uv_project(project, {}, 0)
+
+
+def test_a_tracked_project_misc_keeps_its_other_settings_when_the_private_interpreter_is_selected(tmp_path: Path) -> None:
+    misc = tmp_path / ".idea" / "misc.xml"
+    misc.parent.mkdir()
+    misc.write_text(
+        '<project version="4"><component name="Black"><option name="enabled" value="true" /></component>'
+        '<component name="ProjectRootManager" version="2" languageLevel="JDK_21" project-jdk-name="uv (old)" '
+        'project-jdk-type="Python SDK" /></project>'
     )
-    inspection.warm_uv_project(tmp_path, {}, 0)
+
+    inspection.select_project_sdk(tmp_path)
+
+    settings = ElementTree.parse(misc).getroot()  # noqa: S314 written by the code under test
+    assert settings.find("component[@name='Black']/option[@value='true']") is not None
+    manager = settings.find("component[@name='ProjectRootManager']")
+    assert manager is not None
+    assert manager.attrib == {
+        "name": "ProjectRootManager",
+        "version": "2",
+        "languageLevel": "JDK_21",
+        "project-jdk-name": str(tmp_path / ".venv"),
+        "project-jdk-type": "Python SDK",
+    }
 
 
 def test_caches_that_cannot_be_cleared_answer_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

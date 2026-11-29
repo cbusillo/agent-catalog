@@ -398,34 +398,97 @@ def warm_project(project: Path, settings: dict[str, str], lock_fd: int) -> None:
 
 
 def warm_uv_project(project: Path, settings: dict[str, str], lock_fd: int) -> None:
+    register_private_uv_sdk(project)
+    select_project_sdk(project)
     warm_project(project, settings, lock_fd)
-    require_selected_uv_sdk(project)
+    require_private_interpreter_read(project)
+
+
+def register_private_uv_sdk(project: Path) -> None:
+    environment = project / ".venv"
+    uv = shutil.which("uv")
+    if uv is None:
+        raise InspectionUnknownError(f"uv is not on the PATH, so PyCharm cannot be given the uv interpreter for {project}.")
+    table = ElementTree.Element("application")
+    sdk = ElementTree.SubElement(ElementTree.SubElement(table, "component", name="ProjectJdkTable"), "jdk", version="2")
+    ElementTree.SubElement(sdk, "name", value=str(environment))
+    ElementTree.SubElement(sdk, "type", value="Python SDK")
+    ElementTree.SubElement(sdk, "homePath", value=str(environment / "bin" / "python"))
+    roots = ElementTree.SubElement(sdk, "roots")
+    for kind in ("classPath", "sourcePath"):
+        ElementTree.SubElement(ElementTree.SubElement(roots, kind), "root", type="composite")
+    additional = ElementTree.SubElement(
+        sdk,
+        "additional",
+        ASSOCIATED_PROJECT_PATH=str(project),
+        IS_UV="true",
+        UV_WORKING_DIR=str(project),
+        UV_VENV_PATH=str(environment),
+    )
+    flavor = {"uvWorkingDirectory": str(project), "venvPath": str(environment), "uvPath": uv}
+    ElementTree.SubElement(additional, "setting", name="FLAVOR_ID", value="UvSdkFlavor")
+    ElementTree.SubElement(additional, "setting", name="FLAVOR_DATA", value=json.dumps(flavor))
+    try:
+        INSPECTOR_OPTIONS.mkdir(parents=True, exist_ok=True)
+        ElementTree.ElementTree(table).write(INSPECTOR_OPTIONS / "jdk.table.xml", encoding="unicode")
+    except OSError as error:
+        raise InspectionUnknownError(f"Could not register the private uv interpreter for {project} with PyCharm: {error}") from error
+
+
+def select_project_sdk(project: Path) -> None:
+    misc = project / ".idea" / "misc.xml"
+    try:
+        root = (
+            ElementTree.parse(misc).getroot()  # noqa: S314 read from the private project
+            if misc.exists()
+            else ElementTree.Element("project", version="4")
+        )
+        manager = root.find("component[@name='ProjectRootManager']")
+        if manager is None:
+            manager = ElementTree.SubElement(root, "component", name="ProjectRootManager", version="2")
+        manager.set("project-jdk-name", str(project / ".venv"))
+        manager.set("project-jdk-type", "Python SDK")
+        misc.parent.mkdir(exist_ok=True)
+        ElementTree.ElementTree(root).write(misc, encoding="unicode")
+    except (OSError, ElementTree.ParseError) as error:
+        raise InspectionUnknownError(f"Could not select the private uv interpreter in {misc}: {error}") from error
 
 
 def expand_ide_path(value: str, project: Path) -> str:
     return value.replace("$USER_HOME$", str(Path.home().resolve())).replace("$PROJECT_DIR$", str(project))
 
 
-def require_selected_uv_sdk(project: Path) -> None:
+def require_private_interpreter_read(project: Path) -> None:
+    environment = project / ".venv"
     try:
         table = ElementTree.parse(INSPECTOR_OPTIONS / "jdk.table.xml")  # noqa: S314 written by PyCharm in its private home
         settings = ElementTree.parse(project / ".idea/misc.xml")  # noqa: S314 read from the private project
     except (OSError, ElementTree.ParseError, LookupError) as error:
         raise InspectionUnknownError(f"Could not read PyCharm's interpreter settings after warmup: {error}") from error
     manager = settings.find("component[@name='ProjectRootManager'][@project-jdk-type='Python SDK']")
-    selected = manager.get("project-jdk-name", "") if manager is not None else ""
-    if not selected:
-        raise InspectionUnknownError(f"PyCharm finished warmup without selecting a Python SDK for {project}.")
-    selected = expand_ide_path(selected, project)
+    selected = expand_ide_path(manager.get("project-jdk-name", ""), project) if manager is not None else ""
+    if selected != str(environment):
+        raise InspectionUnknownError(
+            f"PyCharm finished warmup with {selected!r} selected instead of the private uv interpreter {environment}."
+        )
     for sdk in table.iterfind("component[@name='ProjectJdkTable']/jdk"):
         name = sdk.find("name")
-        uv = sdk.find("additional[@IS_UV='true']")
-        if name is None or uv is None:
-            continue
-        environment = Path(expand_ide_path(uv.get("UV_VENV_PATH", ""), project))
-        if environment == project / ".venv" and expand_ide_path(name.get("value", ""), project) == selected:
+        if name is not None and expand_ide_path(name.get("value", ""), project) == selected and was_read_by_pycharm(sdk, project):
             return
-    raise InspectionUnknownError(f"The project selected {selected!r}, which is not a registered uv SDK for {project / '.venv'}.")
+    raise InspectionUnknownError(
+        f"PyCharm finished warmup without reading the private interpreter {environment / 'bin' / 'python'}: "
+        f"its SDK has no version or no site-packages path. The interpreter's error is in {INSPECTOR_HOME / 'log' / 'idea.log'}."
+    )
+
+
+def was_read_by_pycharm(sdk: ElementTree.Element, project: Path) -> bool:
+    version = sdk.find("version")
+    roots = (Path(expand_ide_path(root.get("url", "").removeprefix("file://"), project)) for root in sdk.iterfind(".//root[@url]"))
+    return (
+        version is not None
+        and bool(version.get("value"))
+        and any(root.name == "site-packages" and root.is_relative_to(project / ".venv") for root in roots)
+    )
 
 
 def inspect_copy(repository: Path, files: list[str], lock_fd: int) -> list[Finding]:
