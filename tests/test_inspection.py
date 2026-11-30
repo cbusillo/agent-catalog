@@ -18,11 +18,15 @@ from python_inspection.inspection import (
     Finding,
     InspectionUnknownError,
     read_findings,
+    require_analysis_apart_from_sdk_refreshes,
     require_proofs_caught,
     unanalyzed_files,
 )
 
 MAPPER_GUARD = "io.github.mwassong.mapper-guard"
+FIXTURES = Path(__file__).parent / "fixtures"
+REFRESH_BEFORE_ANALYSIS = FIXTURES / "sdk-refresh-before-analysis.log"
+REFRESH_DURING_ANALYSIS = FIXTURES / "sdk-refresh-during-analysis.log"
 ONE_INSPECTION_INDEX = json.dumps({"groups": [{"name": "Python", "inspections": [{"shortName": "PyTypeChecker"}]}]})
 FAKE_INSPECTOR = """#!{python}
 import json, os, pathlib, subprocess, sys, time
@@ -48,6 +52,9 @@ problems = [
     if (path.startswith("/") or (project / path).is_file()) and (plugin is None or plugin in loaded)
 ]
 (output / ".descriptions.json").write_text({index!r})
+log = pathlib.Path(settings["idea.log.path"])
+log.mkdir(parents=True, exist_ok=True)
+(log / "idea.log").write_text(pathlib.Path({launch_log!r}).read_text())
 (output / "Reported.json").write_text(json.dumps(dict(problems=problems)))
 """
 
@@ -108,6 +115,7 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: i
         reports=str(home / "reports.json"),
         unanalysed=str(home / "unanalysed.json"),
         index=ONE_INSPECTION_INDEX,
+        launch_log=str(home / "launch.log"),
     )
     (pycharm / "bin" / "inspect.sh").write_text(script)
     (pycharm / "bin" / "inspect.sh").chmod(0o755)
@@ -116,6 +124,7 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: i
     launcher.write_text("#!/bin/sh\nexit 0\n")
     launcher.chmod(0o755)
     set_reports(home, planted_reports())
+    shutil.copy(REFRESH_BEFORE_ANALYSIS, home / "launch.log")
     (inspector_home / "plugins" / MAPPER_GUARD).mkdir(parents=True)
     paths = {
         "PYCHARM": app,
@@ -127,6 +136,8 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: i
         "INSPECTOR_CACHES": inspector_home / "system",
         "INSPECTED_PROJECT": inspector_home / "project",
         "PYCHARM_USER_HOME": inspector_home / "home",
+        "INSPECTION_LOG": inspector_home / "inspection-log",
+        "INSPECTION_PROPERTIES": inspector_home / "inspection.properties",
     }
     for name, path in paths.items():
         monkeypatch.setattr(inspection, name, path)
@@ -890,3 +901,67 @@ def test_an_unanalysed_planted_text_file_answers_unknown(tmp_path: Path, monkeyp
 
     with pytest.raises(InspectionUnknownError, match=r"plain-text\.txt"):
         inspection.inspect_repository(repository)
+
+
+def test_the_recorded_false_clean_with_a_refresh_during_analysis_is_unknown() -> None:
+    with pytest.raises(InspectionUnknownError, match="while the analysis ran"):
+        require_analysis_apart_from_sdk_refreshes(REFRESH_DURING_ANALYSIS.read_text())
+
+
+def test_a_launch_whose_refreshes_all_finish_before_scope_scanning_is_admitted() -> None:
+    require_analysis_apart_from_sdk_refreshes(REFRESH_BEFORE_ANALYSIS.read_text())
+
+
+def without_records(log: str, marker: str) -> str:
+    return "".join(line for line in log.splitlines(keepends=True) if marker not in line)
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "Level DEBUG is set for the following category: #",
+        "PythonSdkUpdater$Trigger - Starting",
+        "PythonSdkUpdater$Trigger - Finishing",
+        "PythonSdkUpdater$Trigger",
+        "STDOUT - Done.",
+        "IDE SHUTDOWN",
+    ],
+)
+def test_a_launch_log_that_cannot_show_the_order_is_unknown(marker: str) -> None:
+    with pytest.raises(InspectionUnknownError):
+        require_analysis_apart_from_sdk_refreshes(without_records(REFRESH_BEFORE_ANALYSIS.read_text(), marker))
+
+
+def test_a_backward_clock_correction_before_analysis_ends_cannot_hide_the_recorded_overlap() -> None:
+    corrected = REFRESH_DURING_ANALYSIS.read_text().replace("[  18976]", "[   6976]")
+    assert "[   6976]   INFO - STDOUT - Done." in corrected
+    with pytest.raises(InspectionUnknownError, match="while the analysis ran"):
+        require_analysis_apart_from_sdk_refreshes(corrected)
+
+
+def test_a_refresh_starting_after_analysis_that_never_finishes_is_unknown() -> None:
+    done = "INFO - STDOUT - Done.\n"
+    late_refresh = (
+        "2026-11-29 23:56:00,259 [  42331]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - "
+        "Starting SDK refresh for '/inspection-home/project/.venv' triggered by Unknown trigger:\n"
+    )
+    log = REFRESH_BEFORE_ANALYSIS.read_text().replace(done, done + late_refresh)
+    with pytest.raises(InspectionUnknownError, match="never finishes"):
+        require_analysis_apart_from_sdk_refreshes(log)
+
+
+def test_the_inspection_reads_its_own_launch_log_and_answers_unknown_on_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    shutil.copy(REFRESH_DURING_ANALYSIS, tmp_path / "launch.log")
+    monkeypatch.chdir(make_repository(tmp_path / "repository", {"module.py": "x = 1\n"}))
+    assert "while the analysis ran" in answer_unknown(capsys)
+
+
+def test_a_rotated_launch_log_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inspection, "INSPECTION_LOG", tmp_path)
+    shutil.copy(REFRESH_BEFORE_ANALYSIS, tmp_path / "idea.log")
+    (tmp_path / "idea.1.log").write_text("")
+    with pytest.raises(InspectionUnknownError, match="rotated"):
+        inspection.read_inspection_log()
