@@ -20,7 +20,6 @@ Every piece follows the same four rules as Launchplane:
 - Anything a harness already does by itself.
 - Records kept on GitHub for agents to read back. What needs remembering lives in Launchplane.
 - Private details: host names, addresses, keys, people. This repository is public.
-- Jobs Launchplane will own: supervision, the board of work and who it waits on, questions to the Director, merging and releasing.
 
 ## Pieces
 
