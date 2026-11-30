@@ -1,0 +1,42 @@
+2026-11-29 23:54:34,569 [      9]   INFO - #c.i.p.i.b.AppStarter - ------------------------------------------------------ IDE STARTED ------------------------------------------------------
+2026-11-29 23:54:34,599 [     39]   INFO - #c.i.p.i.b.AppStarter - args: inspect /inspection-home/project /inspection-home/profile.xml /results -v2 -format json -scope !file:.venv//*
+2026-11-29 23:54:35,292 [    732]   INFO - #c.i.d.l.LogLevelConfigurationManager - Level DEBUG is set for the following category: #com.jetbrains.python.sdk.PythonSdkUpdater$Trigger
+2026-11-29 23:54:35,292 [    732]   INFO - #c.i.d.l.LogLevelConfigurationManager - Level DEBUG is set for the following category: com.jetbrains.python.sdk.PythonSdkUpdater$Trigger
+2026-11-29 23:54:35,383 [    823]   INFO - STDOUT - Starting up PyCharm 2026.3.1 RC (build PY-263.8311.32)…done.
+2026-11-29 23:54:35,813 [   1253]   INFO - STDOUT - Opening project…
+2026-11-29 23:54:38,659 [   4099]   INFO - STDOUT - done.
+2026-11-29 23:54:38,731 [   4171]   INFO - STDOUT - Initializing project…Loaded the 'inspect-python' profile from the file '/inspection-home/profile.xml'
+2026-11-29 23:54:38,739 [   4179]   INFO - STDOUT - done.
+2026-11-29 23:54:38,739 [   4179]   INFO - STDOUT - Inspecting with the 'inspect-python' profile
+2026-11-29 23:54:38,783 [   4223]   INFO - STDOUT - 
+2026-11-29 23:54:42,300 [   7740]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Starting SDK refresh for '/inspection-home/project/.venv' triggered by STARTUP_ACTIVITY
+2026-11-29 23:54:42,389 [   7829]   INFO - STDOUT - Detected 0 package.json files under the project to install dependencies
+2026-11-29 23:54:42,454 [   7894]   INFO - STDOUT - Scanning scope…
+2026-11-29 23:54:42,773 [   8213]   INFO - #c.i.a.AnalysisScope - Scanning scope took 318 ms
+2026-11-29 23:54:43,601 [   9041]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/plain-text.txt
+2026-11-29 23:54:43,607 [   9047]   INFO - STDOUT - Analyzing code in …/.gitignore
+2026-11-29 23:54:43,607 [   9047]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/.env.example
+2026-11-29 23:54:43,716 [   9156]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/Dockerfile
+2026-11-29 23:54:43,758 [   9198]   INFO - STDOUT - Analyzing code in …/pyproject.toml
+2026-11-29 23:54:44,123 [   9563]   INFO - STDOUT - Analyzing code in …/uv.lock
+2026-11-29 23:54:44,143 [   9583]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/shellcheck.sh
+2026-11-29 23:54:44,248 [   9688]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/systemd.service
+2026-11-29 23:54:44,765 [  10205]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/README.md
+2026-11-29 23:54:44,778 [  10218]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/.github/workflows/proof.yml
+2026-11-29 23:54:44,998 [  10438]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/compose.yaml
+2026-11-29 23:54:46,370 [  11810]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/pyannotations.py
+2026-11-29 23:54:46,374 [  11814]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/test_betterpy.py
+2026-11-29 23:54:46,374 [  11814]   INFO - STDOUT - Analyzing code in …/src/uv_project/__init__.py
+2026-11-29 23:54:46,376 [  11816]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/pycharm_security.py
+2026-11-29 23:54:46,380 [  11820]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/duplicate_b.py
+2026-11-29 23:54:46,382 [  11822]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/duplicate_a.py
+2026-11-29 23:54:46,389 [  11829]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/mapper_guard.py
+2026-11-29 23:54:46,406 [  11846]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/javascript.js
+2026-11-29 23:54:47,322 [  12762]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/sql.py
+2026-11-29 23:54:53,415 [  18855]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Finishing SDK refresh for '/inspection-home/project/.venv' originally scheduled at 2026-11-30T04:54:42.290407Z by STARTUP_ACTIVITY
+2026-11-29 23:54:53,431 [  18871]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Starting SDK refresh for '/inspection-home/project/.venv' triggered by Unknown trigger:
+2026-11-29 23:54:53,484 [  18924]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/canary.py
+2026-11-29 23:54:53,536 [  18976]   INFO - STDOUT - 
+2026-11-29 23:54:53,536 [  18976]   INFO - STDOUT - Done.
+2026-11-29 23:54:53,536 [  18976]   INFO - STDOUT - 
+2026-11-29 23:55:06,437 [  31877]   INFO - #c.i.p.i.b.AppStarter - ------------------------------------------------------ IDE SHUTDOWN ------------------------------------------------------

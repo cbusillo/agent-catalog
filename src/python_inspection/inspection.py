@@ -28,12 +28,28 @@ INSPECTOR_OPTIONS = INSPECTOR_CONFIG / "options"
 INSPECTOR_CACHES = INSPECTOR_HOME / "system"
 INSPECTED_PROJECT = INSPECTOR_HOME / "project"
 PYCHARM_USER_HOME = INSPECTOR_HOME / "home"
+INSPECTION_LOG = INSPECTOR_HOME / "inspection-log"
+INSPECTION_PROPERTIES = INSPECTOR_HOME / "inspection.properties"
 PASSED_ENVIRONMENT = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
 INSPECTOR_TIMEOUT_SECONDS = 900
 PROFILE_TEMPLATE = PACKAGE / "profile.xml"
 STORED_PROOFS = PACKAGE / "proofs.toml"
 PLANTED_FOLDER = "inspect-python-planted-mistakes"
 ANALYZED_LINE_PREFIX = "Analyzing code in …/"
+SDK_REFRESH_LOGGER = "#com.jetbrains.python.sdk.PythonSdkUpdater$Trigger"
+LOG_RECORD = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} \[\s*\d+]\s+[A-Z]+ - (.*)$")
+SDK_REFRESH_RECORD = re.compile(
+    r"#c\.j\.p\.s\.PythonSdkUpdater\$Trigger - (Starting|Finishing) SDK refresh for '(.*?)' "
+    r"(?:triggered by|originally scheduled at) "
+)
+ANALYSIS_STARTED = "STDOUT - Scanning scope…"
+ANALYSIS_FINISHED = "STDOUT - Done."
+LAUNCH_RECORDS = (
+    "IDE STARTED",
+    "args: inspect ",
+    f"Level DEBUG is set for the following category: {SDK_REFRESH_LOGGER}",
+    "IDE SHUTDOWN",
+)
 RESULTS_INDEX = ".descriptions.json"
 POSTGRESQL_DIALECT = (
     '<project version="4"><component name="SqlDialectMappings"><file url="PROJECT" dialect="PostgreSQL" /></component></project>\n'
@@ -136,6 +152,99 @@ def unanalyzed_files(expected: list[str], inspector_log: str, project: Path) -> 
             name = matches[0]
         analyzed.add(name)
     return [file for file in expected if file not in analyzed]
+
+
+@dataclass(frozen=True)
+class SdkRefresh:
+    sdk: str
+    started: int
+    finished: int | None
+
+    def overlaps(self, analysis_started: int, analysis_finished: int) -> bool:
+        return self.started < analysis_finished and (self.finished is None or self.finished > analysis_started)
+
+
+def read_inspection_log() -> str:
+    log = INSPECTION_LOG / "idea.log"
+    rotated = sorted(path.name for path in INSPECTION_LOG.glob("idea.*.log"))
+    if rotated:
+        raise InspectionUnknownError(
+            f"PyCharm rotated part of its inspection log into {', '.join(rotated)}, "
+            f"so {log} cannot show whether an interpreter refresh overlapped the analysis."
+        )
+    try:
+        return log.read_text(errors="replace")
+    except OSError as error:
+        raise InspectionUnknownError(
+            f"Could not read PyCharm's inspection log to check that no interpreter refresh overlapped the analysis: {error}"
+        ) from error
+
+
+def log_records(log: str) -> list[tuple[int, str]]:
+    lines = enumerate(log.splitlines(), start=1)
+    return [(number, record[1]) for number, line in lines for record in LOG_RECORD.finditer(line)]
+
+
+def unreadable_order(problem: str) -> InspectionUnknownError:
+    return InspectionUnknownError(
+        f"PyCharm's inspection log {INSPECTION_LOG / 'idea.log'} {problem}, "
+        "so it cannot show whether an interpreter refresh overlapped the analysis."
+    )
+
+
+def only_record_line(records: list[tuple[int, str]], marker: str) -> int:
+    lines = [line for line, message in records if marker in message]
+    if len(lines) != 1:
+        raise unreadable_order(f"has {len(lines)} records with {marker!r} where exactly one was expected")
+    return lines[0]
+
+
+def analysis_lines(records: list[tuple[int, str]]) -> tuple[int, int]:
+    started, finished = only_record_line(records, ANALYSIS_STARTED), only_record_line(records, ANALYSIS_FINISHED)
+    if finished < started:
+        raise unreadable_order(f"records the end of analysis at line {finished}, before its start at line {started}")
+    return started, finished
+
+
+def sdk_refreshes(records: list[tuple[int, str]]) -> list[SdkRefresh]:
+    running: dict[str, int] = {}
+    refreshes: list[SdkRefresh] = []
+    for line, message in records:
+        event = SDK_REFRESH_RECORD.match(message)
+        if event is None:
+            continue
+        kind, sdk = event.groups()
+        if kind == "Starting" and sdk not in running:
+            running[sdk] = line
+        elif kind == "Finishing" and sdk in running:
+            refreshes.append(SdkRefresh(sdk, running.pop(sdk), line))
+        else:
+            raise unreadable_order(f"records {kind.lower()} a refresh of {sdk} at line {line} that pairs with no other record")
+    return refreshes + [SdkRefresh(sdk, started, None) for sdk, started in running.items()]
+
+
+def require_analysis_apart_from_sdk_refreshes(log: str) -> None:
+    records = log_records(log)
+    for marker in LAUNCH_RECORDS:
+        only_record_line(records, marker)
+    started, finished = analysis_lines(records)
+    refreshes = sdk_refreshes(records)
+    if not refreshes:
+        raise unreadable_order(
+            f"records no interpreter refresh, which build {PYCHARM_BUILD} always runs on opening the project, "
+            "so its refresh records may have changed"
+        )
+    for refresh in refreshes:
+        if refresh.overlaps(started, finished):
+            ending = f"to line {refresh.finished}" if refresh.finished is not None else "and never finishes"
+            raise InspectionUnknownError(
+                f"PyCharm's inspection log {INSPECTION_LOG / 'idea.log'} shows a refresh of the interpreter {refresh.sdk} "
+                f"from line {refresh.started} {ending}, while the analysis ran from line {started} to line {finished}. "
+                "Checks that ran during the refresh may have reported nothing. Run again."
+            )
+    for refresh in refreshes:
+        if refresh.finished is None:
+            raise unreadable_order(f"records a refresh of {refresh.sdk} starting at line {refresh.started} that never finishes")
 
 
 def run_quietly(
@@ -358,9 +467,19 @@ def copy_files(source: Path, files: list[str], destination: Path) -> None:
 def write_run_settings(version: str) -> tuple[Path, dict[str, str]]:
     profile, properties, vm_options = (INSPECTOR_HOME / name for name in ("profile.xml", "idea.properties", "pycharm.vmoptions"))
     profile.write_text(PROFILE_TEMPLATE.read_text().replace("PYTHON_VERSION", version))
-    properties.write_text("".join(f"idea.{kind}.path={INSPECTOR_HOME / kind}\n" for kind in ("config", "system", "plugins", "log")))
-    vm_options.write_text(f"-Duser.home={PYCHARM_USER_HOME}\n-Dij.load.shell.env=false\n")
+    properties.write_text(ide_properties(INSPECTOR_HOME / "log"))
+    INSPECTION_PROPERTIES.write_text(ide_properties(INSPECTION_LOG))
+    vm_options.write_text(
+        f"-Duser.home={PYCHARM_USER_HOME}\n-Dij.load.shell.env=false\n"
+        "-Dide.inspect.activity.based.inspections.enabled=true\n"
+        f"-Didea.log.debug.categories={SDK_REFRESH_LOGGER}\n"
+    )
     return profile, isolated_environment() | {"PYCHARM_PROPERTIES": str(properties), "PYCHARM_VM_OPTIONS": str(vm_options)}
+
+
+def ide_properties(log: Path) -> str:
+    folders = {kind: INSPECTOR_HOME / kind for kind in ("config", "system", "plugins")} | {"log": log}
+    return "".join(f"idea.{kind}.path={folder}\n" for kind, folder in folders.items())
 
 
 def isolated_environment() -> dict[str, str]:
@@ -370,13 +489,13 @@ def isolated_environment() -> dict[str, str]:
 
 def forget_earlier_inspections() -> None:
     try:
-        for state in (INSPECTOR_CONFIG, INSPECTOR_CACHES, PYCHARM_USER_HOME):
+        for state in (INSPECTOR_CONFIG, INSPECTOR_CACHES, PYCHARM_USER_HOME, INSPECTION_LOG):
             if state.exists():
                 shutil.rmtree(state)
         PYCHARM_USER_HOME.mkdir()
     except OSError as error:
         raise InspectionUnknownError(
-            f"Could not reset PyCharm's private settings, caches and home in {INSPECTOR_HOME}: {error}."
+            f"Could not reset PyCharm's private settings, caches, home and inspection log in {INSPECTOR_HOME}: {error}."
         ) from error
 
 
@@ -558,10 +677,12 @@ def run_inspector(
         say(f"copied as project settings: {', '.join(sorted(configuration))}")
     with tempfile.TemporaryDirectory() as output:
         command = [INSPECTOR, project, profile, output, "-v2", "-format", "json", "-scope", "!file:.venv//*"]
-        result = run_quietly(command, INSPECTOR_HOME, settings, pass_fds=(lock_fd,))
+        launch = settings | {"PYCHARM_PROPERTIES": str(INSPECTION_PROPERTIES)}
+        result = run_quietly(command, INSPECTOR_HOME, launch, pass_fds=(lock_fd,))
         if result.returncode != 0:
             last_lines = "\n".join((result.stdout + result.stderr).splitlines()[-20:])
             raise InspectionUnknownError(f"PyCharm's inspector exited {result.returncode} on {project}:\n{last_lines}")
+        require_analysis_apart_from_sdk_refreshes(read_inspection_log())
         required = [file for file in expected if file not in configuration and file not in binary]
         missing = unanalyzed_files(required, result.stdout, project)
         if missing:
@@ -600,7 +721,7 @@ def require_proofs_caught(findings: list[Finding]) -> None:
     if failed:
         raise InspectionUnknownError(
             f"These checks did not catch their planted mistake in {PLANTED_FOLDER}, so a clean answer would be false: "
-            f"{', '.join(failed)}. Look in {INSPECTOR_HOME / 'log' / 'idea.log'} and check that the plugins are enabled. "
+            f"{', '.join(failed)}. Look in {INSPECTION_LOG / 'idea.log'} and check that the plugins are enabled. "
             f"To reinstall the plugin files, remove {INSPECTOR_PLUGINS}. ShellCheck needs shellcheck on the PATH."
         )
 
