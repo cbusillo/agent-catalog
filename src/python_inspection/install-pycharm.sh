@@ -17,7 +17,7 @@ check_app() {
 }
 
 if [[ ${3:-} == --retire-others ]]; then
-    if [[ ! $app -ef "$PWD/ides/$build/PyCharm.app" || -L $PWD/ides || -L ${app%/*} || -L $app || -L $PWD/system ]]; then
+    if [[ ! $app -ef "$PWD/ides/$build/PyCharm.app" || -L $PWD/ides || -L ${app%/*} || -L $app || -L $PWD/runs ]]; then
         echo "Leaving earlier builds in place because the selected cache paths are not local to this inspection home."
         exit 0
     fi
@@ -27,9 +27,9 @@ if [[ ${3:-} == --retire-others ]]; then
         number=${directory##*/}
         [[ $number != "$build" && $number =~ ^[0-9]+(\.[0-9]+)+$ && ! -L $directory && ! -L $previous ]] || continue
         check_app "$previous" "$number" 2>/dev/null || continue
-        # The next inspection clears system even if removal is interrupted after the rename.
-        mkdir -p system
-        retired=$(mktemp -d "$PWD/system/retired.XXXXXX")
+        # A later inspection removes unlocked folders in runs even if removal is interrupted after the rename.
+        mkdir -p runs
+        retired=$(mktemp -d "$PWD/runs/retired.XXXXXX")
         mv "$previous" "$retired/"
         rm -r "$retired"
         rmdir "$directory" 2>/dev/null || true
