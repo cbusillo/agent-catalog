@@ -7,8 +7,6 @@ on:
 
 jobs:
   checks:
-    needs: inspect-python
-    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -17,8 +15,6 @@ jobs:
       - run: uv run ruff format --check
       - run: uv run pyright
       - run: uv run pytest
-      - name: Require successful macOS inspection
-        run: test "${{ needs.inspect-python.result }}" = success
 
   inspect-python:
     runs-on: macos-15
