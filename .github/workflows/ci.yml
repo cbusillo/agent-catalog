@@ -22,6 +22,8 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Throwaway test of the required-checks rule, never merge
+        run: exit 1
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --locked --python 3.15
