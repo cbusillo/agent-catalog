@@ -58,4 +58,4 @@ jobs:
           "$GITHUB_WORKSPACE/.venv/bin/inspect-python" > "$RUNNER_TEMP/undeclared.log" || status=$?
           cat "$RUNNER_TEMP/undeclared.log"
           test "$status" = 1
-          grep -Eq '^src/clean_project/__init__\.py:1: .*\[PyPackageRequirementsInspection\]$' "$RUNNER_TEMP/undeclared.log"
+          grep -Eq '^src/clean_project/__init__\.py:1:[0-9]+: .*\[PyPackageRequirementsInspection\]$' "$RUNNER_TEMP/undeclared.log"

@@ -89,11 +89,12 @@ class Run:
 class Finding:
     file: str
     line: int
+    column: int
     inspection: str
     description: str
 
     def __str__(self) -> str:
-        return f"{self.file}:{self.line}: {self.description} [{self.inspection}]"
+        return f"{self.file}:{self.line}:{self.column}: {self.description} [{self.inspection}]"
 
 
 PROOFS = {
@@ -124,7 +125,7 @@ def read_findings(output: Path) -> list[Finding]:
         if report.name == RESULTS_INDEX or report.name.endswith("_aggregate.json"):
             continue
         findings.extend(read_report(report))
-    return findings
+    return list(dict.fromkeys(findings))
 
 
 def read_report(report: Path) -> list[Finding]:
@@ -133,6 +134,7 @@ def read_report(report: Path) -> list[Finding]:
             Finding(
                 file=problem.get("file", "").removeprefix("file://$PROJECT_DIR$/"),
                 line=problem.get("line", 0),
+                column=problem.get("offset", 0) + 1,
                 inspection=problem["problem_class"]["id"],
                 description=problem["description"],
             )
@@ -244,11 +246,6 @@ def require_analysis_apart_from_sdk_refreshes(log: str) -> None:
         only_record_line(records, marker)
     started, finished = analysis_lines(records)
     refreshes = sdk_refreshes(records)
-    if not refreshes:
-        raise unreadable_order(
-            f"records no interpreter refresh, which build {PYCHARM_BUILD} always runs on opening the project, "
-            "so its refresh records may have changed"
-        )
     for refresh in refreshes:
         if refresh.overlaps(started, finished):
             ending = f"to line {refresh.finished}" if refresh.finished is not None else "and never finishes"
@@ -260,6 +257,12 @@ def require_analysis_apart_from_sdk_refreshes(log: str) -> None:
     for refresh in refreshes:
         if refresh.finished is None:
             raise unreadable_order(f"records a refresh of {refresh.sdk} starting at line {refresh.started} that never finishes")
+    if not any(refresh.finished is not None and refresh.finished < started for refresh in refreshes):
+        raise InspectionUnknownError(
+            f"PyCharm's inspection log records no interpreter refresh finishing before the analysis started at line {started}. "
+            f"Build {PYCHARM_BUILD} always refreshes the interpreter on opening the project, so the analysis may have run "
+            "before PyCharm read the interpreter, or its refresh records have changed. Run again."
+        )
 
 
 def run_quietly(
@@ -593,7 +596,8 @@ def configure_plain_project(project: Path) -> None:
         module.write(
             '<module type="PYTHON_MODULE" version="4"><component name="NewModuleRootManager">'
             '<content url="file://$MODULE_DIR$"><excludeFolder url="file://$MODULE_DIR$/.venv"/></content>'
-            '<orderEntry type="inheritedJdk"/><orderEntry type="sourceFolder" forTests="false"/></component></module>\n'
+            f'<orderEntry type="jdk" jdkName="{project / ".venv"}" jdkType="Python SDK"/>'
+            '<orderEntry type="sourceFolder" forTests="false"/></component></module>\n'
         )
     path = f"$PROJECT_DIR$/.idea/{Path(module.name).name}"
     modules.write_text(
@@ -633,19 +637,35 @@ def warm_project(run: Run, settings: dict[str, str]) -> None:
         )
 
 
-def warm_uv_project(run: Run, settings: dict[str, str]) -> None:
-    register_private_uv_sdk(run)
+def warm_project_with_private_interpreter(run: Run, settings: dict[str, str]) -> None:
+    register_private_sdk(run)
     select_project_sdk(run.project)
     warm_project(run, settings)
     require_private_interpreter_read(run)
 
 
-def register_private_uv_sdk(run: Run) -> None:
-    project = run.project
+@dataclass(frozen=True)
+class SdkFlavor:
+    name: str
+    markers: dict[str, str]
+    data: dict[str, str]
+
+
+def private_sdk_flavor(project: Path) -> SdkFlavor:
+    if not is_uv_project(project):
+        return SdkFlavor("VirtualEnvSdkFlavor", {}, {})
     environment = project / ".venv"
     uv = shutil.which("uv")
     if uv is None:
         raise InspectionUnknownError(f"uv is not on the PATH, so PyCharm cannot be given the uv interpreter for {project}.")
+    markers = {"IS_UV": "true", "UV_WORKING_DIR": str(project), "UV_VENV_PATH": str(environment)}
+    return SdkFlavor("UvSdkFlavor", markers, {"uvWorkingDirectory": str(project), "venvPath": str(environment), "uvPath": uv})
+
+
+def register_private_sdk(run: Run) -> None:
+    project = run.project
+    environment = project / ".venv"
+    flavor = private_sdk_flavor(project)
     table = ElementTree.Element("application")
     sdk = ElementTree.SubElement(ElementTree.SubElement(table, "component", name="ProjectJdkTable"), "jdk", version="2")
     ElementTree.SubElement(sdk, "name", value=str(environment))
@@ -654,22 +674,14 @@ def register_private_uv_sdk(run: Run) -> None:
     roots = ElementTree.SubElement(sdk, "roots")
     for kind in ("classPath", "sourcePath"):
         ElementTree.SubElement(ElementTree.SubElement(roots, kind), "root", type="composite")
-    additional = ElementTree.SubElement(
-        sdk,
-        "additional",
-        ASSOCIATED_PROJECT_PATH=str(project),
-        IS_UV="true",
-        UV_WORKING_DIR=str(project),
-        UV_VENV_PATH=str(environment),
-    )
-    flavor = {"uvWorkingDirectory": str(project), "venvPath": str(environment), "uvPath": uv}
-    ElementTree.SubElement(additional, "setting", name="FLAVOR_ID", value="UvSdkFlavor")
-    ElementTree.SubElement(additional, "setting", name="FLAVOR_DATA", value=json.dumps(flavor))
+    additional = ElementTree.SubElement(sdk, "additional", {"ASSOCIATED_PROJECT_PATH": str(project), **flavor.markers})
+    ElementTree.SubElement(additional, "setting", name="FLAVOR_ID", value=flavor.name)
+    ElementTree.SubElement(additional, "setting", name="FLAVOR_DATA", value=json.dumps(flavor.data))
     try:
         run.options.mkdir(parents=True, exist_ok=True)
         ElementTree.ElementTree(table).write(run.options / "jdk.table.xml", encoding="unicode")
     except OSError as error:
-        raise InspectionUnknownError(f"Could not register the private uv interpreter for {project} with PyCharm: {error}") from error
+        raise InspectionUnknownError(f"Could not register the private interpreter for {project} with PyCharm: {error}") from error
 
 
 def select_project_sdk(project: Path) -> None:
@@ -688,7 +700,7 @@ def select_project_sdk(project: Path) -> None:
         misc.parent.mkdir(exist_ok=True)
         ElementTree.ElementTree(root).write(misc, encoding="unicode")
     except (OSError, ElementTree.ParseError) as error:
-        raise InspectionUnknownError(f"Could not select the private uv interpreter in {misc}: {error}") from error
+        raise InspectionUnknownError(f"Could not select the private interpreter in {misc}: {error}") from error
 
 
 def expand_ide_path(value: str, run: Run) -> str:
@@ -707,7 +719,7 @@ def require_private_interpreter_read(run: Run) -> None:
     selected = expand_ide_path(manager.get("project-jdk-name", ""), run) if manager is not None else ""
     if selected != str(environment):
         raise InspectionUnknownError(
-            f"PyCharm finished warmup with {selected!r} selected instead of the private uv interpreter {environment}."
+            f"PyCharm finished warmup with {selected!r} selected instead of the private interpreter {environment}."
         )
     for sdk in table.iterfind("component[@name='ProjectJdkTable']/jdk"):
         name = sdk.find("name")
@@ -737,11 +749,7 @@ def inspect_copy(repository: Path, files: list[str], run: Run) -> list[Finding]:
         profile, settings = write_run_settings(python_version(interpreter, run.project), run)
     except OSError as error:
         raise InspectionUnknownError(f"Could not prepare PyCharm to inspect {run.project}: {error}") from error
-    if is_uv_project(run.project):
-        warm_uv_project(run, settings)
-    else:
-        settings["PYCHARM_PYTHON_PATH"] = str(interpreter)
-        warm_project(run, settings)
+    warm_project_with_private_interpreter(run, settings)
     return run_inspector(run, files + planted_paths(), binary, profile, settings)
 
 
