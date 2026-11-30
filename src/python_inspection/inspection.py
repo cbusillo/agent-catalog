@@ -1,3 +1,4 @@
+import ast
 import fcntl
 import io
 import json
@@ -10,9 +11,10 @@ import tempfile
 import tomllib
 import urllib.request
 import zipfile
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from urllib.parse import urlencode
 from xml.etree import ElementTree
@@ -39,6 +41,8 @@ POSTGRESQL_DIALECT = (
     '<project version="4"><component name="SqlDialectMappings"><file url="PROJECT" dialect="PostgreSQL" /></component></project>\n'
 )
 MARKETPLACE_DOWNLOAD = "https://plugins.jetbrains.com/plugin/download"
+PLANTED_FALSE_UNREACHABLE = ("unreachable.py", 4)
+FALSE_UNREACHABLE_FILTER_ISSUE = "https://github.com/cbusillo/agent-catalog/issues/36"
 PLUGINS = {
     "io.github.mwassong.mapper-guard": "0.1.7",
     "com.github.chbndrhnns.betterpy": "2026.11.2+263",
@@ -46,6 +50,7 @@ PLUGINS = {
     "org.tonybaloney.security.pycharm-security": "1.29.0",
     "net.sjrx.intellij.plugins.systemdunitfiles": "242.261111.978",
     "dev.protsenko.security-linter": "2.0.21",
+    "dev.ngocta.pycharm-odoo": "2026.8.12-263",
 }
 
 
@@ -79,9 +84,20 @@ PROOFS = {
     "Markdown": ("README.md", 3, "MarkdownUnresolvedFileReference"),
     ".env files": (".env.example", 2, "DotEnvDuplicateKeyInspection"),
     "ShellCheck": ("shellcheck.sh", 2, "ShellCheck"),
+    "unreachable code": ("unreachable.py", 9, "PyUnreachableCodeInspection"),
     "JavaScript names": ("javascript.js", 6, "JSUnresolvedReference"),
     "JavaScript constants": ("javascript.js", 8, "JSConstantReassignment"),
     "JavaScript declarations": ("javascript.js", 12, "JSDuplicatedDeclaration"),
+    "Odoo manifest modules": ("odoo_proof/__manifest__.py", 3, "PyUnresolvedReferencesInspection"),
+    "Odoo manifest data files": ("odoo_proof/__manifest__.py", 6, "PyUnresolvedReferencesInspection"),
+    "Odoo relational models": ("odoo_proof/models.py", 12, "PyUnresolvedReferencesInspection"),
+    "Odoo computed dependencies": ("odoo_proof/models.py", 16, "PyUnresolvedReferencesInspection"),
+    "Odoo mapped paths": ("odoo_proof/models.py", 24, "PyUnresolvedReferencesInspection"),
+    "Odoo domains": ("odoo_proof/models.py", 34, "PyUnresolvedReferencesInspection"),
+    "Odoo view fields": ("odoo_proof/views/proof_views.xml", 10, "XmlUnresolvedReference"),
+    "Odoo XML ids": ("odoo_proof/views/proof_views.xml", 20, "XmlUnresolvedReference"),
+    "Odoo deprecated methods": ("odoo_proof/models.py", 42, "OdooPy"),
+    "Odoo duplicate templates": ("odoo_proof/views/proof_views.xml", 26, "OdooXml"),
 }
 
 
@@ -605,6 +621,70 @@ def require_proofs_caught(findings: list[Finding]) -> None:
         )
 
 
+def statement_blocks(node: ast.AST) -> list[list[ast.stmt]]:
+    if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+        return [node.body, node.orelse]
+    if isinstance(node, (ast.Try, ast.TryStar)):
+        return [node.body, node.orelse, node.finalbody]
+    if isinstance(
+        node,
+        (
+            ast.Module,
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+            ast.ClassDef,
+            ast.With,
+            ast.AsyncWith,
+            ast.ExceptHandler,
+            ast.match_case,
+        ),
+    ):
+        return [node.body]
+    return []
+
+
+def statement_pairs(tree: ast.AST) -> Iterator[tuple[ast.stmt, ast.stmt]]:
+    for node in ast.walk(tree):
+        for block in statement_blocks(node):
+            yield from pairwise(block)
+
+
+def is_return_on_bool_isinstance(statement: ast.stmt) -> bool:
+    match statement:
+        case ast.If(
+            test=ast.Call(func=ast.Name(id="isinstance"), args=[ast.Name(), ast.Name(id="bool")], keywords=[]),
+            body=[ast.Return()],
+            orelse=[],
+        ):
+            return True
+        case _:
+            return False
+
+
+def is_odoo_ide_false_unreachable(finding: Finding, project: Path) -> bool:
+    if finding.inspection != "PyUnreachableCodeInspection" or not finding.file.endswith(".py"):
+        return False
+    try:
+        tree = ast.parse((project / finding.file).read_bytes())
+    except OSError, SyntaxError, ValueError:
+        return False
+    return any(after.lineno == finding.line and is_return_on_bool_isinstance(before) for before, after in statement_pairs(tree))
+
+
+def without_odoo_ide_false_unreachable(findings: list[Finding], project: Path) -> list[Finding]:
+    return [finding for finding in findings if not is_odoo_ide_false_unreachable(finding, project)]
+
+
+def report_unneeded_unreachable_filter(findings: list[Finding]) -> None:
+    file, line = PLANTED_FALSE_UNREACHABLE
+    planted = (f"{PLANTED_FOLDER}/{file}", line, "PyUnreachableCodeInspection")
+    if planted not in {(finding.file, finding.line, finding.inspection) for finding in findings}:
+        say(
+            "Odoo IDE no longer reports the planted false 'unreachable' case, so the filter for it matched nothing "
+            f"and can be removed: {FALSE_UNREACHABLE_FILTER_ISSUE}"
+        )
+
+
 def is_repository_finding(finding: Finding) -> bool:
     return not finding.file.startswith(f"{PLANTED_FOLDER}/")
 
@@ -623,8 +703,10 @@ def inspect_repository(repository: Path) -> list[Finding]:
         forget_earlier_inspections()
         install_plugins_into_new_home()
         say(f"inspecting {len(files)} files of {repository.name} with {len(PROOFS)} planted mistakes")
-        findings = inspect_copy(repository, files, lock_fd)
+        reported = inspect_copy(repository, files, lock_fd)
+        findings = without_odoo_ide_false_unreachable(reported, INSPECTED_PROJECT)
         require_proofs_caught(findings)
+        report_unneeded_unreachable_filter(reported)
         if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
             cleanup = run_installer(lock_fd, "--retire-others")
             if cleanup.stdout:
