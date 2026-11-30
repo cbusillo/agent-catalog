@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import tomllib
 import urllib.request
 import zipfile
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode
@@ -22,14 +23,6 @@ PYCHARM_BUILD = "263.8311.32"
 INSPECTOR_HOME = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).resolve()
 PYCHARM = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
 INSPECTOR = PYCHARM / "Contents" / "bin" / "inspect.sh"
-INSPECTOR_PLUGINS = INSPECTOR_HOME / "plugins"
-INSPECTOR_CONFIG = INSPECTOR_HOME / "config"
-INSPECTOR_OPTIONS = INSPECTOR_CONFIG / "options"
-INSPECTOR_CACHES = INSPECTOR_HOME / "system"
-INSPECTED_PROJECT = INSPECTOR_HOME / "project"
-PYCHARM_USER_HOME = INSPECTOR_HOME / "home"
-INSPECTION_LOG = INSPECTOR_HOME / "inspection-log"
-INSPECTION_PROPERTIES = INSPECTOR_HOME / "inspection.properties"
 PASSED_ENVIRONMENT = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
 INSPECTOR_TIMEOUT_SECONDS = 900
 PROFILE_TEMPLATE = PACKAGE / "profile.xml"
@@ -67,6 +60,29 @@ PLUGINS = {
 
 class InspectionUnknownError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class Run:
+    folder: Path
+    plugins: Path
+    locks: tuple[int, ...] = ()
+
+    @property
+    def project(self) -> Path:
+        return self.folder / "project"
+
+    @property
+    def home(self) -> Path:
+        return self.folder / "home"
+
+    @property
+    def options(self) -> Path:
+        return self.folder / "config" / "options"
+
+    @property
+    def inspection_log(self) -> Path:
+        return self.folder / "inspection-log"
 
 
 @dataclass(frozen=True)
@@ -164,9 +180,9 @@ class SdkRefresh:
         return self.started < analysis_finished and (self.finished is None or self.finished > analysis_started)
 
 
-def read_inspection_log() -> str:
-    log = INSPECTION_LOG / "idea.log"
-    rotated = sorted(path.name for path in INSPECTION_LOG.glob("idea.*.log"))
+def read_inspection_log(folder: Path) -> str:
+    log = folder / "idea.log"
+    rotated = sorted(path.name for path in folder.glob("idea.*.log"))
     if rotated:
         raise InspectionUnknownError(
             f"PyCharm rotated part of its inspection log into {', '.join(rotated)}, "
@@ -187,8 +203,7 @@ def log_records(log: str) -> list[tuple[int, str]]:
 
 def unreadable_order(problem: str) -> InspectionUnknownError:
     return InspectionUnknownError(
-        f"PyCharm's inspection log {INSPECTION_LOG / 'idea.log'} {problem}, "
-        "so it cannot show whether an interpreter refresh overlapped the analysis."
+        f"PyCharm's inspection log {problem}, so it cannot show whether an interpreter refresh overlapped the analysis."
     )
 
 
@@ -238,7 +253,7 @@ def require_analysis_apart_from_sdk_refreshes(log: str) -> None:
         if refresh.overlaps(started, finished):
             ending = f"to line {refresh.finished}" if refresh.finished is not None else "and never finishes"
             raise InspectionUnknownError(
-                f"PyCharm's inspection log {INSPECTION_LOG / 'idea.log'} shows a refresh of the interpreter {refresh.sdk} "
+                f"PyCharm's inspection log shows a refresh of the interpreter {refresh.sdk} "
                 f"from line {refresh.started} {ending}, while the analysis ran from line {started} to line {finished}. "
                 "Checks that ran during the refresh may have reported nothing. Run again."
             )
@@ -306,7 +321,7 @@ def git_over_private_copy(project: Path, git_dir: Path) -> list[str | Path]:
 
 
 def repository_git_environment() -> dict[str, str]:
-    return isolated_environment() | {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1"}
+    return passed_environment() | {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1"}
 
 
 def files_with_binary_content(git: list[str | Path], project: Path) -> set[str]:
@@ -353,12 +368,12 @@ def require_home_apart_from(repository: Path) -> None:
             )
 
 
-def run_installer(lock_fd: int, *options: str) -> subprocess.CompletedProcess[str]:
+def run_installer(locks: tuple[int, ...], *options: str) -> subprocess.CompletedProcess[str]:
     # The installer handles stalled downloads and unmounts the disk image on exit.
     return subprocess.run(  # noqa: S603 the packaged installer manages the build in this home
         ["/bin/bash", PACKAGE / "install-pycharm.sh", PYCHARM_BUILD, PYCHARM, *options],
         cwd=INSPECTOR_HOME,
-        pass_fds=(lock_fd,),
+        pass_fds=locks,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -366,51 +381,107 @@ def run_installer(lock_fd: int, *options: str) -> subprocess.CompletedProcess[st
     )
 
 
-def require_inspector_installed(lock_fd: int) -> None:
-    if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
-        if not PYCHARM.exists():
-            say(f"downloading PyCharm build {PYCHARM_BUILD}")
-        result = run_installer(lock_fd)
-        if result.returncode:
-            raise InspectionUnknownError(f"Could not prepare PyCharm build {PYCHARM_BUILD}: {result.stderr.strip()}")
-        say(f"using PyCharm build {PYCHARM_BUILD}")
+def install_pinned_inspector(install_lock: int) -> None:
+    if os.environ.get("INSPECT_PYTHON_PYCHARM"):
+        return
+    if not PYCHARM.exists():
+        say(f"downloading PyCharm build {PYCHARM_BUILD}")
+    result = run_installer((install_lock,))
+    if result.returncode:
+        raise InspectionUnknownError(f"Could not prepare PyCharm build {PYCHARM_BUILD}: {result.stderr.strip()}")
+    say(f"using PyCharm build {PYCHARM_BUILD}")
+
+
+def require_inspector_present() -> None:
     if not INSPECTOR.is_file():
         raise InspectionUnknownError(
             f"The selected PyCharm application is missing {INSPECTOR}. Set INSPECT_PYTHON_PYCHARM to the PyCharm application."
         )
 
 
-def python_version(interpreter: Path) -> str:
-    result = run_quietly([interpreter, "-I", "-B", "-c", "import sys; print('%d.%d' % sys.version_info[:2])"], INSPECTED_PROJECT)
+def python_version(interpreter: Path, project: Path) -> str:
+    result = run_quietly([interpreter, "-I", "-B", "-c", "import sys; print('%d.%d' % sys.version_info[:2])"], project)
     if result.returncode:
         raise InspectionUnknownError(f"Could not read the Python version from {interpreter}: {result.stderr.strip()}")
     return result.stdout.strip()
 
 
 @contextmanager
-def exclusive_inspector_home() -> Generator[int]:
+def locked(folder: Path, operation: int) -> Generator[int]:
+    descriptor = os.open(folder, os.O_RDONLY)
     try:
-        INSPECTOR_HOME.mkdir(parents=True, exist_ok=True)
-        lock = (INSPECTOR_HOME / "inspection.lock").open("w")
-    except OSError as error:
-        raise InspectionUnknownError(f"Could not open PyCharm's inspection home {INSPECTOR_HOME}: {error}") from error
-    with lock:
+        fcntl.flock(descriptor, operation)
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def is_in_use(folder: Path) -> bool:
+    try:
+        with locked(folder, fcntl.LOCK_EX | fcntl.LOCK_NB):
+            return False
+    except BlockingIOError:
+        return True
+
+
+@contextmanager
+def exclusive_setup() -> Generator[int]:
+    if is_in_use(INSPECTOR_HOME):
+        say(f"waiting for another inspection to finish setting up {INSPECTOR_HOME}")
+    with locked(INSPECTOR_HOME, fcntl.LOCK_EX) as install_lock:
+        yield install_lock
+
+
+@contextmanager
+def private_run() -> Generator[Run]:
+    with ExitStack() as in_use:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise InspectionUnknownError(
-                f"Another inspection is using {INSPECTOR_HOME}. Wait for it to finish, then run again."
-            ) from error
-        # A child using the home keeps its lock if the calling process dies.
-        yield lock.fileno()
+            run = claim_run(in_use)
+        except OSError as error:
+            raise InspectionUnknownError(f"Could not prepare a private inspection folder in {INSPECTOR_HOME}: {error}") from error
+        yield run
 
 
-def install_plugins_into_new_home() -> None:
-    if INSPECTOR_PLUGINS.exists():
+def claim_run(in_use: ExitStack) -> Run:
+    runs = INSPECTOR_HOME / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    with exclusive_setup() as install_lock:
+        remove_finished_runs(runs)
+        folder = Path(tempfile.mkdtemp(dir=runs))
+        locks = [in_use.enter_context(locked(folder, fcntl.LOCK_SH))]
+        (folder / "home").mkdir()
+        install_pinned_inspector(install_lock)
+        require_inspector_present()
+        locks.append(in_use.enter_context(locked(PYCHARM.parent, fcntl.LOCK_SH)))
+        require_inspector_present()
+        plugins = adopted_plugins()
+        install_adopted_plugins(plugins, folder / "plugins")
+        locks.append(in_use.enter_context(locked(plugins, fcntl.LOCK_SH)))
+    return Run(folder, plugins, tuple(locks))
+
+
+def remove_finished_runs(runs: Path) -> None:
+    for finished in runs.iterdir():
+        if not finished.is_dir():
+            continue
+        try:
+            with locked(finished, fcntl.LOCK_EX | fcntl.LOCK_NB):
+                shutil.rmtree(finished)
+        except BlockingIOError:
+            continue
+        except OSError as error:
+            say(f"Could not remove the finished inspection folder {finished}, so it stays on disk: {error}")
+
+
+def adopted_plugins() -> Path:
+    pins = hashlib.sha256(json.dumps(PLUGINS, sort_keys=True).encode()).hexdigest()
+    return INSPECTOR_HOME / "plugin-sets" / pins[:16]
+
+
+def install_adopted_plugins(plugins: Path, partial: Path) -> None:
+    if plugins.exists():
         return
-    say(f"installing {len(PLUGINS)} PyCharm plugins into {INSPECTOR_PLUGINS}")
-    partial = INSPECTOR_HOME / "plugins.partial"
-    shutil.rmtree(partial, ignore_errors=True)
+    say(f"installing {len(PLUGINS)} PyCharm plugins into {plugins}")
     for plugin, version in PLUGINS.items():
         url = f"{MARKETPLACE_DOWNLOAD}?{urlencode({'pluginId': plugin, 'version': version})}"
         try:
@@ -418,7 +489,23 @@ def install_plugins_into_new_home() -> None:
                 zipfile.ZipFile(io.BytesIO(response.read())).extractall(partial)
         except (OSError, zipfile.BadZipFile) as error:
             raise InspectionUnknownError(f"Could not install the PyCharm plugin {plugin} {version} from {url}: {error}") from error
-    partial.rename(INSPECTOR_PLUGINS)
+    plugins.parent.mkdir(exist_ok=True)
+    partial.rename(plugins)
+
+
+def retire_unused_builds() -> None:
+    with exclusive_setup() as install_lock, ExitStack() as retiring:
+        others = [build for build in (INSPECTOR_HOME / "ides").iterdir() if build.is_dir() and build != PYCHARM.parent]
+        try:
+            locks = [retiring.enter_context(locked(build, fcntl.LOCK_EX | fcntl.LOCK_NB)) for build in others]
+        except BlockingIOError:
+            say("Keeping earlier PyCharm builds while another inspection uses one.")
+            return
+        cleanup = run_installer((install_lock, *locks), "--retire-others")
+    if cleanup.stdout:
+        say(cleanup.stdout.strip())
+    if cleanup.returncode:
+        say(f"Could not finish removing old PyCharm builds: {cleanup.stderr.strip()}")
 
 
 def planted_paths() -> list[str]:
@@ -440,21 +527,17 @@ def copy_environment(source: Path, destination: Path) -> None:
             copied.chmod(0o700)
 
 
-def copy_project(repository: Path, files: list[str]) -> Path:
+def copy_project(repository: Path, files: list[str], project: Path) -> Path:
     environment = repository / ".venv"
-    private_env = INSPECTED_PROJECT / ".venv"
+    private_env = project / ".venv"
     try:
-        if INSPECTED_PROJECT.is_symlink():
-            INSPECTED_PROJECT.unlink()
-        elif INSPECTED_PROJECT.exists():
-            shutil.rmtree(INSPECTED_PROJECT)
-        copy_files(repository, files, INSPECTED_PROJECT)
-        plant_proofs(INSPECTED_PROJECT / PLANTED_FOLDER)
-        set_sql_dialect_if_unset(INSPECTED_PROJECT)
-        configure_plain_project(INSPECTED_PROJECT)
+        copy_files(repository, files, project)
+        plant_proofs(project / PLANTED_FOLDER)
+        set_sql_dialect_if_unset(project)
+        configure_plain_project(project)
         copy_environment(environment, private_env)
     except OSError as error:
-        raise InspectionUnknownError(f"Could not copy {repository} and its environment into {INSPECTED_PROJECT}: {error}") from error
+        raise InspectionUnknownError(f"Could not copy {repository} and its environment into {project}: {error}") from error
     return private_env / "bin" / "python"
 
 
@@ -464,39 +547,30 @@ def copy_files(source: Path, files: list[str], destination: Path) -> None:
         shutil.copy2(source / file, destination / file)
 
 
-def write_run_settings(version: str) -> tuple[Path, dict[str, str]]:
-    profile, properties, vm_options = (INSPECTOR_HOME / name for name in ("profile.xml", "idea.properties", "pycharm.vmoptions"))
+def write_run_settings(version: str, run: Run) -> tuple[Path, dict[str, str]]:
+    profile, properties, vm_options = (run.folder / name for name in ("profile.xml", "idea.properties", "pycharm.vmoptions"))
     profile.write_text(PROFILE_TEMPLATE.read_text().replace("PYTHON_VERSION", version))
-    properties.write_text(ide_properties(INSPECTOR_HOME / "log"))
-    INSPECTION_PROPERTIES.write_text(ide_properties(INSPECTION_LOG))
+    properties.write_text(ide_properties(run, run.folder / "log"))
+    (run.folder / "inspection.properties").write_text(ide_properties(run, run.inspection_log))
     vm_options.write_text(
-        f"-Duser.home={PYCHARM_USER_HOME}\n-Dij.load.shell.env=false\n"
+        f"-Duser.home={run.home}\n-Dij.load.shell.env=false\n"
         "-Dide.inspect.activity.based.inspections.enabled=true\n"
         f"-Didea.log.debug.categories={SDK_REFRESH_LOGGER}\n"
     )
-    return profile, isolated_environment() | {"PYCHARM_PROPERTIES": str(properties), "PYCHARM_VM_OPTIONS": str(vm_options)}
+    return profile, isolated_environment(run.home) | {"PYCHARM_PROPERTIES": str(properties), "PYCHARM_VM_OPTIONS": str(vm_options)}
 
 
-def ide_properties(log: Path) -> str:
-    folders = {kind: INSPECTOR_HOME / kind for kind in ("config", "system", "plugins")} | {"log": log}
+def ide_properties(run: Run, log: Path) -> str:
+    folders = {kind: run.folder / kind for kind in ("config", "system")} | {"plugins": run.plugins, "log": log}
     return "".join(f"idea.{kind}.path={folder}\n" for kind, folder in folders.items())
 
 
-def isolated_environment() -> dict[str, str]:
-    passed = {name: os.environ[name] for name in PASSED_ENVIRONMENT if name in os.environ}
-    return passed | {"HOME": str(PYCHARM_USER_HOME), "PYTHONDONTWRITEBYTECODE": "1"}
+def passed_environment() -> dict[str, str]:
+    return {name: os.environ[name] for name in PASSED_ENVIRONMENT if name in os.environ}
 
 
-def forget_earlier_inspections() -> None:
-    try:
-        for state in (INSPECTOR_CONFIG, INSPECTOR_CACHES, PYCHARM_USER_HOME, INSPECTION_LOG):
-            if state.exists():
-                shutil.rmtree(state)
-        PYCHARM_USER_HOME.mkdir()
-    except OSError as error:
-        raise InspectionUnknownError(
-            f"Could not reset PyCharm's private settings, caches, home and inspection log in {INSPECTOR_HOME}: {error}."
-        ) from error
+def isolated_environment(home: Path) -> dict[str, str]:
+    return passed_environment() | {"HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1"}
 
 
 def set_sql_dialect_if_unset(project: Path) -> None:
@@ -528,45 +602,46 @@ def configure_plain_project(project: Path) -> None:
     )
 
 
-def install_local_editables(repository: Path, interpreter: Path, lock_fd: int) -> None:
-    env = isolated_environment()
-    listed = run_quietly(["uv", "pip", "list", "--editable", "--format", "json", "--python", interpreter], INSPECTED_PROJECT, env)
+def install_local_editables(repository: Path, interpreter: Path, run: Run) -> None:
+    env = isolated_environment(run.home)
+    listed = run_quietly(["uv", "pip", "list", "--editable", "--format", "json", "--python", interpreter], run.project, env)
     if listed.returncode:
         raise InspectionUnknownError(f"Could not identify editable packages in the private environment: {listed.stderr.strip()}")
     packages: list[str | Path] = []
     for distribution in json.loads(listed.stdout):
         original = Path(distribution["editable_project_location"]).resolve()
         if original.is_relative_to(repository):
-            packages.extend(("--editable", INSPECTED_PROJECT / original.relative_to(repository)))
+            packages.extend(("--editable", run.project / original.relative_to(repository)))
     if packages:
         installed = run_quietly(
             ["uv", "pip", "install", "--offline", "--no-deps", "--python", interpreter, *packages],
-            INSPECTED_PROJECT,
+            run.project,
             env,
-            pass_fds=(lock_fd,),
+            pass_fds=run.locks,
         )
         if installed.returncode:
             raise InspectionUnknownError(f"Could not install editable packages from the private copy: {installed.stderr.strip()}")
 
 
-def warm_project(project: Path, settings: dict[str, str], lock_fd: int) -> None:
+def warm_project(run: Run, settings: dict[str, str]) -> None:
     launcher = PYCHARM / "Contents" / "MacOS" / "pycharm"
-    result = run_quietly([launcher, "warmup", f"--project-dir={project}"], INSPECTOR_HOME, settings, pass_fds=(lock_fd,))
+    result = run_quietly([launcher, "warmup", f"--project-dir={run.project}"], run.folder, settings, pass_fds=run.locks)
     if result.returncode:
         detail = "\n".join((result.stdout + result.stderr).splitlines()[-20:])
         raise InspectionUnknownError(
-            f"PyCharm could not warm up the private project {project} (exit {result.returncode}):\n{detail}"
+            f"PyCharm could not warm up the private project {run.project} (exit {result.returncode}):\n{detail}"
         )
 
 
-def warm_uv_project(project: Path, settings: dict[str, str], lock_fd: int) -> None:
-    register_private_uv_sdk(project)
-    select_project_sdk(project)
-    warm_project(project, settings, lock_fd)
-    require_private_interpreter_read(project)
+def warm_uv_project(run: Run, settings: dict[str, str]) -> None:
+    register_private_uv_sdk(run)
+    select_project_sdk(run.project)
+    warm_project(run, settings)
+    require_private_interpreter_read(run)
 
 
-def register_private_uv_sdk(project: Path) -> None:
+def register_private_uv_sdk(run: Run) -> None:
+    project = run.project
     environment = project / ".venv"
     uv = shutil.which("uv")
     if uv is None:
@@ -591,8 +666,8 @@ def register_private_uv_sdk(project: Path) -> None:
     ElementTree.SubElement(additional, "setting", name="FLAVOR_ID", value="UvSdkFlavor")
     ElementTree.SubElement(additional, "setting", name="FLAVOR_DATA", value=json.dumps(flavor))
     try:
-        INSPECTOR_OPTIONS.mkdir(parents=True, exist_ok=True)
-        ElementTree.ElementTree(table).write(INSPECTOR_OPTIONS / "jdk.table.xml", encoding="unicode")
+        run.options.mkdir(parents=True, exist_ok=True)
+        ElementTree.ElementTree(table).write(run.options / "jdk.table.xml", encoding="unicode")
     except OSError as error:
         raise InspectionUnknownError(f"Could not register the private uv interpreter for {project} with PyCharm: {error}") from error
 
@@ -616,73 +691,73 @@ def select_project_sdk(project: Path) -> None:
         raise InspectionUnknownError(f"Could not select the private uv interpreter in {misc}: {error}") from error
 
 
-def expand_ide_path(value: str, project: Path) -> str:
-    return value.replace("$USER_HOME$", str(PYCHARM_USER_HOME)).replace("$PROJECT_DIR$", str(project))
+def expand_ide_path(value: str, run: Run) -> str:
+    return value.replace("$USER_HOME$", str(run.home)).replace("$PROJECT_DIR$", str(run.project))
 
 
-def require_private_interpreter_read(project: Path) -> None:
+def require_private_interpreter_read(run: Run) -> None:
+    project = run.project
     environment = project / ".venv"
     try:
-        table = ElementTree.parse(INSPECTOR_OPTIONS / "jdk.table.xml")  # noqa: S314 written by PyCharm in its private home
+        table = ElementTree.parse(run.options / "jdk.table.xml")  # noqa: S314 written by PyCharm in its private home
         settings = ElementTree.parse(project / ".idea/misc.xml")  # noqa: S314 read from the private project
     except (OSError, ElementTree.ParseError, LookupError) as error:
         raise InspectionUnknownError(f"Could not read PyCharm's interpreter settings after warmup: {error}") from error
     manager = settings.find("component[@name='ProjectRootManager'][@project-jdk-type='Python SDK']")
-    selected = expand_ide_path(manager.get("project-jdk-name", ""), project) if manager is not None else ""
+    selected = expand_ide_path(manager.get("project-jdk-name", ""), run) if manager is not None else ""
     if selected != str(environment):
         raise InspectionUnknownError(
             f"PyCharm finished warmup with {selected!r} selected instead of the private uv interpreter {environment}."
         )
     for sdk in table.iterfind("component[@name='ProjectJdkTable']/jdk"):
         name = sdk.find("name")
-        if name is not None and expand_ide_path(name.get("value", ""), project) == selected and was_read_by_pycharm(sdk, project):
+        if name is not None and expand_ide_path(name.get("value", ""), run) == selected and was_read_by_pycharm(sdk, run):
             return
     raise InspectionUnknownError(
         f"PyCharm finished warmup without reading the private interpreter {environment / 'bin' / 'python'}: "
-        f"its SDK has no version or no site-packages path. The interpreter's error is in {INSPECTOR_HOME / 'log' / 'idea.log'}."
+        f"its SDK has no version or no site-packages path. The interpreter's error is in {run.folder / 'log' / 'idea.log'}."
     )
 
 
-def was_read_by_pycharm(sdk: ElementTree.Element, project: Path) -> bool:
+def was_read_by_pycharm(sdk: ElementTree.Element, run: Run) -> bool:
     version = sdk.find("version")
-    roots = (Path(expand_ide_path(root.get("url", "").removeprefix("file://"), project)) for root in sdk.iterfind(".//root[@url]"))
+    roots = (Path(expand_ide_path(root.get("url", "").removeprefix("file://"), run)) for root in sdk.iterfind(".//root[@url]"))
     return (
         version is not None
         and bool(version.get("value"))
-        and any(root.name == "site-packages" and root.is_relative_to(project / ".venv") for root in roots)
+        and any(root.name == "site-packages" and root.is_relative_to(run.project / ".venv") for root in roots)
     )
 
 
-def inspect_copy(repository: Path, files: list[str], lock_fd: int) -> list[Finding]:
-    interpreter = copy_project(repository, files)
-    binary = binary_files(INSPECTED_PROJECT, files)
+def inspect_copy(repository: Path, files: list[str], run: Run) -> list[Finding]:
+    interpreter = copy_project(repository, files, run.project)
+    binary = binary_files(run.project, files)
     try:
-        install_local_editables(repository, interpreter, lock_fd)
-        profile, settings = write_run_settings(python_version(interpreter))
+        install_local_editables(repository, interpreter, run)
+        profile, settings = write_run_settings(python_version(interpreter, run.project), run)
     except OSError as error:
-        raise InspectionUnknownError(f"Could not prepare PyCharm to inspect {INSPECTED_PROJECT}: {error}") from error
-    if is_uv_project(INSPECTED_PROJECT):
-        warm_uv_project(INSPECTED_PROJECT, settings, lock_fd)
+        raise InspectionUnknownError(f"Could not prepare PyCharm to inspect {run.project}: {error}") from error
+    if is_uv_project(run.project):
+        warm_uv_project(run, settings)
     else:
         settings["PYCHARM_PYTHON_PATH"] = str(interpreter)
-        warm_project(INSPECTED_PROJECT, settings, lock_fd)
-    return run_inspector(INSPECTED_PROJECT, files + planted_paths(), binary, profile, settings, lock_fd)
+        warm_project(run, settings)
+    return run_inspector(run, files + planted_paths(), binary, profile, settings)
 
 
-def run_inspector(
-    project: Path, expected: list[str], binary: set[str], profile: Path, settings: dict[str, str], lock_fd: int
-) -> list[Finding]:
+def run_inspector(run: Run, expected: list[str], binary: set[str], profile: Path, settings: dict[str, str]) -> list[Finding]:
+    project = run.project
     configuration = {file for file in expected if is_project_setting(project, file)}
     if configuration:
         say(f"copied as project settings: {', '.join(sorted(configuration))}")
     with tempfile.TemporaryDirectory() as output:
         command = [INSPECTOR, project, profile, output, "-v2", "-format", "json", "-scope", "!file:.venv//*"]
-        launch = settings | {"PYCHARM_PROPERTIES": str(INSPECTION_PROPERTIES)}
-        result = run_quietly(command, INSPECTOR_HOME, launch, pass_fds=(lock_fd,))
+        launch = settings | {"PYCHARM_PROPERTIES": str(run.folder / "inspection.properties")}
+        result = run_quietly(command, run.folder, launch, pass_fds=run.locks)
         if result.returncode != 0:
             last_lines = "\n".join((result.stdout + result.stderr).splitlines()[-20:])
             raise InspectionUnknownError(f"PyCharm's inspector exited {result.returncode} on {project}:\n{last_lines}")
-        require_analysis_apart_from_sdk_refreshes(read_inspection_log())
+        require_launch_log_ordered(run.inspection_log)
         required = [file for file in expected if file not in configuration and file not in binary]
         missing = unanalyzed_files(required, result.stdout, project)
         if missing:
@@ -700,6 +775,13 @@ def run_inspector(
     return findings
 
 
+def require_launch_log_ordered(folder: Path) -> None:
+    try:
+        require_analysis_apart_from_sdk_refreshes(read_inspection_log(folder))
+    except InspectionUnknownError as error:
+        raise InspectionUnknownError(f"{error} The log is {folder / 'idea.log'}.") from error
+
+
 def is_project_setting(project: Path, file: str) -> bool:
     path = Path(file)
     if path.suffix == ".iml" or (path.name == ".gitignore" and path.parent.name == ".idea"):
@@ -715,14 +797,15 @@ def is_project_setting(project: Path, file: str) -> bool:
     )
 
 
-def require_proofs_caught(findings: list[Finding]) -> None:
+def require_proofs_caught(findings: list[Finding], run: Run) -> None:
     caught = {(finding.file, finding.line, finding.inspection) for finding in findings}
     failed = [name for name, (file, line, check) in PROOFS.items() if (f"{PLANTED_FOLDER}/{file}", line, check) not in caught]
     if failed:
         raise InspectionUnknownError(
             f"These checks did not catch their planted mistake in {PLANTED_FOLDER}, so a clean answer would be false: "
-            f"{', '.join(failed)}. Look in {INSPECTION_LOG / 'idea.log'} and check that the plugins are enabled. "
-            f"To reinstall the plugin files, remove {INSPECTOR_PLUGINS}. ShellCheck needs shellcheck on the PATH."
+            f"{', '.join(failed)}. Look in {run.inspection_log / 'idea.log'} and check that the plugins are enabled. "
+            f"To reinstall the plugin files, remove {run.plugins} once no inspection is running, since every run shares it. "
+            "ShellCheck needs shellcheck on the PATH."
         )
 
 
@@ -739,19 +822,12 @@ def inspect_repository(repository: Path) -> list[Finding]:
         )
     files = repository_files(repository)
     require_planted_folder_free(files)
-    with exclusive_inspector_home() as lock_fd:
-        require_inspector_installed(lock_fd)
-        forget_earlier_inspections()
-        install_plugins_into_new_home()
-        say(f"inspecting {len(files)} files of {repository.name} with {len(PROOFS)} planted mistakes")
-        findings = inspect_copy(repository, files, lock_fd)
-        require_proofs_caught(findings)
-        if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
-            cleanup = run_installer(lock_fd, "--retire-others")
-            if cleanup.stdout:
-                say(cleanup.stdout.strip())
-            if cleanup.returncode:
-                say(f"Could not finish removing old PyCharm builds: {cleanup.stderr.strip()}")
+    with private_run() as run:
+        say(f"inspecting {len(files)} files of {repository.name} with {len(PROOFS)} planted mistakes in {run.folder}")
+        findings = inspect_copy(repository, files, run)
+        require_proofs_caught(findings, run)
+    if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
+        retire_unused_builds()
     return [finding for finding in findings if is_repository_finding(finding)]
 
 
