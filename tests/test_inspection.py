@@ -38,7 +38,9 @@ if (project / "verify_environment.py").exists():
     subprocess.run([os.environ["PYCHARM_PYTHON_PATH"], "-I", "-B", project / "verify_environment.py"], check=True)
 files = [file.relative_to(project).as_posix() for file in project.rglob("*")
          if file.is_file() and ".venv" not in file.parts and ".idea" not in file.parts and file.suffix != ".iml"]
-print("".join(f"Analyzing code in …/{{file}}\\n" for file in files))
+unanalysed = pathlib.Path({unanalysed!r})
+skipped = json.loads(unanalysed.read_text()) if unanalysed.exists() else []
+print("".join(f"Analyzing code in …/{{file}}\\n" for file in files if file not in skipped))
 problems = [
     dict(file=path if path.startswith("/") else "file://$PROJECT_DIR$/" + path, line=line,
          problem_class=dict(id=check), description=check)
@@ -100,7 +102,12 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: i
     pycharm, calls = app / "Contents", home / "inspector-calls"
     (pycharm / "bin").mkdir(parents=True)
     script = FAKE_INSPECTOR.format(
-        python=sys.executable, calls=str(calls), seconds=seconds, reports=str(home / "reports.json"), index=ONE_INSPECTION_INDEX
+        python=sys.executable,
+        calls=str(calls),
+        seconds=seconds,
+        reports=str(home / "reports.json"),
+        unanalysed=str(home / "unanalysed.json"),
+        index=ONE_INSPECTION_INDEX,
     )
     (pycharm / "bin" / "inspect.sh").write_text(script)
     (pycharm / "bin" / "inspect.sh").chmod(0o755)
@@ -762,3 +769,124 @@ def test_a_linked_ide_cache_does_not_retire_an_external_build(tmp_path: Path, mo
     inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
 
     assert previous.is_dir()
+
+
+def skip_analysis(home: Path, files: list[str]) -> None:
+    (home / "unanalysed.json").write_text(json.dumps(files))
+
+
+def write_files(folder: Path, files: dict[str, str]) -> list[str]:
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+    return sorted(files)
+
+
+def test_git_reports_binary_content_and_files_the_copied_gitattributes_marks_binary_or_without_diff(tmp_path: Path) -> None:
+    files = write_files(
+        tmp_path,
+        {
+            "app.py": "x = 1\n",
+            "empty.py": "",
+            "static/lib/lib.min.js": "var a=1;\n",
+            "static/lib/package-lock.json": "{}\n",
+            "data.dat": "text\n",
+            ".gitattributes": "*.min.js -diff\npackage-lock.json -diff\n*.dat binary\n",
+        },
+    )
+    (tmp_path / "static" / "icon.png").write_bytes(b"\x89PNG\x00\x01")
+
+    assert inspection.binary_files(tmp_path, [*files, "static/icon.png"]) == {
+        "static/icon.png",
+        "static/lib/lib.min.js",
+        "static/lib/package-lock.json",
+        "data.dat",
+    }
+
+
+def test_personal_and_system_git_attributes_cannot_exempt_a_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project, personal = tmp_path / "project", tmp_path / "personal"
+    files = write_files(project, {"lib.min.js": "var a=1;\n", "package-lock.json": "{}\n"})
+    write_files(personal, {"attributes": "*.min.js -diff\npackage-lock.json -diff\n", "git/attributes": "* -diff\n"})
+    (personal / "config").write_text(f"[core]\n\tattributesFile = {personal / 'attributes'}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(personal / "config"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(personal))
+    monkeypatch.setenv("HOME", str(personal))
+
+    assert inspection.binary_files(project, files) == set()
+
+
+def test_a_repository_rule_cannot_exempt_a_planted_file(tmp_path: Path) -> None:
+    write_files(tmp_path, {".gitattributes": "*.txt -diff\n", "notes.txt": "text\n", f"{PLANTED_FOLDER}/plain-text.txt": "text\n"})
+
+    assert inspection.binary_files(tmp_path, [".gitattributes", "notes.txt"]) == {"notes.txt"}
+
+
+def test_attributes_in_the_checkouts_git_folder_cannot_exempt_a_skipped_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n", "lib.min.js": "var a=1;\n"})
+    (repository / ".git" / "info").mkdir(exist_ok=True)
+    (repository / ".git" / "info" / "attributes").write_text("*.min.js -diff\n")
+    assert (
+        inspection.run_quietly(
+            ["git", "config", "core.attributesFile", str(repository / ".git" / "info" / "attributes")], repository
+        ).returncode
+        == 0
+    )
+    skip_analysis(tmp_path, ["lib.min.js"])
+
+    with pytest.raises(InspectionUnknownError, match=r"lib\.min\.js"):
+        inspection.inspect_repository(repository)
+
+
+def test_an_exemption_removed_from_the_checkout_during_startup_no_longer_applies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(
+        tmp_path / "repo", {"app.py": "x = 1\n", "lib.min.js": "var a=1;\n", ".gitattributes": "*.min.js -diff\n"}
+    )
+    skip_analysis(tmp_path, ["lib.min.js"])
+    install_plugins = inspection.install_plugins_into_new_home
+
+    def remove_exemption_then_install_plugins() -> None:
+        (repository / ".gitattributes").write_text("")
+        install_plugins()
+
+    monkeypatch.setattr(inspection, "install_plugins_into_new_home", remove_exemption_then_install_plugins)
+
+    with pytest.raises(InspectionUnknownError, match=r"lib\.min\.js"):
+        inspection.inspect_repository(repository)
+
+
+def test_files_git_treats_as_binary_need_not_be_analysed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(
+        tmp_path / "repo", {"app.py": "x = 1\n", "lib.min.js": "var a=1;\n", ".gitattributes": "*.min.js -diff\n"}
+    )
+    (repository / "icon.png").write_bytes(b"\x89PNG\x00\x01")
+    skip_analysis(tmp_path, ["icon.png", "lib.min.js"])
+
+    assert inspection.inspect_repository(repository) == []
+
+
+def test_an_unanalysed_text_file_the_repository_does_not_mark_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n", "lib.min.js": "var a=1;\n"})
+    skip_analysis(tmp_path, ["lib.min.js"])
+
+    with pytest.raises(InspectionUnknownError, match=r"lib\.min\.js.*\.gitattributes"):
+        inspection.inspect_repository(repository)
+
+
+def test_an_unanalysed_planted_text_file_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    skip_analysis(tmp_path, [f"{PLANTED_FOLDER}/plain-text.txt"])
+
+    with pytest.raises(InspectionUnknownError, match=r"plain-text\.txt"):
+        inspection.inspect_repository(repository)

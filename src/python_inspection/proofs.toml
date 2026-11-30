@@ -118,6 +118,10 @@ def is_password(password: str, supplied: str) -> bool:
 rm -rf $1/build
 '''
 
+"plain-text.txt" = '''
+Plain text with no inspections of its own, which PyCharm must still analyse.
+'''
+
 "sql.py" = '''
 from sqlalchemy import text
 
@@ -136,4 +140,22 @@ Restart=sometimes
 "test_betterpy.py" = '''
 def test_missing_fixture(no_such_fixture: int) -> None:
     assert no_such_fixture
+'''
+
+"javascript.js" = '''
+"use strict";
+function add(first, second) {
+    return first + second;
+}
+const total = add(1, 2);
+console.log(totl);
+const limit = 10;
+limit = 20;
+function twice() {
+    return 1;
+}
+function twice() {
+    return 2;
+}
+console.log(total, limit, twice());
 '''

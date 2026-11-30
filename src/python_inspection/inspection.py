@@ -79,6 +79,9 @@ PROOFS = {
     "Markdown": ("README.md", 3, "MarkdownUnresolvedFileReference"),
     ".env files": (".env.example", 2, "DotEnvDuplicateKeyInspection"),
     "ShellCheck": ("shellcheck.sh", 2, "ShellCheck"),
+    "JavaScript names": ("javascript.js", 6, "JSUnresolvedReference"),
+    "JavaScript constants": ("javascript.js", 8, "JSConstantReassignment"),
+    "JavaScript declarations": ("javascript.js", 12, "JSDuplicatedDeclaration"),
 }
 
 
@@ -136,7 +139,12 @@ def unanalyzed_files(expected: list[str], inspector_log: str, project: Path) -> 
 
 
 def run_quietly(
-    command: list[str | Path], cwd: Path, env: dict[str, str] | None = None, *, pass_fds: tuple[int, ...] = ()
+    command: list[str | Path],
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    *,
+    pass_fds: tuple[int, ...] = (),
+    input_text: str = "",
 ) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(  # noqa: S603 commands are this tool's own
@@ -144,7 +152,7 @@ def run_quietly(
             cwd=cwd,
             env=env,
             pass_fds=pass_fds,
-            stdin=subprocess.DEVNULL,
+            input=input_text,
             capture_output=True,
             text=True,
             check=False,
@@ -173,6 +181,42 @@ def repository_files(repository: Path) -> list[str]:
                 "Move tracked source outside .venv or remove environment files from the Git index."
             )
     return files
+
+
+def binary_files(project: Path, files: list[str]) -> set[str]:
+    with tempfile.TemporaryDirectory() as empty:
+        git = git_over_private_copy(project, Path(empty))
+        return (files_with_binary_content(git, project) & set(files)) | files_marked_without_diff(git, project, files)
+
+
+def git_over_private_copy(project: Path, git_dir: Path) -> list[str | Path]:
+    created = run_quietly(["git", "init", "-q", "--bare", git_dir], project, repository_git_environment())
+    if created.returncode != 0:
+        raise InspectionUnknownError(f"Could not prepare git to classify the files of {project}: {created.stderr.strip()}")
+    return ["git", f"--git-dir={git_dir}", f"--work-tree={project}"]
+
+
+def repository_git_environment() -> dict[str, str]:
+    return isolated_environment() | {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1"}
+
+
+def files_with_binary_content(git: list[str | Path], project: Path) -> set[str]:
+    result = run_quietly([*git, "ls-files", "-z", "--others", "--exclude=/.venv/", "--eol"], project, repository_git_environment())
+    if result.returncode != 0:
+        raise InspectionUnknownError(f"Could not ask git which files in {project} are binary: {result.stderr.strip()}")
+    entries = (entry.partition("\t") for entry in result.stdout.split("\0") if entry)
+    return {file for line_endings, _, file in entries if "w/-text" in line_endings.split()}
+
+
+def files_marked_without_diff(git: list[str | Path], project: Path, files: list[str]) -> set[str]:
+    command = [*git, "check-attr", "-z", "--stdin", "diff"]
+    result = run_quietly(command, project, repository_git_environment(), input_text="\0".join(files))
+    if result.returncode != 0:
+        raise InspectionUnknownError(
+            f"Could not ask git which files in {project} its .gitattributes marks binary or -diff: {result.stderr.strip()}"
+        )
+    fields = result.stdout.split("\0")
+    return {file for file, _, value in zip(fields[0::3], fields[1::3], fields[2::3], strict=False) if value == "unset"}
 
 
 def read_stored_proofs() -> dict[str, str]:
@@ -492,6 +536,7 @@ def was_read_by_pycharm(sdk: ElementTree.Element, project: Path) -> bool:
 
 def inspect_copy(repository: Path, files: list[str], lock_fd: int) -> list[Finding]:
     interpreter = copy_project(repository, files)
+    binary = binary_files(INSPECTED_PROJECT, files)
     try:
         install_local_editables(repository, interpreter, lock_fd)
         profile, settings = write_run_settings(python_version(interpreter))
@@ -502,10 +547,12 @@ def inspect_copy(repository: Path, files: list[str], lock_fd: int) -> list[Findi
     else:
         settings["PYCHARM_PYTHON_PATH"] = str(interpreter)
         warm_project(INSPECTED_PROJECT, settings, lock_fd)
-    return run_inspector(INSPECTED_PROJECT, files + planted_paths(), profile, settings, lock_fd)
+    return run_inspector(INSPECTED_PROJECT, files + planted_paths(), binary, profile, settings, lock_fd)
 
 
-def run_inspector(project: Path, expected: list[str], profile: Path, settings: dict[str, str], lock_fd: int) -> list[Finding]:
+def run_inspector(
+    project: Path, expected: list[str], binary: set[str], profile: Path, settings: dict[str, str], lock_fd: int
+) -> list[Finding]:
     configuration = {file for file in expected if is_project_setting(project, file)}
     if configuration:
         say(f"copied as project settings: {', '.join(sorted(configuration))}")
@@ -515,9 +562,13 @@ def run_inspector(project: Path, expected: list[str], profile: Path, settings: d
         if result.returncode != 0:
             last_lines = "\n".join((result.stdout + result.stderr).splitlines()[-20:])
             raise InspectionUnknownError(f"PyCharm's inspector exited {result.returncode} on {project}:\n{last_lines}")
-        missing = unanalyzed_files([file for file in expected if file not in configuration], result.stdout, project)
+        required = [file for file in expected if file not in configuration and file not in binary]
+        missing = unanalyzed_files(required, result.stdout, project)
         if missing:
-            raise InspectionUnknownError(f"PyCharm finished {project} without analyzing: {', '.join(missing)}")
+            raise InspectionUnknownError(
+                f"PyCharm finished {project} without analyzing: {', '.join(missing)}. "
+                "Mark a file PyCharm should not analyse, such as a minified or lock file, -diff in the repository's .gitattributes."
+            )
         findings = read_findings(Path(output))
     unrecognised = sorted({finding.file for finding in findings} - set(expected))
     if unrecognised:
