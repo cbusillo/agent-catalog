@@ -34,10 +34,25 @@ FIXTURES = Path(__file__).parent / "fixtures"
 REFRESH_BEFORE_ANALYSIS = FIXTURES / "sdk-refresh-before-analysis.log"
 REFRESH_DURING_ANALYSIS = FIXTURES / "sdk-refresh-during-analysis.log"
 ONE_INSPECTION_INDEX = json.dumps({"groups": [{"name": "Python", "inspections": [{"shortName": "PyTypeChecker"}]}]})
+FAKE_WARMUP = """#!{python}
+import os, pathlib
+from xml.etree import ElementTree
+settings = dict(line.split("=", 1) for line in pathlib.Path(os.environ["PYCHARM_PROPERTIES"]).read_text().splitlines())
+saved = pathlib.Path(settings["idea.config.path"]) / "options" / "jdk.table.xml"
+table = ElementTree.parse(saved)
+sdk = table.find("component/jdk")
+ElementTree.SubElement(sdk, "version", value="Python 3")
+site_packages = pathlib.Path(sdk.find("name").get("value")) / "lib" / "site-packages"
+ElementTree.SubElement(sdk.find("roots/classPath/root"), "root", url=f"file://{{site_packages}}", type="simple")
+table.write(saved)
+"""
 FAKE_INSPECTOR = """#!{python}
 import json, os, pathlib, subprocess, sys, time
+from xml.etree import ElementTree
 project, output = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[3])
 settings = dict(line.split("=", 1) for line in pathlib.Path(os.environ["PYCHARM_PROPERTIES"]).read_text().splitlines())
+interpreter = ElementTree.parse(pathlib.Path(settings["idea.config.path"]) / "options" / "jdk.table.xml").find(
+    "component/jdk/homePath").get("value")
 disabled_list = pathlib.Path(settings["idea.config.path"]) / "disabled_plugins.txt"
 disabled = disabled_list.read_text().split() if disabled_list.exists() else []
 loaded = {{plugin.name for plugin in pathlib.Path(settings["idea.plugins.path"]).iterdir()}} - set(disabled)
@@ -45,14 +60,14 @@ with pathlib.Path({calls!r}).open("a") as calls:
     calls.write(project.name + "\\n")
 time.sleep({seconds})
 if (project / "verify_environment.py").exists():
-    subprocess.run([os.environ["PYCHARM_PYTHON_PATH"], "-I", "-B", project / "verify_environment.py"], check=True)
+    subprocess.run([interpreter, "-I", "-B", project / "verify_environment.py"], check=True)
 files = [file.relative_to(project).as_posix() for file in project.rglob("*")
          if file.is_file() and ".venv" not in file.parts and ".idea" not in file.parts and file.suffix != ".iml"]
 unanalysed = pathlib.Path({unanalysed!r})
 skipped = json.loads(unanalysed.read_text()) if unanalysed.exists() else []
 print("".join(f"Analyzing code in …/{{file}}\\n" for file in files if file not in skipped))
 problems = [
-    dict(file=path if path.startswith("/") else "file://$PROJECT_DIR$/" + path, line=line,
+    dict(file=path if path.startswith("/") else "file://$PROJECT_DIR$/" + path, line=line, offset=0,
          problem_class=dict(id=check), description=check)
     for path, line, check, plugin in json.loads(pathlib.Path({reports!r}).read_text())
     if (path.startswith("/") or (project / path).is_file()) and (plugin is None or plugin in loaded)
@@ -69,6 +84,7 @@ def pycharm_problem(file: str, line: int, inspection_id: str) -> dict[str, Any]:
     return {
         "file": f"file://$PROJECT_DIR$/{file}",
         "line": line,
+        "offset": 0,
         "problem_class": {"name": "", "id": inspection_id, "severity": "WARNING"},
         "description": "a problem",
     }
@@ -83,7 +99,7 @@ def write_pycharm_results(output: Path, problems: list[dict[str, Any]]) -> Path:
 
 
 def every_proof_caught() -> list[Finding]:
-    return [Finding(f"{PLANTED_FOLDER}/{file}", line, check, "caught") for file, line, check in PROOFS.values()]
+    return [Finding(f"{PLANTED_FOLDER}/{file}", line, 1, check, "caught") for file, line, check in PROOFS.values()]
 
 
 def planted_reports() -> list[tuple[str, int, str, str | None]]:
@@ -127,7 +143,7 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: i
     (pycharm / "bin" / "inspect.sh").chmod(0o755)
     (pycharm / "MacOS").mkdir()
     launcher = pycharm / "MacOS" / "pycharm"
-    launcher.write_text("#!/bin/sh\nexit 0\n")
+    launcher.write_text(FAKE_WARMUP.format(python=sys.executable))
     launcher.chmod(0o755)
     set_reports(home, planted_reports())
     shutil.copy(REFRESH_BEFORE_ANALYSIS, home / "launch.log")
@@ -182,6 +198,29 @@ def test_a_results_index_listing_no_inspections_is_unknown_not_clean(tmp_path: P
         read_findings(tmp_path)
 
 
+def test_a_finding_pycharm_reports_twice_is_reported_and_counted_once(tmp_path: Path) -> None:
+    file = "external_ids/models/external_id_mixin.py"
+    twice = pycharm_problem(file, 250, "PyAbstractClassInspection") | {"description": "Cannot instantiate abstract class 'Element'"}
+    other = pycharm_problem(file, 251, "PyAbstractClassInspection") | {"description": "Cannot instantiate abstract class 'Element'"}
+    output = write_pycharm_results(tmp_path, [])
+    (output / "PyAbstractClassInspection.json").write_text(json.dumps({"problems": [twice, twice, other]}))
+
+    assert [finding.line for finding in read_findings(output)] == [250, 251]
+
+
+def test_two_findings_on_one_line_at_different_columns_are_both_reported(tmp_path: Path) -> None:
+    file = "printnode_direct_print/models/routing.py"
+    unresolved = pycharm_problem(file, 119, "PyUnresolvedReferencesInspection") | {"description": "Unresolved reference 'odoo'"}
+    output = write_pycharm_results(tmp_path, [])
+    report = {"problems": [unresolved | {"offset": 45}, unresolved | {"offset": 81}]}
+    (output / "PyUnresolvedReferencesInspection.json").write_text(json.dumps(report))
+
+    assert [str(finding) for finding in read_findings(output)] == [
+        f"{file}:119:46: Unresolved reference 'odoo' [PyUnresolvedReferencesInspection]",
+        f"{file}:119:82: Unresolved reference 'odoo' [PyUnresolvedReferencesInspection]",
+    ]
+
+
 def test_a_file_name_git_quotes_is_still_checked_for_coverage(tmp_path: Path) -> None:
     repository = make_repository(tmp_path, {"src/café.py": "x = 1\n"})
 
@@ -225,7 +264,7 @@ def test_shared_module_settings_reach_the_ide_and_keep_their_findings(tmp_path: 
     )
     set_reports(tmp_path, [*planted_reports(), (module, 1, "ExampleInspection", None)])
 
-    assert inspection.inspect_repository(repo) == [Finding(module, 1, "ExampleInspection", "ExampleInspection")]
+    assert inspection.inspect_repository(repo) == [Finding(module, 1, 1, "ExampleInspection", "ExampleInspection")]
     assert (only_run_folder() / "project" / module).read_text() == content
     (repo / ".idea" / "data.xml").write_text("<application-data />")
     assert inspection.run_quietly(["git", "add", "-f", ".idea/data.xml"], repo).returncode == 0
@@ -248,8 +287,7 @@ def test_failed_plain_project_warmup_preserves_unknown_before_analysis(
     calls = install_fake_pycharm(tmp_path, monkeypatch)
     launcher = inspection.PYCHARM / "Contents" / "MacOS" / "pycharm"
     launcher.write_text(
-        '#!/bin/sh\nprintf "%s\\n" "$@" "$PYCHARM_PYTHON_PATH" >&2\n'
-        'if [ -f "$PYCHARM_PROPERTIES" ]; then dirname "$PYCHARM_PROPERTIES" >&2; fi\nexit 1\n'
+        '#!/bin/sh\nprintf "%s\\n" "$@" >&2\nif [ -f "$PYCHARM_PROPERTIES" ]; then dirname "$PYCHARM_PROPERTIES" >&2; fi\nexit 1\n'
     )
     monkeypatch.chdir(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
 
@@ -258,7 +296,6 @@ def test_failed_plain_project_warmup_preserves_unknown_before_analysis(
     assert "warmup" in details
     assert f"--project-dir={run / 'project'}" in details
     assert str(run) in details
-    assert str(run / "project" / ".venv" / "bin" / "python") in details
     launcher.unlink()
     assert str(launcher) in answer_unknown(capsys)
     assert not calls.exists()
@@ -371,7 +408,8 @@ def test_the_inspector_uses_a_private_copy_of_the_installed_dependency(
     assert (data / "input").stat().st_mode & 0o200 == 0
     assert tree(env) == environment_before
     assert tree(repository) == before
-    assert (only_run_folder() / "project" / ".idea" / "misc.xml").read_text() == settings
+    copied = ElementTree.parse(only_run_folder() / "project" / ".idea" / "misc.xml").getroot()  # noqa: S314 written by the code under test
+    assert copied.find("component[@name='Black']/option[@value='true']") is not None
 
 
 def test_a_linked_source_environment_inside_the_inspection_home_is_preserved(
@@ -457,7 +495,7 @@ def test_a_failed_proof_says_to_remove_the_shared_plugin_set_only_once_no_inspec
 
 def test_an_unresolved_standard_library_import_does_not_pass_as_the_canary() -> None:
     canary = f"{PLANTED_FOLDER}/canary.py"
-    stdlib_missing = Finding(canary, 1, "PyUnresolvedReferencesInspection", "Unresolved reference 'pathlib'")
+    stdlib_missing = Finding(canary, 1, 1, "PyUnresolvedReferencesInspection", "Unresolved reference 'pathlib'")
     findings = [finding for finding in every_proof_caught() if finding.file != canary] + [stdlib_missing]
 
     with pytest.raises(InspectionUnknownError, match="standard library"):
@@ -467,7 +505,7 @@ def test_an_unresolved_standard_library_import_does_not_pass_as_the_canary() -> 
 def test_a_finding_reaches_the_output_and_fails_the_command(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    mistake = Finding("src/app/mistake.py", 3, "PyTypeCheckerInspection", "Expected type 'int'")
+    mistake = Finding("src/app/mistake.py", 3, 9, "PyTypeCheckerInspection", "Expected type 'int'")
 
     def inspect_with_one_mistake(_repository: Path) -> list[Finding]:
         return [mistake]
@@ -477,7 +515,7 @@ def test_a_finding_reaches_the_output_and_fails_the_command(
     exit_code = inspection.main()
 
     assert exit_code == 1
-    assert "src/app/mistake.py:3: Expected type 'int'" in capsys.readouterr().out
+    assert "src/app/mistake.py:3:9: Expected type 'int'" in capsys.readouterr().out
 
 
 def test_missing_pycharm_answers_unknown(
@@ -501,7 +539,7 @@ def test_a_repository_without_an_interpreter_answers_unknown(
     answer_unknown(capsys)
 
 
-def uv_project_run(tmp_path: Path) -> Run:
+def private_interpreter_run(tmp_path: Path) -> Run:
     run = run_in(tmp_path.resolve())
     (run.project / ".idea").mkdir(parents=True)
     return run
@@ -532,11 +570,11 @@ def pycharm_warmup(run: Run, *, version: str | None, site_packages: str | None, 
 
 
 def test_warmup_passes_once_pycharm_has_read_the_private_interpreter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    run = uv_project_run(tmp_path)
+    run = private_interpreter_run(tmp_path)
     site_packages = f"{run.project}/.venv/lib/python3.15/site-packages"
     monkeypatch.setattr(inspection, "run_quietly", pycharm_warmup(run, version="Python 3.15.2", site_packages=site_packages))
 
-    inspection.warm_uv_project(run, {})
+    inspection.warm_project_with_private_interpreter(run, {})
 
 
 @pytest.mark.parametrize(
@@ -551,23 +589,62 @@ def test_warmup_passes_once_pycharm_has_read_the_private_interpreter(tmp_path: P
 def test_warmup_that_never_ran_the_private_interpreter_answers_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str | None, site_packages: str | None
 ) -> None:
-    run = uv_project_run(tmp_path)
+    run = private_interpreter_run(tmp_path)
     monkeypatch.setattr(inspection, "run_quietly", pycharm_warmup(run, version=version, site_packages=site_packages))
 
     with pytest.raises(InspectionUnknownError, match="without reading the private interpreter"):
-        inspection.warm_uv_project(run, {})
+        inspection.warm_project_with_private_interpreter(run, {})
 
 
 def test_warmup_that_switched_the_project_to_another_interpreter_answers_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run = uv_project_run(tmp_path)
+    run = private_interpreter_run(tmp_path)
     site_packages = f"{run.project}/.venv/lib/python3.15/site-packages"
     warmup = pycharm_warmup(run, version="Python 3.15.2", site_packages=site_packages, selected="another interpreter")
     monkeypatch.setattr(inspection, "run_quietly", warmup)
 
     with pytest.raises(InspectionUnknownError, match="'another interpreter' selected"):
-        inspection.warm_uv_project(run, {})
+        inspection.warm_project_with_private_interpreter(run, {})
+
+
+def test_a_plain_projects_interpreter_is_registered_and_selected_before_warmup_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    seen = tmp_path / "seen-at-warmup"
+    launcher = inspection.PYCHARM / "Contents" / "MacOS" / "pycharm"
+    warmup = launcher.rename(launcher.with_name("warmup"))
+    launcher.write_text(
+        f"#!/bin/sh\nmkdir {seen}\nenv > {seen}/environment\ncp project/.idea/misc.xml {seen}\n"
+        f'cp "$(dirname "$PYCHARM_PROPERTIES")/config/options/jdk.table.xml" {seen}\nexec {warmup} "$@"\n'
+    )
+    launcher.chmod(0o755)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+
+    inspection.inspect_repository(repository)
+
+    environment = only_run_folder() / "project" / ".venv"
+    table = ElementTree.parse(seen / "jdk.table.xml")  # noqa: S314 written by the code under test
+    misc = ElementTree.parse(seen / "misc.xml")  # noqa: S314 written by the code under test
+    assert table.find(f"component/jdk/homePath[@value='{environment / 'bin' / 'python'}']") is not None
+    assert table.find("component/jdk/additional/setting[@value='VirtualEnvSdkFlavor']") is not None
+    assert misc.find(f"component[@project-jdk-name='{environment}']") is not None
+    assert "PYCHARM_PYTHON_PATH=" not in (seen / "environment").read_text()
+
+
+def test_the_private_module_names_its_interpreter_since_odoo_ide_misses_addon_dependencies_through_an_inherited_one(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".idea").mkdir()
+
+    inspection.configure_plain_project(tmp_path)
+
+    [module] = (tmp_path / ".idea").glob("*.iml")
+    settings = ElementTree.parse(module)  # noqa: S314 written by the code under test
+    entries = [entry.attrib for entry in settings.iterfind("component/orderEntry")]
+    assert {"type": "jdk", "jdkName": str(tmp_path / ".venv"), "jdkType": "Python SDK"} in entries
+    assert {"type": "inheritedJdk"} not in entries
 
 
 def test_a_tracked_project_misc_keeps_its_other_settings_when_the_private_interpreter_is_selected(tmp_path: Path) -> None:
@@ -679,7 +756,7 @@ def test_another_projects_finding_at_the_catalogs_proof_path_reaches_the_caller(
     set_reports(tmp_path, [*planted_reports(), (proof, 1, "Example", None)])
     repository = make_repository(tmp_path / "other", {"app.py": "x = 1\n", proof: "x = 1\n"})
 
-    assert inspection.inspect_repository(repository) == [Finding(proof, 1, "Example", "Example")]
+    assert inspection.inspect_repository(repository) == [Finding(proof, 1, 1, "Example", "Example")]
 
 
 def test_a_checked_in_sql_dialect_is_kept(tmp_path: Path) -> None:
@@ -722,7 +799,7 @@ def test_an_update_keeps_the_previous_build_until_the_new_one_catches_the_proofs
 
     set_reports(tmp_path, [*planted_reports(), ("app.py", 1, "PyTypeChecker", None)])
     for _ in range(2):
-        assert inspection.inspect_repository(repository) == [Finding("app.py", 1, "PyTypeChecker", "PyTypeChecker")]
+        assert inspection.inspect_repository(repository) == [Finding("app.py", 1, 1, "PyTypeChecker", "PyTypeChecker")]
         assert not previous.exists()
         assert inspection.PYCHARM.is_dir()
 
@@ -1072,6 +1149,16 @@ def test_a_refresh_starting_after_analysis_that_never_finishes_is_unknown() -> N
     log = REFRESH_BEFORE_ANALYSIS.read_text().replace(done, done + late_refresh)
     with pytest.raises(InspectionUnknownError, match="never finishes"):
         require_analysis_apart_from_sdk_refreshes(log)
+
+
+def test_a_launch_whose_only_refreshes_finish_after_analysis_cannot_show_the_interpreter_was_read_first() -> None:
+    log = REFRESH_BEFORE_ANALYSIS.read_text().splitlines(keepends=True)
+    refreshes = [line for line in log if "SDK refresh for" in line]
+    rest = [line for line in log if line not in refreshes]
+    done = next(index for index, line in enumerate(rest) if "STDOUT - Done." in line)
+    late = "".join(rest[: done + 1] + refreshes + rest[done + 1 :])
+    with pytest.raises(InspectionUnknownError, match="no interpreter refresh finishing before the analysis"):
+        require_analysis_apart_from_sdk_refreshes(late)
 
 
 def test_the_inspection_reads_its_own_launch_log_and_answers_unknown_on_overlap(
