@@ -616,14 +616,29 @@ def install_local_editables(repository: Path, interpreter: Path, run: Run) -> No
         if original.is_relative_to(repository):
             packages.extend(("--editable", run.project / original.relative_to(repository)))
     if packages:
+        cache = callers_uv_cache(repository)
         installed = run_quietly(
-            ["uv", "pip", "install", "--offline", "--no-deps", "--python", interpreter, *packages],
+            ["uv", "pip", "install", "--offline", "--no-deps", "--cache-dir", cache, "--python", interpreter, *packages],
             run.project,
             env,
             pass_fds=run.locks,
         )
         if installed.returncode:
-            raise InspectionUnknownError(f"Could not install editable packages from the private copy: {installed.stderr.strip()}")
+            raise InspectionUnknownError(
+                f"Could not install editable packages from the private copy with the build backend in uv's cache {cache}. "
+                f"If uv says the backend is not in the cache, run `uv sync` in {repository}, then inspect again. "
+                f"uv said: {installed.stderr.strip()}"
+            )
+
+
+def callers_uv_cache(repository: Path) -> str:
+    found = run_quietly(["uv", "cache", "dir"], repository)
+    if found.returncode or not found.stdout.strip():
+        raise InspectionUnknownError(
+            f"Could not find the uv cache that built {repository}'s environment, which holds its build backend: "
+            f"{found.stderr.strip()}"
+        )
+    return found.stdout.strip()
 
 
 @dataclass(frozen=True)
