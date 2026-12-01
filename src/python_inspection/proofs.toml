@@ -122,6 +122,18 @@ rm -rf $1/build
 Plain text with no inspections of its own, which PyCharm must still analyse.
 '''
 
+"unreachable.py" = '''
+def describe(value: object) -> str:
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    return str(value)
+
+
+def finish() -> int:
+    raise RuntimeError("stop")
+    return 0
+'''
+
 "sql.py" = '''
 from sqlalchemy import text
 
@@ -158,4 +170,96 @@ function twice() {
     return 2;
 }
 console.log(total, limit, twice());
+'''
+
+"odoo_proof/__init__.py" = '''
+from . import models
+'''
+
+"odoo_proof/__manifest__.py" = '''
+{
+    "name": "Inspection proof",
+    "depends": ["no_such_module"],
+    "data": [
+        "views/proof_views.xml",
+        "views/no_such_file.xml",
+    ],
+}
+'''
+
+"odoo_proof/models.py" = '''
+from odoo import api, fields, models
+
+
+class ProofThing(models.Model):
+    _name = "proof.thing"
+    _description = "Proof thing"
+
+    quantity = fields.Integer()
+    total = fields.Integer(compute="_compute_total")
+    other_id = fields.Many2one("proof.thing")
+    ghost_id = fields.Many2one(
+        "no.such.model",
+    )
+
+    @api.depends(
+        "no_such_field",
+    )
+    def _compute_total(self) -> None:
+        for record in self:
+            record.total = record.quantity * 2
+
+    def read_missing(self) -> object:
+        return self.mapped(
+            "other_id.no_such_mapped_field",
+        )
+
+    def browse_missing_model(self) -> object:
+        return self.env[
+            "no.such.other.model"
+        ]
+
+    def search_missing_field(self) -> object:
+        return self.search(
+            [("no_such_domain_field", "=", 1)],
+        )
+
+    @api.deprecated("Proof")
+    def old_way(self) -> None:
+        pass
+
+    def call_old_way(self) -> None:
+        self.old_way()
+'''
+
+"odoo_proof/views/proof_views.xml" = '''
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="proof_thing_view_form" model="ir.ui.view">
+        <field name="name">proof.thing.form</field>
+        <field name="model">proof.thing</field>
+        <field name="arch" type="xml">
+            <form>
+                <field name="quantity"/>
+                <field
+                    name="no_such_view_field"
+                />
+            </form>
+        </field>
+    </record>
+    <record id="proof_thing_action" model="ir.actions.act_window">
+        <field name="name">Proof things</field>
+        <field name="res_model">proof.thing</field>
+        <field
+            name="view_id"
+            ref="no_such_view_record"
+        />
+    </record>
+    <template id="proof_template">
+        <div>first</div>
+    </template>
+    <template id="proof_template">
+        <div>second</div>
+    </template>
+</odoo>
 '''
