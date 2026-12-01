@@ -43,6 +43,9 @@ LAUNCH_RECORDS = (
     f"Level DEBUG is set for the following category: {SDK_REFRESH_LOGGER}",
     "IDE SHUTDOWN",
 )
+PACKAGE_READ_REFRESH = "PythonSdkUpdateProjectActivityKt$refreshPaths$"
+MODULE_SETTINGS_APPLIED = re.compile(r"JpsProjectModelSynchronizer - Attempt \d+: Changes were successfully applied")
+MODULES_REBUILT = re.compile(r"EntitiesOrphanageImpl - Update orphanage\. (\d+) modules added")
 RESULTS_INDEX = ".descriptions.json"
 POSTGRESQL_DIALECT = (
     '<project version="4"><component name="SqlDialectMappings"><file url="PROJECT" dialect="PostgreSQL" /></component></project>\n'
@@ -173,10 +176,18 @@ def unanalyzed_files(expected: list[str], inspector_log: str, project: Path) -> 
 
 
 @dataclass(frozen=True)
+class LogRecord:
+    line: int
+    message: str
+    trace: str
+
+
+@dataclass(frozen=True)
 class SdkRefresh:
     sdk: str
     started: int
     finished: int | None
+    follows_package_read: bool
 
     def overlaps(self, analysis_started: int, analysis_finished: int) -> bool:
         return self.started < analysis_finished and (self.finished is None or self.finished > analysis_started)
@@ -198,54 +209,74 @@ def read_inspection_log(folder: Path) -> str:
         ) from error
 
 
-def log_records(log: str) -> list[tuple[int, str]]:
-    lines = enumerate(log.splitlines(), start=1)
-    return [(number, record[1]) for number, line in lines for record in LOG_RECORD.finditer(line)]
+def log_records(log: str) -> list[LogRecord]:
+    records: list[LogRecord] = []
+    trace: list[str] = []
+    for number, line in reversed(list(enumerate(log.splitlines(), start=1))):
+        record = LOG_RECORD.match(line)
+        if record is None:
+            trace.append(line)
+            continue
+        records.append(LogRecord(number, record[1], "\n".join(reversed(trace))))
+        trace = []
+    return list(reversed(records))
 
 
 def unreadable_order(problem: str) -> InspectionUnknownError:
     return InspectionUnknownError(
-        f"PyCharm's inspection log {problem}, so it cannot show whether an interpreter refresh overlapped the analysis."
+        f"PyCharm's inspection log {problem}, so it cannot show whether setup finished before the analysis."
     )
 
 
-def only_record_line(records: list[tuple[int, str]], marker: str) -> int:
-    lines = [line for line, message in records if marker in message]
+def only_record_line(records: list[LogRecord], marker: str) -> int:
+    lines = [record.line for record in records if marker in record.message]
     if len(lines) != 1:
         raise unreadable_order(f"has {len(lines)} records with {marker!r} where exactly one was expected")
     return lines[0]
 
 
-def analysis_lines(records: list[tuple[int, str]]) -> tuple[int, int]:
+def analysis_lines(records: list[LogRecord]) -> tuple[int, int]:
     started, finished = only_record_line(records, ANALYSIS_STARTED), only_record_line(records, ANALYSIS_FINISHED)
     if finished < started:
         raise unreadable_order(f"records the end of analysis at line {finished}, before its start at line {started}")
     return started, finished
 
 
-def sdk_refreshes(records: list[tuple[int, str]]) -> list[SdkRefresh]:
-    running: dict[str, int] = {}
+def sdk_refreshes(records: list[LogRecord]) -> list[SdkRefresh]:
+    running: dict[str, LogRecord] = {}
     refreshes: list[SdkRefresh] = []
-    for line, message in records:
-        event = SDK_REFRESH_RECORD.match(message)
+    for record in records:
+        event = SDK_REFRESH_RECORD.match(record.message)
         if event is None:
             continue
         kind, sdk = event.groups()
         if kind == "Starting" and sdk not in running:
-            running[sdk] = line
+            running[sdk] = record
         elif kind == "Finishing" and sdk in running:
-            refreshes.append(SdkRefresh(sdk, running.pop(sdk), line))
+            refreshes.append(started_refresh(running.pop(sdk), sdk, record.line))
         else:
-            raise unreadable_order(f"records {kind.lower()} a refresh of {sdk} at line {line} that pairs with no other record")
-    return refreshes + [SdkRefresh(sdk, started, None) for sdk, started in running.items()]
+            raise unreadable_order(
+                f"records {kind.lower()} a refresh of {sdk} at line {record.line} that pairs with no other record"
+            )
+    return refreshes + [started_refresh(start, sdk, None) for sdk, start in running.items()]
 
 
-def require_analysis_apart_from_sdk_refreshes(log: str) -> None:
+def started_refresh(start: LogRecord, sdk: str, finished: int | None) -> SdkRefresh:
+    return SdkRefresh(sdk, start.line, finished, follows_package_read=PACKAGE_READ_REFRESH in start.trace)
+
+
+def require_setup_finished_before_analysis(log: str, interpreter: str) -> None:
     records = log_records(log)
     for marker in LAUNCH_RECORDS:
         only_record_line(records, marker)
     started, finished = analysis_lines(records)
     refreshes = sdk_refreshes(records)
+    require_analysis_apart_from_sdk_refreshes(refreshes, started, finished)
+    require_packages_read_before(refreshes, started, interpreter)
+    require_module_settings_applied_before(records, started)
+
+
+def require_analysis_apart_from_sdk_refreshes(refreshes: list[SdkRefresh], started: int, finished: int) -> None:
     for refresh in refreshes:
         if refresh.overlaps(started, finished):
             ending = f"to line {refresh.finished}" if refresh.finished is not None else "and never finishes"
@@ -257,12 +288,34 @@ def require_analysis_apart_from_sdk_refreshes(log: str) -> None:
     for refresh in refreshes:
         if refresh.finished is None:
             raise unreadable_order(f"records a refresh of {refresh.sdk} starting at line {refresh.started} that never finishes")
-    if not any(refresh.finished is not None and refresh.finished < started for refresh in refreshes):
+
+
+def require_packages_read_before(refreshes: list[SdkRefresh], started: int, interpreter: str) -> None:
+    if not any(
+        refresh.sdk == interpreter and refresh.follows_package_read and refresh.finished is not None and refresh.finished < started
+        for refresh in refreshes
+    ):
         raise InspectionUnknownError(
-            f"PyCharm's inspection log records no interpreter refresh finishing before the analysis started at line {started}. "
-            f"Build {PYCHARM_BUILD} always refreshes the interpreter on opening the project, so the analysis may have run "
-            "before PyCharm read the interpreter, or its refresh records have changed. Run again."
+            f"PyCharm's inspection log shows no installed-package list of {interpreter} read successfully before the analysis "
+            f"started at line {started}. Build {PYCHARM_BUILD} refreshes the interpreter again after each new package list "
+            "it reads, and no such refresh finished first, so checks may have run with no packages installed. "
+            "Its package error, if any, is in the log. Run again."
         )
+
+
+def require_module_settings_applied_before(records: list[LogRecord], started: int) -> None:
+    if not any(record.line < started and MODULE_SETTINGS_APPLIED.search(record.message) for record in records):
+        raise InspectionUnknownError(
+            f"PyCharm's inspection log does not show the project's module settings applied before the analysis started "
+            f"at line {started}, so the analysis may have used other modules. Run again."
+        )
+    for record in records:
+        rebuilt = MODULES_REBUILT.search(record.message)
+        if rebuilt is not None and int(rebuilt[1]) > 0:
+            raise InspectionUnknownError(
+                f"PyCharm's inspection log shows at line {record.line} that it rebuilt {rebuilt[1]} module(s) it could not "
+                "load from their settings, so the analysis may have used a module without the repository's settings. Run again."
+            )
 
 
 def run_quietly(
@@ -648,10 +701,21 @@ class SdkFlavor:
     data: dict[str, str]
 
 
+def is_made_by_uv(environment: Path) -> bool:
+    configuration = environment / "pyvenv.cfg"
+    if not configuration.exists():
+        return False
+    try:
+        settings = configuration.read_text().splitlines()
+    except OSError as error:
+        raise InspectionUnknownError(f"Could not read {configuration} to tell whether uv made the environment: {error}") from error
+    return any(key.strip() == "uv" for key, _, _ in (line.partition("=") for line in settings))
+
+
 def private_sdk_flavor(project: Path) -> SdkFlavor:
-    if not is_uv_project(project):
-        return SdkFlavor("VirtualEnvSdkFlavor", {}, {})
     environment = project / ".venv"
+    if not (is_uv_project(project) or is_made_by_uv(environment)):
+        return SdkFlavor("VirtualEnvSdkFlavor", {}, {})
     uv = shutil.which("uv")
     if uv is None:
         raise InspectionUnknownError(f"uv is not on the PATH, so PyCharm cannot be given the uv interpreter for {project}.")
@@ -762,7 +826,7 @@ def run_inspector(run: Run, expected: list[str], binary: set[str], profile: Path
         if result.returncode != 0:
             last_lines = "\n".join((result.stdout + result.stderr).splitlines()[-20:])
             raise InspectionUnknownError(f"PyCharm's inspector exited {result.returncode} on {project}:\n{last_lines}")
-        require_launch_log_ordered(run.inspection_log)
+        require_launch_log_ordered(run)
         require_private_interpreter_read(run)
         required = [file for file in expected if file not in configuration and file not in binary]
         missing = unanalyzed_files(required, result.stdout, project)
@@ -781,9 +845,10 @@ def run_inspector(run: Run, expected: list[str], binary: set[str], profile: Path
     return findings
 
 
-def require_launch_log_ordered(folder: Path) -> None:
+def require_launch_log_ordered(run: Run) -> None:
+    folder = run.inspection_log
     try:
-        require_analysis_apart_from_sdk_refreshes(read_inspection_log(folder))
+        require_setup_finished_before_analysis(read_inspection_log(folder), str(run.project / ".venv"))
     except InspectionUnknownError as error:
         raise InspectionUnknownError(f"{error} The log is {folder / 'idea.log'}.") from error
 

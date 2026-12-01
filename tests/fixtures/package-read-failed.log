@@ -1,0 +1,112 @@
+2026-12-01 14:04:33,538 [      4]   INFO - #c.i.p.i.b.AppStarter - ------------------------------------------------------ IDE STARTED ------------------------------------------------------
+2026-12-01 14:04:33,550 [     16]   INFO - #c.i.p.i.b.AppStarter - args: inspect /inspection-home/project /inspection-home/profile.xml /results -v2 -format json -scope !file:.venv//*
+2026-12-01 14:04:33,852 [    318]   INFO - #c.i.d.l.LogLevelConfigurationManager - Level DEBUG is set for the following category: #com.jetbrains.python.sdk.PythonSdkUpdater$Trigger
+2026-12-01 14:04:33,852 [    318]   INFO - #c.i.d.l.LogLevelConfigurationManager - Level DEBUG is set for the following category: com.jetbrains.python.sdk.PythonSdkUpdater$Trigger
+2026-12-01 14:04:33,904 [    370]   INFO - STDOUT - Starting up PyCharm 2026.3.1 RC (build PY-263.8311.32)…done.
+2026-12-01 14:04:34,128 [    594]   INFO - STDOUT - Opening project…
+2026-12-01 14:04:34,375 [    841]   INFO - #c.i.w.i.i.j.s.JpsProjectModelSynchronizer - Attempt 1: Apply JPS storage (iml files)
+2026-12-01 14:04:34,478 [    944]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-01 14:04:34,498 [    964]   INFO - #c.i.w.i.i.WorkspaceModelImpl - Project model for project project (locationHash=7ca980b2) updated to version 1
+2026-12-01 14:04:34,498 [    964]   INFO - #c.i.w.i.i.j.s.JpsProjectModelSynchronizer - Attempt 1: Changes were successfully applied
+2026-12-01 14:04:34,556 [   1022]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-01 14:04:34,557 [   1023]   INFO - #c.i.w.i.i.WorkspaceModelImpl - Project model for project project (locationHash=7ca980b2) updated to version 2: Add project root /inspection-home/project to project project
+2026-12-01 14:04:34,697 [   1163]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-01 14:04:34,714 [   1180]   INFO - #c.i.w.i.i.WorkspaceModelImpl - Project model for project project (locationHash=7ca980b2) updated to version 3: Update SQL dialect mappings
+2026-12-01 14:04:34,760 [   1226]   INFO - #c.i.o.p.DumbServiceImpl - cancel com.jetbrains.python.psi.impl.PythonLanguageLevelPusher$MyDumbModeTask@663ff911 [project]
+2026-12-01 14:04:34,760 [   1226]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-01 14:04:34,762 [   1228]   INFO - #c.i.w.i.i.WorkspaceModelImpl - Project model for project project (locationHash=7ca980b2) updated to version 4 in 21 ms: ConstantEntitiesCheckActivity
+2026-12-01 14:04:35,042 [   1508]   INFO - #c.i.o.p.UnindexedFilesScannerExecutor - [7ca980b2] Running task: com.intellij.util.indexing.UnindexedFilesScannerExecutorImpl$ScheduledScanningTask@79426e2a
+2026-12-01 14:04:35,047 [   1513]   INFO - #c.i.u.i.UnindexedFilesScanner - [7ca980b2] scanning stage (scanning id=0): DelayedPushProperties
+2026-12-01 14:04:35,055 [   1521]   INFO - #c.i.u.i.UnindexedFilesScanner - [7ca980b2] Started scanning for indexing of [project]. Reason: On project open
+2026-12-01 14:04:35,055 [   1521]   INFO - #c.i.u.i.UnindexedFilesScanner - [7ca980b2] scanning stage (scanning id=0): CreatingIterators
+2026-12-01 14:04:35,079 [   1545]   INFO - STDOUT - done.
+2026-12-01 14:04:35,104 [   1570]   INFO - #c.i.u.i.UnindexedFilesScanner - [7ca980b2] scanning stage (scanning id=0): CollectingIndexableFiles
+2026-12-01 14:04:35,109 [   1575]   INFO - #c.i.o.p.DumbServiceImpl - exit dumb mode [project]
+2026-12-01 14:04:35,122 [   1588]   INFO - STDOUT - Initializing project…Loaded the 'inspect-python' profile from the file '/inspection-home/profile.xml'
+2026-12-01 14:04:35,131 [   1597]   INFO - STDOUT - done.
+2026-12-01 14:04:35,131 [   1597]   INFO - STDOUT - Inspecting with the 'inspect-python' profile
+2026-12-01 14:04:35,142 [   1608]   INFO - STDOUT - 
+2026-12-01 14:04:35,149 [   1615]   INFO - STDOUT - 'scanning' is in progress...
+2026-12-01 14:04:35,422 [   1888]   INFO - #c.i.u.i.UnindexedFilesScanner - [7ca980b2] Scanning completed for [project]. Number of scanned files: 344; number of files for indexing: 340
+2026-12-01 14:04:35,433 [   1899]   INFO - #c.i.o.p.UnindexedFilesScannerExecutor - [7ca980b2] Task finished (scanning id=0): com.intellij.util.indexing.UnindexedFilesScannerExecutorImpl$ScheduledScanningTask@79426e2a
+2026-12-01 14:04:35,433 [   1899]   INFO - STDOUT - 'scanning' is completed.
+2026-12-01 14:04:35,433 [   1899]   INFO - STDOUT - 'dumb-mode' is in progress...
+2026-12-01 14:04:35,441 [   1907]   INFO - #c.i.o.p.DumbServiceImpl - enter dumb mode [project]
+2026-12-01 14:04:35,441 [   1907]   INFO - #c.i.o.p.MergingQueueGuiExecutor - Running task: (dumb mode task) UnindexedFilesIndexer[project, reasons: [On project open]]
+2026-12-01 14:04:35,890 [   2356]   INFO - #c.i.o.p.MergingQueueGuiExecutor - Task finished: (dumb mode task) UnindexedFilesIndexer[project, reasons: [On project open]]
+2026-12-01 14:04:35,893 [   2359]   INFO - STDOUT - 'dumb-mode' is completed.
+2026-12-01 14:04:35,893 [   2359]   INFO - #c.i.o.p.DumbServiceImpl - exit dumb mode [project]
+2026-12-01 14:04:35,893 [   2359]   INFO - STDOUT - 'external-system (startup)' is in progress...
+2026-12-01 14:04:36,924 [   3390]   INFO - STDOUT - 'external-system (startup)' is completed.
+2026-12-01 14:04:36,924 [   3390]   INFO - STDOUT - 'external-system (startup)' is in progress...
+2026-12-01 14:04:37,933 [   4399]   INFO - STDOUT - 'external-system (startup)' is completed.
+2026-12-01 14:04:37,933 [   4399]   INFO - STDOUT - 'external-system (startup)' is in progress...
+2026-12-01 14:04:38,970 [   5436]   INFO - STDOUT - 'external-system (startup)' is completed.
+2026-12-01 14:04:38,970 [   5436]   INFO - STDOUT - 'external-system (startup)' is in progress...
+2026-12-01 14:04:39,806 [   6272]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-01 14:04:39,806 [   6272]   INFO - #c.i.o.p.UnindexedFilesScannerExecutor - [7ca980b2] Running task: com.intellij.util.indexing.UnindexedFilesScannerExecutorImpl$ScheduledScanningTask@6efb686
+2026-12-01 14:04:39,806 [   6272]   INFO - #c.i.o.p.UnindexedFilesScannerExecutor - [7ca980b2] Skipping task: com.intellij.util.indexing.UnindexedFilesScannerExecutorImpl$ScheduledScanningTask@6efb686
+2026-12-01 14:04:39,808 [   6274]   INFO - #c.i.w.i.i.WorkspaceModelImpl - Project model for project project (locationHash=7ca980b2) updated to version 5 in 5 ms: Sync global entities with project: project
+2026-12-01 14:04:39,816 [   6282]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Starting SDK refresh for '/inspection-home/project/.venv' triggered by STARTUP_ACTIVITY
+2026-12-01 14:04:39,819 [   6285]   INFO - #c.i.o.p.DumbServiceImpl - enter dumb mode [project]
+2026-12-01 14:04:39,823 [   6289]   INFO - #c.i.o.p.DumbServiceImpl - exit dumb mode [project]
+2026-12-01 14:04:39,860 [   6326]   INFO - #c.i.o.p.UnindexedFilesScannerExecutor - [7ca980b2] Running task: com.intellij.util.indexing.UnindexedFilesScannerExecutorImpl$ScheduledScanningTask@71481da6
+2026-12-01 14:04:39,860 [   6326]   INFO - #c.i.o.p.UnindexedFilesScannerExecutor - [7ca980b2] Skipping task: com.intellij.util.indexing.UnindexedFilesScannerExecutorImpl$ScheduledScanningTask@71481da6
+2026-12-01 14:04:39,861 [   6327]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-01 14:04:39,862 [   6328]   INFO - #c.i.w.i.i.WorkspaceModelImpl - Project model for project project (locationHash=7ca980b2) updated to version 6 in 2 ms: Sync global entities with project: project
+2026-12-01 14:04:39,865 [   6331]   INFO - #c.i.o.p.DumbServiceImpl - enter dumb mode [project]
+2026-12-01 14:04:39,977 [   6443]   INFO - STDOUT - 'external-system (startup)' is completed.
+2026-12-01 14:04:39,977 [   6443]   INFO - STDOUT - 'Python' is in progress...
+2026-12-01 14:04:39,982 [   6448]   INFO - #c.i.o.p.DumbServiceImpl - exit dumb mode [project]
+2026-12-01 14:04:39,983 [   6449]   INFO - #c.i.o.p.DumbServiceImpl - enter dumb mode [project]
+2026-12-01 14:04:39,999 [   6465]   INFO - #c.i.o.p.UnindexedFilesScannerExecutor - [7ca980b2] Running task: com.intellij.util.indexing.UnindexedFilesScannerExecutorImpl$ScheduledScanningTask@fa2857d
+2026-12-01 14:04:40,000 [   6466]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-01 14:04:40,000 [   6466]   INFO - #c.i.w.i.i.WorkspaceModelImpl - Project model for project project (locationHash=7ca980b2) updated to version 7 in 4 ms: Sync global entities with project: project
+2026-12-01 14:04:40,001 [   6467]   INFO - #c.i.u.i.UnindexedFilesScanner - [7ca980b2] scanning stage (scanning id=1): DelayedPushProperties
+2026-12-01 14:04:40,002 [   6468]   INFO - #c.i.u.i.UnindexedFilesScanner - [7ca980b2] Started scanning for indexing of [project]. Reason: Changes from WorkspaceFileIndex (6 iterators)
+2026-12-01 14:04:40,002 [   6468]   INFO - #c.i.u.i.UnindexedFilesScanner - [7ca980b2] scanning stage (scanning id=1): CreatingIterators
+2026-12-01 14:04:40,002 [   6468]   INFO - #c.i.u.i.UnindexedFilesScanner - [7ca980b2] scanning stage (scanning id=1): CollectingIndexableFiles
+2026-12-01 14:04:40,058 [   6524]   INFO - #c.i.o.p.DumbServiceImpl - exit dumb mode [project]
+2026-12-01 14:04:40,150 [   6616]   INFO - #c.i.u.i.UnindexedFilesScanner - [7ca980b2] Scanning completed for [project]. Number of scanned files: 2280; number of files for indexing: 2258
+2026-12-01 14:04:40,151 [   6617]   INFO - #c.i.o.p.UnindexedFilesScannerExecutor - [7ca980b2] Task finished (scanning id=1): com.intellij.util.indexing.UnindexedFilesScannerExecutorImpl$ScheduledScanningTask@fa2857d
+2026-12-01 14:04:40,152 [   6618]   INFO - #c.i.o.p.DumbServiceImpl - enter dumb mode [project]
+2026-12-01 14:04:40,153 [   6619]   INFO - #c.i.o.p.MergingQueueGuiExecutor - Running task: (dumb mode task) UnindexedFilesIndexer[project, reasons: [Changes from WorkspaceFileIndex (6 iterators)]]
+2026-12-01 14:04:40,253 [   6719]   WARN - #c.i.p.c.e.i.ExecServiceImplKt - Exit code is not zero
+2026-12-01 14:04:42,841 [   9307]   INFO - #c.i.o.p.MergingQueueGuiExecutor - Task finished: (dumb mode task) UnindexedFilesIndexer[project, reasons: [Changes from WorkspaceFileIndex (6 iterators)]]
+2026-12-01 14:04:42,843 [   9309]   INFO - #c.i.o.p.DumbServiceImpl - exit dumb mode [project]
+2026-12-01 14:04:43,529 [   9995]   INFO - #c.i.o.p.DumbServiceImpl - enter dumb mode [project]
+2026-12-01 14:04:43,539 [  10005]   INFO - #c.i.o.p.MergingQueueGuiExecutor - Running task: (dumb mode task) UnindexedFilesIndexer[project, reasons: [On refresh of files in project]]
+2026-12-01 14:04:43,579 [  10045]   WARN - #c.i.p.c.e.i.ExecServiceImplKt - Exit code is not zero
+2026-12-01 14:04:43,584 [  10050]   WARN - #kotlinx.coroutines.CoroutineScope - Exit code is not zero
+2026-12-01 14:04:43,608 [  10074]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Finishing SDK refresh for '/inspection-home/project/.venv' originally scheduled at 2026-12-01T19:04:39.815013Z by STARTUP_ACTIVITY
+2026-12-01 14:04:43,608 [  10074]   INFO - STDOUT - 'Python' is completed.
+2026-12-01 14:04:43,608 [  10074]   INFO - STDOUT - 'dumb-mode' is in progress...
+2026-12-01 14:04:43,741 [  10207]   INFO - #c.i.o.p.MergingQueueGuiExecutor - Task finished: (dumb mode task) UnindexedFilesIndexer[project, reasons: [On refresh of files in project]]
+2026-12-01 14:04:43,742 [  10208]   INFO - STDOUT - 'dumb-mode' is completed.
+2026-12-01 14:04:43,742 [  10208]   INFO - #c.i.o.p.DumbServiceImpl - exit dumb mode [project]
+2026-12-01 14:04:43,745 [  10211]   INFO - STDOUT - Scanning scope…
+2026-12-01 14:04:44,041 [  10507]   INFO - STDOUT - Analyzing code in …/requirements.txt
+2026-12-01 14:04:44,042 [  10508]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/shellcheck.sh
+2026-12-01 14:04:44,049 [  10515]   INFO - STDOUT - Analyzing code in …/.gitignore
+2026-12-01 14:04:44,067 [  10533]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/Dockerfile
+2026-12-01 14:04:44,084 [  10550]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/plain-text.txt
+2026-12-01 14:04:44,093 [  10559]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/.env.example
+2026-12-01 14:04:44,269 [  10735]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/systemd.service
+2026-12-01 14:04:44,371 [  10837]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/README.md
+2026-12-01 14:04:44,472 [  10938]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/.github/workflows/proof.yml
+2026-12-01 14:04:44,671 [  11137]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/compose.yaml
+2026-12-01 14:04:44,849 [  11315]   WARN - #c.i.p.c.e.i.ExecServiceImplKt - Exit code is not zero
+2026-12-01 14:04:44,876 [  11342]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/test_betterpy.py
+2026-12-01 14:04:44,876 [  11342]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/pyannotations.py
+2026-12-01 14:04:44,877 [  11343]   INFO - STDOUT - Analyzing code in …/probe.py
+2026-12-01 14:04:44,877 [  11343]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/canary.py
+2026-12-01 14:04:44,878 [  11344]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/pycharm_security.py
+2026-12-01 14:04:44,891 [  11357]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/mapper_guard.py
+2026-12-01 14:04:44,892 [  11358]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/duplicate_a.py
+2026-12-01 14:04:44,908 [  11374]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/duplicate_b.py
+2026-12-01 14:04:45,299 [  11765]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/javascript.js
+2026-12-01 14:04:45,490 [  11956]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/sql.py
+2026-12-01 14:04:45,514 [  11980]   INFO - STDOUT - 
+2026-12-01 14:04:45,514 [  11980]   INFO - STDOUT - Done.
+2026-12-01 14:04:45,514 [  11980]   INFO - STDOUT - 
+2026-12-01 14:04:47,114 [  13580]   INFO - #c.i.p.i.b.AppStarter - ------------------------------------------------------ IDE SHUTDOWN ------------------------------------------------------
