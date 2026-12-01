@@ -85,7 +85,7 @@ class Run:
         return self.folder / "inspection-log"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, order=True)
 class Finding:
     file: str
     line: int
@@ -125,7 +125,7 @@ def read_findings(output: Path) -> list[Finding]:
         if report.name == RESULTS_INDEX or report.name.endswith("_aggregate.json"):
             continue
         findings.extend(read_report(report))
-    return list(dict.fromkeys(findings))
+    return sorted(set(findings))
 
 
 def read_report(report: Path) -> list[Finding]:
@@ -553,8 +553,7 @@ def copy_files(source: Path, files: list[str], destination: Path) -> None:
 def write_run_settings(version: str, run: Run) -> tuple[Path, dict[str, str]]:
     profile, properties, vm_options = (run.folder / name for name in ("profile.xml", "idea.properties", "pycharm.vmoptions"))
     profile.write_text(PROFILE_TEMPLATE.read_text().replace("PYTHON_VERSION", version))
-    properties.write_text(ide_properties(run, run.folder / "log"))
-    (run.folder / "inspection.properties").write_text(ide_properties(run, run.inspection_log))
+    properties.write_text(ide_properties(run))
     vm_options.write_text(
         f"-Duser.home={run.home}\n-Dij.load.shell.env=false\n"
         "-Dide.inspect.activity.based.inspections.enabled=true\n"
@@ -563,8 +562,8 @@ def write_run_settings(version: str, run: Run) -> tuple[Path, dict[str, str]]:
     return profile, isolated_environment(run.home) | {"PYCHARM_PROPERTIES": str(properties), "PYCHARM_VM_OPTIONS": str(vm_options)}
 
 
-def ide_properties(run: Run, log: Path) -> str:
-    folders = {kind: run.folder / kind for kind in ("config", "system")} | {"plugins": run.plugins, "log": log}
+def ide_properties(run: Run) -> str:
+    folders = {kind: run.folder / kind for kind in ("config", "system")} | {"plugins": run.plugins, "log": run.inspection_log}
     return "".join(f"idea.{kind}.path={folder}\n" for kind, folder in folders.items())
 
 
@@ -625,23 +624,6 @@ def install_local_editables(repository: Path, interpreter: Path, run: Run) -> No
         )
         if installed.returncode:
             raise InspectionUnknownError(f"Could not install editable packages from the private copy: {installed.stderr.strip()}")
-
-
-def warm_project(run: Run, settings: dict[str, str]) -> None:
-    launcher = PYCHARM / "Contents" / "MacOS" / "pycharm"
-    result = run_quietly([launcher, "warmup", f"--project-dir={run.project}"], run.folder, settings, pass_fds=run.locks)
-    if result.returncode:
-        detail = "\n".join((result.stdout + result.stderr).splitlines()[-20:])
-        raise InspectionUnknownError(
-            f"PyCharm could not warm up the private project {run.project} (exit {result.returncode}):\n{detail}"
-        )
-
-
-def warm_project_with_private_interpreter(run: Run, settings: dict[str, str]) -> None:
-    register_private_sdk(run)
-    select_project_sdk(run.project)
-    warm_project(run, settings)
-    require_private_interpreter_read(run)
 
 
 @dataclass(frozen=True)
@@ -714,20 +696,20 @@ def require_private_interpreter_read(run: Run) -> None:
         table = ElementTree.parse(run.options / "jdk.table.xml")  # noqa: S314 written by PyCharm in its private home
         settings = ElementTree.parse(project / ".idea/misc.xml")  # noqa: S314 read from the private project
     except (OSError, ElementTree.ParseError, LookupError) as error:
-        raise InspectionUnknownError(f"Could not read PyCharm's interpreter settings after warmup: {error}") from error
+        raise InspectionUnknownError(f"Could not read PyCharm's interpreter settings after the inspection: {error}") from error
     manager = settings.find("component[@name='ProjectRootManager'][@project-jdk-type='Python SDK']")
     selected = expand_ide_path(manager.get("project-jdk-name", ""), run) if manager is not None else ""
     if selected != str(environment):
         raise InspectionUnknownError(
-            f"PyCharm finished warmup with {selected!r} selected instead of the private interpreter {environment}."
+            f"PyCharm finished the inspection with {selected!r} selected instead of the private interpreter {environment}."
         )
     for sdk in table.iterfind("component[@name='ProjectJdkTable']/jdk"):
         name = sdk.find("name")
         if name is not None and expand_ide_path(name.get("value", ""), run) == selected and was_read_by_pycharm(sdk, run):
             return
     raise InspectionUnknownError(
-        f"PyCharm finished warmup without reading the private interpreter {environment / 'bin' / 'python'}: "
-        f"its SDK has no version or no site-packages path. The interpreter's error is in {run.folder / 'log' / 'idea.log'}."
+        f"PyCharm finished the inspection without reading the private interpreter {environment / 'bin' / 'python'}: "
+        f"its SDK has no version or no site-packages path. The interpreter's error is in {run.inspection_log / 'idea.log'}."
     )
 
 
@@ -749,7 +731,8 @@ def inspect_copy(repository: Path, files: list[str], run: Run) -> list[Finding]:
         profile, settings = write_run_settings(python_version(interpreter, run.project), run)
     except OSError as error:
         raise InspectionUnknownError(f"Could not prepare PyCharm to inspect {run.project}: {error}") from error
-    warm_project_with_private_interpreter(run, settings)
+    register_private_sdk(run)
+    select_project_sdk(run.project)
     return run_inspector(run, files + planted_paths(), binary, profile, settings)
 
 
@@ -760,12 +743,12 @@ def run_inspector(run: Run, expected: list[str], binary: set[str], profile: Path
         say(f"copied as project settings: {', '.join(sorted(configuration))}")
     with tempfile.TemporaryDirectory() as output:
         command = [INSPECTOR, project, profile, output, "-v2", "-format", "json", "-scope", "!file:.venv//*"]
-        launch = settings | {"PYCHARM_PROPERTIES": str(run.folder / "inspection.properties")}
-        result = run_quietly(command, run.folder, launch, pass_fds=run.locks)
+        result = run_quietly(command, run.folder, settings, pass_fds=run.locks)
         if result.returncode != 0:
             last_lines = "\n".join((result.stdout + result.stderr).splitlines()[-20:])
             raise InspectionUnknownError(f"PyCharm's inspector exited {result.returncode} on {project}:\n{last_lines}")
         require_launch_log_ordered(run.inspection_log)
+        require_private_interpreter_read(run)
         required = [file for file in expected if file not in configuration and file not in binary]
         missing = unanalyzed_files(required, result.stdout, project)
         if missing:
