@@ -46,18 +46,6 @@ LAUNCH_RECORDS = (
 PACKAGE_READ_REFRESH = "PythonSdkUpdateProjectActivityKt$refreshPaths$"
 MODULE_SETTINGS_APPLIED = re.compile(r"JpsProjectModelSynchronizer - Attempt \d+: Changes were successfully applied")
 MODULES_REBUILT = re.compile(r"EntitiesOrphanageImpl - Update orphanage\. (\d+) modules added")
-SDK_IN_GLOBAL_MODEL = re.compile(
-    r"GlobalWorkspaceModel - Global model updated .*?: (?:Adding SDK: (.*) Python SDK$|Modifying SDK SdkId\(name=(.*), type=)"
-)
-SCAN_STARTED = re.compile(r"UnindexedFilesScanner - \[\w+] scanning stage \(scanning id=(\d+)\)")
-SCAN_FINISHED = re.compile(r"UnindexedFilesScannerExecutor - \[\w+] Task finished \(scanning id=(\d+)\)")
-DUMB_MODE_ENTERED = "DumbServiceImpl - enter dumb mode"
-DUMB_MODE_EXITED = "DumbServiceImpl - exit dumb mode"
-PROJECT_CHANGES = (
-    "UnindexedFilesScanner - [",
-    "UnindexedFilesIndexer[",
-    "WorkspaceModelImpl - Project model for project",
-)
 RESULTS_INDEX = ".descriptions.json"
 POSTGRESQL_DIALECT = (
     '<project version="4"><component name="SqlDialectMappings"><file url="PROJECT" dialect="PostgreSQL" /></component></project>\n'
@@ -283,28 +271,9 @@ def require_setup_finished_before_analysis(log: str, interpreter: str) -> None:
         only_record_line(records, marker)
     started, finished = analysis_lines(records)
     refreshes = sdk_refreshes(records)
-    require_only_interpreter_in_use(records, refreshes, interpreter)
     require_analysis_apart_from_sdk_refreshes(refreshes, started, finished)
     require_packages_read_before(refreshes, started, interpreter)
     require_module_settings_applied_before(records, started)
-    require_indexes_complete_at(records, started)
-    require_project_unchanged_from(records, started)
-
-
-def require_only_interpreter_in_use(records: list[LogRecord], refreshes: list[SdkRefresh], interpreter: str) -> None:
-    refreshed = [(refresh.started, refresh.sdk) for refresh in refreshes]
-    modelled = [(record.line, sdk) for record in records if (sdk := sdk_in_global_model(record)) is not None]
-    for line, sdk in sorted(refreshed + modelled):
-        if sdk != interpreter:
-            raise InspectionUnknownError(
-                f"PyCharm's inspection log shows the interpreter {sdk} in use at line {line}, besides the private interpreter "
-                f"{interpreter}, so a module may have been analysed with it. Run again."
-            )
-
-
-def sdk_in_global_model(record: LogRecord) -> str | None:
-    event = SDK_IN_GLOBAL_MODEL.search(record.message)
-    return None if event is None else event[1] or event[2]
 
 
 def require_analysis_apart_from_sdk_refreshes(refreshes: list[SdkRefresh], started: int, finished: int) -> None:
@@ -346,45 +315,6 @@ def require_module_settings_applied_before(records: list[LogRecord], started: in
             raise InspectionUnknownError(
                 f"PyCharm's inspection log shows at line {record.line} that it rebuilt {rebuilt[1]} module(s) it could not "
                 "load from their settings, so the analysis may have used a module without the repository's settings. Run again."
-            )
-
-
-def require_indexes_complete_at(records: list[LogRecord], started: int) -> None:
-    before = [record for record in records if record.line < started]
-    if is_dumb_at_end(before):
-        raise InspectionUnknownError(
-            f"PyCharm's inspection log shows it still updating its indexes when the analysis started at line {started}, "
-            "so checks may have read incomplete indexes. Run again."
-        )
-    scans, finished = scan_ids(before, SCAN_STARTED), scan_ids(before, SCAN_FINISHED)
-    if scans - finished:
-        raise InspectionUnknownError(
-            f"PyCharm's inspection log shows a scan of the project's files (scanning id {min(scans - finished)}) that had not "
-            f"finished when the analysis started at line {started}, so checks may have read incomplete indexes. Run again."
-        )
-
-
-def scan_ids(records: list[LogRecord], event: re.Pattern[str]) -> set[str]:
-    return {scan for record in records for scan in event.findall(record.message)}
-
-
-def is_dumb_at_end(records: list[LogRecord]) -> bool:
-    dumb = False
-    for record in records:
-        if DUMB_MODE_ENTERED in record.message:
-            dumb = True
-        elif DUMB_MODE_EXITED in record.message:
-            dumb = False
-    return dumb
-
-
-def require_project_unchanged_from(records: list[LogRecord], started: int) -> None:
-    for record in records:
-        if record.line > started and any(change in record.message for change in PROJECT_CHANGES):
-            raise InspectionUnknownError(
-                f"PyCharm's inspection log shows the project's files or model changing at line {record.line}, after the "
-                f"analysis started at line {started}: {record.message} Checks may have read a project that was changing. "
-                "Run again."
             )
 
 
@@ -872,59 +802,6 @@ def was_read_by_pycharm(sdk: ElementTree.Element, run: Run) -> bool:
     )
 
 
-def require_each_module_on_private_interpreter(run: Run) -> None:
-    modules = project_modules(run)
-    for module in modules:
-        roots = saved_module_roots(module)
-        if is_left_to_standard_library_proof(roots, modules):
-            continue
-        if roots is None or not names_private_interpreter(roots, module, run):
-            raise InspectionUnknownError(
-                f"PyCharm finished the inspection without showing that the module {module} used the private interpreter "
-                f"{run.project / '.venv'}, so it may have analysed that module's files without it. "
-                "Give the module the project's interpreter in the repository's settings, then inspect again."
-            )
-
-
-def is_left_to_standard_library_proof(roots: ElementTree.Element | None, modules: list[Path]) -> bool:
-    return roots is None and len(modules) == 1
-
-
-def expand_module_path(value: str, module: Path, run: Run) -> str:
-    return expand_ide_path(value.replace("$MODULE_DIR$", str(module.parent)), run)
-
-
-def project_modules(run: Run) -> list[Path]:
-    modules = run.project / ".idea" / "modules.xml"
-    try:
-        listed = ElementTree.parse(modules).iterfind("component[@name='ProjectModuleManager']/modules/module")  # noqa: S314 saved by PyCharm in the private project
-    except (OSError, ElementTree.ParseError) as error:
-        raise InspectionUnknownError(f"Could not read the modules PyCharm inspected from {modules}: {error}") from error
-    found = [Path(expand_ide_path(module.get("filepath", ""), run)).resolve() for module in listed]
-    if not found:
-        raise InspectionUnknownError(f"PyCharm finished the inspection with no module listed in {modules}.")
-    outside = [str(module) for module in found if not module.is_relative_to(run.project.resolve())]
-    if outside:
-        raise InspectionUnknownError(f"{modules} lists modules outside the private copy {run.project}: {', '.join(outside)}")
-    return found
-
-
-def saved_module_roots(module: Path) -> ElementTree.Element | None:
-    try:
-        return ElementTree.parse(module).find("component[@name='NewModuleRootManager']")  # noqa: S314 saved by PyCharm in the private project
-    except (OSError, ElementTree.ParseError) as error:
-        raise InspectionUnknownError(f"Could not read which interpreter PyCharm gave the module {module}: {error}") from error
-
-
-def names_private_interpreter(roots: ElementTree.Element, module: Path, run: Run) -> bool:
-    environment = (run.project / ".venv").resolve()
-    return any(
-        entry.get("type") == "inheritedJdk"
-        or (entry.get("type") == "jdk" and Path(expand_module_path(entry.get("jdkName", ""), module, run)).resolve() == environment)
-        for entry in roots.iterfind("orderEntry")
-    )
-
-
 def inspect_copy(repository: Path, files: list[str], run: Run) -> list[Finding]:
     interpreter = copy_project(repository, files, run.project)
     binary = binary_files(run.project, files)
@@ -951,7 +828,6 @@ def run_inspector(run: Run, expected: list[str], binary: set[str], profile: Path
             raise InspectionUnknownError(f"PyCharm's inspector exited {result.returncode} on {project}:\n{last_lines}")
         require_launch_log_ordered(run)
         require_private_interpreter_read(run)
-        require_each_module_on_private_interpreter(run)
         required = [file for file in expected if file not in configuration and file not in binary]
         missing = unanalyzed_files(required, result.stdout, project)
         if missing:

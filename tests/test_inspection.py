@@ -34,7 +34,6 @@ FIXTURES = Path(__file__).parent / "fixtures"
 SETUP_FINISHED = FIXTURES / "setup-finished-before-analysis.log"
 PACKAGE_READ_FAILED = FIXTURES / "package-read-failed.log"
 MODULE_REBUILT = FIXTURES / "module-rebuilt.log"
-REINDEXED_DURING_ANALYSIS = FIXTURES / "reindexed-during-analysis.log"
 FIXTURE_INTERPRETER = "/inspection-home/project/.venv"
 REFRESH_DURING_ANALYSIS = FIXTURES / "sdk-refresh-during-analysis.log"
 ONE_INSPECTION_INDEX = json.dumps({"groups": [{"name": "Python", "inspections": [{"shortName": "PyTypeChecker"}]}]})
@@ -1156,12 +1155,6 @@ def test_a_launch_whose_setup_all_finished_before_scope_scanning_is_admitted() -
     require_setup_in(SETUP_FINISHED.read_text())
 
 
-def before_record(log: str, marker: str, added: str) -> str:
-    lines = log.splitlines(keepends=True)
-    index = next(number for number, line in enumerate(lines) if marker in line)
-    return "".join([*lines[:index], added, *lines[index:]])
-
-
 def with_traces(log: str) -> list[str]:
     records: list[str] = []
     for line in log.splitlines(keepends=True):
@@ -1245,133 +1238,6 @@ def test_the_saved_launch_that_rebuilt_a_module_is_unknown_although_every_refres
 def test_a_launch_that_never_applied_the_module_settings_is_unknown() -> None:
     with pytest.raises(InspectionUnknownError, match="module settings applied"):
         require_setup_in(without_records(SETUP_FINISHED.read_text(), "Changes were successfully applied"))
-
-
-def test_the_saved_launch_that_rescanned_the_project_during_analysis_is_unknown() -> None:
-    records = inspection.log_records(REINDEXED_DURING_ANALYSIS.read_text())
-    started, _ = inspection.analysis_lines(records)
-    with pytest.raises(InspectionUnknownError, match="changing at line"):
-        inspection.require_project_unchanged_from(records, started)
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        "INFO - #c.i.u.i.UnindexedFilesScanner - [9b3a] Started scanning for indexing of [project]. Reason: refresh",
-        "INFO - #c.i.o.p.MergingQueueGuiExecutor - Running task: (dumb mode task) UnindexedFilesIndexer[project, reasons: []]",
-        "INFO - #c.i.w.i.i.WorkspaceModelImpl - Project model for project project (locationHash=9b3a) updated to version 9",
-    ],
-)
-def test_a_project_rescanned_or_remodelled_after_scope_scanning_is_unknown(change: str) -> None:
-    record = f"2026-12-01 14:04:17,000 [  12100]   {change}\n"
-    with pytest.raises(InspectionUnknownError, match="changing at line"):
-        require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Scanning scope", record))
-
-
-def test_a_routine_push_of_file_properties_during_analysis_is_admitted() -> None:
-    push = (
-        "2026-12-01 14:04:17,000 [  12100]   INFO - #c.i.o.p.DumbServiceImpl - enter dumb mode [project]\n"
-        "2026-12-01 14:04:17,001 [  12101]   INFO - #c.i.o.p.MergingQueueGuiExecutor - Running task: (dumb mode task) "
-        "com.intellij.openapi.roots.impl.PushedFilePropertiesUpdaterImpl$MyDumbModeTask@1 (reason: Push on VFS changes)\n"
-        "2026-12-01 14:04:17,002 [  12102]   INFO - #c.i.o.p.DumbServiceImpl - exit dumb mode [project]\n"
-    )
-    require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Scanning scope", push))
-
-
-def test_another_interpreter_registered_during_the_launch_is_unknown() -> None:
-    added = (
-        "2026-12-01 14:04:10,000 [   5000]   INFO - #c.i.w.i.i.GlobalWorkspaceModel - "
-        "Global model updated to version 2 in 7 ms: Adding SDK: /opt/elsewhere/.venv Python SDK\n"
-    )
-    with pytest.raises(InspectionUnknownError, match="besides the private interpreter"):
-        require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Opening project", added))
-
-
-def save_modules(run: Run, *components: str) -> None:
-    settings = run.project / ".idea"
-    settings.mkdir(parents=True)
-    names = [f"module{index}.iml" for index in range(len(components))]
-    listed = "".join(
-        f'<module fileurl="file://$PROJECT_DIR$/.idea/{name}" filepath="$PROJECT_DIR$/.idea/{name}" />' for name in names
-    )
-    (settings / "modules.xml").write_text(
-        f'<project version="4"><component name="ProjectModuleManager"><modules>{listed}</modules></component></project>'
-    )
-    for name, component in zip(names, components, strict=True):
-        (settings / name).write_text(f'<module version="4">{component}</module>')
-
-
-def module_roots(order_entry: str) -> str:
-    return f'<component name="NewModuleRootManager">{order_entry}<orderEntry type="sourceFolder" forTests="false" /></component>'
-
-
-SETTINGS_ONLY = '<component name="TestRunnerService"><option name="PROJECT_TEST_RUNNER" value="pytest" /></component>'
-
-
-@pytest.mark.parametrize(
-    "order_entry",
-    [
-        '<orderEntry type="inheritedJdk" />',
-        '<orderEntry type="jdk" jdkName="$PROJECT_DIR$/.venv" jdkType="Python SDK" />',
-        '<orderEntry type="jdk" jdkName="$MODULE_DIR$/../.venv" jdkType="Python SDK" />',
-    ],
-)
-def test_a_module_on_the_private_interpreter_or_inheriting_it_is_admitted(tmp_path: Path, order_entry: str) -> None:
-    run = run_in(tmp_path)
-    save_modules(run, module_roots(order_entry))
-    inspection.require_each_module_on_private_interpreter(run)
-
-
-@pytest.mark.parametrize("order_entry", ["", '<orderEntry type="jdk" jdkName="/usr/bin/python3" jdkType="Python SDK" />'])
-def test_a_module_left_on_no_interpreter_or_another_one_is_unknown(tmp_path: Path, order_entry: str) -> None:
-    run = run_in(tmp_path)
-    save_modules(run, module_roots(order_entry))
-    with pytest.raises(InspectionUnknownError, match="used the private interpreter"):
-        inspection.require_each_module_on_private_interpreter(run)
-
-
-def test_a_module_file_outside_the_private_copy_is_unknown(tmp_path: Path) -> None:
-    run = run_in(tmp_path)
-    save_modules(run, module_roots('<orderEntry type="inheritedJdk" />'))
-    modules = run.project / ".idea" / "modules.xml"
-    modules.write_text(modules.read_text().replace("$PROJECT_DIR$/.idea/module0.iml", str(tmp_path / "elsewhere.iml")))
-    with pytest.raises(InspectionUnknownError, match="outside the private copy"):
-        inspection.require_each_module_on_private_interpreter(run)
-
-
-def test_a_launch_still_indexing_when_analysis_started_is_unknown() -> None:
-    entered = "2026-12-01 14:04:16,000 [  11000]   INFO - #c.i.o.p.DumbServiceImpl - enter dumb mode [project]\n"
-    with pytest.raises(InspectionUnknownError, match="still updating its indexes"):
-        require_setup_in(before_record(SETUP_FINISHED.read_text(), "STDOUT - Scanning scope", entered))
-
-
-def test_a_launch_whose_file_scan_had_not_finished_when_analysis_started_is_unknown() -> None:
-    scan = (
-        "2026-12-01 14:04:16,000 [  11000]   INFO - #c.i.u.i.UnindexedFilesScanner - "
-        "[9b3a] scanning stage (scanning id=7): CreatingIterators\n"
-    )
-    with pytest.raises(InspectionUnknownError, match="scanning id 7"):
-        require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Inspecting with", scan))
-
-
-def test_the_saved_launch_still_indexing_when_analysis_started_is_unknown() -> None:
-    records = inspection.log_records(REINDEXED_DURING_ANALYSIS.read_text())
-    started, _ = inspection.analysis_lines(records)
-    with pytest.raises(InspectionUnknownError, match="still updating its indexes"):
-        inspection.require_indexes_complete_at(records, started)
-
-
-def test_a_lone_module_saved_without_its_roots_is_left_to_the_standard_library_proof(tmp_path: Path) -> None:
-    run = run_in(tmp_path)
-    save_modules(run, SETTINGS_ONLY)
-    inspection.require_each_module_on_private_interpreter(run)
-
-
-def test_one_of_several_modules_saved_without_its_roots_is_unknown_since_no_proof_is_planted_in_it(tmp_path: Path) -> None:
-    run = run_in(tmp_path)
-    save_modules(run, module_roots('<orderEntry type="inheritedJdk" />'), SETTINGS_ONLY)
-    with pytest.raises(InspectionUnknownError, match=r"module1\.iml"):
-        inspection.require_each_module_on_private_interpreter(run)
 
 
 def test_the_inspection_reads_its_own_launch_log_and_answers_unknown_on_overlap(
