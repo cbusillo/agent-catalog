@@ -711,6 +711,31 @@ def test_the_editable_install_ignores_the_callers_uv_settings_and_home(tmp_path:
     assert not {"UV_CACHE_DIR", "XDG_CONFIG_HOME"} & environment.keys()
 
 
+def test_the_editable_reinstall_builds_offline_from_the_cache_the_callers_uv_filled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = run_in(tmp_path)
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "callers-cache"))
+    editable = json.dumps([{"name": "app", "editable_project_location": str(tmp_path)}])
+    uv_listing = subprocess.CompletedProcess([], 0, stdout=editable, stderr="")
+
+    def run_listing_or_real(command: list[Any], *_: object, **__: object) -> subprocess.CompletedProcess[str]:
+        if command[:2] == ["uv", "pip"]:
+            return uv_listing
+        return subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603 the test's own uv command
+
+    commands = Mock(side_effect=run_listing_or_real)
+    monkeypatch.setattr(inspection, "run_quietly", commands)
+
+    inspection.install_local_editables(tmp_path, Path("python"), run)
+
+    install = commands.call_args.args
+    assert install[0][:5] == ["uv", "pip", "install", "--offline", "--no-deps"]
+    assert install[0][install[0].index("--cache-dir") + 1] == str(tmp_path / "callers-cache")
+    assert install[2]["HOME"] == str(run.home)
+    assert "UV_CACHE_DIR" not in install[2]
+
+
 def test_an_installed_plugin_set_is_not_reinstalled_or_downloaded_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     plugins = tmp_path / "plugin-set"
     plugins.mkdir()
