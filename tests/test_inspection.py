@@ -24,14 +24,18 @@ from python_inspection.inspection import (
     InspectionUnknownError,
     Run,
     read_findings,
-    require_analysis_apart_from_sdk_refreshes,
     require_proofs_caught,
+    require_setup_finished_before_analysis,
     unanalyzed_files,
 )
 
 MAPPER_GUARD = "io.github.mwassong.mapper-guard"
 FIXTURES = Path(__file__).parent / "fixtures"
-REFRESH_BEFORE_ANALYSIS = FIXTURES / "sdk-refresh-before-analysis.log"
+SETUP_FINISHED = FIXTURES / "setup-finished-before-analysis.log"
+PACKAGE_READ_FAILED = FIXTURES / "package-read-failed.log"
+MODULE_REBUILT = FIXTURES / "module-rebuilt.log"
+REINDEXED_DURING_ANALYSIS = FIXTURES / "reindexed-during-analysis.log"
+FIXTURE_INTERPRETER = "/inspection-home/project/.venv"
 REFRESH_DURING_ANALYSIS = FIXTURES / "sdk-refresh-during-analysis.log"
 ONE_INSPECTION_INDEX = json.dumps({"groups": [{"name": "Python", "inspections": [{"shortName": "PyTypeChecker"}]}]})
 FAKE_INSPECTOR = """#!{python}
@@ -69,7 +73,7 @@ problems = [
 (output / ".descriptions.json").write_text({index!r})
 log = pathlib.Path(settings["idea.log.path"])
 log.mkdir(parents=True, exist_ok=True)
-(log / "idea.log").write_text(pathlib.Path({launch_log!r}).read_text())
+(log / "idea.log").write_text(pathlib.Path({launch_log!r}).read_text().replace("/inspection-home", str(project.parent)))
 (output / "Reported.json").write_text(json.dumps(dict(problems=problems)))
 """
 
@@ -136,7 +140,7 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: i
     (pycharm / "bin" / "inspect.sh").write_text(script)
     (pycharm / "bin" / "inspect.sh").chmod(0o755)
     set_reports(home, planted_reports())
-    shutil.copy(REFRESH_BEFORE_ANALYSIS, home / "launch.log")
+    shutil.copy(SETUP_FINISHED, home / "launch.log")
     paths = {"PYCHARM": app, "INSPECTOR": pycharm / "bin" / "inspect.sh", "INSPECTOR_HOME": inspector_home}
     for name, path in paths.items():
         monkeypatch.setattr(inspection, name, path)
@@ -246,12 +250,16 @@ def test_an_unignored_environment_is_not_source_but_a_tracked_environment_file_i
 def test_shared_module_settings_reach_the_ide_and_keep_their_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     module = "packages/store/store.iml"
-    content = '<module type="PYTHON_MODULE" version="4" />'
+    content = (
+        '<module type="PYTHON_MODULE" version="4"><component name="NewModuleRootManager">'
+        '<orderEntry type="inheritedJdk" /></component></module>'
+    )
+    listed = f'<modules><module fileurl="file://$PROJECT_DIR$/{module}" filepath="$PROJECT_DIR$/{module}" /></modules>'
     repo = make_repository(
         tmp_path / "repo",
         {
             module: content,
-            ".idea/modules.xml": '<project><component name="ProjectModuleManager" /></project>',
+            ".idea/modules.xml": f'<project><component name="ProjectModuleManager">{listed}</component></project>',
             ".idea/inspectionProfiles/shared.xml": '<component name="InspectionProjectProfileManager" />',
             "app.py": "x = 1\n",
         },
@@ -618,6 +626,13 @@ def test_a_plain_projects_interpreter_is_registered_and_selected_before_the_laun
     assert table.find("component/jdk/additional/setting[@value='VirtualEnvSdkFlavor']") is not None
     assert misc.find(f"component[@project-jdk-name='{environment}']") is not None
     assert "PYCHARM_PYTHON_PATH=" not in (seen / "environment").read_text()
+
+
+def test_a_plain_environment_uv_made_is_registered_with_uv_because_it_has_no_pip_to_list_its_packages(tmp_path: Path) -> None:
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\nuv = 0.13.10\nversion_info = 3.14\n")
+
+    assert inspection.private_sdk_flavor(tmp_path).name == "UvSdkFlavor"
 
 
 def test_the_private_module_names_its_interpreter_since_odoo_ide_misses_addon_dependencies_through_an_inherited_one(
@@ -1128,17 +1143,43 @@ def test_an_unanalysed_planted_text_file_answers_unknown(tmp_path: Path, monkeyp
         inspection.inspect_repository(repository)
 
 
+def require_setup_in(log: str) -> None:
+    require_setup_finished_before_analysis(log, FIXTURE_INTERPRETER)
+
+
 def test_the_recorded_false_clean_with_a_refresh_during_analysis_is_unknown() -> None:
     with pytest.raises(InspectionUnknownError, match="while the analysis ran"):
-        require_analysis_apart_from_sdk_refreshes(REFRESH_DURING_ANALYSIS.read_text())
+        require_setup_in(REFRESH_DURING_ANALYSIS.read_text())
 
 
-def test_a_launch_whose_refreshes_all_finish_before_scope_scanning_is_admitted() -> None:
-    require_analysis_apart_from_sdk_refreshes(REFRESH_BEFORE_ANALYSIS.read_text())
+def test_a_launch_whose_setup_all_finished_before_scope_scanning_is_admitted() -> None:
+    require_setup_in(SETUP_FINISHED.read_text())
+
+
+def before_record(log: str, marker: str, added: str) -> str:
+    lines = log.splitlines(keepends=True)
+    index = next(number for number, line in enumerate(lines) if marker in line)
+    return "".join([*lines[:index], added, *lines[index:]])
+
+
+def with_traces(log: str) -> list[str]:
+    records: list[str] = []
+    for line in log.splitlines(keepends=True):
+        if inspection.LOG_RECORD.match(line) or not records:
+            records.append(line)
+        else:
+            records[-1] += line
+    return records
 
 
 def without_records(log: str, marker: str) -> str:
     return "".join(line for line in log.splitlines(keepends=True) if marker not in line)
+
+
+def after_record(log: str, marker: str, added: str) -> str:
+    lines = log.splitlines(keepends=True)
+    index = next(number for number, line in enumerate(lines) if marker in line)
+    return "".join([*lines[: index + 1], added, *lines[index + 1 :]])
 
 
 @pytest.mark.parametrize(
@@ -1154,35 +1195,183 @@ def without_records(log: str, marker: str) -> str:
 )
 def test_a_launch_log_that_cannot_show_the_order_is_unknown(marker: str) -> None:
     with pytest.raises(InspectionUnknownError):
-        require_analysis_apart_from_sdk_refreshes(without_records(REFRESH_BEFORE_ANALYSIS.read_text(), marker))
+        require_setup_in(without_records(SETUP_FINISHED.read_text(), marker))
 
 
 def test_a_backward_clock_correction_before_analysis_ends_cannot_hide_the_recorded_overlap() -> None:
     corrected = REFRESH_DURING_ANALYSIS.read_text().replace("[  18976]", "[   6976]")
     assert "[   6976]   INFO - STDOUT - Done." in corrected
     with pytest.raises(InspectionUnknownError, match="while the analysis ran"):
-        require_analysis_apart_from_sdk_refreshes(corrected)
+        require_setup_in(corrected)
 
 
 def test_a_refresh_starting_after_analysis_that_never_finishes_is_unknown() -> None:
-    done = "INFO - STDOUT - Done.\n"
     late_refresh = (
-        "2026-11-29 23:56:00,259 [  42331]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - "
+        "2026-12-01 14:04:20,000 [  15090]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - "
         "Starting SDK refresh for '/inspection-home/project/.venv' triggered by Unknown trigger:\n"
     )
-    log = REFRESH_BEFORE_ANALYSIS.read_text().replace(done, done + late_refresh)
     with pytest.raises(InspectionUnknownError, match="never finishes"):
-        require_analysis_apart_from_sdk_refreshes(log)
+        require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Done.", late_refresh))
 
 
-def test_a_launch_whose_only_refreshes_finish_after_analysis_cannot_show_the_interpreter_was_read_first() -> None:
-    log = REFRESH_BEFORE_ANALYSIS.read_text().splitlines(keepends=True)
-    refreshes = [line for line in log if "SDK refresh for" in line]
-    rest = [line for line in log if line not in refreshes]
-    done = next(index for index, line in enumerate(rest) if "STDOUT - Done." in line)
+def test_a_launch_whose_only_refreshes_finish_after_analysis_cannot_show_the_packages_were_read_first() -> None:
+    records = with_traces(SETUP_FINISHED.read_text())
+    refreshes = [record for record in records if "SDK refresh for" in record]
+    rest = [record for record in records if record not in refreshes]
+    done = next(index for index, record in enumerate(rest) if "STDOUT - Done." in record)
     late = "".join(rest[: done + 1] + refreshes + rest[done + 1 :])
-    with pytest.raises(InspectionUnknownError, match="no interpreter refresh finishing before the analysis"):
-        require_analysis_apart_from_sdk_refreshes(late)
+    assert "refreshPaths" in "".join(refreshes)
+    with pytest.raises(InspectionUnknownError, match="no installed-package list"):
+        require_setup_in(late)
+
+
+def test_the_saved_launch_whose_package_read_failed_is_unknown_although_its_refreshes_finished_first() -> None:
+    with pytest.raises(InspectionUnknownError, match="no installed-package list"):
+        require_setup_in(PACKAGE_READ_FAILED.read_text())
+
+
+def test_a_package_list_read_for_another_interpreter_does_not_admit_the_launch() -> None:
+    records = inspection.log_records(SETUP_FINISHED.read_text())
+    started, _ = inspection.analysis_lines(records)
+    with pytest.raises(InspectionUnknownError, match="no installed-package list"):
+        inspection.require_packages_read_before(inspection.sdk_refreshes(records), started, "/inspection-home/elsewhere/.venv")
+
+
+def test_the_saved_launch_that_rebuilt_a_module_is_unknown_although_every_refresh_finished_first() -> None:
+    with pytest.raises(InspectionUnknownError, match="rebuilt 1 module"):
+        require_setup_in(MODULE_REBUILT.read_text())
+
+
+def test_a_launch_that_never_applied_the_module_settings_is_unknown() -> None:
+    with pytest.raises(InspectionUnknownError, match="module settings applied"):
+        require_setup_in(without_records(SETUP_FINISHED.read_text(), "Changes were successfully applied"))
+
+
+def test_the_saved_launch_that_rescanned_the_project_during_analysis_is_unknown() -> None:
+    records = inspection.log_records(REINDEXED_DURING_ANALYSIS.read_text())
+    started, _ = inspection.analysis_lines(records)
+    with pytest.raises(InspectionUnknownError, match="changing at line"):
+        inspection.require_project_unchanged_from(records, started)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "INFO - #c.i.u.i.UnindexedFilesScanner - [9b3a] Started scanning for indexing of [project]. Reason: refresh",
+        "INFO - #c.i.o.p.MergingQueueGuiExecutor - Running task: (dumb mode task) UnindexedFilesIndexer[project, reasons: []]",
+        "INFO - #c.i.w.i.i.WorkspaceModelImpl - Project model for project project (locationHash=9b3a) updated to version 9",
+    ],
+)
+def test_a_project_rescanned_or_remodelled_after_scope_scanning_is_unknown(change: str) -> None:
+    record = f"2026-12-01 14:04:17,000 [  12100]   {change}\n"
+    with pytest.raises(InspectionUnknownError, match="changing at line"):
+        require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Scanning scope", record))
+
+
+def test_a_routine_push_of_file_properties_during_analysis_is_admitted() -> None:
+    push = (
+        "2026-12-01 14:04:17,000 [  12100]   INFO - #c.i.o.p.DumbServiceImpl - enter dumb mode [project]\n"
+        "2026-12-01 14:04:17,001 [  12101]   INFO - #c.i.o.p.MergingQueueGuiExecutor - Running task: (dumb mode task) "
+        "com.intellij.openapi.roots.impl.PushedFilePropertiesUpdaterImpl$MyDumbModeTask@1 (reason: Push on VFS changes)\n"
+        "2026-12-01 14:04:17,002 [  12102]   INFO - #c.i.o.p.DumbServiceImpl - exit dumb mode [project]\n"
+    )
+    require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Scanning scope", push))
+
+
+def test_another_interpreter_registered_during_the_launch_is_unknown() -> None:
+    added = (
+        "2026-12-01 14:04:10,000 [   5000]   INFO - #c.i.w.i.i.GlobalWorkspaceModel - "
+        "Global model updated to version 2 in 7 ms: Adding SDK: /opt/elsewhere/.venv Python SDK\n"
+    )
+    with pytest.raises(InspectionUnknownError, match="besides the private interpreter"):
+        require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Opening project", added))
+
+
+def save_modules(run: Run, *components: str) -> None:
+    settings = run.project / ".idea"
+    settings.mkdir(parents=True)
+    names = [f"module{index}.iml" for index in range(len(components))]
+    listed = "".join(
+        f'<module fileurl="file://$PROJECT_DIR$/.idea/{name}" filepath="$PROJECT_DIR$/.idea/{name}" />' for name in names
+    )
+    (settings / "modules.xml").write_text(
+        f'<project version="4"><component name="ProjectModuleManager"><modules>{listed}</modules></component></project>'
+    )
+    for name, component in zip(names, components, strict=True):
+        (settings / name).write_text(f'<module version="4">{component}</module>')
+
+
+def module_roots(order_entry: str) -> str:
+    return f'<component name="NewModuleRootManager">{order_entry}<orderEntry type="sourceFolder" forTests="false" /></component>'
+
+
+SETTINGS_ONLY = '<component name="TestRunnerService"><option name="PROJECT_TEST_RUNNER" value="pytest" /></component>'
+
+
+@pytest.mark.parametrize(
+    "order_entry",
+    [
+        '<orderEntry type="inheritedJdk" />',
+        '<orderEntry type="jdk" jdkName="$PROJECT_DIR$/.venv" jdkType="Python SDK" />',
+        '<orderEntry type="jdk" jdkName="$MODULE_DIR$/../.venv" jdkType="Python SDK" />',
+    ],
+)
+def test_a_module_on_the_private_interpreter_or_inheriting_it_is_admitted(tmp_path: Path, order_entry: str) -> None:
+    run = run_in(tmp_path)
+    save_modules(run, module_roots(order_entry))
+    inspection.require_each_module_on_private_interpreter(run)
+
+
+@pytest.mark.parametrize("order_entry", ["", '<orderEntry type="jdk" jdkName="/usr/bin/python3" jdkType="Python SDK" />'])
+def test_a_module_left_on_no_interpreter_or_another_one_is_unknown(tmp_path: Path, order_entry: str) -> None:
+    run = run_in(tmp_path)
+    save_modules(run, module_roots(order_entry))
+    with pytest.raises(InspectionUnknownError, match="used the private interpreter"):
+        inspection.require_each_module_on_private_interpreter(run)
+
+
+def test_a_module_file_outside_the_private_copy_is_unknown(tmp_path: Path) -> None:
+    run = run_in(tmp_path)
+    save_modules(run, module_roots('<orderEntry type="inheritedJdk" />'))
+    modules = run.project / ".idea" / "modules.xml"
+    modules.write_text(modules.read_text().replace("$PROJECT_DIR$/.idea/module0.iml", str(tmp_path / "elsewhere.iml")))
+    with pytest.raises(InspectionUnknownError, match="outside the private copy"):
+        inspection.require_each_module_on_private_interpreter(run)
+
+
+def test_a_launch_still_indexing_when_analysis_started_is_unknown() -> None:
+    entered = "2026-12-01 14:04:16,000 [  11000]   INFO - #c.i.o.p.DumbServiceImpl - enter dumb mode [project]\n"
+    with pytest.raises(InspectionUnknownError, match="still updating its indexes"):
+        require_setup_in(before_record(SETUP_FINISHED.read_text(), "STDOUT - Scanning scope", entered))
+
+
+def test_a_launch_whose_file_scan_had_not_finished_when_analysis_started_is_unknown() -> None:
+    scan = (
+        "2026-12-01 14:04:16,000 [  11000]   INFO - #c.i.u.i.UnindexedFilesScanner - "
+        "[9b3a] scanning stage (scanning id=7): CreatingIterators\n"
+    )
+    with pytest.raises(InspectionUnknownError, match="scanning id 7"):
+        require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Inspecting with", scan))
+
+
+def test_the_saved_launch_still_indexing_when_analysis_started_is_unknown() -> None:
+    records = inspection.log_records(REINDEXED_DURING_ANALYSIS.read_text())
+    started, _ = inspection.analysis_lines(records)
+    with pytest.raises(InspectionUnknownError, match="still updating its indexes"):
+        inspection.require_indexes_complete_at(records, started)
+
+
+def test_a_lone_module_saved_without_its_roots_is_left_to_the_standard_library_proof(tmp_path: Path) -> None:
+    run = run_in(tmp_path)
+    save_modules(run, SETTINGS_ONLY)
+    inspection.require_each_module_on_private_interpreter(run)
+
+
+def test_one_of_several_modules_saved_without_its_roots_is_unknown_since_no_proof_is_planted_in_it(tmp_path: Path) -> None:
+    run = run_in(tmp_path)
+    save_modules(run, module_roots('<orderEntry type="inheritedJdk" />'), SETTINGS_ONLY)
+    with pytest.raises(InspectionUnknownError, match=r"module1\.iml"):
+        inspection.require_each_module_on_private_interpreter(run)
 
 
 def test_the_inspection_reads_its_own_launch_log_and_answers_unknown_on_overlap(
@@ -1195,7 +1384,7 @@ def test_the_inspection_reads_its_own_launch_log_and_answers_unknown_on_overlap(
 
 
 def test_a_rotated_launch_log_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    shutil.copy(REFRESH_BEFORE_ANALYSIS, tmp_path / "idea.log")
+    shutil.copy(SETUP_FINISHED, tmp_path / "idea.log")
     (tmp_path / "idea.1.log").write_text("")
     with pytest.raises(InspectionUnknownError, match="rotated"):
         inspection.read_inspection_log(tmp_path)
