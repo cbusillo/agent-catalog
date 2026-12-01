@@ -34,25 +34,19 @@ FIXTURES = Path(__file__).parent / "fixtures"
 REFRESH_BEFORE_ANALYSIS = FIXTURES / "sdk-refresh-before-analysis.log"
 REFRESH_DURING_ANALYSIS = FIXTURES / "sdk-refresh-during-analysis.log"
 ONE_INSPECTION_INDEX = json.dumps({"groups": [{"name": "Python", "inspections": [{"shortName": "PyTypeChecker"}]}]})
-FAKE_WARMUP = """#!{python}
-import os, pathlib
-from xml.etree import ElementTree
-settings = dict(line.split("=", 1) for line in pathlib.Path(os.environ["PYCHARM_PROPERTIES"]).read_text().splitlines())
-saved = pathlib.Path(settings["idea.config.path"]) / "options" / "jdk.table.xml"
-table = ElementTree.parse(saved)
-sdk = table.find("component/jdk")
-ElementTree.SubElement(sdk, "version", value="Python 3")
-site_packages = pathlib.Path(sdk.find("name").get("value")) / "lib" / "site-packages"
-ElementTree.SubElement(sdk.find("roots/classPath/root"), "root", url=f"file://{{site_packages}}", type="simple")
-table.write(saved)
-"""
 FAKE_INSPECTOR = """#!{python}
 import json, os, pathlib, subprocess, sys, time
 from xml.etree import ElementTree
 project, output = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[3])
 settings = dict(line.split("=", 1) for line in pathlib.Path(os.environ["PYCHARM_PROPERTIES"]).read_text().splitlines())
-interpreter = ElementTree.parse(pathlib.Path(settings["idea.config.path"]) / "options" / "jdk.table.xml").find(
-    "component/jdk/homePath").get("value")
+saved = pathlib.Path(settings["idea.config.path"]) / "options" / "jdk.table.xml"
+table = ElementTree.parse(saved)
+sdk = table.find("component/jdk")
+interpreter = sdk.find("homePath").get("value")
+ElementTree.SubElement(sdk, "version", value="Python 3")
+site_packages = pathlib.Path(sdk.find("name").get("value")) / "lib" / "site-packages"
+ElementTree.SubElement(sdk.find("roots/classPath/root"), "root", url=f"file://{{site_packages}}", type="simple")
+table.write(saved)
 disabled_list = pathlib.Path(settings["idea.config.path"]) / "disabled_plugins.txt"
 disabled = disabled_list.read_text().split() if disabled_list.exists() else []
 loaded = {{plugin.name for plugin in pathlib.Path(settings["idea.plugins.path"]).iterdir()}} - set(disabled)
@@ -141,10 +135,6 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: i
     )
     (pycharm / "bin" / "inspect.sh").write_text(script)
     (pycharm / "bin" / "inspect.sh").chmod(0o755)
-    (pycharm / "MacOS").mkdir()
-    launcher = pycharm / "MacOS" / "pycharm"
-    launcher.write_text(FAKE_WARMUP.format(python=sys.executable))
-    launcher.chmod(0o755)
     set_reports(home, planted_reports())
     shutil.copy(REFRESH_BEFORE_ANALYSIS, home / "launch.log")
     paths = {"PYCHARM": app, "INSPECTOR": pycharm / "bin" / "inspect.sh", "INSPECTOR_HOME": inspector_home}
@@ -206,6 +196,16 @@ def test_a_finding_pycharm_reports_twice_is_reported_and_counted_once(tmp_path: 
     (output / "PyAbstractClassInspection.json").write_text(json.dumps({"problems": [twice, twice, other]}))
 
     assert [finding.line for finding in read_findings(output)] == [250, 251]
+
+
+def test_findings_print_in_the_same_order_whatever_order_pycharm_reports_them(tmp_path: Path) -> None:
+    problems = [pycharm_problem("b.py", 2, "B"), pycharm_problem("a.py", 9, "A"), pycharm_problem("a.py", 1, "C")]
+
+    forward = read_findings(write_pycharm_results(tmp_path / "forward", problems))
+    backward = read_findings(write_pycharm_results(tmp_path / "backward", problems[::-1]))
+
+    assert forward == backward
+    assert [(finding.file, finding.line) for finding in forward] == [("a.py", 1), ("a.py", 9), ("b.py", 2)]
 
 
 def test_two_findings_on_one_line_at_different_columns_are_both_reported(tmp_path: Path) -> None:
@@ -281,24 +281,18 @@ def test_one_launch_inspects_the_repository_and_the_planted_mistakes(tmp_path: P
     assert calls.read_text().split() == ["project", "project"]
 
 
-def test_failed_plain_project_warmup_preserves_unknown_before_analysis(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_pycharm_opens_the_private_project_once_so_no_launch_reads_a_module_file_another_saved_mid_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = install_fake_pycharm(tmp_path, monkeypatch)
     launcher = inspection.PYCHARM / "Contents" / "MacOS" / "pycharm"
-    launcher.write_text(
-        '#!/bin/sh\nprintf "%s\\n" "$@" >&2\nif [ -f "$PYCHARM_PROPERTIES" ]; then dirname "$PYCHARM_PROPERTIES" >&2; fi\nexit 1\n'
-    )
-    monkeypatch.chdir(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
+    launcher.parent.mkdir()
+    launcher.write_text(f"#!/bin/sh\necho launcher >> {calls}\n")
+    launcher.chmod(0o755)
 
-    details = answer_unknown(capsys).splitlines()
-    run = only_run_folder()
-    assert "warmup" in details
-    assert f"--project-dir={run / 'project'}" in details
-    assert str(run) in details
-    launcher.unlink()
-    assert str(launcher) in answer_unknown(capsys)
-    assert not calls.exists()
+    inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
+
+    assert calls.read_text().split() == ["project"]
 
 
 def test_a_removed_plugin_answers_unknown_naming_its_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -545,36 +539,33 @@ def private_interpreter_run(tmp_path: Path) -> Run:
     return run
 
 
-def pycharm_warmup(run: Run, *, version: str | None, site_packages: str | None, selected: str = "$PROJECT_DIR$/.venv") -> Mock:
-    def warm(*_: object, **__: object) -> subprocess.CompletedProcess[str]:
-        saved = run.options / "jdk.table.xml"
-        table = ElementTree.parse(saved)  # noqa: S314 written by the code under test
-        sdk, name = table.find("component/jdk"), table.find("component/jdk/name")
-        classes = table.find("component/jdk/roots/classPath/root")
-        assert sdk is not None and name is not None and classes is not None
-        name.set("value", str(run.project / ".venv"))
-        if version is not None:
-            ElementTree.SubElement(sdk, "version", value=version)
-        if site_packages is not None:
-            ElementTree.SubElement(classes, "root", url=f"file://{site_packages}", type="simple")
-        table.write(saved)
-        misc = run.project / ".idea" / "misc.xml"
-        settings = ElementTree.parse(misc)  # noqa: S314 written by the code under test
-        manager = settings.find("component[@name='ProjectRootManager']")
-        assert manager is not None
-        manager.set("project-jdk-name", selected)
-        settings.write(misc)
-        return subprocess.CompletedProcess([], 0)
-
-    return Mock(side_effect=warm)
+def launch_pycharm(run: Run, *, version: str | None, site_packages: str | None, selected: str = "$PROJECT_DIR$/.venv") -> None:
+    inspection.register_private_sdk(run)
+    inspection.select_project_sdk(run.project)
+    saved = run.options / "jdk.table.xml"
+    table = ElementTree.parse(saved)  # noqa: S314 written by the code under test
+    sdk, name = table.find("component/jdk"), table.find("component/jdk/name")
+    classes = table.find("component/jdk/roots/classPath/root")
+    assert sdk is not None and name is not None and classes is not None
+    name.set("value", str(run.project / ".venv"))
+    if version is not None:
+        ElementTree.SubElement(sdk, "version", value=version)
+    if site_packages is not None:
+        ElementTree.SubElement(classes, "root", url=f"file://{site_packages}", type="simple")
+    table.write(saved)
+    misc = run.project / ".idea" / "misc.xml"
+    settings = ElementTree.parse(misc)  # noqa: S314 written by the code under test
+    manager = settings.find("component[@name='ProjectRootManager']")
+    assert manager is not None
+    manager.set("project-jdk-name", selected)
+    settings.write(misc)
 
 
-def test_warmup_passes_once_pycharm_has_read_the_private_interpreter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_launch_that_read_the_private_interpreter_passes(tmp_path: Path) -> None:
     run = private_interpreter_run(tmp_path)
-    site_packages = f"{run.project}/.venv/lib/python3.15/site-packages"
-    monkeypatch.setattr(inspection, "run_quietly", pycharm_warmup(run, version="Python 3.15.2", site_packages=site_packages))
+    launch_pycharm(run, version="Python 3.15.2", site_packages=f"{run.project}/.venv/lib/python3.15/site-packages")
 
-    inspection.warm_project_with_private_interpreter(run, {})
+    inspection.require_private_interpreter_read(run)
 
 
 @pytest.mark.parametrize(
@@ -586,40 +577,36 @@ def test_warmup_passes_once_pycharm_has_read_the_private_interpreter(tmp_path: P
         ("Python 3.15.2", "/opt/python/lib/python3.15/site-packages"),
     ],
 )
-def test_warmup_that_never_ran_the_private_interpreter_answers_unknown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str | None, site_packages: str | None
+def test_a_launch_that_never_ran_the_private_interpreter_answers_unknown(
+    tmp_path: Path, version: str | None, site_packages: str | None
 ) -> None:
     run = private_interpreter_run(tmp_path)
-    monkeypatch.setattr(inspection, "run_quietly", pycharm_warmup(run, version=version, site_packages=site_packages))
+    launch_pycharm(run, version=version, site_packages=site_packages)
 
     with pytest.raises(InspectionUnknownError, match="without reading the private interpreter"):
-        inspection.warm_project_with_private_interpreter(run, {})
+        inspection.require_private_interpreter_read(run)
 
 
-def test_warmup_that_switched_the_project_to_another_interpreter_answers_unknown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_launch_that_switched_the_project_to_another_interpreter_answers_unknown(tmp_path: Path) -> None:
     run = private_interpreter_run(tmp_path)
     site_packages = f"{run.project}/.venv/lib/python3.15/site-packages"
-    warmup = pycharm_warmup(run, version="Python 3.15.2", site_packages=site_packages, selected="another interpreter")
-    monkeypatch.setattr(inspection, "run_quietly", warmup)
+    launch_pycharm(run, version="Python 3.15.2", site_packages=site_packages, selected="another interpreter")
 
     with pytest.raises(InspectionUnknownError, match="'another interpreter' selected"):
-        inspection.warm_project_with_private_interpreter(run, {})
+        inspection.require_private_interpreter_read(run)
 
 
-def test_a_plain_projects_interpreter_is_registered_and_selected_before_warmup_starts(
+def test_a_plain_projects_interpreter_is_registered_and_selected_before_the_launch_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
-    seen = tmp_path / "seen-at-warmup"
-    launcher = inspection.PYCHARM / "Contents" / "MacOS" / "pycharm"
-    warmup = launcher.rename(launcher.with_name("warmup"))
-    launcher.write_text(
+    seen = tmp_path / "seen-at-launch"
+    inspector = inspection.INSPECTOR.rename(inspection.INSPECTOR.with_name("inspector"))
+    inspection.INSPECTOR.write_text(
         f"#!/bin/sh\nmkdir {seen}\nenv > {seen}/environment\ncp project/.idea/misc.xml {seen}\n"
-        f'cp "$(dirname "$PYCHARM_PROPERTIES")/config/options/jdk.table.xml" {seen}\nexec {warmup} "$@"\n'
+        f'cp "$(dirname "$PYCHARM_PROPERTIES")/config/options/jdk.table.xml" {seen}\nexec {inspector} "$@"\n'
     )
-    launcher.chmod(0o755)
+    inspection.INSPECTOR.chmod(0o755)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
 
     inspection.inspect_repository(repository)
@@ -684,6 +671,18 @@ def test_personal_vm_options_and_java_settings_in_the_callers_environment_do_not
     assert not set(settings.values()) & set(personal.values())
     assert "JAVA_TOOL_OPTIONS" not in settings
     assert Path(settings["PYCHARM_VM_OPTIONS"]).is_relative_to(run.folder)
+
+
+def test_checks_that_answer_from_pypi_or_github_are_off_while_undeclared_imports_and_workflow_proofs_stay_checked(
+    tmp_path: Path,
+) -> None:
+    profile, _ = inspection.write_run_settings("3.15", run_in(tmp_path))
+
+    tools = {tool.get("class"): tool.get("enabled") for tool in ElementTree.parse(profile).iterfind(".//inspection_tool")}  # noqa: S314 written by the code under test
+    assert tools["DependenciesInspection"] == "false"
+    assert tools["UndefinedAction"] == "false"
+    assert tools.get("PyPackageRequirementsInspection", "true") == "true"
+    assert tools.get("IllegalJobDependency", "true") == "true"
 
 
 def test_pycharm_resolves_its_home_and_environment_inside_its_run_folder(tmp_path: Path) -> None:
