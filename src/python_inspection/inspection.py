@@ -1,3 +1,4 @@
+import ast
 import fcntl
 import hashlib
 import io
@@ -11,10 +12,10 @@ import tempfile
 import tomllib
 import urllib.request
 import zipfile
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlencode
 from xml.etree import ElementTree
 
@@ -25,8 +26,11 @@ PYCHARM = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ide
 INSPECTOR = PYCHARM / "Contents" / "bin" / "inspect.sh"
 PASSED_ENVIRONMENT = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
 INSPECTOR_TIMEOUT_SECONDS = 900
+INSPECTOR_MAX_HEAP = "6g"
 PROFILE_TEMPLATE = PACKAGE / "profile.xml"
 STORED_PROOFS = PACKAGE / "proofs.toml"
+STORED_ODOO_PROOFS = PACKAGE / "odoo-proofs.toml"
+ODOO_MANIFEST = "__manifest__.py"
 PLANTED_FOLDER = "inspect-python-planted-mistakes"
 ANALYZED_LINE_PREFIX = "Analyzing code in …/"
 SDK_REFRESH_LOGGER = "#com.jetbrains.python.sdk.PythonSdkUpdater$Trigger"
@@ -51,6 +55,8 @@ POSTGRESQL_DIALECT = (
     '<project version="4"><component name="SqlDialectMappings"><file url="PROJECT" dialect="PostgreSQL" /></component></project>\n'
 )
 MARKETPLACE_DOWNLOAD = "https://plugins.jetbrains.com/plugin/download"
+PLANTED_FALSE_UNREACHABLE = ("unreachable.py", 4)
+FALSE_UNREACHABLE_FILTER_ISSUE = "https://github.com/cbusillo/agent-catalog/issues/36"
 PLUGINS = {
     "io.github.mwassong.mapper-guard": "0.1.7",
     "com.github.chbndrhnns.betterpy": "2026.11.2+263",
@@ -59,6 +65,9 @@ PLUGINS = {
     "net.sjrx.intellij.plugins.systemdunitfiles": "242.261111.978",
     "dev.protsenko.security-linter": "2.0.21",
 }
+ODOO_PLUGINS = {"dev.ngocta.pycharm-odoo": "2026.8.16-263"}
+ANY_VALUE_ANNOTATIONS = {"object", "Any", "typing.Any"}
+NAMES_THE_BOOL_CHECK_READS = {"isinstance", "bool", "object", "Any", "typing"}
 
 
 class InspectionUnknownError(Exception):
@@ -66,10 +75,32 @@ class InspectionUnknownError(Exception):
 
 
 @dataclass(frozen=True)
+class Adoption:
+    odoo: bool
+
+    @property
+    def plugins(self) -> dict[str, str]:
+        return PLUGINS | ODOO_PLUGINS if self.odoo else PLUGINS
+
+    @property
+    def proofs(self) -> dict[str, tuple[str, int, str]]:
+        return PROOFS | ODOO_PROOFS if self.odoo else PROOFS
+
+    @property
+    def stored_proofs(self) -> tuple[Path, ...]:
+        return (STORED_PROOFS, STORED_ODOO_PROOFS) if self.odoo else (STORED_PROOFS,)
+
+
+GENERAL = Adoption(odoo=False)
+ODOO = Adoption(odoo=True)
+
+
+@dataclass(frozen=True)
 class Run:
     folder: Path
     plugins: Path
     locks: tuple[int, ...] = ()
+    adoption: Adoption = GENERAL
 
     @property
     def project(self) -> Path:
@@ -118,6 +149,20 @@ PROOFS = {
     "JavaScript names": ("javascript.js", 6, "JSUnresolvedReference"),
     "JavaScript constants": ("javascript.js", 8, "JSConstantReassignment"),
     "JavaScript declarations": ("javascript.js", 12, "JSDuplicatedDeclaration"),
+}
+ODOO_PROOFS = {
+    "unreachable code": ("unreachable.py", 11, "PyUnreachableCodeInspection"),
+    "unreachable code after a dropped false alarm": ("unreachable.py", 6, "PyUnreachableCodeInspection"),
+    "Odoo manifest modules": ("odoo_proof/__manifest__.py", 3, "PyUnresolvedReferencesInspection"),
+    "Odoo manifest data files": ("odoo_proof/__manifest__.py", 6, "PyUnresolvedReferencesInspection"),
+    "Odoo relational models": ("odoo_proof/models.py", 12, "PyUnresolvedReferencesInspection"),
+    "Odoo computed dependencies": ("odoo_proof/models.py", 16, "PyUnresolvedReferencesInspection"),
+    "Odoo mapped paths": ("odoo_proof/models.py", 24, "PyUnresolvedReferencesInspection"),
+    "Odoo domains": ("odoo_proof/models.py", 34, "PyUnresolvedReferencesInspection"),
+    "Odoo view fields": ("odoo_proof/views/proof_views.xml", 10, "XmlUnresolvedReference"),
+    "Odoo XML ids": ("odoo_proof/views/proof_views.xml", 20, "XmlUnresolvedReference"),
+    "Odoo deprecated methods": ("odoo_proof/models.py", 42, "OdooPy"),
+    "Odoo duplicate templates": ("odoo_proof/views/proof_views.xml", 26, "OdooXml"),
 }
 
 
@@ -399,17 +444,28 @@ def files_marked_without_diff(git: list[str | Path], project: Path, files: list[
     return {file for file, _, value in zip(fields[0::3], fields[1::3], fields[2::3], strict=False) if value == "unset"}
 
 
-def read_stored_proofs() -> dict[str, str]:
-    with STORED_PROOFS.open("rb") as stored:
-        return tomllib.load(stored)
+def is_odoo_repository(files: list[str]) -> bool:
+    return any(PurePosixPath(file).name == ODOO_MANIFEST for file in files)
 
 
-def planted_files() -> list[str]:
-    return sorted(read_stored_proofs())
+def adoption_for(files: list[str]) -> Adoption:
+    return ODOO if is_odoo_repository(files) else GENERAL
 
 
-def plant_proofs(destination: Path) -> None:
-    for file, text in read_stored_proofs().items():
+def read_stored_proofs(adoption: Adoption) -> dict[str, str]:
+    proofs: dict[str, str] = {}
+    for path in adoption.stored_proofs:
+        with path.open("rb") as stored:
+            proofs |= tomllib.load(stored)
+    return proofs
+
+
+def planted_files(adoption: Adoption) -> list[str]:
+    return sorted(read_stored_proofs(adoption))
+
+
+def plant_proofs(destination: Path, adoption: Adoption) -> None:
+    for file, text in read_stored_proofs(adoption).items():
         (destination / file).parent.mkdir(parents=True, exist_ok=True)
         (destination / file).write_text(text)
 
@@ -489,16 +545,16 @@ def exclusive_setup() -> Generator[int]:
 
 
 @contextmanager
-def private_run() -> Generator[Run]:
+def private_run(adoption: Adoption) -> Generator[Run]:
     with ExitStack() as in_use:
         try:
-            run = claim_run(in_use)
+            run = claim_run(in_use, adoption)
         except OSError as error:
             raise InspectionUnknownError(f"Could not prepare a private inspection folder in {INSPECTOR_HOME}: {error}") from error
         yield run
 
 
-def claim_run(in_use: ExitStack) -> Run:
+def claim_run(in_use: ExitStack, adoption: Adoption) -> Run:
     runs = INSPECTOR_HOME / "runs"
     runs.mkdir(parents=True, exist_ok=True)
     with exclusive_setup() as install_lock:
@@ -510,10 +566,10 @@ def claim_run(in_use: ExitStack) -> Run:
         require_inspector_present()
         locks.append(in_use.enter_context(locked(PYCHARM.parent, fcntl.LOCK_SH)))
         require_inspector_present()
-        plugins = adopted_plugins()
-        install_adopted_plugins(plugins, folder / "plugins")
+        plugins = adopted_plugins(adoption)
+        install_adopted_plugins(adoption, plugins, folder / "plugins")
         locks.append(in_use.enter_context(locked(plugins, fcntl.LOCK_SH)))
-    return Run(folder, plugins, tuple(locks))
+    return Run(folder, plugins, tuple(locks), adoption)
 
 
 def remove_finished_runs(runs: Path) -> None:
@@ -529,16 +585,16 @@ def remove_finished_runs(runs: Path) -> None:
             say(f"Could not remove the finished inspection folder {finished}, so it stays on disk: {error}")
 
 
-def adopted_plugins() -> Path:
-    pins = hashlib.sha256(json.dumps(PLUGINS, sort_keys=True).encode()).hexdigest()
+def adopted_plugins(adoption: Adoption) -> Path:
+    pins = hashlib.sha256(json.dumps(adoption.plugins, sort_keys=True).encode()).hexdigest()
     return INSPECTOR_HOME / "plugin-sets" / pins[:16]
 
 
-def install_adopted_plugins(plugins: Path, partial: Path) -> None:
+def install_adopted_plugins(adoption: Adoption, plugins: Path, partial: Path) -> None:
     if plugins.exists():
         return
-    say(f"installing {len(PLUGINS)} PyCharm plugins into {plugins}")
-    for plugin, version in PLUGINS.items():
+    say(f"installing {len(adoption.plugins)} PyCharm plugins into {plugins}")
+    for plugin, version in adoption.plugins.items():
         url = f"{MARKETPLACE_DOWNLOAD}?{urlencode({'pluginId': plugin, 'version': version})}"
         try:
             with urllib.request.urlopen(url) as response:  # noqa: S310 a fixed https URL
@@ -564,8 +620,8 @@ def retire_unused_builds() -> None:
         say(f"Could not finish removing old PyCharm builds: {cleanup.stderr.strip()}")
 
 
-def planted_paths() -> list[str]:
-    return [f"{PLANTED_FOLDER}/{file}" for file in planted_files()]
+def planted_paths(adoption: Adoption) -> list[str]:
+    return [f"{PLANTED_FOLDER}/{file}" for file in planted_files(adoption)]
 
 
 def require_planted_folder_free(files: list[str]) -> None:
@@ -583,12 +639,12 @@ def copy_environment(source: Path, destination: Path) -> None:
             copied.chmod(0o700)
 
 
-def copy_project(repository: Path, files: list[str], project: Path) -> Path:
+def copy_project(repository: Path, files: list[str], project: Path, adoption: Adoption) -> Path:
     environment = repository / ".venv"
     private_env = project / ".venv"
     try:
         copy_files(repository, files, project)
-        plant_proofs(project / PLANTED_FOLDER)
+        plant_proofs(project / PLANTED_FOLDER, adoption)
         set_sql_dialect_if_unset(project)
         configure_plain_project(project)
         copy_environment(environment, private_env)
@@ -608,7 +664,7 @@ def write_run_settings(version: str, run: Run) -> tuple[Path, dict[str, str]]:
     profile.write_text(PROFILE_TEMPLATE.read_text().replace("PYTHON_VERSION", version))
     properties.write_text(ide_properties(run))
     vm_options.write_text(
-        f"-Duser.home={run.home}\n-Dij.load.shell.env=false\n"
+        f"-Xmx{INSPECTOR_MAX_HEAP}\n-Duser.home={run.home}\n-Dij.load.shell.env=false\n"
         "-Dide.inspect.activity.based.inspections.enabled=true\n"
         f"-Didea.log.debug.categories={SDK_REFRESH_LOGGER}\n"
     )
@@ -803,7 +859,7 @@ def was_read_by_pycharm(sdk: ElementTree.Element, run: Run) -> bool:
 
 
 def inspect_copy(repository: Path, files: list[str], run: Run) -> list[Finding]:
-    interpreter = copy_project(repository, files, run.project)
+    interpreter = copy_project(repository, files, run.project, run.adoption)
     binary = binary_files(run.project, files)
     try:
         install_local_editables(repository, interpreter, run)
@@ -812,7 +868,7 @@ def inspect_copy(repository: Path, files: list[str], run: Run) -> list[Finding]:
         raise InspectionUnknownError(f"Could not prepare PyCharm to inspect {run.project}: {error}") from error
     register_private_sdk(run)
     select_project_sdk(run.project)
-    return run_inspector(run, files + planted_paths(), binary, profile, settings)
+    return run_inspector(run, files + planted_paths(run.adoption), binary, profile, settings)
 
 
 def run_inspector(run: Run, expected: list[str], binary: set[str], profile: Path, settings: dict[str, str]) -> list[Finding]:
@@ -870,7 +926,8 @@ def is_project_setting(project: Path, file: str) -> bool:
 
 def require_proofs_caught(findings: list[Finding], run: Run) -> None:
     caught = {(finding.file, finding.line, finding.inspection) for finding in findings}
-    failed = [name for name, (file, line, check) in PROOFS.items() if (f"{PLANTED_FOLDER}/{file}", line, check) not in caught]
+    proofs = run.adoption.proofs.items()
+    failed = [name for name, (file, line, check) in proofs if (f"{PLANTED_FOLDER}/{file}", line, check) not in caught]
     if failed:
         raise InspectionUnknownError(
             f"These checks did not catch their planted mistake in {PLANTED_FOLDER}, so a clean answer would be false: "
@@ -880,8 +937,133 @@ def require_proofs_caught(findings: list[Finding], run: Run) -> None:
         )
 
 
+def functions(tree: ast.AST) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef]:
+    return (node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+
+
+def parameters_taking_any_value(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    arguments = function.args
+    named = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
+    return {
+        argument.arg
+        for argument in named
+        if argument.annotation is not None and ast.unparse(argument.annotation) in ANY_VALUE_ANNOTATIONS
+    }
+
+
+def opens_with_return_on_bool_isinstance(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    match function.body:
+        case [
+            ast.If(
+                test=ast.Call(func=ast.Name(id="isinstance"), args=[ast.Name(id=subject), ast.Name(id="bool")], keywords=[]),
+                body=[ast.Return()],
+                orelse=[],
+            ),
+            *_,
+        ]:
+            return subject in parameters_taking_any_value(function)
+        case _:
+            return False
+
+
+def holds_statements(statement: ast.stmt) -> bool:
+    return any(isinstance(node, ast.stmt) for node in ast.walk(statement) if node is not statement)
+
+
+def has_own_lines(statements: list[ast.stmt], index: int) -> bool:
+    statement = statements[index]
+    before_ends = statements[index - 1].end_lineno if index else None
+    after_starts = statements[index + 1].lineno if index + 1 < len(statements) else None
+    return before_ends != statement.lineno and after_starts != statement.end_lineno
+
+
+def is_second_statement_falsely_unreachable(function: ast.FunctionDef | ast.AsyncFunctionDef, line: int) -> bool:
+    return (
+        not function.type_params
+        and opens_with_return_on_bool_isinstance(function)
+        and len(function.body) > 1
+        and function.body[1].lineno == line
+        and not holds_statements(function.body[1])
+        and has_own_lines(function.body, 1)
+    )
+
+
+def is_typing_any_import(statement: ast.Import | ast.ImportFrom, alias: ast.alias) -> bool:
+    if isinstance(statement, ast.Import):
+        return alias.name == "typing" and alias.asname is None
+    return statement.module == "typing" and statement.level == 0 and alias.name == "Any" and alias.asname is None
+
+
+def bound_names(node: ast.AST) -> list[str]:
+    match node:
+        case (
+            ast.Name(id=name, ctx=ast.Store() | ast.Del())
+            | ast.arg(arg=name)
+            | ast.FunctionDef(name=name)
+            | ast.AsyncFunctionDef(name=name)
+            | ast.ClassDef(name=name)
+            | ast.ExceptHandler(name=str(name))
+            | ast.MatchAs(name=str(name))
+            | ast.MatchStar(name=str(name))
+            | ast.MatchMapping(rest=str(name))
+            | ast.TypeVar(name=name)
+            | ast.ParamSpec(name=name)
+            | ast.TypeVarTuple(name=name)
+        ):
+            return [name]
+        case ast.Global(names=names) | ast.Nonlocal(names=names):
+            return names
+        case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
+            return [alias.asname or alias.name.partition(".")[0] for alias in aliases if not is_typing_any_import(node, alias)]
+        case _:
+            return []
+
+
+def rebinds_a_name_the_bool_check_reads(tree: ast.AST) -> bool:
+    return any(name in NAMES_THE_BOOL_CHECK_READS for node in ast.walk(tree) for name in bound_names(node))
+
+
+def is_odoo_ide_false_unreachable(finding: Finding, project: Path) -> bool:
+    if finding.inspection != "PyUnreachableCodeInspection" or not finding.file.endswith(".py"):
+        return False
+    try:
+        tree = ast.parse((project / finding.file).read_bytes())
+    except OSError, SyntaxError, ValueError:
+        return False
+    if rebinds_a_name_the_bool_check_reads(tree):
+        return False
+    return any(is_second_statement_falsely_unreachable(function, finding.line) for function in functions(tree))
+
+
+def without_odoo_ide_false_unreachable(findings: list[Finding], project: Path) -> list[Finding]:
+    return [finding for finding in findings if not is_odoo_ide_false_unreachable(finding, project)]
+
+
+def report_unneeded_unreachable_filter(findings: list[Finding]) -> None:
+    file, line = PLANTED_FALSE_UNREACHABLE
+    planted = (f"{PLANTED_FOLDER}/{file}", line, "PyUnreachableCodeInspection")
+    if planted not in {(finding.file, finding.line, finding.inspection) for finding in findings}:
+        say(
+            "Odoo IDE no longer reports the planted false 'unreachable' case, so the filter for it matched nothing "
+            f"and can be removed: {FALSE_UNREACHABLE_FILTER_ISSUE}"
+        )
+
+
 def is_repository_finding(finding: Finding) -> bool:
     return not finding.file.startswith(f"{PLANTED_FOLDER}/")
+
+
+def without_odoo_ide_false_alarms(reported: list[Finding], run: Run) -> list[Finding]:
+    if not run.adoption.odoo:
+        return reported
+    report_unneeded_unreachable_filter(reported)
+    return without_odoo_ide_false_unreachable(reported, run.project)
+
+
+def proven_findings(repository: Path, files: list[str], run: Run) -> list[Finding]:
+    findings = without_odoo_ide_false_alarms(inspect_copy(repository, files, run), run)
+    require_proofs_caught(findings, run)
+    return findings
 
 
 def inspect_repository(repository: Path) -> list[Finding]:
@@ -893,10 +1075,12 @@ def inspect_repository(repository: Path) -> list[Finding]:
         )
     files = repository_files(repository)
     require_planted_folder_free(files)
-    with private_run() as run:
-        say(f"inspecting {len(files)} files of {repository.name} with {len(PROOFS)} planted mistakes in {run.folder}")
-        findings = inspect_copy(repository, files, run)
-        require_proofs_caught(findings, run)
+    adoption = adoption_for(files)
+    if adoption.odoo:
+        say(f"{repository.name} holds an Odoo add-on {ODOO_MANIFEST}, so Odoo IDE and its proofs are added")
+    with private_run(adoption) as run:
+        say(f"inspecting {len(files)} files of {repository.name} with {len(adoption.proofs)} planted mistakes in {run.folder}")
+        findings = proven_findings(repository, files, run)
     if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
         retire_unused_builds()
     return [finding for finding in findings if is_repository_finding(finding)]
