@@ -16,7 +16,7 @@ uvx --from "git+https://github.com/cbusillo/agent-catalog@${CATALOG_COMMIT:?set 
 
 The repository must have its interpreter at `.venv/bin/python`, as `uv sync` leaves it. The inspection home needs space for a copy of this environment for each inspection running at once.
 
-Renovate checks JetBrains' stable builds weekly. On a pull request, a GitHub-hosted Mac inspects a project with a declared dependency, then removes the declaration and checks that the same import produces a dependency warning while the package is still installed.
+Renovate checks JetBrains' stable builds weekly. On a pull request, a GitHub-hosted Mac inspects a project with a declared dependency, then removes the declaration and checks that the same import produces a dependency warning while the package is still installed. Before that second run the project gains an Odoo `__manifest__.py`, so it also proves Odoo IDE and its planted mistakes, and the warning must be its only finding.
 
 ## What a run does
 

@@ -1,7 +1,15 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", "schedule:weekly"],
+  "extends": ["github>cbusillo/.github//renovate/default"],
   "lockFileMaintenance": { "enabled": true },
+  "packageRules": [
+    {
+      "description": "A PyCharm build gets its own pull request, so one that fails its proofs does not hold back the grouped updates.",
+      "matchDepNames": ["PyCharm"],
+      "groupName": "PyCharm",
+      "groupSlug": "pycharm"
+    }
+  ],
   "customManagers": [
     {
       "customType": "regex",
@@ -15,7 +23,7 @@
   "customDatasources": {
     "pycharm": {
       "defaultRegistryUrlTemplate": "https://data.services.jetbrains.com/products/releases?code=PCP&type=release&latest=false",
-      "transformTemplates": ["{\"releases\": [PCP.{\"version\": build}]}"]
+      "transformTemplates": ["{\"releases\": [PCP.{\"version\": build, \"releaseTimestamp\": date}]}"]
     }
   }
 }
