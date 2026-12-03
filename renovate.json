@@ -8,6 +8,12 @@
       "matchDepNames": ["PyCharm"],
       "groupName": "PyCharm",
       "groupSlug": "pycharm"
+    },
+    {
+      "description": "Plugin updates get their own pull request, so one whose planted mistake goes uncaught does not hold back the grouped updates.",
+      "matchDatasources": ["custom.jetbrains-plugin"],
+      "groupName": "PyCharm plugins",
+      "groupSlug": "pycharm-plugins"
     }
   ],
   "customManagers": [
@@ -18,12 +24,29 @@
       "depNameTemplate": "PyCharm",
       "datasourceTemplate": "custom.pycharm",
       "versioningTemplate": "loose"
+    },
+    {
+      "description": "Each adopted plugin follows the newest version Marketplace lists as compatible with the pinned PyCharm build.",
+      "customType": "regex",
+      "managerFilePatterns": ["src/python_inspection/inspection.py"],
+      "matchStringsStrategy": "recursive",
+      "matchStrings": [
+        "PYCHARM_BUILD = \"(?<pycharmBuild>[0-9.]+)\"[\\s\\S]*",
+        "PLUGINS = \\{[^}]*\\}",
+        "\"(?<depName>[^\"]+)\": \"(?<currentValue>[^\"]+)\""
+      ],
+      "registryUrlTemplate": "https://plugins.jetbrains.com/api/search/updates?build=PY-{{{pycharmBuild}}}&pluginXMLId={{{depName}}}",
+      "datasourceTemplate": "custom.jetbrains-plugin",
+      "versioningTemplate": "loose"
     }
   ],
   "customDatasources": {
     "pycharm": {
       "defaultRegistryUrlTemplate": "https://data.services.jetbrains.com/products/releases?code=PCP&type=release&latest=false",
       "transformTemplates": ["{\"releases\": [PCP.{\"version\": build, \"releaseTimestamp\": date}]}"]
+    },
+    "jetbrains-plugin": {
+      "transformTemplates": ["{\"releases\": [$[channel = \"\"].{\"version\": version}]}"]
     }
   }
 }
