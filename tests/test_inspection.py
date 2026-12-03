@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -1460,6 +1461,21 @@ def test_an_odoo_repository_whose_odoo_proofs_are_not_caught_answers_unknown(
 
     with pytest.raises(InspectionUnknownError, match="Odoo manifest modules"):
         inspection.inspect_repository(repository)
+
+
+def renovate_plugin_matches(content: str, patterns: list[str]) -> list[dict[str, str]]:
+    found: list[tuple[dict[str, str], str]] = [({}, content)]
+    for pattern in (re.compile(pattern.replace("(?<", "(?P<")) for pattern in patterns):
+        found = [(groups | match.groupdict(), match[0]) for groups, text in found for match in pattern.finditer(text)]
+    return [groups for groups, _ in found]
+
+
+def test_renovate_reads_every_plugin_pin_with_the_pinned_build() -> None:
+    renovate = json.loads((Path(__file__).parents[1] / "renovate.json").read_text())
+    manager = next(m for m in renovate["customManagers"] if m["datasourceTemplate"] == "custom.jetbrains-plugin")
+    matches = renovate_plugin_matches((inspection.PACKAGE / "inspection.py").read_text(), manager["matchStrings"])
+    pins = {(match["pycharmBuild"], match["depName"], match["currentValue"]) for match in matches}
+    assert pins == {(inspection.PYCHARM_BUILD, plugin, version) for plugin, version in ODOO.plugins.items()}
 
 
 def test_the_plugin_set_for_a_repository_without_odoo_is_the_one_without_odoo_ide() -> None:

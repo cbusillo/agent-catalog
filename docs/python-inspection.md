@@ -16,7 +16,7 @@ uvx --from "git+https://github.com/cbusillo/agent-catalog@${CATALOG_COMMIT:?set 
 
 The repository must have its interpreter at `.venv/bin/python`, as `uv sync` leaves it. The inspection home needs space for a copy of this environment for each inspection running at once.
 
-Renovate checks JetBrains' stable builds weekly. On a pull request, a GitHub-hosted Mac inspects a project with a declared dependency, then removes the declaration and checks that the same import produces a dependency warning while the package is still installed. Before that second run the project gains an Odoo `__manifest__.py`, so it also proves Odoo IDE and its planted mistakes, and the warning must be its only finding.
+Renovate checks JetBrains' stable builds weekly, and for each adopted plugin, Odoo IDE included, the newest version JetBrains Marketplace lists as compatible with the pinned build. Only Marketplace's stable channel is followed, the channel the tool downloads from. Marketplace's answer carries no release date, so plugin updates skip the release-age waits of the shared Renovate default and come in their own pull request. A PyCharm build that needs newer plugins fails its proofs until its pull request also moves those pins. On a pull request, a GitHub-hosted Mac inspects a project with a declared dependency, then removes the declaration and checks that the same import produces a dependency warning while the package is still installed. Before that second run the project gains an Odoo `__manifest__.py`, so it also proves Odoo IDE and its planted mistakes, and the warning must be its only finding.
 
 ## What a run does
 
