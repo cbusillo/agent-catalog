@@ -26,7 +26,7 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --locked --python 3.15
       - run: command -v shellcheck || brew install shellcheck
-      - name: Inspect a declared dependency, then remove its declaration
+      - name: Inspect a declared dependency, then remove its declaration in an Odoo add-on
         env:
           INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python
         run: |
@@ -52,10 +52,14 @@ jobs:
           mkdir -p .idea
           cp "$project/.idea/modules.xml" "$project"/.idea/*.iml .idea/
           git add --force .idea/modules.xml .idea/*.iml
+          echo '{"name": "Clean project", "depends": []}' > __manifest__.py
+          git add __manifest__.py
           uv remove --no-sync docker
           .venv/bin/python -IB -c 'from docker.errors import DockerException'
           status=0
-          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" > "$RUNNER_TEMP/undeclared.log" || status=$?
-          cat "$RUNNER_TEMP/undeclared.log"
+          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" > "$RUNNER_TEMP/undeclared.log" 2> "$RUNNER_TEMP/undeclared.err" || status=$?
+          cat "$RUNNER_TEMP/undeclared.err" "$RUNNER_TEMP/undeclared.log"
+          grep -q 'holds an Odoo add-on __manifest__.py' "$RUNNER_TEMP/undeclared.err"
           test "$status" = 1
+          test "$(tail -n 1 "$RUNNER_TEMP/undeclared.log")" = "1 findings"
           grep -Eq '^src/clean_project/__init__\.py:1:[0-9]+: .*\[PyPackageRequirementsInspection\]$' "$RUNNER_TEMP/undeclared.log"
