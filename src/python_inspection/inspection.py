@@ -35,6 +35,7 @@ PROFILE_TEMPLATE = PACKAGE / "profile.xml"
 STORED_PROOFS = PACKAGE / "proofs.toml"
 STORED_ODOO_PROOFS = PACKAGE / "odoo-proofs.toml"
 ODOO_MANIFEST = "__manifest__.py"
+PYTHON_PACKAGE = "__init__.py"
 PLANTED_FOLDER = "inspect-python-planted-mistakes"
 ANALYZED_LINE_PREFIX = "Analyzing code in …/"
 SDK_REFRESH_LOGGER = "#com.jetbrains.python.sdk.PythonSdkUpdater$Trigger"
@@ -68,6 +69,7 @@ PLUGINS = {
     "dev.protsenko.security-linter": "2.0.21",
 }
 ODOO_PLUGINS = {"dev.ngocta.pycharm-odoo": "2026.8.17-263"}
+ODOO_INSPECTIONS_OFF = ("CssUnusedSymbol",)
 
 
 class InspectionUnknownError(Exception):
@@ -89,6 +91,10 @@ class Adoption:
     @property
     def stored_proofs(self) -> tuple[Path, ...]:
         return (STORED_PROOFS, STORED_ODOO_PROOFS) if self.odoo else (STORED_PROOFS,)
+
+    @property
+    def inspections_off(self) -> tuple[str, ...]:
+        return ODOO_INSPECTIONS_OFF if self.odoo else ()
 
 
 GENERAL = Adoption(odoo=False)
@@ -144,6 +150,8 @@ PROOFS = {
     "compose files": ("compose.yaml", 4, "ComposeUnknownKeys"),
     "GitHub workflows": (".github/workflows/proof.yml", 8, "IllegalJobDependency"),
     "unreachable code": ("unreachable.py", 3, "PyUnreachableCodeInspection"),
+    "augmented assignment": ("augmented_assignment.py", 2, "PyAugmentAssignmentInspection"),
+    "missing type hints": ("missing_type_hints.py", 1, "PyMissingTypeHintsInspection"),
     "Markdown": ("README.md", 3, "MarkdownUnresolvedFileReference"),
     ".env files": (".env.example", 2, "DotEnvDuplicateKeyInspection"),
     "ShellCheck": ("shellcheck.sh", 2, "ShellCheck"),
@@ -444,7 +452,9 @@ def files_marked_without_diff(git: list[str | Path], project: Path, files: list[
 
 
 def is_odoo_repository(files: list[str]) -> bool:
-    return any(PurePosixPath(file).name == ODOO_MANIFEST for file in files)
+    listed = set(files)
+    manifests = (PurePosixPath(file) for file in files if PurePosixPath(file).name == ODOO_MANIFEST)
+    return any(str(manifest.with_name(PYTHON_PACKAGE)) in listed for manifest in manifests)
 
 
 def adoption_for(files: list[str]) -> Adoption:
@@ -691,7 +701,7 @@ def copy_files(source: Path, files: list[str], destination: Path) -> None:
 
 def write_run_settings(version: str, run: Run) -> tuple[Path, dict[str, str]]:
     profile, properties, vm_options = (run.folder / name for name in ("profile.xml", "idea.properties", "pycharm.vmoptions"))
-    profile.write_text(PROFILE_TEMPLATE.read_text().replace("PYTHON_VERSION", version))
+    profile.write_text(profile_for(version, run.adoption))
     properties.write_text(ide_properties(run))
     vm_options.write_text(
         f"-Xmx{INSPECTOR_MAX_HEAP}\n-Duser.home={run.home}\n-Dij.load.shell.env=false\n"
@@ -699,6 +709,14 @@ def write_run_settings(version: str, run: Run) -> tuple[Path, dict[str, str]]:
         f"-Didea.log.debug.categories={SDK_REFRESH_LOGGER}\n"
     )
     return profile, isolated_environment(run.home) | {"PYCHARM_PROPERTIES": str(properties), "PYCHARM_VM_OPTIONS": str(vm_options)}
+
+
+def profile_for(version: str, adoption: Adoption) -> str:
+    turned_off = "".join(
+        f'    <inspection_tool class="{name}" enabled="false" level="WARNING" enabled_by_default="false" />\n'
+        for name in adoption.inspections_off
+    )
+    return PROFILE_TEMPLATE.read_text().replace("PYTHON_VERSION", version).replace("  </profile>", f"{turned_off}  </profile>")
 
 
 def ide_properties(run: Run) -> str:

@@ -53,7 +53,8 @@ jobs:
           cp "$project/.idea/modules.xml" "$project"/.idea/*.iml .idea/
           git add --force .idea/modules.xml .idea/*.iml
           echo '{"name": "Clean project", "depends": []}' > __manifest__.py
-          git add __manifest__.py
+          touch __init__.py
+          git add __manifest__.py __init__.py
           uv remove --no-sync docker
           .venv/bin/python -IB -c 'from docker.errors import DockerException'
           status=0

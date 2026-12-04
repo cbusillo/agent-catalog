@@ -26,6 +26,7 @@ from python_inspection.inspection import (
     ODOO_PROOFS,
     PLANTED_FOLDER,
     PROOFS,
+    Adoption,
     Finding,
     InspectionUnknownError,
     Run,
@@ -840,6 +841,18 @@ def test_checks_that_answer_from_pypi_or_github_are_off_while_undeclared_imports
     assert tools.get("IllegalJobDependency", "true") == "true"
 
 
+def test_unused_css_is_reported_outside_odoo_repositories_whose_markup_odoo_renders(tmp_path: Path) -> None:
+    def is_unused_css_checked(adoption: Adoption) -> bool:
+        run = Run(tmp_path / f"odoo-{adoption.odoo}", tmp_path / "plugins", adoption=adoption)
+        run.home.mkdir(parents=True)
+        profile, _ = inspection.write_run_settings("3.15", run)
+        tools = {tool.get("class"): tool.get("enabled") for tool in ElementTree.parse(profile).iterfind(".//inspection_tool")}  # noqa: S314 written by the code under test
+        return tools.get("CssUnusedSymbol") != "false"
+
+    assert is_unused_css_checked(GENERAL)
+    assert not is_unused_css_checked(ODOO)
+
+
 def test_pycharm_resolves_its_home_and_environment_inside_its_run_folder(tmp_path: Path) -> None:
     run = run_in(tmp_path)
 
@@ -1574,10 +1587,11 @@ def test_the_plugin_set_for_a_repository_without_odoo_is_the_one_without_odoo_id
 @pytest.mark.parametrize(
     ("files", "odoo"),
     [
-        (["addon/__manifest__.py", "addon/models.py"], True),
-        (["__manifest__.py"], True),
+        (["addon/__init__.py", "addon/__manifest__.py", "addon/models.py"], True),
+        (["__init__.py", "__manifest__.py"], True),
         (["src/manifest.py", "docs/__manifest__.md", "pyproject.toml"], False),
+        (["tests/fixtures/__manifest__.py", "tests/__init__.py", "src/tool/__init__.py"], False),
     ],
 )
-def test_a_repository_is_odoo_only_when_it_holds_an_addon_manifest(files: list[str], odoo: bool) -> None:
+def test_a_repository_is_odoo_only_when_a_manifest_sits_beside_its_package_init(files: list[str], odoo: bool) -> None:
     assert inspection.is_odoo_repository(files) is odoo
