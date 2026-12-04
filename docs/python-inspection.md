@@ -42,7 +42,7 @@ Renovate checks JetBrains' stable builds weekly, and for each adopted plugin, Od
 
 ## How PyCharm behaves headless
 
-The original headless measurements used PyCharm build PY-263.7307.206. The tracked-module and dependency checks also ran on the pinned 2026.3.1 release candidate.
+The original headless measurements used PyCharm build PY-263.7307.206. The tracked-module and dependency checks also ran on the pinned 2026.3.1 release candidate. The pin is that release candidate, 263.8311.32, because stable 263.7307.351 reported declared dependencies such as `alembic` and `docker` as undeclared (32 false findings on launchplane-next, November 25, 2026); JetBrains fixed it in [intellij-community 3828b9a](https://github.com/JetBrains/intellij-community/commit/3828b9ac939f93a22c66ac2634eb65c0d426d3d8). Before moving the pin to a stable build, check that the build includes that fix.
 
 - The launcher reads the user's `pycharm.vmoptions` from the default JetBrains folder under the user's home and adds it to the bundled options, even when `PYCHARM_PROPERTIES` moves the config folder elsewhere. A personal 16 GB heap, Toolbox token and heap-dump path reached every inspection that way. With `PYCHARM_VM_OPTIONS` naming another file, the log's `jb.vmOptionsFile` names that file, the bundled options stay, and nothing from the personal file appears. Seen on build 263.8311.32.
 - Started from a terminal, PyCharm skips reading the login shell's environment only because `SHLVL` is set. `-Dij.load.shell.env=false` turns that off whatever the caller sets. Some components still start `/bin/sh` later with the environment PyCharm was given. Seen on build 263.8311.32.
