@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlencode
 from xml.etree import ElementTree
+from xml.parsers import expat
 
 PACKAGE = Path(__file__).resolve().parent
 PYCHARM_BUILD = "263.8311.32"
@@ -678,6 +679,7 @@ def copy_project(repository: Path, files: list[str], project: Path, adoption: Ad
     private_env = project / ".venv"
     try:
         copy_files(repository, files, project)
+        inherit_private_sdk_in_modules(project, files)
         plant_proofs(project / PLANTED_FOLDER, adoption)
         set_sql_dialect_if_unset(project)
         configure_plain_project(project)
@@ -746,6 +748,78 @@ def configure_plain_project(project: Path) -> None:
         '<project version="4"><component name="ProjectModuleManager"><modules>'
         f'<module fileurl="file://{path}" filepath="{path}"/></modules></component></project>\n'
     )
+
+
+@dataclass(frozen=True)
+class SdkEntry:
+    start: int
+    end: int
+    name: str
+
+
+@dataclass(frozen=True)
+class ModuleSettings:
+    content_urls: list[str]
+    sdk_entries: list[SdkEntry]
+
+
+def read_module_settings(text: bytes) -> ModuleSettings:
+    parser = expat.ParserCreate()
+    settings = ModuleSettings([], [])
+    opened: list[tuple[int, str]] = []
+
+    def close_opened_tags(*_: object) -> None:
+        settings.sdk_entries.extend(SdkEntry(start, parser.CurrentByteIndex, name) for start, name in opened)
+        opened.clear()
+
+    def read_element(tag: str, attributes: dict[str, str]) -> None:
+        close_opened_tags()
+        if tag == "content":
+            settings.content_urls.append(attributes.get("url", ""))
+        if tag == "orderEntry" and attributes.get("type") == "jdk" and attributes.get("jdkType") == "Python SDK":
+            opened.append((parser.CurrentByteIndex, attributes.get("jdkName", "")))
+
+    parser.StartElementHandler = read_element
+    parser.EndElementHandler = parser.CharacterDataHandler = parser.CommentHandler = close_opened_tags
+    parser.Parse(text, True)
+    return settings
+
+
+def module_folder(project: Path, module: Path) -> Path:
+    return project if module.parent == project / ".idea" else module.parent
+
+
+def is_project_root(url: str, project: Path, module: Path) -> bool:
+    path = url.removeprefix("file://").replace("$MODULE_DIR$", str(module_folder(project, module)))
+    return Path(os.path.normpath(path.replace("$PROJECT_DIR$", str(project)))) == project
+
+
+def with_inherited_sdk(text: bytes, entries: list[SdkEntry]) -> bytes:
+    for entry in sorted(entries, key=lambda found: found.start, reverse=True):
+        tag = text[entry.start : entry.end]
+        ending = b" />" if tag.endswith(b"/>") else b">"
+        text = text[: entry.start] + b'<orderEntry type="inheritedJdk"' + b"\n" * tag.count(b"\n") + ending + text[entry.end :]
+    return text
+
+
+def inherit_private_sdk_in_modules(project: Path, files: list[str]) -> None:
+    for file in (file for file in files if file.endswith(".iml")):
+        module = project / file
+        text = module.read_bytes()
+        try:
+            settings = read_module_settings(text)
+        except expat.ExpatError, LookupError:
+            continue
+        if not settings.sdk_entries:
+            continue
+        if not any(is_project_root(url, project, module) for url in settings.content_urls):
+            names = ", ".join(repr(entry.name) for entry in settings.sdk_entries)
+            raise InspectionUnknownError(
+                f"The module {file} names the interpreter {names}, which this inspection does not have, and its content "
+                "is not the project root, so the repository's .venv may not be its environment. Make the module inherit "
+                'the project interpreter (<orderEntry type="inheritedJdk" />) to inspect it with .venv.'
+            )
+        module.write_bytes(with_inherited_sdk(text, settings.sdk_entries))
 
 
 def install_local_editables(repository: Path, interpreter: Path, run: Run) -> None:

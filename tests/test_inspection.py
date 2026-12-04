@@ -724,6 +724,82 @@ def test_the_private_module_names_its_interpreter_since_odoo_ide_misses_addon_de
     assert {"type": "inheritedJdk"} not in entries
 
 
+def pinned_module(content_url: str, sdk_type: str = "Python SDK") -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE module>\n<module type="PYTHON_MODULE" version="4">\n'
+        f'  <component name="NewModuleRootManager">\n    <content url="{content_url}" />\n    <!-- kept -->\n'
+        f'    <orderEntry type="jdk"\n        jdkName="uv (store)" jdkType="{sdk_type}" />\n'
+        '    <orderEntry type="sourceFolder" forTests="false" />\n  </component>\n</module>\n'
+    )
+
+
+@pytest.mark.parametrize(
+    ("module", "content_url"),
+    [
+        (".idea/store.iml", "file://$MODULE_DIR$"),
+        ("packages/store/store.iml", "file://$MODULE_DIR$/../.."),
+        ("store.iml", "file://$PROJECT_DIR$"),
+    ],
+)
+def test_a_root_module_pinning_an_interpreter_by_name_inherits_the_private_one_and_keeps_every_other_byte(
+    tmp_path: Path, module: str, content_url: str
+) -> None:
+    (tmp_path / module).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / module).write_text(pinned_module(content_url))
+
+    inspection.inherit_private_sdk_in_modules(tmp_path, [module])
+
+    expected = pinned_module(content_url).replace(
+        '<orderEntry type="jdk"\n        jdkName="uv (store)" jdkType="Python SDK" />', '<orderEntry type="inheritedJdk"\n />'
+    )
+    assert (tmp_path / module).read_text() == expected
+
+
+def test_a_module_naming_another_kind_of_sdk_is_left_as_the_repository_has_it(tmp_path: Path) -> None:
+    (tmp_path / "store.iml").write_text(pinned_module("file://$MODULE_DIR$", "JavaSDK"))
+
+    inspection.inherit_private_sdk_in_modules(tmp_path, ["store.iml"])
+
+    assert (tmp_path / "store.iml").read_text() == pinned_module("file://$MODULE_DIR$", "JavaSDK")
+
+
+def test_a_subproject_module_naming_an_interpreter_the_run_lacks_answers_unknown_naming_both(tmp_path: Path) -> None:
+    (tmp_path / "packages" / "store").mkdir(parents=True)
+    (tmp_path / "packages" / "store" / "store.iml").write_text(pinned_module("file://$MODULE_DIR$"))
+
+    with pytest.raises(InspectionUnknownError, match=r"packages/store/store\.iml names the interpreter 'uv \(store\)'"):
+        inspection.inherit_private_sdk_in_modules(tmp_path, ["packages/store/store.iml"])
+
+
+@pytest.mark.parametrize(
+    "unreadable",
+    [
+        '<module><orderEntry type="jdk" jdkName="uv (store)" jdkType="Python SDK"></module>',
+        '<?xml version="1.0" encoding="bogus"?><module><orderEntry type="jdk" jdkName="uv (store)" /></module>',
+    ],
+)
+def test_a_module_file_that_is_not_readable_xml_reaches_pycharm_as_the_repository_has_it(tmp_path: Path, unreadable: str) -> None:
+    (tmp_path / "store.iml").write_text(unreadable)
+
+    inspection.inherit_private_sdk_in_modules(tmp_path, ["store.iml"])
+
+    assert (tmp_path / "store.iml").read_text() == unreadable
+
+
+def test_the_inspected_copy_of_a_pinned_module_inherits_the_private_interpreter_and_the_repository_keeps_its_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    pinned = pinned_module("file://$MODULE_DIR$")
+    repository = make_repository(tmp_path / "repo", {".idea/store.iml": pinned, "app.py": "x = 1\n"})
+    assert inspection.run_quietly(["git", "add", "-f", ".idea/store.iml"], repository).returncode == 0
+
+    inspection.inspect_repository(repository)
+
+    assert '<orderEntry type="inheritedJdk"' in (only_run_folder() / "project" / ".idea" / "store.iml").read_text()
+    assert (repository / ".idea" / "store.iml").read_text() == pinned
+
+
 def test_a_tracked_project_misc_keeps_its_other_settings_when_the_private_interpreter_is_selected(tmp_path: Path) -> None:
     misc = tmp_path / ".idea" / "misc.xml"
     misc.parent.mkdir()
