@@ -40,6 +40,14 @@ Renovate checks JetBrains' stable builds weekly, and for each adopted plugin, Od
 - Nothing PyCharm records in one run reaches the next. Each run starts from an empty folder, so no interpreter records, trusted paths, disabled plugins or settings such as a Node.js interpreter carry over. Only the pinned IDE and the adopted plugins are shared.
 - It prints what it is doing on stderr. PyCharm gets no input, and a launch that takes longer than 15 minutes answers `UNKNOWN`, so a run never needs a wrapper to stop it.
 
+## Which checks run
+
+- Every check is on, in every repository, and a style finding means the code changes to match. `profile.xml` holds only departures from the pinned build's defaults. A repository's own inspection profiles are ignored.
+- A check is off only where it cannot be right: it lacks the context it needs, or it contradicts a rule the catalog keeps. Each exception is decided here and scoped to the kind of repository where it holds. A repository never loosens its own rules.
+- Prose checks (spelling, grammar, style) are meant to be advisory: shown, never blocking `clean`. The tool cannot show a finding without blocking yet, so `GrazieInspection` and `GrazieStyle` stay off until it can.
+- `PyArgumentEqualDefaultInspection` is off: Ruff rules the catalog keeps require explicit defaults such as `check=False` and `strict=False`. `SqlResolveInspection` is off: the inspector has no database to resolve tables against. In Odoo repositories, `CssUnusedSymbol` is off: Odoo renders the markup that uses those classes, which PyCharm does not see.
+- `Eslint` stays off, the build's default. No repository inspected tracks an ESLint configuration, and the run installs no Node.js or ESLint for it.
+
 ## How PyCharm behaves headless
 
 The original headless measurements used PyCharm build PY-263.7307.206. The tracked-module and dependency checks also ran on the pinned 2026.3.1 release candidate. The pin is that release candidate, 263.8311.32, because stable 263.7307.351 reported declared dependencies such as `alembic` and `docker` as undeclared (32 false findings on launchplane-next, November 25, 2026); JetBrains fixed it in [intellij-community 3828b9a](https://github.com/JetBrains/intellij-community/commit/3828b9ac939f93a22c66ac2634eb65c0d426d3d8). Before moving the pin to a stable build, check that the build includes that fix.

@@ -68,6 +68,7 @@ PLUGINS = {
     "dev.protsenko.security-linter": "2.0.21",
 }
 ODOO_PLUGINS = {"dev.ngocta.pycharm-odoo": "2026.8.17-263"}
+ODOO_INSPECTIONS_OFF = ("CssUnusedSymbol",)
 
 
 class InspectionUnknownError(Exception):
@@ -89,6 +90,10 @@ class Adoption:
     @property
     def stored_proofs(self) -> tuple[Path, ...]:
         return (STORED_PROOFS, STORED_ODOO_PROOFS) if self.odoo else (STORED_PROOFS,)
+
+    @property
+    def inspections_off(self) -> tuple[str, ...]:
+        return ODOO_INSPECTIONS_OFF if self.odoo else ()
 
 
 GENERAL = Adoption(odoo=False)
@@ -691,7 +696,7 @@ def copy_files(source: Path, files: list[str], destination: Path) -> None:
 
 def write_run_settings(version: str, run: Run) -> tuple[Path, dict[str, str]]:
     profile, properties, vm_options = (run.folder / name for name in ("profile.xml", "idea.properties", "pycharm.vmoptions"))
-    profile.write_text(PROFILE_TEMPLATE.read_text().replace("PYTHON_VERSION", version))
+    profile.write_text(profile_for(version, run.adoption))
     properties.write_text(ide_properties(run))
     vm_options.write_text(
         f"-Xmx{INSPECTOR_MAX_HEAP}\n-Duser.home={run.home}\n-Dij.load.shell.env=false\n"
@@ -699,6 +704,14 @@ def write_run_settings(version: str, run: Run) -> tuple[Path, dict[str, str]]:
         f"-Didea.log.debug.categories={SDK_REFRESH_LOGGER}\n"
     )
     return profile, isolated_environment(run.home) | {"PYCHARM_PROPERTIES": str(properties), "PYCHARM_VM_OPTIONS": str(vm_options)}
+
+
+def profile_for(version: str, adoption: Adoption) -> str:
+    turned_off = "".join(
+        f'    <inspection_tool class="{name}" enabled="false" level="WARNING" enabled_by_default="false" />\n'
+        for name in adoption.inspections_off
+    )
+    return PROFILE_TEMPLATE.read_text().replace("PYTHON_VERSION", version).replace("  </profile>", f"{turned_off}  </profile>")
 
 
 def ide_properties(run: Run) -> str:
