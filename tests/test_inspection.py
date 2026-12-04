@@ -10,6 +10,8 @@ import sysconfig
 import threading
 import time
 import venv
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -42,7 +44,7 @@ FIXTURE_INTERPRETER = "/inspection-home/project/.venv"
 REFRESH_DURING_ANALYSIS = FIXTURES / "sdk-refresh-during-analysis.log"
 ONE_INSPECTION_INDEX = json.dumps({"groups": [{"name": "Python", "inspections": [{"shortName": "PyTypeChecker"}]}]})
 FAKE_INSPECTOR = """#!{python}
-import json, os, pathlib, subprocess, sys, time
+import fcntl, json, os, pathlib, subprocess, sys
 from xml.etree import ElementTree
 project, output = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[3])
 settings = dict(line.split("=", 1) for line in pathlib.Path(os.environ["PYCHARM_PROPERTIES"]).read_text().splitlines())
@@ -62,7 +64,10 @@ if lent.exists():
     pathlib.Path({calls!r} + "-license").write_text(f"{{lent.stat().st_mode & 0o777:o}} {{lent.read_text()}}")
 with pathlib.Path({calls!r}).open("a") as calls:
     calls.write(project.name + "\\n")
-time.sleep({seconds})
+gate = pathlib.Path(sys.argv[0]).with_name("gate")
+if gate.exists():
+    with gate.open() as held:
+        fcntl.flock(held, fcntl.LOCK_SH)
 if (project / "verify_environment.py").exists():
     subprocess.run([interpreter, "-I", "-B", project / "verify_environment.py"], check=True)
 files = [file.relative_to(project).as_posix() for file in project.rglob("*")
@@ -123,7 +128,7 @@ def write_build(app: Path, build: str) -> None:
     metadata.write_text(json.dumps({"productCode": "PY", "buildNumber": build, "dataDirectoryName": "PyCharm-under-test"}))
 
 
-def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: int = 0, *, pinned: bool = False) -> Path:
+def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, *, pinned: bool = False) -> Path:
     inspector_home = home / "inspector-home"
     if pinned:
         app = inspector_home / "ides" / inspection.PYCHARM_BUILD / "PyCharm.app"
@@ -137,7 +142,6 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: i
     script = FAKE_INSPECTOR.format(
         python=sys.executable,
         calls=str(calls),
-        seconds=seconds,
         reports=str(home / "reports.json"),
         unanalysed=str(home / "unanalysed.json"),
         index=ONE_INSPECTION_INDEX,
@@ -387,20 +391,6 @@ def test_a_pycharm_that_does_not_name_its_config_folder_inspects_without_a_licen
     assert not Path(f"{calls}-license").exists()
 
 
-def test_a_launch_that_fails_keeps_no_license_in_the_run_folder(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, users_jetbrains_config_outside_the_real_home: Path
-) -> None:
-    calls = install_fake_pycharm(tmp_path, monkeypatch, seconds=30)
-    monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 2)
-    own_license(users_jetbrains_config_outside_the_real_home)
-
-    with pytest.raises(InspectionUnknownError, match="did not finish"):
-        inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
-
-    assert Path(f"{calls}-license").exists()
-    assert not (only_run_folder() / "config" / inspection.LICENSE).exists()
-
-
 def test_a_repository_finding_cannot_satisfy_a_proof(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     look_alike = ("shellcheck.sh", 2, "ShellCheck", None)
@@ -507,13 +497,11 @@ def test_a_linked_source_environment_inside_the_inspection_home_is_preserved(
     assert tree(stored) == before
 
 
-def test_an_inspector_that_never_finishes_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_pycharm(tmp_path, monkeypatch, seconds=30)
-    monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 1)
-    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+def test_a_command_that_outlasts_the_timeout_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 0.1)
 
-    with pytest.raises(InspectionUnknownError, match="did not finish"):
-        inspection.inspect_repository(repository)
+    with pytest.raises(InspectionUnknownError, match="sleep did not finish"):
+        inspection.run_quietly(["sleep", "60"], tmp_path)
 
 
 def test_a_repository_inside_the_tool_home_is_refused_and_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1015,36 +1003,45 @@ def start_inspection(repository: Path, home: Path, pycharm: Path) -> subprocess.
     return subprocess.Popen([sys.executable, "-c", driver], cwd=repository, env=environment, text=True)  # noqa: S603
 
 
-def wait_for_launch(calls: Path, launches: int) -> None:
-    deadline = time.monotonic() + 60
-    while not (calls.exists() and len(calls.read_text().split()) >= launches):
-        assert time.monotonic() < deadline, "the fake inspector never started"
+@contextmanager
+def held_launches(pycharm: Path) -> Generator[None]:
+    gate = pycharm / "Contents" / "bin" / "gate"
+    gate.touch()
+    with inspection.locked(gate, fcntl.LOCK_EX):
+        yield
+
+
+def launches(calls: Path) -> int:
+    return len(calls.read_text().split()) if calls.exists() else 0
+
+
+def wait_for_launches(calls: Path, count: int, is_running: Callable[[], bool]) -> None:
+    while launches(calls) < count and is_running():
         time.sleep(0.1)
+    assert launches(calls) >= count, f"the inspections ended after {launches(calls)} of {count} launches"
 
 
 def wait_until_unused(folder: Path) -> None:
-    deadline = time.monotonic() + 60
-    while inspection.is_in_use(folder):
-        assert time.monotonic() < deadline, f"{folder} stayed locked"
-        time.sleep(0.1)
+    with inspection.locked(folder, fcntl.LOCK_EX):
+        pass
 
 
 def test_a_pycharm_that_outlives_its_killed_inspection_keeps_its_folder_and_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls = install_fake_pycharm(tmp_path, monkeypatch, seconds=4)
-    driver = start_inspection(
-        make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}), inspection.INSPECTOR_HOME, inspection.PYCHARM
-    )
-    wait_for_launch(calls, 1)
-    driver.send_signal(signal.SIGKILL)
-    driver.wait()
-    orphaned = only_run_folder()
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    with held_launches(inspection.PYCHARM):
+        driver = start_inspection(repository, inspection.INSPECTOR_HOME, inspection.PYCHARM)
+        wait_for_launches(calls, 1, lambda: driver.poll() is None)
+        driver.send_signal(signal.SIGKILL)
+        driver.wait()
+        orphaned = only_run_folder()
 
-    assert inspection.is_in_use(orphaned)
-    assert inspection.is_in_use(inspection.PYCHARM.parent)
-    inspection.remove_finished_runs(orphaned.parent)
-    assert (orphaned / "project").is_dir()
+        assert inspection.is_in_use(orphaned)
+        assert inspection.is_in_use(inspection.PYCHARM.parent)
+        inspection.remove_finished_runs(orphaned.parent)
+        assert (orphaned / "project").is_dir()
 
     wait_until_unused(orphaned)
     inspection.remove_finished_runs(orphaned.parent)
@@ -1055,15 +1052,15 @@ def test_a_pycharm_that_outlives_its_killed_inspection_keeps_its_folder_and_buil
 def test_a_signal_during_the_launch_answers_unknown_and_keeps_no_license_in_the_run_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, users_jetbrains_config_outside_the_real_home: Path, stopping: int
 ) -> None:
-    calls = install_fake_pycharm(tmp_path, monkeypatch, seconds=30)
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
     own_license(users_jetbrains_config_outside_the_real_home)
-    driver = start_inspection(
-        make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}), inspection.INSPECTOR_HOME, inspection.PYCHARM
-    )
-    wait_for_launch(calls, 1)
-    driver.send_signal(stopping)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    with held_launches(inspection.PYCHARM):
+        driver = start_inspection(repository, inspection.INSPECTOR_HOME, inspection.PYCHARM)
+        wait_for_launches(calls, 1, lambda: driver.poll() is None)
+        driver.send_signal(stopping)
 
-    assert driver.wait(timeout=20) == 2
+    assert driver.wait() == 2
     assert Path(f"{calls}-license").exists()
     assert not (only_run_folder() / "config" / inspection.LICENSE).exists()
 
@@ -1071,18 +1068,18 @@ def test_a_signal_during_the_launch_answers_unknown_and_keeps_no_license_in_the_
 def test_a_build_another_home_inspects_with_is_kept_until_that_inspection_ends(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls = install_fake_pycharm(tmp_path, monkeypatch, seconds=1, pinned=True)
+    calls = install_fake_pycharm(tmp_path, monkeypatch, pinned=True)
     borrowed = copy_build(inspection.INSPECTOR_HOME / "ides", "1.0")
-    slow_inspector = borrowed / "Contents" / "bin" / "inspect.sh"
-    slow_inspector.write_text(slow_inspector.read_text().replace("time.sleep(1)", "time.sleep(15)"))
     other_home = tmp_path / "other-home"
     (other_home / inspection.adopted_plugins(GENERAL).relative_to(inspection.INSPECTOR_HOME) / MAPPER_GUARD).mkdir(parents=True)
-    other = start_inspection(make_repository(tmp_path / "other", {"app.py": "x = 1\n"}), other_home, borrowed)
+    other_repository = make_repository(tmp_path / "other", {"app.py": "x = 1\n"})
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
-    wait_for_launch(calls, 1)
+    with held_launches(borrowed):
+        other = start_inspection(other_repository, other_home, borrowed)
+        wait_for_launches(calls, 1, lambda: other.poll() is None)
 
-    assert inspection.inspect_repository(repository) == []
-    assert (borrowed / "Contents" / "bin" / "inspect.sh").is_file()
+        assert inspection.inspect_repository(repository) == []
+        assert (borrowed / "Contents" / "bin" / "inspect.sh").is_file()
 
     assert other.wait() == 0
     assert inspection.inspect_repository(repository) == []
@@ -1108,7 +1105,7 @@ def test_a_build_being_retired_cannot_be_taken_until_it_is_gone(tmp_path: Path, 
 
 
 def test_inspections_started_together_each_answer_in_their_own_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = install_fake_pycharm(tmp_path, monkeypatch, seconds=2)
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
     repositories = [make_repository(tmp_path / f"repo-{number}", {"app.py": "x = 1\n"}) for number in range(3)]
     answers: dict[Path, list[Finding] | Exception] = {}
 
@@ -1119,8 +1116,10 @@ def test_inspections_started_together_each_answer_in_their_own_folder(tmp_path: 
             answers[repository] = error
 
     threads = [threading.Thread(target=inspect, args=(repository,)) for repository in repositories]
-    for thread in threads:
-        thread.start()
+    with held_launches(inspection.PYCHARM):
+        for thread in threads:
+            thread.start()
+        wait_for_launches(calls, len(threads), lambda: all(started.is_alive() for started in threads))
     for thread in threads:
         thread.join()
 
