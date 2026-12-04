@@ -1,17 +1,3 @@
-"unreachable.py" = '''
-def describe(value: object) -> str:
-    if isinstance(value, bool):
-        return "yes" if value else "no"
-    text = str(value)
-    raise ValueError(text)
-    return text
-
-
-def finish() -> int:
-    raise RuntimeError("stop")
-    return 0
-'''
-
 "odoo_proof/__init__.py" = '''
 from . import models
 '''

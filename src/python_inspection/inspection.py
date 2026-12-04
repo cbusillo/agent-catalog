@@ -1,4 +1,3 @@
-import ast
 import fcntl
 import hashlib
 import io
@@ -13,7 +12,7 @@ import tempfile
 import tomllib
 import urllib.request
 import zipfile
-from collections.abc import Generator, Iterator
+from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -60,8 +59,6 @@ POSTGRESQL_DIALECT = (
     '<project version="4"><component name="SqlDialectMappings"><file url="PROJECT" dialect="PostgreSQL" /></component></project>\n'
 )
 MARKETPLACE_DOWNLOAD = "https://plugins.jetbrains.com/plugin/download"
-PLANTED_FALSE_UNREACHABLE = ("unreachable.py", 4)
-FALSE_UNREACHABLE_FILTER_ISSUE = "https://github.com/cbusillo/agent-catalog/issues/36"
 PLUGINS = {
     "io.github.mwassong.mapper-guard": "0.1.7",
     "com.github.chbndrhnns.betterpy": "2026.11.2+263",
@@ -70,9 +67,7 @@ PLUGINS = {
     "net.sjrx.intellij.plugins.systemdunitfiles": "242.261111.978",
     "dev.protsenko.security-linter": "2.0.21",
 }
-ODOO_PLUGINS = {"dev.ngocta.pycharm-odoo": "2026.8.16-263"}
-ANY_VALUE_ANNOTATIONS = {"object", "Any", "typing.Any"}
-NAMES_THE_BOOL_CHECK_READS = {"isinstance", "bool", "object", "Any", "typing"}
+ODOO_PLUGINS = {"dev.ngocta.pycharm-odoo": "2026.8.17-263"}
 
 
 class InspectionUnknownError(Exception):
@@ -148,6 +143,7 @@ PROOFS = {
     "SQL in Python": ("sql.py", 3, "Annotator"),
     "compose files": ("compose.yaml", 4, "ComposeUnknownKeys"),
     "GitHub workflows": (".github/workflows/proof.yml", 8, "IllegalJobDependency"),
+    "unreachable code": ("unreachable.py", 3, "PyUnreachableCodeInspection"),
     "Markdown": ("README.md", 3, "MarkdownUnresolvedFileReference"),
     ".env files": (".env.example", 2, "DotEnvDuplicateKeyInspection"),
     "ShellCheck": ("shellcheck.sh", 2, "ShellCheck"),
@@ -156,8 +152,6 @@ PROOFS = {
     "JavaScript declarations": ("javascript.js", 12, "JSDuplicatedDeclaration"),
 }
 ODOO_PROOFS = {
-    "unreachable code": ("unreachable.py", 11, "PyUnreachableCodeInspection"),
-    "unreachable code after a dropped false alarm": ("unreachable.py", 6, "PyUnreachableCodeInspection"),
     "Odoo manifest modules": ("odoo_proof/__manifest__.py", 3, "PyUnresolvedReferencesInspection"),
     "Odoo manifest data files": ("odoo_proof/__manifest__.py", 6, "PyUnresolvedReferencesInspection"),
     "Odoo relational models": ("odoo_proof/models.py", 12, "PyUnresolvedReferencesInspection"),
@@ -1046,131 +1040,12 @@ def require_proofs_caught(findings: list[Finding], run: Run) -> None:
         )
 
 
-def functions(tree: ast.AST) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef]:
-    return (node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
-
-
-def parameters_taking_any_value(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    arguments = function.args
-    named = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
-    return {
-        argument.arg
-        for argument in named
-        if argument.annotation is not None and ast.unparse(argument.annotation) in ANY_VALUE_ANNOTATIONS
-    }
-
-
-def opens_with_return_on_bool_isinstance(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    match function.body:
-        case [
-            ast.If(
-                test=ast.Call(func=ast.Name(id="isinstance"), args=[ast.Name(id=subject), ast.Name(id="bool")], keywords=[]),
-                body=[ast.Return()],
-                orelse=[],
-            ),
-            *_,
-        ]:
-            return subject in parameters_taking_any_value(function)
-        case _:
-            return False
-
-
-def holds_statements(statement: ast.stmt) -> bool:
-    return any(isinstance(node, ast.stmt) for node in ast.walk(statement) if node is not statement)
-
-
-def has_own_lines(statements: list[ast.stmt], index: int) -> bool:
-    statement = statements[index]
-    before_ends = statements[index - 1].end_lineno if index else None
-    after_starts = statements[index + 1].lineno if index + 1 < len(statements) else None
-    return before_ends != statement.lineno and after_starts != statement.end_lineno
-
-
-def is_second_statement_falsely_unreachable(function: ast.FunctionDef | ast.AsyncFunctionDef, line: int) -> bool:
-    return (
-        not function.type_params
-        and opens_with_return_on_bool_isinstance(function)
-        and len(function.body) > 1
-        and function.body[1].lineno == line
-        and not holds_statements(function.body[1])
-        and has_own_lines(function.body, 1)
-    )
-
-
-def is_typing_any_import(statement: ast.Import | ast.ImportFrom, alias: ast.alias) -> bool:
-    if isinstance(statement, ast.Import):
-        return alias.name == "typing" and alias.asname is None
-    return statement.module == "typing" and statement.level == 0 and alias.name == "Any" and alias.asname is None
-
-
-def bound_names(node: ast.AST) -> list[str]:
-    match node:
-        case (
-            ast.Name(id=name, ctx=ast.Store() | ast.Del())
-            | ast.arg(arg=name)
-            | ast.FunctionDef(name=name)
-            | ast.AsyncFunctionDef(name=name)
-            | ast.ClassDef(name=name)
-            | ast.ExceptHandler(name=str(name))
-            | ast.MatchAs(name=str(name))
-            | ast.MatchStar(name=str(name))
-            | ast.MatchMapping(rest=str(name))
-            | ast.TypeVar(name=name)
-            | ast.ParamSpec(name=name)
-            | ast.TypeVarTuple(name=name)
-        ):
-            return [name]
-        case ast.Global(names=names) | ast.Nonlocal(names=names):
-            return names
-        case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
-            return [alias.asname or alias.name.partition(".")[0] for alias in aliases if not is_typing_any_import(node, alias)]
-        case _:
-            return []
-
-
-def rebinds_a_name_the_bool_check_reads(tree: ast.AST) -> bool:
-    return any(name in NAMES_THE_BOOL_CHECK_READS for node in ast.walk(tree) for name in bound_names(node))
-
-
-def is_odoo_ide_false_unreachable(finding: Finding, project: Path) -> bool:
-    if finding.inspection != "PyUnreachableCodeInspection" or not finding.file.endswith(".py"):
-        return False
-    try:
-        tree = ast.parse((project / finding.file).read_bytes())
-    except OSError, SyntaxError, ValueError:
-        return False
-    if rebinds_a_name_the_bool_check_reads(tree):
-        return False
-    return any(is_second_statement_falsely_unreachable(function, finding.line) for function in functions(tree))
-
-
-def without_odoo_ide_false_unreachable(findings: list[Finding], project: Path) -> list[Finding]:
-    return [finding for finding in findings if not is_odoo_ide_false_unreachable(finding, project)]
-
-
-def report_unneeded_unreachable_filter(findings: list[Finding]) -> None:
-    file, line = PLANTED_FALSE_UNREACHABLE
-    planted = (f"{PLANTED_FOLDER}/{file}", line, "PyUnreachableCodeInspection")
-    if planted not in {(finding.file, finding.line, finding.inspection) for finding in findings}:
-        say(
-            "Odoo IDE no longer reports the planted false 'unreachable' case, so the filter for it matched nothing "
-            f"and can be removed: {FALSE_UNREACHABLE_FILTER_ISSUE}"
-        )
-
-
 def is_repository_finding(finding: Finding) -> bool:
     return not finding.file.startswith(f"{PLANTED_FOLDER}/")
 
 
-def without_odoo_ide_false_alarms(reported: list[Finding], run: Run) -> list[Finding]:
-    if not run.adoption.odoo:
-        return reported
-    report_unneeded_unreachable_filter(reported)
-    return without_odoo_ide_false_unreachable(reported, run.project)
-
-
 def proven_findings(repository: Path, files: list[str], run: Run) -> list[Finding]:
-    findings = without_odoo_ide_false_alarms(inspect_copy(repository, files, run), run)
+    findings = inspect_copy(repository, files, run)
     require_proofs_caught(findings, run)
     return findings
 
