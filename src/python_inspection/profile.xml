@@ -11,6 +11,7 @@
       </option>
     </inspection_tool>
     <inspection_tool class="PyAugmentAssignmentInspection" enabled="true" level="WEAK WARNING" enabled_by_default="true" />
+    <!-- PyClassicStyleClassInspection has no planted mistake: it reports only Python 2 classic classes, which Python 3 code cannot declare. -->
     <inspection_tool class="PyClassicStyleClassInspection" enabled="true" level="WARNING" enabled_by_default="true" />
     <inspection_tool class="PyMissingTypeHintsInspection" enabled="true" level="WEAK WARNING" enabled_by_default="true">
       <option name="m_onlyWhenTypesAreKnown" value="false" />

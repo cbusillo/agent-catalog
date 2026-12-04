@@ -37,6 +37,12 @@ def canary() -> None:
     Path().no_such_method()
 '''
 
+"augmented_assignment.py" = '''
+def advance(total: int, step: int) -> int:
+    total = total + step
+    return total
+'''
+
 "compose.yaml" = '''
 services:
   app:
@@ -99,6 +105,11 @@ class Order(Base):
     __tablename__ = "orders"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+'''
+
+"missing_type_hints.py" = '''
+def untyped(value):
+    return value
 '''
 
 "pyannotations.py" = '''

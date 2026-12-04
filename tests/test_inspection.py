@@ -1587,10 +1587,11 @@ def test_the_plugin_set_for_a_repository_without_odoo_is_the_one_without_odoo_id
 @pytest.mark.parametrize(
     ("files", "odoo"),
     [
-        (["addon/__manifest__.py", "addon/models.py"], True),
-        (["__manifest__.py"], True),
+        (["addon/__init__.py", "addon/__manifest__.py", "addon/models.py"], True),
+        (["__init__.py", "__manifest__.py"], True),
         (["src/manifest.py", "docs/__manifest__.md", "pyproject.toml"], False),
+        (["tests/fixtures/__manifest__.py", "tests/__init__.py", "src/tool/__init__.py"], False),
     ],
 )
-def test_a_repository_is_odoo_only_when_it_holds_an_addon_manifest(files: list[str], odoo: bool) -> None:
+def test_a_repository_is_odoo_only_when_a_manifest_sits_beside_its_package_init(files: list[str], odoo: bool) -> None:
     assert inspection.is_odoo_repository(files) is odoo

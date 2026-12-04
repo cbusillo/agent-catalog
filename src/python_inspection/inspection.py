@@ -35,6 +35,7 @@ PROFILE_TEMPLATE = PACKAGE / "profile.xml"
 STORED_PROOFS = PACKAGE / "proofs.toml"
 STORED_ODOO_PROOFS = PACKAGE / "odoo-proofs.toml"
 ODOO_MANIFEST = "__manifest__.py"
+PYTHON_PACKAGE = "__init__.py"
 PLANTED_FOLDER = "inspect-python-planted-mistakes"
 ANALYZED_LINE_PREFIX = "Analyzing code in …/"
 SDK_REFRESH_LOGGER = "#com.jetbrains.python.sdk.PythonSdkUpdater$Trigger"
@@ -149,6 +150,8 @@ PROOFS = {
     "compose files": ("compose.yaml", 4, "ComposeUnknownKeys"),
     "GitHub workflows": (".github/workflows/proof.yml", 8, "IllegalJobDependency"),
     "unreachable code": ("unreachable.py", 3, "PyUnreachableCodeInspection"),
+    "augmented assignment": ("augmented_assignment.py", 2, "PyAugmentAssignmentInspection"),
+    "missing type hints": ("missing_type_hints.py", 1, "PyMissingTypeHintsInspection"),
     "Markdown": ("README.md", 3, "MarkdownUnresolvedFileReference"),
     ".env files": (".env.example", 2, "DotEnvDuplicateKeyInspection"),
     "ShellCheck": ("shellcheck.sh", 2, "ShellCheck"),
@@ -449,7 +452,9 @@ def files_marked_without_diff(git: list[str | Path], project: Path, files: list[
 
 
 def is_odoo_repository(files: list[str]) -> bool:
-    return any(PurePosixPath(file).name == ODOO_MANIFEST for file in files)
+    listed = set(files)
+    manifests = (PurePosixPath(file) for file in files if PurePosixPath(file).name == ODOO_MANIFEST)
+    return any(str(manifest.with_name(PYTHON_PACKAGE)) in listed for manifest in manifests)
 
 
 def adoption_for(files: list[str]) -> Adoption:
