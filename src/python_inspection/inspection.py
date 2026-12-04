@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,9 @@ PYCHARM_BUILD = "263.8311.32"
 INSPECTOR_HOME = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).resolve()
 PYCHARM = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
 INSPECTOR = PYCHARM / "Contents" / "bin" / "inspect.sh"
+USERS_JETBRAINS_CONFIG = Path.home() / "Library" / "Application Support" / "JetBrains"
+LICENSE = "pycharm.key"
+STOPPING_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 PASSED_ENVIRONMENT = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
 INSPECTOR_TIMEOUT_SECONDS = 900
 INSPECTOR_MAX_HEAP = "6g"
@@ -572,6 +576,36 @@ def claim_run(in_use: ExitStack, adoption: Adoption) -> Run:
     return Run(folder, plugins, tuple(locks), adoption)
 
 
+@contextmanager
+def lent_license(run: Run) -> Generator[None]:
+    lent = run.folder / "config" / LICENSE
+    try:
+        lend_users_license(lent)
+        yield
+    finally:
+        lent.unlink(missing_ok=True)
+
+
+def lend_users_license(lent: Path) -> None:
+    owned = users_license()
+    if owned is None or not owned.is_file():
+        return
+    try:
+        lent.parent.mkdir(exist_ok=True)
+        lent.touch(mode=0o600)
+        shutil.copyfile(owned, lent)
+    except OSError as error:
+        raise InspectionUnknownError(f"Could not copy the PyCharm license {owned} into {lent}: {error.strerror}") from error
+
+
+def users_license() -> Path | None:
+    metadata = PYCHARM / "Contents" / "Resources" / "product-info.json"
+    try:
+        return USERS_JETBRAINS_CONFIG / json.loads(metadata.read_text())["dataDirectoryName"] / LICENSE
+    except OSError, ValueError, KeyError, TypeError:
+        return None
+
+
 def remove_finished_runs(runs: Path) -> None:
     for finished in runs.iterdir():
         if not finished.is_dir():
@@ -878,7 +912,8 @@ def run_inspector(run: Run, expected: list[str], binary: set[str], profile: Path
         say(f"copied as project settings: {', '.join(sorted(configuration))}")
     with tempfile.TemporaryDirectory() as output:
         command = [INSPECTOR, project, profile, output, "-v2", "-format", "json", "-scope", "!file:.venv//*"]
-        result = run_quietly(command, run.folder, settings, pass_fds=run.locks)
+        with lent_license(run):
+            result = run_quietly(command, run.folder, settings, pass_fds=run.locks)
         if result.returncode != 0:
             last_lines = "\n".join((result.stdout + result.stderr).splitlines()[-20:])
             raise InspectionUnknownError(f"PyCharm's inspector exited {result.returncode} on {project}:\n{last_lines}")
@@ -1086,10 +1121,25 @@ def inspect_repository(repository: Path) -> list[Finding]:
     return [finding for finding in findings if is_repository_finding(finding)]
 
 
+def stop_the_run(stopping: int, _frame: object) -> None:
+    raise InspectionUnknownError(f"The inspection was stopped by {signal.Signals(stopping).name} before it could answer.")
+
+
+@contextmanager
+def signals_stop_the_run() -> Generator[None]:
+    previous = {stopping: signal.signal(stopping, stop_the_run) for stopping in STOPPING_SIGNALS}
+    try:
+        yield
+    finally:
+        for stopping, handler in previous.items():
+            signal.signal(stopping, handler)
+
+
 def main() -> int:
     repository = Path.cwd()
     try:
-        findings = inspect_repository(repository)
+        with signals_stop_the_run():
+            findings = inspect_repository(repository)
     except InspectionUnknownError as error:
         sys.stderr.write(f"UNKNOWN: {error}\n")
         return 2
