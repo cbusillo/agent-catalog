@@ -1275,182 +1275,7 @@ def test_a_linked_ide_cache_does_not_retire_an_external_build(tmp_path: Path, mo
     assert previous.is_dir()
 
 
-FALSE_UNREACHABLE_SOURCE = inspection.read_stored_proofs(ODOO)[inspection.PLANTED_FALSE_UNREACHABLE[0]]
 ODOO_ADDON = {"addon/__init__.py": "", "addon/__manifest__.py": '{"name": "addon", "depends": ["base"]}\n'}
-
-
-def unreachable_at(file: str, line: int) -> Finding:
-    return Finding(file, line, 1, "PyUnreachableCodeInspection", "This code is unreachable")
-
-
-def test_the_filter_drops_the_planted_false_alarm_and_keeps_the_planted_real_unreachable_lines(tmp_path: Path) -> None:
-    (tmp_path / "unreachable.py").write_text(FALSE_UNREACHABLE_SOURCE)
-    false_alarm, false_after = unreachable_at("unreachable.py", 4), unreachable_at("unreachable.py", 5)
-    real = [unreachable_at("unreachable.py", 6), unreachable_at("unreachable.py", 11)]
-
-    assert inspection.without_odoo_ide_false_unreachable([false_alarm, false_after, *real], tmp_path) == [false_after, *real]
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "def f(value: object) -> int:\n    if isinstance(value, int):\n        return 1\n    return 2\n",
-        "def f(value: object) -> int:\n    if isinstance(value, (bool, int)):\n        return 1\n    return 2\n",
-        "def f(value: object) -> int:\n    if isinstance(value, bool):\n        raise TypeError\n    return 2\n",
-        "def f(value: object) -> int:\n    if isinstance(value, bool):\n        print(value)\n        return 1\n    return 2\n",
-        "def f(value: object) -> int:\n    if isinstance(value, bool):\n        return 1\n    else:\n        pass\n    return 2\n",
-        "if isinstance(value, bool):\n    raise SystemExit\nprint(value)\n",
-    ],
-)
-def test_unreachable_code_after_any_other_statement_is_still_reported(tmp_path: Path, source: str) -> None:
-    (tmp_path / "app.py").write_text(source)
-    finding = unreachable_at("app.py", len(source.splitlines()))
-
-    assert inspection.without_odoo_ide_false_unreachable([finding], tmp_path) == [finding]
-
-
-def test_unreachable_code_two_statements_after_the_bool_check_is_still_reported(tmp_path: Path) -> None:
-    (tmp_path / "app.py").write_text(
-        "def f(value: object) -> int:\n    if isinstance(value, bool):\n        return 1\n    print(value)\n    return 2\n"
-    )
-    finding = unreachable_at("app.py", 5)
-
-    assert inspection.without_odoo_ide_false_unreachable([finding], tmp_path) == [finding]
-
-
-@pytest.mark.parametrize("annotation", ["bool", "int", "Literal[True]", "MyBool", "'bool'", None])
-def test_dead_code_after_a_bool_check_on_a_parameter_that_may_be_only_bool_is_still_reported(
-    tmp_path: Path, annotation: str | None
-) -> None:
-    parameter = f"value: {annotation}" if annotation else "value=False"
-    source = f"def f({parameter}) -> int:\n    if isinstance(value, bool):\n        return 1\n    return 0\n"
-    (tmp_path / "app.py").write_text(source)
-    finding = unreachable_at("app.py", 4)
-
-    assert inspection.without_odoo_ide_false_unreachable([finding], tmp_path) == [finding]
-
-
-@pytest.mark.parametrize(
-    "rest",
-    [
-        "    if value:\n        raise ValueError\n        return 2\n",
-        "    for item in str(value):\n        return 2\n        print(item)\n",
-        "    try:\n        return int(str(value))\n    except ValueError:\n        return None\n",
-    ],
-)
-def test_a_statement_that_can_hold_real_dead_code_is_never_dropped(tmp_path: Path, rest: str) -> None:
-    opening = "def f(value: object) -> int | None:\n    if isinstance(value, bool):\n        return 1\n"
-    (tmp_path / "app.py").write_text(opening + rest)
-    finding = unreachable_at("app.py", 4)
-
-    assert inspection.without_odoo_ide_false_unreachable([finding], tmp_path) == [finding]
-
-
-def test_dead_code_after_a_bool_check_that_is_not_the_functions_first_statement_is_still_reported(tmp_path: Path) -> None:
-    (tmp_path / "app.py").write_text(
-        "def f(value: object) -> int:\n"
-        "    assert isinstance(value, bool)\n"
-        "    if isinstance(value, bool):\n"
-        "        return 1\n"
-        "    return 0\n"
-    )
-    finding = unreachable_at("app.py", 5)
-
-    assert inspection.without_odoo_ide_false_unreachable([finding], tmp_path) == [finding]
-
-
-@pytest.mark.parametrize(
-    "second",
-    ['    return str(value); print("dead")\n', "    x = 0; raise ValueError(x)\n", "    x = (\n        0); raise ValueError(x)\n"],
-)
-def test_dead_code_sharing_a_line_with_the_statement_after_the_bool_check_is_still_reported(tmp_path: Path, second: str) -> None:
-    (tmp_path / "app.py").write_text("def f(value: object) -> object:\n    if isinstance(value, bool):\n        return 1\n" + second)
-    finding = unreachable_at("app.py", 4)
-
-    assert inspection.without_odoo_ide_false_unreachable([finding], tmp_path) == [finding]
-
-
-@pytest.mark.parametrize(
-    ("prelude", "signature"),
-    [
-        ("Any = bool\n", "f(value: Any)"),
-        ("bool = object\n", "f(value: object)"),
-        ("import mylib as typing\n", "f(value: typing.Any)"),
-        ("from mylib import Any\n", "f(value: Any)"),
-        ("", "f[object: bool](value: object)"),
-        ("class Holder:\n    object = bool\n\n", "f(value: object)"),
-    ],
-)
-def test_a_file_that_rebinds_a_name_the_bool_check_reads_keeps_its_findings(tmp_path: Path, prelude: str, signature: str) -> None:
-    source = f"{prelude}def {signature} -> int:\n    if isinstance(value, bool):\n        return 1\n    return 0\n"
-    (tmp_path / "app.py").write_text(source)
-    finding = unreachable_at("app.py", len(source.splitlines()))
-
-    assert inspection.without_odoo_ide_false_unreachable([finding], tmp_path) == [finding]
-
-
-def test_the_typing_imports_of_any_still_allow_the_filter(tmp_path: Path) -> None:
-    source = (
-        "import typing\n"
-        "from typing import Any\n\n\n"
-        "def f(value: Any, other: typing.Any) -> int:\n"
-        "    if isinstance(value, bool):\n"
-        "        return 1\n"
-        "    return 0\n"
-    )
-    (tmp_path / "app.py").write_text(source)
-
-    assert inspection.without_odoo_ide_false_unreachable([unreachable_at("app.py", 8)], tmp_path) == []
-
-
-def test_a_nested_function_is_judged_by_its_own_parameters(tmp_path: Path) -> None:
-    (tmp_path / "app.py").write_text(
-        "def outer(value: object) -> object:\n"
-        "    def inner(value: bool) -> int:\n"
-        "        if isinstance(value, bool):\n"
-        "            return 1\n"
-        "        return 0\n"
-        "    return inner\n"
-    )
-    finding = unreachable_at("app.py", 5)
-
-    assert inspection.without_odoo_ide_false_unreachable([finding], tmp_path) == [finding]
-
-
-def test_a_repository_false_alarm_is_dropped_while_the_plugin_still_reports_the_planted_case(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    install_fake_pycharm(tmp_path, monkeypatch)
-    planted_false_alarm = (f"{PLANTED_FOLDER}/unreachable.py", 4, "PyUnreachableCodeInspection", None)
-    repository_reports = [("app.py", 4, "PyUnreachableCodeInspection", None), ("app.py", 6, "PyUnreachableCodeInspection", None)]
-    set_reports(tmp_path, [*planted_reports(ODOO.proofs), planted_false_alarm, *repository_reports])
-    repository = make_repository(tmp_path / "repo", {"app.py": FALSE_UNREACHABLE_SOURCE, **ODOO_ADDON})
-
-    findings = inspection.inspect_repository(repository)
-
-    assert findings == [Finding("app.py", 6, 1, "PyUnreachableCodeInspection", "PyUnreachableCodeInspection")]
-    assert inspection.FALSE_UNREACHABLE_FILTER_ISSUE not in capsys.readouterr().err
-
-
-def test_a_run_without_the_planted_false_alarm_says_the_filter_can_be_removed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    install_fake_pycharm(tmp_path, monkeypatch)
-    set_reports(tmp_path, planted_reports(ODOO.proofs))
-    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n", **ODOO_ADDON})
-
-    assert inspection.inspect_repository(repository) == []
-    assert inspection.FALSE_UNREACHABLE_FILTER_ISSUE in capsys.readouterr().err
-
-
-def test_a_filter_that_swallowed_the_real_unreachable_proof_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_pycharm(tmp_path, monkeypatch)
-    monkeypatch.setattr(inspection, "is_odoo_ide_false_unreachable", Mock(return_value=True))
-    set_reports(tmp_path, planted_reports(ODOO.proofs))
-    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n", **ODOO_ADDON})
-
-    with pytest.raises(InspectionUnknownError, match="unreachable code"):
-        inspection.inspect_repository(repository)
 
 
 def skip_analysis(home: Path, files: list[str]) -> None:
@@ -1688,17 +1513,14 @@ def test_a_rotated_launch_log_is_unknown(tmp_path: Path, monkeypatch: pytest.Mon
         inspection.read_inspection_log(tmp_path)
 
 
-def test_a_repository_without_an_odoo_addon_is_inspected_without_odoo_ide_its_proofs_or_its_filter(
+def test_a_repository_without_an_odoo_addon_is_inspected_without_odoo_ide_or_its_proofs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
-    unreachable = ("app.py", 4, "PyUnreachableCodeInspection", None)
-    set_reports(tmp_path, [*planted_reports(), unreachable])
-    repository = make_repository(tmp_path / "repo", {"app.py": FALSE_UNREACHABLE_SOURCE})
+    set_reports(tmp_path, planted_reports())
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
 
-    findings = inspection.inspect_repository(repository)
-
-    assert findings == [Finding("app.py", 4, 1, "PyUnreachableCodeInspection", "PyUnreachableCodeInspection")]
+    assert inspection.inspect_repository(repository) == []
     assert f"with {len(PROOFS)} planted mistakes" in capsys.readouterr().err
 
 
