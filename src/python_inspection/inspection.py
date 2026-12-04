@@ -16,51 +16,54 @@ from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Final
 from urllib.parse import urlencode
 from xml.etree import ElementTree
 from xml.parsers import expat
 
-PACKAGE = Path(__file__).resolve().parent
-PYCHARM_BUILD = "263.8311.32"
-INSPECTOR_HOME = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).resolve()
-PYCHARM = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
-INSPECTOR = PYCHARM / "Contents" / "bin" / "inspect.sh"
-USERS_JETBRAINS_CONFIG = Path.home() / "Library" / "Application Support" / "JetBrains"
-LICENSE = "pycharm.key"
-STOPPING_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
-PASSED_ENVIRONMENT = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
-INSPECTOR_TIMEOUT_SECONDS = 900
-INSPECTOR_MAX_HEAP = "6g"
-PROFILE_TEMPLATE = PACKAGE / "profile.xml"
-STORED_PROOFS = PACKAGE / "proofs.toml"
-STORED_ODOO_PROOFS = PACKAGE / "odoo-proofs.toml"
-ODOO_MANIFEST = "__manifest__.py"
-PYTHON_PACKAGE = "__init__.py"
-PLANTED_FOLDER = "inspect-python-planted-mistakes"
-ANALYZED_LINE_PREFIX = "Analyzing code in …/"
-SDK_REFRESH_LOGGER = "#com.jetbrains.python.sdk.PythonSdkUpdater$Trigger"
-LOG_RECORD = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} \[\s*\d+]\s+[A-Z]+ - (.*)$")
-SDK_REFRESH_RECORD = re.compile(
+PACKAGE: Final = Path(__file__).resolve().parent
+PYCHARM_BUILD: Final = "263.8311.32"
+INSPECTOR_HOME: Final = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).resolve()
+PYCHARM: Final = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
+INSPECTOR: Final = PYCHARM / "Contents" / "bin" / "inspect.sh"
+USERS_JETBRAINS_CONFIG: Final = Path.home() / "Library" / "Application Support" / "JetBrains"
+LICENSE: Final = "pycharm.key"
+STOPPING_SIGNALS: Final = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+PASSED_ENVIRONMENT: Final = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
+INSPECTOR_TIMEOUT_SECONDS: Final = 900
+INSPECTOR_MAX_HEAP: Final = "6g"
+PROFILE_TEMPLATE: Final = PACKAGE / "profile.xml"
+STORED_PROOFS: Final = PACKAGE / "proofs.toml"
+STORED_ODOO_PROOFS: Final = PACKAGE / "odoo-proofs.toml"
+ODOO_MANIFEST: Final = "__manifest__.py"
+PYTHON_PACKAGE: Final = "__init__.py"
+PLANTED_FOLDER: Final = "inspect-python-planted-mistakes"
+TEST_FOLDERS_SCOPE: Final = "inspect-python test folders"
+TEST_FOLDERS_PATTERN: Final = "file:tests//*||file:*/tests//*"
+ANALYZED_LINE_PREFIX: Final = "Analyzing code in …/"
+SDK_REFRESH_LOGGER: Final = "#com.jetbrains.python.sdk.PythonSdkUpdater$Trigger"
+LOG_RECORD: Final = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} \[\s*\d+]\s+[A-Z]+ - (.*)$")
+SDK_REFRESH_RECORD: Final = re.compile(
     r"#c\.j\.p\.s\.PythonSdkUpdater\$Trigger - (Starting|Finishing) SDK refresh for '(.*?)' "
     r"(?:triggered by|originally scheduled at) "
 )
-ANALYSIS_STARTED = "STDOUT - Scanning scope…"
-ANALYSIS_FINISHED = "STDOUT - Done."
-LAUNCH_RECORDS = (
+ANALYSIS_STARTED: Final = "STDOUT - Scanning scope…"
+ANALYSIS_FINISHED: Final = "STDOUT - Done."
+LAUNCH_RECORDS: Final = (
     "IDE STARTED",
     "args: inspect ",
     f"Level DEBUG is set for the following category: {SDK_REFRESH_LOGGER}",
     "IDE SHUTDOWN",
 )
-PACKAGE_READ_REFRESH = "PythonSdkUpdateProjectActivityKt$refreshPaths$"
-MODULE_SETTINGS_APPLIED = re.compile(r"JpsProjectModelSynchronizer - Attempt \d+: Changes were successfully applied")
-MODULES_REBUILT = re.compile(r"EntitiesOrphanageImpl - Update orphanage\. (\d+) modules added")
-RESULTS_INDEX = ".descriptions.json"
-POSTGRESQL_DIALECT = (
+PACKAGE_READ_REFRESH: Final = "PythonSdkUpdateProjectActivityKt$refreshPaths$"
+MODULE_SETTINGS_APPLIED: Final = re.compile(r"JpsProjectModelSynchronizer - Attempt \d+: Changes were successfully applied")
+MODULES_REBUILT: Final = re.compile(r"EntitiesOrphanageImpl - Update orphanage\. (\d+) modules added")
+RESULTS_INDEX: Final = ".descriptions.json"
+POSTGRESQL_DIALECT: Final = (
     '<project version="4"><component name="SqlDialectMappings"><file url="PROJECT" dialect="PostgreSQL" /></component></project>\n'
 )
-MARKETPLACE_DOWNLOAD = "https://plugins.jetbrains.com/plugin/download"
-PLUGINS = {
+MARKETPLACE_DOWNLOAD: Final = "https://plugins.jetbrains.com/plugin/download"
+PLUGINS: Final = {
     "io.github.mwassong.mapper-guard": "0.1.7",
     "com.github.chbndrhnns.betterpy": "2026.11.2+263",
     "ru.meanmail.plugin.pyannotations": "2026.1",
@@ -68,8 +71,8 @@ PLUGINS = {
     "net.sjrx.intellij.plugins.systemdunitfiles": "242.261111.978",
     "dev.protsenko.security-linter": "2.0.21",
 }
-ODOO_PLUGINS = {"dev.ngocta.pycharm-odoo": "2026.8.17-263"}
-ODOO_INSPECTIONS_OFF = ("CssUnusedSymbol",)
+ODOO_PLUGINS: Final = {"dev.ngocta.pycharm-odoo": "2026.8.17-263"}
+ODOO_INSPECTIONS_OFF: Final = ("CssUnusedSymbol",)
 
 
 class InspectionUnknownError(Exception):
@@ -97,8 +100,8 @@ class Adoption:
         return ODOO_INSPECTIONS_OFF if self.odoo else ()
 
 
-GENERAL = Adoption(odoo=False)
-ODOO = Adoption(odoo=True)
+GENERAL: Final = Adoption(odoo=False)
+ODOO: Final = Adoption(odoo=True)
 
 
 @dataclass(frozen=True)
@@ -137,7 +140,7 @@ class Finding:
         return f"{self.file}:{self.line}:{self.column}: {self.description} [{self.inspection}]"
 
 
-PROOFS = {
+PROOFS: Final = {
     "the standard library resolves": ("canary.py", 5, "PyUnresolvedReferencesInspection"),
     "Mapper Guard": ("mapper_guard.py", 12, "SqlaReference"),
     "BetterPy": ("test_betterpy.py", 1, "PytestFixtureUninjectedReferenceInspection"),
@@ -152,6 +155,7 @@ PROOFS = {
     "unreachable code": ("unreachable.py", 3, "PyUnreachableCodeInspection"),
     "augmented assignment": ("augmented_assignment.py", 2, "PyAugmentAssignmentInspection"),
     "missing type hints": ("missing_type_hints.py", 1, "PyMissingTypeHintsInspection"),
+    "asserts outside tests": ("asserts.py", 2, "AssertInspection"),
     "Markdown": ("README.md", 3, "MarkdownUnresolvedFileReference"),
     ".env files": (".env.example", 2, "DotEnvDuplicateKeyInspection"),
     "ShellCheck": ("shellcheck.sh", 2, "ShellCheck"),
@@ -159,7 +163,7 @@ PROOFS = {
     "JavaScript constants": ("javascript.js", 8, "JSConstantReassignment"),
     "JavaScript declarations": ("javascript.js", 12, "JSDuplicatedDeclaration"),
 }
-ODOO_PROOFS = {
+ODOO_PROOFS: Final = {
     "Odoo manifest modules": ("odoo_proof/__manifest__.py", 3, "PyUnresolvedReferencesInspection"),
     "Odoo manifest data files": ("odoo_proof/__manifest__.py", 6, "PyUnresolvedReferencesInspection"),
     "Odoo relational models": ("odoo_proof/models.py", 12, "PyUnresolvedReferencesInspection"),
@@ -685,6 +689,7 @@ def copy_project(repository: Path, files: list[str], project: Path, adoption: Ad
         copy_files(repository, files, project)
         inherit_private_sdk_in_modules(project, files)
         plant_proofs(project / PLANTED_FOLDER, adoption)
+        define_test_folders_scope(project)
         set_sql_dialect_if_unset(project)
         configure_plain_project(project)
         copy_environment(environment, private_env)
@@ -741,6 +746,13 @@ def set_sql_dialect_if_unset(project: Path) -> None:
 
 def is_uv_project(project: Path) -> bool:
     return (project / "pyproject.toml").is_file() and (project / "uv.lock").is_file()
+
+
+def define_test_folders_scope(project: Path) -> None:
+    scopes = project / ".idea" / "scopes"
+    scopes.mkdir(parents=True, exist_ok=True)
+    scope = f'<scope name="{TEST_FOLDERS_SCOPE}" pattern="{TEST_FOLDERS_PATTERN}" />'
+    (scopes / "inspect_python_test_folders.xml").write_text(f'<component name="DependencyValidationManager">{scope}</component>\n')
 
 
 def configure_plain_project(project: Path) -> None:

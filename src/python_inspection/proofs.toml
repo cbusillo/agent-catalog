@@ -37,6 +37,12 @@ def canary() -> None:
     Path().no_such_method()
 '''
 
+"asserts.py" = '''
+def require_positive(value: int) -> int:
+    assert value > 0
+    return value
+'''
+
 "augmented_assignment.py" = '''
 def advance(total: int, step: int) -> int:
     total = total + step

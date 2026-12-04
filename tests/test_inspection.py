@@ -853,6 +853,18 @@ def test_unused_css_is_reported_outside_odoo_repositories_whose_markup_odoo_rend
     assert not is_unused_css_checked(ODOO)
 
 
+def test_asserts_in_test_folders_are_exempt_through_the_scope_the_copy_defines(tmp_path: Path) -> None:
+    inspection.define_test_folders_scope(tmp_path)
+    profile, _ = inspection.write_run_settings("3.15", run_in(tmp_path / "run"))
+
+    defined = ElementTree.parse(tmp_path / ".idea/scopes/inspect_python_test_folders.xml").find("scope")  # noqa: S314 written by the code under test
+    assert_tool = ElementTree.parse(profile).find(".//inspection_tool[@class='AssertInspection']")  # noqa: S314 written by the code under test
+    assert defined is not None and assert_tool is not None
+    exempt = assert_tool.find("scope")
+    assert exempt is not None and exempt.get("enabled") == "false"
+    assert exempt.get("name") == defined.get("name")
+
+
 def test_pycharm_resolves_its_home_and_environment_inside_its_run_folder(tmp_path: Path) -> None:
     run = run_in(tmp_path)
 
