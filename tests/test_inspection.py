@@ -57,6 +57,9 @@ table.write(saved)
 disabled_list = pathlib.Path(settings["idea.config.path"]) / "disabled_plugins.txt"
 disabled = disabled_list.read_text().split() if disabled_list.exists() else []
 loaded = {{plugin.name for plugin in pathlib.Path(settings["idea.plugins.path"]).iterdir()}} - set(disabled)
+lent = pathlib.Path(settings["idea.config.path"]) / {license!r}
+if lent.exists():
+    pathlib.Path({calls!r} + "-license").write_text(f"{{lent.stat().st_mode & 0o777:o}} {{lent.read_text()}}")
 with pathlib.Path({calls!r}).open("a") as calls:
     calls.write(project.name + "\\n")
 time.sleep({seconds})
@@ -117,18 +120,18 @@ def set_reports(home: Path, reports: list[tuple[str, int, str, str | None]]) -> 
 def write_build(app: Path, build: str) -> None:
     metadata = app / "Contents" / "Resources" / "product-info.json"
     metadata.parent.mkdir(parents=True, exist_ok=True)
-    metadata.write_text(json.dumps({"productCode": "PY", "buildNumber": build}))
+    metadata.write_text(json.dumps({"productCode": "PY", "buildNumber": build, "dataDirectoryName": "PyCharm-under-test"}))
 
 
 def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: int = 0, *, pinned: bool = False) -> Path:
     inspector_home = home / "inspector-home"
     if pinned:
         app = inspector_home / "ides" / inspection.PYCHARM_BUILD / "PyCharm.app"
-        write_build(app, inspection.PYCHARM_BUILD)
         monkeypatch.delenv("INSPECT_PYTHON_PYCHARM", raising=False)
     else:
         app = home / "PyCharm.app"
         monkeypatch.setenv("INSPECT_PYTHON_PYCHARM", str(app))
+    write_build(app, inspection.PYCHARM_BUILD)
     pycharm, calls = app / "Contents", home / "inspector-calls"
     (pycharm / "bin").mkdir(parents=True)
     script = FAKE_INSPECTOR.format(
@@ -139,6 +142,7 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: i
         unanalysed=str(home / "unanalysed.json"),
         index=ONE_INSPECTION_INDEX,
         launch_log=str(home / "launch.log"),
+        license=inspection.LICENSE,
     )
     (pycharm / "bin" / "inspect.sh").write_text(script)
     (pycharm / "bin" / "inspect.sh").chmod(0o755)
@@ -150,6 +154,22 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, seconds: i
     for adoption in (GENERAL, ODOO):
         (inspection.adopted_plugins(adoption) / MAPPER_GUARD).mkdir(parents=True)
     return calls
+
+
+@pytest.fixture(autouse=True)
+def users_jetbrains_config_outside_the_real_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "users-home"
+    monkeypatch.setenv("HOME", str(home))
+    config = home / "Library" / "Application Support" / "JetBrains"
+    monkeypatch.setattr(inspection, "USERS_JETBRAINS_CONFIG", config)
+    return config
+
+
+def own_license(users_jetbrains_config: Path) -> Path:
+    owned = users_jetbrains_config / "PyCharm-under-test" / inspection.LICENSE
+    owned.parent.mkdir(parents=True)
+    owned.write_text("licensed")
+    return owned
 
 
 def only_run_folder() -> Path:
@@ -328,6 +348,57 @@ def test_ide_settings_recorded_in_an_earlier_run_do_not_reach_the_next(tmp_path:
 
     assert inspection.inspect_repository(repository) == []
     assert not recorded.exists()
+
+
+def test_the_users_license_reaches_pycharm_readable_only_by_them_and_is_gone_from_the_kept_run_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, users_jetbrains_config_outside_the_real_home: Path
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    owned = own_license(users_jetbrains_config_outside_the_real_home)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    permissive = os.umask(0)
+    try:
+        assert inspection.inspect_repository(repository) == []
+    finally:
+        os.umask(permissive)
+
+    assert Path(f"{calls}-license").read_text() == "600 licensed"
+    assert not (only_run_folder() / "config" / inspection.LICENSE).exists()
+    assert owned.read_text() == "licensed"
+
+
+def test_a_machine_without_a_license_inspects_without_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+
+    assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})) == []
+
+    assert not Path(f"{calls}-license").exists()
+
+
+def test_a_pycharm_that_does_not_name_its_config_folder_inspects_without_a_license(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, users_jetbrains_config_outside_the_real_home: Path
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    own_license(users_jetbrains_config_outside_the_real_home)
+    (inspection.PYCHARM / "Contents" / "Resources" / "product-info.json").write_text("{}")
+
+    assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})) == []
+
+    assert not Path(f"{calls}-license").exists()
+
+
+def test_a_launch_that_fails_keeps_no_license_in_the_run_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, users_jetbrains_config_outside_the_real_home: Path
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch, seconds=30)
+    monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 2)
+    own_license(users_jetbrains_config_outside_the_real_home)
+
+    with pytest.raises(InspectionUnknownError, match="did not finish"):
+        inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
+
+    assert Path(f"{calls}-license").exists()
+    assert not (only_run_folder() / "config" / inspection.LICENSE).exists()
 
 
 def test_a_repository_finding_cannot_satisfy_a_proof(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -902,6 +973,23 @@ def test_a_pycharm_that_outlives_its_killed_inspection_keeps_its_folder_and_buil
     wait_until_unused(orphaned)
     inspection.remove_finished_runs(orphaned.parent)
     assert not orphaned.exists()
+
+
+@pytest.mark.parametrize("stopping", inspection.STOPPING_SIGNALS)
+def test_a_signal_during_the_launch_answers_unknown_and_keeps_no_license_in_the_run_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, users_jetbrains_config_outside_the_real_home: Path, stopping: int
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch, seconds=30)
+    own_license(users_jetbrains_config_outside_the_real_home)
+    driver = start_inspection(
+        make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}), inspection.INSPECTOR_HOME, inspection.PYCHARM
+    )
+    wait_for_launch(calls, 1)
+    driver.send_signal(stopping)
+
+    assert driver.wait(timeout=20) == 2
+    assert Path(f"{calls}-license").exists()
+    assert not (only_run_folder() / "config" / inspection.LICENSE).exists()
 
 
 def test_a_build_another_home_inspects_with_is_kept_until_that_inspection_ends(
