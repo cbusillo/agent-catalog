@@ -1513,15 +1513,31 @@ def test_a_rotated_launch_log_is_unknown(tmp_path: Path, monkeypatch: pytest.Mon
         inspection.read_inspection_log(tmp_path)
 
 
-def test_a_repository_without_an_odoo_addon_is_inspected_without_odoo_ide_or_its_proofs(
+REPOSITORY_SOURCE = "def finish() -> int:\n    raise RuntimeError\n    return 0\n"
+REPOSITORY_REPORT = ("app.py", 3, "PyUnreachableCodeInspection", None)
+REPOSITORY_FINDING = Finding("app.py", 3, 1, "PyUnreachableCodeInspection", "PyUnreachableCodeInspection")
+
+
+def test_a_repository_without_an_odoo_addon_gets_its_findings_without_odoo_ide_or_its_proofs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
-    set_reports(tmp_path, planted_reports())
-    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    set_reports(tmp_path, [*planted_reports(), REPOSITORY_REPORT])
+    repository = make_repository(tmp_path / "repo", {"app.py": REPOSITORY_SOURCE})
 
-    assert inspection.inspect_repository(repository) == []
+    assert inspection.inspect_repository(repository) == [REPOSITORY_FINDING]
     assert f"with {len(PROOFS)} planted mistakes" in capsys.readouterr().err
+
+
+def test_an_odoo_repository_whose_proofs_are_caught_gets_its_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    set_reports(tmp_path, [*planted_reports(ODOO.proofs), REPOSITORY_REPORT])
+    repository = make_repository(tmp_path / "repo", {"app.py": REPOSITORY_SOURCE, **ODOO_ADDON})
+
+    assert inspection.inspect_repository(repository) == [REPOSITORY_FINDING]
+    assert f"with {len(ODOO.proofs)} planted mistakes" in capsys.readouterr().err
 
 
 def test_an_odoo_repository_whose_odoo_proofs_are_not_caught_answers_unknown(

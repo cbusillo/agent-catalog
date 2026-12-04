@@ -143,6 +143,7 @@ PROOFS = {
     "SQL in Python": ("sql.py", 3, "Annotator"),
     "compose files": ("compose.yaml", 4, "ComposeUnknownKeys"),
     "GitHub workflows": (".github/workflows/proof.yml", 8, "IllegalJobDependency"),
+    "unreachable code": ("unreachable.py", 3, "PyUnreachableCodeInspection"),
     "Markdown": ("README.md", 3, "MarkdownUnresolvedFileReference"),
     ".env files": (".env.example", 2, "DotEnvDuplicateKeyInspection"),
     "ShellCheck": ("shellcheck.sh", 2, "ShellCheck"),
