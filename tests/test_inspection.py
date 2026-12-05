@@ -22,12 +22,15 @@ import pytest
 
 from python_inspection import inspection
 from python_inspection.inspection import (
+    ADVISORY_PROOFS,
+    ADVISORY_SEVERITIES,
     GENERAL,
     ODOO,
     ODOO_PROOFS,
     PLANTED_FOLDER,
     PROOFS,
     Finding,
+    Inspection,
     InspectionUnknownError,
     Run,
     read_findings,
@@ -47,6 +50,7 @@ HUNG_AFTER_SECONDS = 300
 ONE_INSPECTION_INDEX = json.dumps({"groups": [{"name": "Python", "inspections": [{"shortName": "PyTypeChecker"}]}]})
 FAKE_INSPECTOR = """#!{python}
 import fcntl, json, os, pathlib, subprocess, sys
+PROSE_SEVERITIES = dict(GrazieInspection="GRAMMAR_ERROR", GrazieStyle="STYLE_SUGGESTION", SpellCheckingInspection="TYPO")
 from xml.etree import ElementTree
 project, output = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[3])
 settings = dict(line.split("=", 1) for line in pathlib.Path(os.environ["PYCHARM_PROPERTIES"]).read_text().splitlines())
@@ -91,7 +95,7 @@ extra_names = json.loads(extra_analysis.read_text()) if extra_analysis.exists() 
 print("".join(f"Analyzing code in {{name}}\\n" for name in extra_names))
 problems = [
     dict(file=path if path.startswith("/") else "file://$PROJECT_DIR$/" + path, line=line, offset=0,
-         problem_class=dict(id=check), description=check)
+         problem_class=dict(id=check, severity=PROSE_SEVERITIES.get(check, "WARNING")), description=check)
     for path, line, check, plugin in json.loads(pathlib.Path({reports!r}).read_text())
     if (path.startswith("/") or (project / path).is_file()) and (plugin is None or plugin in loaded) and in_scope(path)
 ]
@@ -128,7 +132,7 @@ def every_proof_caught() -> list[Finding]:
 def planted_reports(proofs: dict[str, tuple[str, int, str]] = PROOFS) -> list[tuple[str, int, str, str | None]]:
     return [
         (f"{PLANTED_FOLDER}/{file}", line, check, MAPPER_GUARD if check == "SqlaReference" else None)
-        for file, line, check in proofs.values()
+        for file, line, check in (proofs | ADVISORY_PROOFS).values()
     ]
 
 
@@ -279,7 +283,7 @@ def test_an_unignored_environment_is_not_source_but_a_tracked_environment_file_i
     calls = install_fake_pycharm(tmp_path, monkeypatch)
     repo = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
     (repo / ".gitignore").unlink()
-    assert inspection.inspect_repository(repo) == []
+    assert inspection.inspect_repository(repo).findings == []
     calls.unlink()
     (repo / ".venv" / "pyvenv.cfg").write_text("include-system-site-packages = false\n")
     assert inspection.run_quietly(["git", "add", "-f", ".venv/pyvenv.cfg"], repo).returncode == 0
@@ -314,7 +318,7 @@ def test_shared_module_settings_reach_the_ide_and_keep_their_findings(tmp_path: 
     )
     set_reports(tmp_path, [*planted_reports(), (module, 1, "ExampleInspection", None)])
 
-    assert inspection.inspect_repository(repo) == [Finding(module, 1, 1, "ExampleInspection", "ExampleInspection")]
+    assert inspection.inspect_repository(repo).findings == [Finding(module, 1, 1, "ExampleInspection", "ExampleInspection")]
     assert (only_run_folder() / "project" / module).read_text() == content
     (repo / ".idea" / "data.xml").write_text("<application-data />")
     assert inspection.run_quietly(["git", "add", "-f", ".idea/data.xml"], repo).returncode == 0
@@ -326,8 +330,8 @@ def test_one_launch_inspects_the_repository_and_the_planted_mistakes(tmp_path: P
     calls = install_fake_pycharm(tmp_path, monkeypatch)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
 
-    assert inspection.inspect_repository(repository) == []
-    assert inspection.inspect_repository(repository) == []
+    assert inspection.inspect_repository(repository).findings == []
+    assert inspection.inspect_repository(repository).findings == []
     assert calls.read_text().split() == ["project", "project"]
 
 
@@ -357,14 +361,14 @@ def test_a_removed_plugin_answers_unknown_naming_its_check(tmp_path: Path, monke
 def test_ide_settings_recorded_in_an_earlier_run_do_not_reach_the_next(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
-    assert inspection.inspect_repository(repository) == []
+    assert inspection.inspect_repository(repository).findings == []
     earlier = only_run_folder()
     (earlier / "config" / "options").mkdir(parents=True, exist_ok=True)
     (earlier / "config" / "disabled_plugins.txt").write_text(f"{MAPPER_GUARD}\n")
     recorded = earlier / "config" / "options" / "nodejs.xml"
     recorded.write_text("<application />")
 
-    assert inspection.inspect_repository(repository) == []
+    assert inspection.inspect_repository(repository).findings == []
     assert not recorded.exists()
 
 
@@ -376,7 +380,7 @@ def test_the_users_license_reaches_pycharm_readable_only_by_them_and_is_gone_fro
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
     permissive = os.umask(0)
     try:
-        assert inspection.inspect_repository(repository) == []
+        assert inspection.inspect_repository(repository).findings == []
     finally:
         os.umask(permissive)
 
@@ -388,7 +392,7 @@ def test_the_users_license_reaches_pycharm_readable_only_by_them_and_is_gone_fro
 def test_a_machine_without_a_license_inspects_without_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = install_fake_pycharm(tmp_path, monkeypatch)
 
-    assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})) == []
+    assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})).findings == []
 
     assert not Path(f"{calls}-license").exists()
 
@@ -400,7 +404,7 @@ def test_a_pycharm_that_does_not_name_its_config_folder_inspects_without_a_licen
     own_license(users_jetbrains_config_outside_the_real_home)
     (inspection.PYCHARM / "Contents" / "Resources" / "product-info.json").write_text("{}")
 
-    assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})) == []
+    assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})).findings == []
 
     assert not Path(f"{calls}-license").exists()
 
@@ -586,8 +590,8 @@ def test_a_finding_reaches_the_output_and_fails_the_command(
 ) -> None:
     mistake = Finding("src/app/mistake.py", 3, 9, "PyTypeCheckerInspection", "Expected type 'int'")
 
-    def inspect_with_one_mistake(_repository: Path) -> list[Finding]:
-        return [mistake]
+    def inspect_with_one_mistake(_repository: Path) -> Inspection:
+        return Inspection([mistake], [], [])
 
     monkeypatch.setattr(inspection, "inspect_repository", inspect_with_one_mistake)
 
@@ -1035,7 +1039,7 @@ def test_another_projects_finding_at_the_catalogs_proof_path_reaches_the_caller(
     set_reports(tmp_path, [*planted_reports(), (proof, 1, "Example", None)])
     repository = make_repository(tmp_path / "other", {"app.py": "x = 1\n", proof: "x = 1\n"})
 
-    assert inspection.inspect_repository(repository) == [Finding(proof, 1, 1, "Example", "Example")]
+    assert inspection.inspect_repository(repository).findings == [Finding(proof, 1, 1, "Example", "Example")]
 
 
 def test_a_checked_in_sql_dialect_is_kept(tmp_path: Path) -> None:
@@ -1078,7 +1082,7 @@ def test_an_update_keeps_the_previous_build_until_the_new_one_catches_the_proofs
 
     set_reports(tmp_path, [*planted_reports(), ("app.py", 1, "PyTypeChecker", None)])
     for _ in range(2):
-        assert inspection.inspect_repository(repository) == [Finding("app.py", 1, 1, "PyTypeChecker", "PyTypeChecker")]
+        assert inspection.inspect_repository(repository).findings == [Finding("app.py", 1, 1, "PyTypeChecker", "PyTypeChecker")]
         assert not previous.exists()
         assert inspection.PYCHARM.is_dir()
 
@@ -1091,10 +1095,10 @@ def test_a_build_another_inspection_is_using_is_retired_only_after_it_finishes(
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
 
     with inspection.locked(previous.parent, fcntl.LOCK_SH):
-        assert inspection.inspect_repository(repository) == []
+        assert inspection.inspect_repository(repository).findings == []
         assert (previous / "Contents" / "bin" / "inspect.sh").is_file()
 
-    assert inspection.inspect_repository(repository) == []
+    assert inspection.inspect_repository(repository).findings == []
     assert not previous.exists()
 
 
@@ -1264,11 +1268,11 @@ def test_a_build_another_home_inspects_with_is_kept_until_that_inspection_ends(
         other = inspections.start(other_repository, other_home, borrowed)
         wait_for_launches(calls, 1, lambda: other.poll() is None)
 
-        assert inspection.inspect_repository(repository) == []
+        assert inspection.inspect_repository(repository).findings == []
         assert (borrowed / "Contents" / "bin" / "inspect.sh").is_file()
 
     assert wait_for_exit(other) == 0
-    assert inspection.inspect_repository(repository) == []
+    assert inspection.inspect_repository(repository).findings == []
     assert not borrowed.exists()
 
 
@@ -1285,7 +1289,7 @@ def test_a_build_being_retired_cannot_be_taken_until_it_is_gone(tmp_path: Path, 
 
     monkeypatch.setattr(inspection, "run_installer", retire_while_another_home_tries_to_take_it)
 
-    assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})) == []
+    assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})).findings == []
     assert taken_during_retirement == [False]
     assert not previous.exists()
 
@@ -1299,7 +1303,7 @@ def test_inspections_started_together_each_answer_in_their_own_folder(
 
     def inspect(repository: Path) -> None:
         try:
-            answers[repository] = inspection.inspect_repository(repository)
+            answers[repository] = inspection.inspect_repository(repository).findings
         except InspectionUnknownError as error:
             answers[repository] = error
 
@@ -1323,7 +1327,7 @@ def test_a_later_inspection_removes_finished_run_folders_and_keeps_running_ones(
         (folder / "system").mkdir(parents=True)
 
     with inspection.locked(running, fcntl.LOCK_SH):
-        assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})) == []
+        assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})).findings == []
 
     assert not finished.exists()
     assert (running / "system").is_dir()
@@ -1476,7 +1480,7 @@ def test_files_git_treats_as_binary_need_not_be_analysed(tmp_path: Path, monkeyp
     (repository / "icon.png").write_bytes(b"\x89PNG\x00\x01")
     skip_analysis(tmp_path, ["icon.png", "lib.min.js"])
 
-    assert inspection.inspect_repository(repository) == []
+    assert inspection.inspect_repository(repository).findings == []
 
 
 def test_an_unanalysed_text_file_the_repository_does_not_mark_answers_unknown(
@@ -1625,7 +1629,7 @@ def test_a_repository_without_an_odoo_addon_gets_its_findings_without_odoo_ide_o
     set_reports(tmp_path, [*planted_reports(), REPOSITORY_REPORT])
     repository = make_repository(tmp_path / "repo", {"app.py": REPOSITORY_SOURCE})
 
-    assert inspection.inspect_repository(repository) == [REPOSITORY_FINDING]
+    assert inspection.inspect_repository(repository).findings == [REPOSITORY_FINDING]
     assert f"with {len(PROOFS)} planted mistakes" in capsys.readouterr().err
 
 
@@ -1636,7 +1640,7 @@ def test_an_odoo_repository_whose_proofs_are_caught_gets_its_findings(
     set_reports(tmp_path, [*planted_reports(ODOO.proofs), REPOSITORY_REPORT])
     repository = make_repository(tmp_path / "repo", {"app.py": REPOSITORY_SOURCE, **ODOO_ADDON})
 
-    assert inspection.inspect_repository(repository) == [REPOSITORY_FINDING]
+    assert inspection.inspect_repository(repository).findings == [REPOSITORY_FINDING]
     assert f"with {len(ODOO.proofs)} planted mistakes" in capsys.readouterr().err
 
 
@@ -2018,7 +2022,7 @@ def test_a_prepared_repository_is_launched_on_the_copy_folder_and_answers_clean(
     calls = install_fake_pycharm(tmp_path, monkeypatch)
     repository, _ = repository_declaring(tmp_path, preparing())
 
-    assert inspection.inspect_repository(repository) == []
+    assert inspection.inspect_repository(repository).findings == []
 
     arguments = json.loads(Path(f"{calls}-arguments").read_text())
     assert arguments[-2] == "-d"
@@ -2225,7 +2229,7 @@ def test_a_scoped_run_drops_only_findings_in_attached_files_that_share_a_selecte
     set_reports(tmp_path, [*planted_reports(), (str(twin), 1, "InAttachedTwin", None)])
     (tmp_path / "extra-analysis.json").write_text(json.dumps([str(twin)]))
 
-    assert inspection.inspect_repository(repository, ["odoo/__init__.py"]) == []
+    assert inspection.inspect_repository(repository, ["odoo/__init__.py"]).findings == []
     assert launched_scope(calls) == f"file:odoo/__init__.py||file:{PLANTED_FOLDER}//*"
 
     elsewhere = twin.parent / "models.py"
@@ -2406,3 +2410,123 @@ def test_an_attached_twin_never_stands_in_for_the_repository_file_in_the_analysi
 
     with pytest.raises(InspectionUnknownError, match=answer):
         inspection.inspect_repository(repository, ["odoo/__init__.py"])
+
+
+@pytest.mark.parametrize(
+    ("arguments", "verdict"),
+    [
+        ([], "clean: repo"),
+        (["app.py"], "clean: 1 named file of repo"),
+        (["--changed", "--base", "main"], "clean: 1 changed file of repo"),
+        (["--backlog", "--base", "main"], "clean: 1 touched file of repo, whole project inspected"),
+    ],
+)
+def test_prose_findings_are_shown_after_the_verdict_and_never_block_it(
+    arguments: list[str], verdict: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = branched_repository(tmp_path, monkeypatch)
+    (repository / "app.py").write_text("x = 2\n")
+    set_reports(tmp_path, [*planted_reports(), ("app.py", 1, "GrazieStyle", None), ("app.py", 1, "GrazieInspection", None)])
+
+    assert inspection.main(arguments) == 0
+    assert capsys.readouterr().out == (
+        f"{verdict}\n"
+        "advisory: 2 spelling, grammar or style notes, never blocking:\n"
+        "app.py:1:1: GrazieInspection [GrazieInspection]\n"
+        "app.py:1:1: GrazieStyle [GrazieStyle]\n"
+    )
+
+
+def test_prose_findings_beside_a_real_finding_leave_the_count_and_exit_code_to_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    branched_repository(tmp_path, monkeypatch)
+    set_reports(tmp_path, [*planted_reports(), ("app.py", 1, "Mistake", None), ("old.py", 1, "SpellCheckingInspection", None)])
+
+    assert inspection.main(["app.py", "old.py"]) == 1
+    assert capsys.readouterr().out == (
+        "app.py:1:1: Mistake [Mistake]\n"
+        "1 finding in 2 named files of repo\n"
+        "advisory: 1 spelling, grammar or style note, never blocking:\n"
+        "old.py:1:1: SpellCheckingInspection [SpellCheckingInspection]\n"
+    )
+
+
+def test_a_prose_check_that_misses_its_planted_mistake_is_an_advisory_line_not_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    branched_repository(tmp_path, monkeypatch)
+    set_reports(tmp_path, [report for report in planted_reports() if report[2] != "SpellCheckingInspection"])
+
+    assert inspection.main(["app.py"]) == 0
+    assert capsys.readouterr().out == (
+        "clean: 1 named file of repo\nadvisory: spelling did not catch the planted prose mistake, so its silence proves nothing\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("severity", "advisory"),
+    [
+        ("TYPO", True),
+        ("GRAMMAR_ERROR", True),
+        ("STYLE_SUGGESTION", True),
+        ("WEAK WARNING", False),
+        ("WARNING", False),
+        ("ERROR", False),
+    ],
+)
+def test_a_finding_is_advisory_by_the_severity_pycharm_reports_not_by_its_check(
+    tmp_path: Path, severity: str, *, advisory: bool
+) -> None:
+    problem = pycharm_problem("app.py", 1, "GrazieInspection")
+    problem["problem_class"]["severity"] = severity
+
+    [finding] = read_findings(write_pycharm_results(tmp_path, [problem]))
+
+    assert finding.is_advisory is advisory
+
+
+def test_a_report_without_a_severity_is_unknown_since_a_finding_could_not_be_classed(tmp_path: Path) -> None:
+    problem = pycharm_problem("app.py", 1, "GrazieInspection")
+    del problem["problem_class"]["severity"]
+
+    with pytest.raises(InspectionUnknownError, match="cannot read"):
+        read_findings(write_pycharm_results(tmp_path, [problem]))
+
+
+def test_the_profile_gives_the_prose_checks_and_only_them_an_advisory_severity() -> None:
+    tools = ElementTree.parse(inspection.PROFILE_TEMPLATE).getroot().iter("inspection_tool")  # noqa: S314 the package's own profile
+    advisory = {tool.get("class") for tool in tools if tool.get("enabled") == "true" and tool.get("level") in ADVISORY_SEVERITIES}
+
+    assert advisory == {check for _, _, check in ADVISORY_PROOFS.values()}
+
+
+def test_each_planted_prose_mistake_sits_on_its_proof_line() -> None:
+    lines = inspection.read_stored_proofs(GENERAL)["prose.md"].splitlines()
+    mistakes = {"grammar": "greetings is", "style": "very unique", "spelling": "mispelled"}
+
+    assert {name: lines[line - 1] for name, (_, line, _) in ADVISORY_PROOFS.items()} == {
+        name: next(line for line in lines if mistake in line) for name, mistake in mistakes.items()
+    }
+
+
+def test_a_tracked_dictionary_reaches_the_copy_as_a_project_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = branched_repository(tmp_path, monkeypatch)
+    dictionary = Path(".idea") / "dictionaries" / "project.xml"
+    words = '<component name="ProjectDictionaryState"><dictionary name="project"><words><w>zorblax</w></words></dictionary>'
+    words += "</component>\n"
+    (repository / dictionary).parent.mkdir(parents=True)
+    (repository / dictionary).write_text(words)
+    git(repository, "add", dictionary.as_posix())
+
+    assert inspection.inspect_repository(repository).findings == []
+
+    assert "copied as project settings: .idea/dictionaries/project.xml" in capsys.readouterr().err
+    [copied] = (tmp_path / "inspector-home" / "runs").glob(f"*/project/{dictionary}")
+    assert copied.read_text() == words

@@ -21,8 +21,10 @@
     <inspection_tool class="UndefinedAction" enabled="false" level="WARNING" enabled_by_default="false" />
     <inspection_tool class="DependenciesInspection" enabled="false" level="WARNING" enabled_by_default="false" />
     <inspection_tool class="SqlResolveInspection" enabled="false" level="WARNING" enabled_by_default="false" />
-    <inspection_tool class="GrazieInspection" enabled="false" level="WARNING" enabled_by_default="false" />
-    <inspection_tool class="GrazieStyle" enabled="false" level="WARNING" enabled_by_default="false" />
+    <!-- Prose checks are advisory: the tool shows findings at these three severities and never counts them. -->
+    <inspection_tool class="GrazieInspection" enabled="true" level="GRAMMAR_ERROR" enabled_by_default="true" />
+    <inspection_tool class="GrazieStyle" enabled="true" level="STYLE_SUGGESTION" enabled_by_default="true" />
+    <inspection_tool class="SpellCheckingInspection" enabled="true" level="TYPO" enabled_by_default="true" />
     <inspection_tool class="UnionWithNoneInspection" enabled="false" level="WARNING" enabled_by_default="false" />
     <inspection_tool class="InsecureHashInspection" enabled="false" level="WARNING" enabled_by_default="false" />
     <inspection_tool class="OsChmodInspection" enabled="false" level="WARNING" enabled_by_default="false" />
