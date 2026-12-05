@@ -4,6 +4,35 @@ umask 077
 unset CDPATH
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+# As timeout -k 5 SECONDS does, without needing GNU coreutils, which stock macOS 15 lacks: the command runs in its own
+# process group, which gets TERM at the deadline and KILL five seconds later; a run stopped this way returns 124.
+limited() {
+    local status=0 command watcher marker
+    marker=$(mktemp "${TMPDIR:-/tmp}/harness-test-deadline.XXXXXX")
+    rm -f -- "$marker"
+    set -m
+    "$@" <&0 &
+    command=$!
+    (
+        sleep "$seconds"
+        : > "$marker"
+        kill -s TERM -- "-$command" 2>/dev/null || exit 0
+        sleep 5
+        kill -s KILL -- "-$command" 2>/dev/null
+    ) < /dev/null > /dev/null 2>&1 &
+    watcher=$!
+    set +m
+    # Job control makes bash report a stopped job on its own stderr, which is the arm's evidence file here.
+    wait "$command" 2>/dev/null || status=$?
+    kill -s KILL -- "-$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    if [[ -e $marker ]]; then
+        rm -f -- "$marker"
+        status=124
+    fi
+    return "$status"
+}
 [[ $# == 4 ]] || fail 'Usage: compare claude|codex CONTROL_DIR CANDIDATE_DIR EVIDENCE_PARENT < task.txt'
 [[ -n $2 && -n $3 && -n $4 ]] || fail 'Supply both case directories and an existing evidence parent.'
 case $1 in
@@ -22,18 +51,17 @@ parent=$(cd -- "$4" && pwd -P)
 [[ "$control/" != "$candidate/"* && "$candidate/" != "$control/"* ]] || fail 'Use two separate, non-nested case directories.'
 [[ "$parent/" != "$control/"* && "$parent/" != "$candidate/"* ]] || fail 'Keep the evidence outside both cases.'
 command -v "$provider" >/dev/null || fail "Install $provider before running the comparison."
-command -v timeout >/dev/null || fail 'Install the timeout utility before running the comparison.'
 command -v jq >/dev/null || fail 'Install jq before running the comparison.'
 output=$(mktemp -d "$parent/harness-test.XXXXXX")
 printf 'Evidence: %s\n' "$output"
 cat > "$output/task.txt"
 jq -eRs 'test("\\S")' "$output/task.txt" >/dev/null || fail 'Supply a nonblank task on stdin.'
 printf 'harness=%s\nrequested_model=%s\nrequested_effort=%s\ntimeout_seconds=%s\n' "$provider" "$model" "$effort" "$seconds" > "$output/request.txt"
-timeout -k 5 "$seconds" "$provider" --version >> "$output/request.txt" || fail "Could not read the $provider version; see $output."
+limited "$provider" --version >> "$output/request.txt" || fail "Could not read the $provider version; see $output."
 
 run_arm() {
     local status=0
-    timeout -k 5 "$seconds" "$@" < "$output/task.txt" 2> "$output/$arm.stderr" || status=$?
+    limited "$@" < "$output/task.txt" 2> "$output/$arm.stderr" || status=$?
     printf '%s\n' "$status" > "$output/$arm.exit"
     case $status in
         0) return 0 ;;

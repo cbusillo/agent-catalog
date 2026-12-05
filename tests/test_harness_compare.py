@@ -28,6 +28,7 @@ def test_stalled_control_keeps_evidence_and_skips_candidate(tmp_path: Path) -> N
     )
 
     assert result.returncode != 0
+    assert calls.exists(), result.stderr
     assert calls.read_text().splitlines() == [str(control.resolve())]
     (trial,) = evidence.iterdir()
     assert (trial / "control.stderr").read_text().strip() == "partial output"
