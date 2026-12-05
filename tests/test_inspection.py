@@ -2,6 +2,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -65,6 +66,7 @@ if lent.exists():
     pathlib.Path({calls!r} + "-license").write_text(f"{{lent.stat().st_mode & 0o777:o}} {{lent.read_text()}}")
 with pathlib.Path({calls!r}).open("a") as calls:
     calls.write(project.name + "\\n")
+pathlib.Path({calls!r} + "-arguments").write_text(json.dumps(sys.argv[4:]))
 gate = pathlib.Path(sys.argv[0]).with_name("gate")
 if gate.exists():
     with gate.open() as held:
@@ -859,7 +861,9 @@ def copied_with_exceptions(tmp_path: Path, files: dict[str, str]) -> tuple[Path,
     repository = make_repository(tmp_path / "repo", files | {".venv/pyvenv.cfg": ""})
     listed = sorted(file for file in files if not file.startswith(".venv/"))
     exceptions = inspection.scoped_exceptions(listed)
-    inspection.copy_project(repository, listed, tmp_path / "project", inspection.adoption_for(listed), exceptions)
+    inspection.copy_project(
+        repository, listed, Run(tmp_path, tmp_path / "plugins", adoption=inspection.adoption_for(listed)), exceptions
+    )
     return tmp_path / "project", inspection.profile_for("3.15", exceptions)
 
 
@@ -1674,3 +1678,171 @@ def test_the_plugin_set_for_a_repository_without_odoo_is_the_one_without_odoo_id
 )
 def test_a_repository_is_odoo_only_when_a_manifest_sits_beside_its_package_init(files: list[str], odoo: bool) -> None:
     assert inspection.is_odoo_repository(files) is odoo
+
+
+PREPARATION = """
+import json, os, pathlib, subprocess, sys
+project = pathlib.Path.cwd()
+top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
+assert pathlib.Path(top).resolve() == project.resolve(), top
+outside = pathlib.Path(sys.argv[1])
+names = ("HOME", "XDG_CACHE_HOME", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_LINK_MODE", "DOCKER_CONFIG")
+(outside / "environment.json").write_text(json.dumps({name: os.environ.get(name) for name in names}))
+idea = project / ".idea"
+(idea / "inspectionProfiles").mkdir(parents=True, exist_ok=True)
+(idea / "inspectionProfiles" / "Project_Default.xml").write_text("<component name='InspectionProjectProfileManager' />")
+(idea / "prepared.iml").write_text(
+    '<module type="PYTHON_MODULE" version="4"><component name="NewModuleRootManager">'
+    f'<content url="file://$PROJECT_DIR$" /><content url="file://{outside / 'odoo'}" />'
+    '<orderEntry type="inheritedJdk" /><orderEntry type="sourceFolder" forTests="false" /></component></module>'
+)
+(idea / "modules.xml").write_text(
+    '<project version="4"><component name="ProjectModuleManager"><modules>'
+    '<module fileurl="file://$PROJECT_DIR$/.idea/prepared.iml" filepath="$PROJECT_DIR$/.idea/prepared.iml" />'
+    "</modules></component></project>"
+)
+"""
+
+
+def repository_declaring(tmp_path: Path, prepare: object, extra: dict[str, str] | None = None) -> tuple[Path, list[str]]:
+    settings = {"qualityGate": {"inspection": {"ide": "PyCharm", "prepare": prepare}}}
+    files = {
+        "app.py": "x = 1\n",
+        "prepare.py": PREPARATION,
+        ".github/github.json": json.dumps(settings),
+        ".idea/inspectionProfiles/Tracked.xml": "<component name='InspectionProjectProfileManager' />",
+    } | (extra or {})
+    return make_repository(tmp_path / "repo", files), sorted(files)
+
+
+def outside_the_copy(tmp_path: Path) -> Path:
+    outside = tmp_path / "outside"
+    outside.mkdir(exist_ok=True)
+    return outside
+
+
+def preparing(tmp_path: Path) -> str:
+    return shlex.join([sys.executable, "-I", "prepare.py", str(outside_the_copy(tmp_path))])
+
+
+def test_a_declared_preparation_runs_in_a_git_root_copy_and_its_module_names_the_private_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
+    repository, listed = repository_declaring(tmp_path, preparing(tmp_path))
+    run = run_in(tmp_path / "run")
+
+    prepared = inspection.copy_project(repository, listed, run, [])
+
+    module = run.project / ".idea" / "prepared.iml"
+    assert prepared == [inspection.PreparedModule(module, (tmp_path / "outside" / "odoo",))]
+    entries = [entry.attrib for entry in ElementTree.parse(module).iterfind("component/orderEntry")]  # noqa: S314 written by the code under test
+    assert {"type": "jdk", "jdkName": str(run.project / ".venv"), "jdkType": "Python SDK"} in entries
+    assert {"type": "inheritedJdk"} not in entries
+    assert inspection.launch_scope(run.project, prepared) == ("-d", str(run.project))
+    assert not (run.project / ".git").exists()
+    assert sorted(path.name for path in (run.project / ".idea" / "inspectionProfiles").iterdir()) == ["Tracked.xml"]
+    environment = json.loads((tmp_path / "outside" / "environment.json").read_text())
+    assert environment["HOME"] == str(run.home)
+    assert environment["XDG_CACHE_HOME"] == str(tmp_path / "inspector-home" / "prepared")
+    assert environment["UV_LINK_MODE"] == "copy"
+    assert environment["UV_CACHE_DIR"]
+    assert environment["UV_PYTHON_INSTALL_DIR"]
+
+
+@pytest.mark.parametrize("settings", [None, {"qualityGate": {"inspection": {"ide": "PyCharm"}}}, {"qualityGate": []}])
+def test_a_repository_that_declares_no_preparation_is_copied_and_launched_as_before(
+    tmp_path: Path, settings: dict[str, object] | None
+) -> None:
+    files = {"app.py": "x = 1\n"} | ({} if settings is None else {".github/github.json": json.dumps(settings)})
+    repository = make_repository(tmp_path / "repo", files)
+    run = run_in(tmp_path / "run")
+
+    prepared = inspection.copy_project(repository, sorted(files), run, [])
+
+    assert prepared == []
+    assert inspection.launch_scope(run.project, prepared) == ("-scope", "!file:.venv//*")
+    assert not (run.project / ".git").exists()
+
+
+@pytest.mark.parametrize("value", [3, ["uv", "sync"], "", "   ", "uv\tsync", "uv run 'prepare", "x" * 1025])
+def test_a_preparation_that_is_not_one_command_line_answers_unknown_naming_the_key(tmp_path: Path, value: object) -> None:
+    repository, listed = repository_declaring(tmp_path, value)
+
+    with pytest.raises(InspectionUnknownError, match=r"qualityGate\.inspection\.prepare"):
+        inspection.copy_project(repository, listed, run_in(tmp_path / "run"), [])
+
+
+def test_unreadable_repository_settings_answer_unknown_since_a_preparation_may_be_declared(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path / "repo", {".github/github.json": "{"})
+
+    with pytest.raises(InspectionUnknownError, match=r"github\.json"):
+        inspection.copy_project(repository, [".github/github.json"], run_in(tmp_path / "run"), [])
+
+
+def test_a_failed_preparation_answers_unknown_with_its_last_lines_and_leaves_no_git_root(tmp_path: Path) -> None:
+    failing = shlex.join([sys.executable, "-I", "-c", "print('docker is not running'); raise SystemExit(3)"])
+    repository, listed = repository_declaring(tmp_path, failing)
+    run = run_in(tmp_path / "run")
+
+    with pytest.raises(InspectionUnknownError, match=r"exited 3[^$]*docker is not running"):
+        inspection.copy_project(repository, listed, run, [])
+    assert not (run.project / ".git").exists()
+
+
+def test_a_preparation_that_changes_a_file_git_lists_answers_unknown_naming_it(tmp_path: Path) -> None:
+    changing = shlex.join([sys.executable, "-I", "-c", "open('app.py', 'a').write('y = 2\\n')"])
+    repository, listed = repository_declaring(tmp_path, changing)
+
+    with pytest.raises(InspectionUnknownError, match=r"changed files Git lists[^$]*app\.py"):
+        inspection.copy_project(repository, listed, run_in(tmp_path / "run"), [])
+
+
+def test_prepared_roots_count_as_kept_in_a_module_pycharm_renamed_and_as_lost_once_no_module_has_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
+    repository, listed = repository_declaring(tmp_path, preparing(tmp_path))
+    run = run_in(tmp_path / "run")
+    prepared = inspection.copy_project(repository, listed, run, [])
+    [module] = prepared
+    [root] = module.roots
+    moved = run.project / ".idea" / "prepared@1.iml"
+    relative = f"file://$MODULE_DIR$/{os.path.relpath(root, run.project)}"
+    moved.write_text(module.path.read_text().replace(f"file://{root}", relative))
+    modules = run.project / ".idea" / "modules.xml"
+    modules.write_text(modules.read_text().replace("prepared.iml", "prepared@1.iml"))
+    module.path.unlink()
+    inspection.require_prepared_roots_kept(run.project, prepared)
+
+    moved.write_text(moved.read_text().replace(relative, "file://$PROJECT_DIR$/elsewhere"))
+
+    with pytest.raises(InspectionUnknownError, match=r"no module .* has the content roots"):
+        inspection.require_prepared_roots_kept(run.project, prepared)
+
+
+def test_a_prepared_repository_is_launched_on_the_copy_folder_and_answers_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    repository, _ = repository_declaring(tmp_path, preparing(tmp_path))
+
+    assert inspection.inspect_repository(repository) == []
+
+    arguments = json.loads(Path(f"{calls}-arguments").read_text())
+    assert arguments[-2] == "-d"
+    assert Path(arguments[-1]).name == "project"
+    assert "-scope" not in arguments
+
+
+def test_a_launch_that_drops_a_prepared_content_root_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    dropping = (
+        "import pathlib, re\n"
+        "module = pathlib.Path(__file__).parent / '.idea' / 'prepared.iml'\n"
+        "module.write_text(re.sub(r'<content url=\"file:///[^\"]*\" ?/>', '', module.read_text()))\n"
+    )
+    repository, _ = repository_declaring(tmp_path, preparing(tmp_path), {"verify_environment.py": dropping})
+
+    with pytest.raises(InspectionUnknownError, match=r"has the content roots \S*outside/odoo"):
+        inspection.inspect_repository(repository)
