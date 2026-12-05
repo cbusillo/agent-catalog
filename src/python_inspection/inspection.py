@@ -826,10 +826,21 @@ def copy_project(
 
 
 def require_copied_interpreter(repository: Path, project: Path) -> None:
-    if not (project / ".venv" / "bin" / "python").is_file():
+    interpreter = project / ".venv" / "bin" / "python"
+    if not interpreter.is_file():
         raise InspectionUnknownError(
             f"{repository} has no interpreter at .venv/bin/python, and its preparation made none in the copy {project}. "
             "Make the preparation create .venv, or run `uv sync` in the repository, then inspect again."
+        )
+    # The interpreter must run the copy's own environment, not one a preparation reused from elsewhere.
+    result = run_quietly([interpreter, "-I", "-B", "-c", "import sys; print(sys.prefix)"], project)
+    if result.returncode:
+        raise InspectionUnknownError(f"Could not run the copy's interpreter {interpreter}: {result.stderr.strip()}")
+    prefix = Path(result.stdout.strip()).resolve()
+    if not prefix.is_relative_to(project.resolve()):
+        raise InspectionUnknownError(
+            f"The copy's interpreter {interpreter} runs the environment {prefix}, outside the copy, so its packages are not "
+            "the private ones the inspection needs. Make the preparation create .venv in the copy, then inspect again."
         )
 
 
@@ -1082,8 +1093,24 @@ def require_no_links_out(project: Path) -> None:
 
 
 def is_interpreter_link(project: Path, path: Path) -> bool:
-    # A virtual environment's interpreter links to the base Python it was made from.
-    return path.parent == project / ".venv" / "bin" and INTERPRETER_NAME.fullmatch(path.name) is not None
+    # A virtual environment's interpreter links to the base Python its pyvenv.cfg names as home, and nowhere else.
+    environment = project / ".venv"
+    if path.parent != environment / "bin" or not INTERPRETER_NAME.fullmatch(path.name):
+        return False
+    home = environment_home(environment)
+    if home is None or not home.is_dir():
+        return False
+    bases = {candidate.resolve() for candidate in home.iterdir() if INTERPRETER_NAME.fullmatch(candidate.name)}
+    return path.resolve() in bases
+
+
+def environment_home(environment: Path) -> Path | None:
+    try:
+        lines = (environment / "pyvenv.cfg").read_text().splitlines()
+    except OSError, UnicodeDecodeError:
+        return None
+    homes = [value.strip() for key, _, value in (line.partition("=") for line in lines) if key.strip() == "home"]
+    return Path(homes[0]) if len(homes) == 1 and Path(homes[0]).is_absolute() else None
 
 
 def remove_generated_profiles(project: Path, files: list[str]) -> None:
@@ -1810,6 +1837,16 @@ def require_snapshot_kept(repository: Path, snapshot: Snapshot) -> None:
     )
 
 
+def require_interpreter_unless_declared(repository: Path) -> None:
+    # Asked before Git lists the files, so a repository without a declaration hears this first, in every mode.
+    try:
+        declared = declared_preparation(repository) is not None
+    except InspectionUnknownError:
+        declared = True  # Unreadable settings are answered once Git shows whether the file is the repository's.
+    if not declared:
+        require_repository_interpreter(repository)
+
+
 def require_environment_or_preparation(repository: Path, files: list[str]) -> None:
     # Answered before any setup, so a sandboxed caller gets this answer rather than a failed download or copy.
     if PREPARATION_SETTINGS.as_posix() in files and declared_preparation(repository) is not None:
@@ -1822,6 +1859,7 @@ def require_environment_or_preparation(repository: Path, files: list[str]) -> No
 def inspect_repository(repository: Path, selected: Sequence[str] | None = None, snapshot: Snapshot | None = None) -> Inspection:
     repository = repository.resolve()
     require_home_apart_from(repository)
+    require_interpreter_unless_declared(repository)
     snapshot = snapshot or take_snapshot(repository)
     files = snapshot.files
     require_planted_folder_free(files)
@@ -1902,6 +1940,7 @@ def answer(repository: Path, request: Request) -> int:
         inspected.write_advisory()
         return 1 if findings else 0
     repository = repository.resolve()
+    require_interpreter_unless_declared(repository)
     if request.paths:
         snapshot = take_snapshot(repository)
         require_environment_or_preparation(repository, snapshot.files)
