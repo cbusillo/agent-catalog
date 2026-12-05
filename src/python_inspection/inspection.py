@@ -802,7 +802,9 @@ def copy_project(
     project = run.project
     try:
         copy_files(repository, files, project)
-        copy_environment(repository / ".venv", project / ".venv")
+        # Without .venv the repository declares a preparation, which may make the environment in the copy.
+        if (repository / ".venv").exists():
+            copy_environment(repository / ".venv", project / ".venv")
     except OSError as error:
         raise InspectionUnknownError(f"Could not copy {repository} and its environment into {project}: {error}") from error
     if snapshot is not None:
@@ -812,6 +814,7 @@ def copy_project(
     configuration = {file for file in files if is_project_setting(project, file)}
     try:
         prepared = prepare_copy(repository, files, run)
+        require_copied_interpreter(repository, project)
         inherit_private_sdk_in_modules(project, files)
         plant_proofs(project, run.adoption)
         define_scopes(project, exceptions)
@@ -820,6 +823,14 @@ def copy_project(
     except OSError as error:
         raise InspectionUnknownError(f"Could not prepare the copy {project} of {repository}: {error}") from error
     return CopiedProject(binary, configuration, prepared)
+
+
+def require_copied_interpreter(repository: Path, project: Path) -> None:
+    if not (project / ".venv" / "bin" / "python").is_file():
+        raise InspectionUnknownError(
+            f"{repository} has no interpreter at .venv/bin/python, and its preparation made none in the copy {project}. "
+            "Make the preparation create .venv, or run `uv sync` in the repository, then inspect again."
+        )
 
 
 def inside(project: Path, path: Path) -> Path:
@@ -1799,20 +1810,22 @@ def require_snapshot_kept(repository: Path, snapshot: Snapshot) -> None:
     )
 
 
-def require_preparation_possible(repository: Path, files: list[str]) -> None:
+def require_environment_or_preparation(repository: Path, files: list[str]) -> None:
     # Answered before any setup, so a sandboxed caller gets this answer rather than a failed download or copy.
     if PREPARATION_SETTINGS.as_posix() in files and declared_preparation(repository) is not None:
         require_own_sandbox()
+    else:
+        # A declared preparation may make the environment, so only the copy's interpreter is checked, once it has run.
+        require_repository_interpreter(repository)
 
 
 def inspect_repository(repository: Path, selected: Sequence[str] | None = None, snapshot: Snapshot | None = None) -> Inspection:
     repository = repository.resolve()
     require_home_apart_from(repository)
-    require_repository_interpreter(repository)
     snapshot = snapshot or take_snapshot(repository)
     files = snapshot.files
     require_planted_folder_free(files)
-    require_preparation_possible(repository, files)
+    require_environment_or_preparation(repository, files)
     gone = sorted(set(selected or ()) - set(files))
     if gone:
         raise InspectionUnknownError(f"These selected files of {repository} changed before the launch: {', '.join(gone)}.")
@@ -1889,16 +1902,15 @@ def answer(repository: Path, request: Request) -> int:
         inspected.write_advisory()
         return 1 if findings else 0
     repository = repository.resolve()
-    require_repository_interpreter(repository)
     if request.paths:
         snapshot = take_snapshot(repository)
-        require_preparation_possible(repository, snapshot.files)
+        require_environment_or_preparation(repository, snapshot.files)
         selected = named_files(repository, snapshot.files, request.paths)
         return answer_for_files(repository, selected, counted(len(selected), "named file"), snapshot)
     files = repository_files(repository)
     changes = changed_files(repository, files, request.base)
     snapshot = Snapshot(files, changes, request.base)
-    require_preparation_possible(repository, files)
+    require_environment_or_preparation(repository, files)
     if request.backlog:
         return answer_with_backlog(repository, set(changes.files), snapshot)
     if not changes.files:

@@ -80,7 +80,7 @@ jobs:
           grep -Eq '^src/clean_project/__init__\.py:1:[0-9]+: .*\[PyPackageRequirementsInspection\]$' "$RUNNER_TEMP/undeclared.log"
       - name: Run the tests where the macOS sandbox applies
         run: uv run pytest
-      - name: Prepare a project whose import resolves only through a root its declared preparation attaches
+      - name: Prepare a project without an environment, whose preparation makes one and attaches the only root its import resolves through
         env:
           INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python-prepared
         run: |
@@ -88,7 +88,6 @@ jobs:
           mkdir -p "$project/.github" "$project/ide"
           cd "$project"
           git init -q
-          uv venv -q --python 3.15 .venv
           printf '.venv/\n.idea/\n' > .gitignore
           printf 'from attached_lib import greeting\n\n\ndef welcome() -> str:\n    return greeting()\n' > app.py
           cat > ide/prepared.iml <<'XML'
@@ -98,8 +97,10 @@ jobs:
           <project version="4"><component name="ProjectModuleManager"><modules><module fileurl="file://$PROJECT_DIR$/.idea/prepared.iml" filepath="$PROJECT_DIR$/.idea/prepared.iml"/></modules></component></project>
           XML
           # The attached library holds a mistake: analysing it would be a finding outside the copy, which answers UNKNOWN.
+          # The repository has no .venv: the preparation makes the copy's environment, which the tool checks after it runs.
           cat > prepare.sh <<'SH'
           set -eu
+          uv venv -q --python 3.15 .venv
           attached="$XDG_CACHE_HOME/ci-attached"
           mkdir -p "$attached/attached_lib" .idea
           printf 'def greeting():\n    unused = 1\n    return "hello"\n' > "$attached/attached_lib/__init__.py"
@@ -118,6 +119,7 @@ jobs:
           # The answer comes before the advisory section, which lists prose notes and never changes it.
           test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/prepared.log")" = "clean: prepared-project"
           grep -q 'ci-attached' "$INSPECT_PYTHON_HOME"/runs/*/project/.idea/prepared.iml
+          test ! -e .venv
           status=0
           "$GITHUB_WORKSPACE/.venv/bin/inspect-python" app.py > "$RUNNER_TEMP/prepared-named.log" 2> "$RUNNER_TEMP/prepared-named.err" || status=$?
           cat "$RUNNER_TEMP/prepared-named.err" "$RUNNER_TEMP/prepared-named.log"

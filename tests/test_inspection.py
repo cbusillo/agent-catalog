@@ -615,15 +615,20 @@ def test_missing_pycharm_answers_unknown(
     assert "INSPECT_PYTHON_PYCHARM" in answer_unknown(capsys)
 
 
-def test_a_repository_without_an_interpreter_answers_unknown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("arguments", [[], ["app.py"]])
+def test_a_repository_without_an_interpreter_or_a_preparation_answers_unknown_before_any_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], arguments: list[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
     (repository / ".venv" / "bin" / "python").unlink()
     monkeypatch.chdir(repository)
 
-    answer_unknown(capsys)
+    exit_code = inspection.main(arguments)
+
+    assert exit_code == 2
+    assert "has no interpreter at .venv/bin/python. Run `uv sync` there" in capsys.readouterr().err
+    assert not (inspection.INSPECTOR_HOME / "runs").exists()
 
 
 def private_interpreter_run(tmp_path: Path) -> Run:
@@ -2046,6 +2051,50 @@ def test_a_launch_that_drops_a_prepared_content_root_answers_unknown(tmp_path: P
 
     with pytest.raises(InspectionUnknownError, match=r"has the content roots \S*prepared/odoo"):
         inspection.inspect_repository(repository)
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+@pytest.mark.parametrize(("arguments", "verdict"), [([], "clean: repo"), (["app.py"], "clean: 1 named file of repo")])
+def test_a_repository_whose_preparation_makes_its_environment_needs_none_beforehand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], arguments: list[str], verdict: str
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    making = preparing(f"{shlex.quote(sys.executable)} -I -m venv .venv")
+    repository, _ = repository_declaring(tmp_path, making)
+    shutil.rmtree(repository / ".venv")
+    monkeypatch.chdir(repository)
+
+    exit_code = inspection.main(arguments)
+
+    assert capsys.readouterr().out.splitlines()[0] == verdict
+    assert exit_code == 0
+    assert not (repository / ".venv").exists()
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_preparation_that_makes_no_environment_where_the_repository_has_none_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository, _ = repository_declaring(tmp_path, preparing())
+    shutil.rmtree(repository / ".venv")
+
+    with pytest.raises(InspectionUnknownError, match=r"has no interpreter at \.venv/bin/python, and its preparation made none"):
+        inspection.inspect_repository(repository)
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_sandboxed_caller_without_an_environment_hears_why_its_preparation_cannot_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    monkeypatch.setattr(inspection, "process_is_sandboxed", lambda: True)
+    repository, _ = repository_declaring(tmp_path, preparing())
+    shutil.rmtree(repository / ".venv")
+
+    with pytest.raises(InspectionUnknownError, match=r"already runs inside a macOS sandbox"):
+        inspection.inspect_repository(repository)
+    assert not (inspection.INSPECTOR_HOME / "runs").exists()
 
 
 @pytest.mark.usefixtures("unconfined_sandbox")
