@@ -145,8 +145,6 @@ Plain text with no inspections of its own, which PyCharm must still analyse.
 The greetings is friendly.
 
 It is very unique.
-
-This sentence has a mispelled word.
 '''
 
 "sql.py" = '''

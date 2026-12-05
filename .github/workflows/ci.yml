@@ -157,7 +157,7 @@ jobs:
           }
           inspect named touched.py
           test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/named.log")" = "clean: 1 named file of scoped-project"
-          grep -Eqx 'advisory: [0-9]+ spelling, grammar or style notes?, never blocking:' "$RUNNER_TEMP/named.log"
+          grep -Eqx 'advisory: [0-9]+ grammar or style notes?, never blocking:' "$RUNNER_TEMP/named.log"
           grep -Eq '^touched\.py:2:[0-9]+: .*\[GrazieStyle\]$' "$RUNNER_TEMP/named.log"
           inspect backlog --backlog --base main
           cat "$RUNNER_TEMP/backlog.log" >> "$GITHUB_STEP_SUMMARY"

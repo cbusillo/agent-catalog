@@ -22,8 +22,8 @@ import pytest
 
 from python_inspection import inspection
 from python_inspection.inspection import (
+    ADVISORY_INSPECTIONS,
     ADVISORY_PROOFS,
-    ADVISORY_SEVERITIES,
     GENERAL,
     ODOO,
     ODOO_PROOFS,
@@ -50,7 +50,10 @@ HUNG_AFTER_SECONDS = 300
 ONE_INSPECTION_INDEX = json.dumps({"groups": [{"name": "Python", "inspections": [{"shortName": "PyTypeChecker"}]}]})
 FAKE_INSPECTOR = """#!{python}
 import fcntl, json, os, pathlib, subprocess, sys
-PROSE_SEVERITIES = dict(GrazieInspection="GRAMMAR_ERROR", GrazieStyle="STYLE_SUGGESTION", SpellCheckingInspection="TYPO")
+from xml.etree import ElementTree
+tools = list(ElementTree.parse(sys.argv[2]).getroot().iter("inspection_tool"))
+levels = {{tool.get("class"): tool.get("level") for tool in tools}}
+turned_off = {{tool.get("class") for tool in tools if tool.get("enabled") == "false"}}
 from xml.etree import ElementTree
 project, output = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[3])
 settings = dict(line.split("=", 1) for line in pathlib.Path(os.environ["PYCHARM_PROPERTIES"]).read_text().splitlines())
@@ -95,9 +98,10 @@ extra_names = json.loads(extra_analysis.read_text()) if extra_analysis.exists() 
 print("".join(f"Analyzing code in {{name}}\\n" for name in extra_names))
 problems = [
     dict(file=path if path.startswith("/") else "file://$PROJECT_DIR$/" + path, line=line, offset=0,
-         problem_class=dict(id=check, severity=PROSE_SEVERITIES.get(check, "WARNING")), description=check)
+         problem_class=dict(id=check, severity=levels.get(check, "WARNING")), description=check)
     for path, line, check, plugin in json.loads(pathlib.Path({reports!r}).read_text())
     if (path.startswith("/") or (project / path).is_file()) and (plugin is None or plugin in loaded) and in_scope(path)
+    and check not in turned_off
 ]
 (output / ".descriptions.json").write_text({index!r})
 log = pathlib.Path(settings["idea.log.path"])
@@ -2432,7 +2436,7 @@ def test_prose_findings_are_shown_after_the_verdict_and_never_block_it(
     assert inspection.main(arguments) == 0
     assert capsys.readouterr().out == (
         f"{verdict}\n"
-        "advisory: 2 spelling, grammar or style notes, never blocking:\n"
+        "advisory: 2 grammar or style notes, never blocking:\n"
         "app.py:1:1: GrazieInspection [GrazieInspection]\n"
         "app.py:1:1: GrazieStyle [GrazieStyle]\n"
     )
@@ -2443,45 +2447,82 @@ def test_prose_findings_beside_a_real_finding_leave_the_count_and_exit_code_to_i
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     branched_repository(tmp_path, monkeypatch)
-    set_reports(tmp_path, [*planted_reports(), ("app.py", 1, "Mistake", None), ("old.py", 1, "SpellCheckingInspection", None)])
+    set_reports(tmp_path, [*planted_reports(), ("app.py", 1, "Mistake", None), ("old.py", 1, "GrazieInspection", None)])
 
     assert inspection.main(["app.py", "old.py"]) == 1
     assert capsys.readouterr().out == (
         "app.py:1:1: Mistake [Mistake]\n"
         "1 finding in 2 named files of repo\n"
-        "advisory: 1 spelling, grammar or style note, never blocking:\n"
-        "old.py:1:1: SpellCheckingInspection [SpellCheckingInspection]\n"
+        "advisory: 1 grammar or style note, never blocking:\n"
+        "old.py:1:1: GrazieInspection [GrazieInspection]\n"
     )
 
 
-def test_a_prose_check_that_misses_its_planted_mistake_is_an_advisory_line_not_unknown(
+def test_the_backlog_run_shows_prose_findings_in_untouched_files_as_advisory_not_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = branched_repository(tmp_path, monkeypatch)
+    (repository / "app.py").write_text("x = 2\n")
+    set_reports(tmp_path, [*planted_reports(), ("old.py", 1, "GrazieStyle", None), ("lib/util.py", 1, "Untouched", None)])
+
+    assert inspection.main(["--backlog", "--base", "main"]) == 0
+    assert capsys.readouterr().out == (
+        "backlog: 1 finding in 1 untouched file, not blocking:\n"
+        "lib/util.py:1:1: Untouched [Untouched]\n"
+        "clean: 1 touched file of repo, whole project inspected\n"
+        "advisory: 1 grammar or style note, never blocking:\n"
+        "old.py:1:1: GrazieStyle [GrazieStyle]\n"
+    )
+
+
+def test_grammar_turned_off_at_runtime_misses_its_planted_mistake_as_an_advisory_line_not_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     branched_repository(tmp_path, monkeypatch)
-    set_reports(tmp_path, [report for report in planted_reports() if report[2] != "SpellCheckingInspection"])
+    profile = tmp_path / "profile.xml"
+    on = 'class="GrazieInspection" enabled="true"'
+    profile.write_text(inspection.PROFILE_TEMPLATE.read_text().replace(on, 'class="GrazieInspection" enabled="false"'))
+    monkeypatch.setattr(inspection, "PROFILE_TEMPLATE", profile)
+    set_reports(tmp_path, [*planted_reports(), ("app.py", 1, "GrazieInspection", None)])
 
     assert inspection.main(["app.py"]) == 0
     assert capsys.readouterr().out == (
-        "clean: 1 named file of repo\nadvisory: spelling did not catch the planted prose mistake, so its silence proves nothing\n"
+        "clean: 1 named file of repo\nadvisory: grammar did not catch the planted prose mistake, so its silence proves nothing\n"
     )
 
 
+def test_a_missed_prose_proof_beside_a_missed_mandatory_proof_still_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    branched_repository(tmp_path, monkeypatch)
+    missed = {"GrazieInspection", PROOFS["unreachable code"][2]}
+    set_reports(tmp_path, [report for report in planted_reports() if report[2] not in missed])
+
+    assert inspection.main(["app.py"]) == 2
+    captured = capsys.readouterr()
+    assert "did not catch their planted mistake" in captured.err
+    assert "unreachable code" in captured.err
+    assert captured.out == ""
+
+
 @pytest.mark.parametrize(
-    ("severity", "advisory"),
+    ("check", "severity", "advisory"),
     [
-        ("TYPO", True),
-        ("GRAMMAR_ERROR", True),
-        ("STYLE_SUGGESTION", True),
-        ("WEAK WARNING", False),
-        ("WARNING", False),
-        ("ERROR", False),
+        ("GrazieInspection", "GRAMMAR_ERROR", True),
+        ("GrazieInspection", "ERROR", True),
+        ("GrazieStyle", "WARNING", True),
+        ("SpellCheckingInspection", "TYPO", False),
+        ("PluginKeyCheck", "TYPO", False),
+        ("PyTypeCheckerInspection", "STYLE_SUGGESTION", False),
     ],
 )
-def test_a_finding_is_advisory_by_the_severity_pycharm_reports_not_by_its_check(
-    tmp_path: Path, severity: str, *, advisory: bool
+def test_a_finding_is_advisory_by_its_check_whatever_severity_pycharm_reports(
+    tmp_path: Path, check: str, severity: str, *, advisory: bool
 ) -> None:
-    problem = pycharm_problem("app.py", 1, "GrazieInspection")
+    problem = pycharm_problem("app.py", 1, check)
     problem["problem_class"]["severity"] = severity
 
     [finding] = read_findings(write_pycharm_results(tmp_path, [problem]))
@@ -2489,24 +2530,40 @@ def test_a_finding_is_advisory_by_the_severity_pycharm_reports_not_by_its_check(
     assert finding.is_advisory is advisory
 
 
-def test_a_report_without_a_severity_is_unknown_since_a_finding_could_not_be_classed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("check", ["GrazieInspection", "PyTypeCheckerInspection"])
+def test_copies_of_one_finding_at_different_severities_count_once_in_the_class_of_their_check(tmp_path: Path, check: str) -> None:
+    copies = [pycharm_problem("app.py", 1, check) for _ in range(2)]
+    copies[0]["problem_class"]["severity"] = "TYPO"
+
+    [finding] = read_findings(write_pycharm_results(tmp_path, copies))
+
+    assert finding.is_advisory is (check in ADVISORY_INSPECTIONS)
+
+
+@pytest.mark.parametrize("severity", ["absent", None, {}, [], 1])
+def test_a_severity_that_is_not_text_is_unknown_since_the_report_is_not_one_pycharm_writes(tmp_path: Path, severity: object) -> None:
     problem = pycharm_problem("app.py", 1, "GrazieInspection")
-    del problem["problem_class"]["severity"]
+    if severity == "absent":
+        del problem["problem_class"]["severity"]
+    else:
+        problem["problem_class"]["severity"] = severity
 
     with pytest.raises(InspectionUnknownError, match="cannot read"):
         read_findings(write_pycharm_results(tmp_path, [problem]))
 
 
-def test_the_profile_gives_the_prose_checks_and_only_them_an_advisory_severity() -> None:
+def test_the_profile_turns_on_the_advisory_checks_each_proven_and_turns_spelling_off() -> None:
     tools = ElementTree.parse(inspection.PROFILE_TEMPLATE).getroot().iter("inspection_tool")  # noqa: S314 the package's own profile
-    advisory = {tool.get("class") for tool in tools if tool.get("enabled") == "true" and tool.get("level") in ADVISORY_SEVERITIES}
+    enabled = {tool.get("class"): tool.get("enabled") for tool in tools}
 
-    assert advisory == {check for _, _, check in ADVISORY_PROOFS.values()}
+    assert {check: enabled[check] for check in ADVISORY_INSPECTIONS} == dict.fromkeys(ADVISORY_INSPECTIONS, "true")
+    assert enabled["SpellCheckingInspection"] == "false"
+    assert {check for _, _, check in ADVISORY_PROOFS.values()} == ADVISORY_INSPECTIONS
 
 
 def test_each_planted_prose_mistake_sits_on_its_proof_line() -> None:
     lines = inspection.read_stored_proofs(GENERAL)["prose.md"].splitlines()
-    mistakes = {"grammar": "greetings is", "style": "very unique", "spelling": "mispelled"}
+    mistakes = {"grammar": "greetings is", "style": "very unique"}
 
     assert {name: lines[line - 1] for name, (_, line, _) in ADVISORY_PROOFS.items()} == {
         name: next(line for line in lines if mistake in line) for name, mistake in mistakes.items()

@@ -43,8 +43,9 @@ STORED_ODOO_PROOFS: Final = PACKAGE / "odoo-proofs.toml"
 ODOO_MANIFEST: Final = "__manifest__.py"
 PYTHON_PACKAGE: Final = "__init__.py"
 PLANTED_FOLDER: Final = "inspect-python-planted-mistakes"
-# The severities the profile gives PyCharm's spelling, grammar and style checks: their findings are shown, never counted.
-ADVISORY_SEVERITIES: Final = frozenset({"TYPO", "GRAMMAR_ERROR", "STYLE_SUGGESTION"})
+# PyCharm's grammar and style checks: their findings are shown, never counted, whatever severity they are reported at.
+# Every other inspection blocks, whatever its severity.
+ADVISORY_INSPECTIONS: Final = frozenset({"GrazieInspection", "GrazieStyle"})
 TEST_FOLDER: Final = "tests"
 TEST_MODULE: Final = re.compile(r"test_.*\.py|.*_test\.py|conftest\.py")
 SCOPES_FOLDER: Final = Path(".idea") / "scopes"
@@ -152,14 +153,13 @@ class Finding:
     column: int
     inspection: str
     description: str
-    severity: str = field(default="WARNING", compare=False)
 
     def __str__(self) -> str:
         return f"{self.file}:{self.line}:{self.column}: {self.description} [{self.inspection}]"
 
     @property
     def is_advisory(self) -> bool:
-        return self.severity in ADVISORY_SEVERITIES
+        return self.inspection in ADVISORY_INSPECTIONS
 
 
 PROOFS: Final = {
@@ -189,7 +189,6 @@ PROOFS: Final = {
 ADVISORY_PROOFS: Final = {
     "grammar": ("prose.md", 3, "GrazieInspection"),
     "style": ("prose.md", 5, "GrazieStyle"),
-    "spelling": ("prose.md", 7, "SpellCheckingInspection"),
 }
 ODOO_PROOFS: Final = {
     "Odoo manifest modules": ("odoo_proof/__manifest__.py", 3, "PyUnresolvedReferencesInspection"),
@@ -217,19 +216,23 @@ def read_findings(output: Path) -> list[Finding]:
 
 def read_report(report: Path) -> list[Finding]:
     try:
-        return [
-            Finding(
-                file=problem.get("file", "").removeprefix("file://$PROJECT_DIR$/"),
-                line=problem.get("line", 0),
-                column=problem.get("offset", 0) + 1,
-                inspection=problem["problem_class"]["id"],
-                description=problem["description"],
-                severity=problem["problem_class"]["severity"],
-            )
-            for problem in json.loads(report.read_text())["problems"]
-        ]
+        return [reported_finding(problem) for problem in json.loads(report.read_text())["problems"]]
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise InspectionUnknownError(f"PyCharm wrote a report this tool cannot read, {report.name}: {error!r}") from error
+
+
+def reported_finding(problem: dict[str, Any]) -> Finding:
+    # Every problem PyCharm writes names its severity; a report without one, or with another kind of value, is not one it wrote.
+    severity = problem["problem_class"]["severity"]
+    if not isinstance(severity, str):
+        raise TypeError(f"severity {severity!r} is not text")
+    return Finding(
+        file=problem.get("file", "").removeprefix("file://$PROJECT_DIR$/"),
+        line=problem.get("line", 0),
+        column=problem.get("offset", 0) + 1,
+        inspection=problem["problem_class"]["id"],
+        description=problem["description"],
+    )
 
 
 def require_inspections_listed(index: Path) -> None:
@@ -1646,7 +1649,7 @@ class Inspection:
 
     def write_advisory(self) -> None:
         if self.advisory:
-            sys.stdout.write(f"advisory: {counted(len(self.advisory), 'spelling, grammar or style note')}, never blocking:\n")
+            sys.stdout.write(f"advisory: {counted(len(self.advisory), 'grammar or style note')}, never blocking:\n")
             sys.stdout.writelines(f"{finding}\n" for finding in self.advisory)
         if self.unproven:
             sys.stdout.write(
