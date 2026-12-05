@@ -86,6 +86,9 @@ def in_scope(path):
     names = [part.removeprefix("file:") for part in pattern.split("||")]
     return any(path == name or (name.endswith("//*") and path.startswith(name[:-3] + "/")) for name in names)
 print("".join(f"Analyzing code in …/{{file}}\\n" for file in files if file not in skipped and in_scope(file)))
+extra_analysis = pathlib.Path({unanalysed!r}).with_name("extra-analysis.json")
+extra_names = json.loads(extra_analysis.read_text()) if extra_analysis.exists() else []
+print("".join(f"Analyzing code in {{name}}\\n" for name in extra_names))
 problems = [
     dict(file=path if path.startswith("/") else "file://$PROJECT_DIR$/" + path, line=line, offset=0,
          problem_class=dict(id=check), description=check)
@@ -2149,7 +2152,9 @@ def test_nothing_changed_answers_nothing_to_inspect_only_from_a_resolved_merge_b
     git(repository, "rm", "-q", "old.py")
     git(repository, "commit", "-qm", "remove")
     assert inspection.main(["--changed", "--base", "main"]) == 0
-    assert capsys.readouterr().out.endswith("its merge base with main; only removed: old.py\n")
+    assert capsys.readouterr().out == (
+        f"nothing to inspect: every file of repo that differs from {point[:12]}, its merge base with main, was removed: old.py\n"
+    )
 
     assert inspection.main(["--changed", "--base", "no-such-branch"]) == 2
     assert "cannot resolve the base no-such-branch" in capsys.readouterr().err
@@ -2218,6 +2223,7 @@ def test_a_scoped_run_drops_only_findings_in_attached_files_that_share_a_selecte
     repository, _ = repository_declaring(tmp_path, preparing(), {"odoo/__init__.py": "x = 1\n"})
     twin = tmp_path / "inspector-home" / "prepared" / "odoo" / "odoo" / "__init__.py"
     set_reports(tmp_path, [*planted_reports(), (str(twin), 1, "InAttachedTwin", None)])
+    (tmp_path / "extra-analysis.json").write_text(json.dumps([str(twin)]))
 
     assert inspection.inspect_repository(repository, ["odoo/__init__.py"]) == []
     assert launched_scope(calls) == f"file:odoo/__init__.py||file:{PLANTED_FOLDER}//*"
@@ -2235,3 +2241,168 @@ def test_a_selected_file_gone_before_the_launch_answers_unknown(tmp_path: Path, 
     with pytest.raises(InspectionUnknownError, match=r"changed before the launch: gone\.py"):
         inspection.inspect_repository(repository, ["app.py", "gone.py"])
     assert not calls.exists()
+
+
+def test_an_edit_staged_and_then_undone_in_the_working_tree_still_counts_as_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    repository = branched_repository(tmp_path, monkeypatch)
+    (repository / "old.py").write_text("y = 3\n")
+    git(repository, "add", "old.py")
+    (repository / "old.py").write_text("y = 2\n")
+
+    assert inspection.main(["--changed", "--base", "main"]) == 0
+    assert capsys.readouterr().out == "clean: 1 changed file of repo\n"
+    assert launched_scope(calls) == f"file:old.py||file:{PLANTED_FOLDER}//*"
+
+
+def test_a_submodule_change_git_is_configured_to_ignore_still_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    repository = branched_repository(tmp_path, monkeypatch)
+    git(repository, "config", "diff.ignoreSubmodules", "all")
+    head = git(repository, "rev-parse", "HEAD").strip()
+    git(repository, "update-index", "--add", "--cacheinfo", f"160000,{head},vendor/module")
+
+    assert inspection.main(["--changed", "--base", "main"]) == 2
+    assert "cannot inspect them: vendor/module" in capsys.readouterr().err
+    assert not calls.exists()
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_a_file_git_is_told_not_to_watch_answers_unknown_for_changed_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    repository = branched_repository(tmp_path, monkeypatch)
+    git(repository, "update-index", flag, "app.py")
+    (repository / "app.py").write_text("x = 2\n")
+
+    for mode in ("--changed", "--backlog"):
+        assert inspection.main([mode, "--base", "main"]) == 2
+        assert "(assume-unchanged or skip-worktree)" in capsys.readouterr().err
+    assert not calls.exists()
+
+
+def test_criss_cross_history_with_two_merge_bases_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    repository = branched_repository(tmp_path, monkeypatch)
+    (repository / "old.py").write_text("y = 3\n")
+    git(repository, "commit", "-qam", "on work")
+    git(repository, "switch", "-q", "main")
+    (repository / "app.py").write_text("x = 3\n")
+    git(repository, "commit", "-qam", "on main")
+    main_before = git(repository, "rev-parse", "HEAD").strip()
+    git(repository, "merge", "-q", "--no-edit", "work")
+    git(repository, "switch", "-q", "work")
+    git(repository, "merge", "-q", "--no-edit", main_before)
+    git(repository, "switch", "-q", "main")
+    (repository / "lib" / "util.py").write_text("z = 9\n")
+    git(repository, "commit", "-qam", "main moves on")
+    git(repository, "switch", "-q", "work")
+    (repository / "new.py").write_text("v = 1\n")
+    git(repository, "add", "new.py")
+    git(repository, "commit", "-qm", "work moves on")
+
+    assert inspection.main(["--changed", "--base", "main"]) == 2
+    assert "finds 2 merge bases of HEAD with main" in capsys.readouterr().err
+    assert not calls.exists()
+
+
+def test_a_repository_that_changes_while_it_is_copied_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    repository = branched_repository(tmp_path, monkeypatch)
+    (repository / "old.py").write_text("y = 3\n")
+    copy = inspection.copy_files
+
+    def copying_while(editing: Callable[[], object]) -> Callable[[Path, list[str], Path], None]:
+        def copy_then_edit(source: Path, files: list[str], destination: Path) -> None:
+            copy(source, files, destination)
+            editing()
+
+        return copy_then_edit
+
+    cases = [
+        (["--backlog", "--base", "main"], lambda: (repository / "app.py").write_text("x = 5\n"), "app.py"),
+        (["lib"], lambda: (repository / "lib" / "made.py").touch(), "lib/made.py"),
+    ]
+    for arguments, edit, changed in cases:
+        monkeypatch.setattr(inspection, "copy_files", copying_while(edit))
+        assert inspection.main(arguments) == 2
+        assert (
+            f"changed while the tool copied it, so the copy may not match what was selected: {changed}." in capsys.readouterr().err
+        )
+        (repository / "app.py").write_text("x = 1\n")
+        (repository / "lib" / "made.py").unlink(missing_ok=True)
+    assert not calls.exists()
+
+
+def test_a_listed_link_to_a_file_outside_the_repository_answers_unknown_in_every_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    repository = branched_repository(tmp_path, monkeypatch)
+    (tmp_path / "elsewhere.py").write_text("x = 1\n")
+    (repository / "inside.py").symlink_to("app.py")
+    (repository / "outside.py").symlink_to(tmp_path / "elsewhere.py")
+
+    for arguments in ([], ["outside.py"], ["--changed", "--base", "main"], ["--backlog", "--base", "main"]):
+        assert inspection.main(arguments) == 2
+        assert (
+            "lead outside it, to files Git does not track there, so the tool will not inspect them as the repository's: outside.py."
+            in capsys.readouterr().err
+        )
+    assert not calls.exists()
+
+    (repository / "outside.py").unlink()
+    assert inspection.main(["inside.py"]) == 0
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_sandboxed_caller_hears_so_before_any_setup_in_every_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    repository, _ = repository_declaring(tmp_path, preparing())
+    git(repository, "add", "-A")
+    git(repository, "commit", "-qm", "base")
+    git(repository, "branch", "-qM", "main")
+    monkeypatch.chdir(repository)
+    monkeypatch.setattr(inspection, "process_is_sandboxed", lambda: True)
+
+    for arguments in ([], ["app.py"], ["--changed", "--base", "main"], ["--backlog", "--base", "main"]):
+        assert inspection.main(arguments) == 2
+        assert "already runs inside a macOS sandbox" in capsys.readouterr().err
+    assert not (tmp_path / "inspector-home" / "runs").exists()
+    assert not calls.exists()
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+@pytest.mark.parametrize(
+    ("logged", "answer"),
+    [
+        ("absolute", r"without analyzing: odoo/__init__\.py"),
+        ("relative", r"cannot tell these selected files from the attached files at the same path.*odoo/__init__\.py"),
+        ("both relative", r"cannot tell these selected files from the attached files at the same path.*odoo/__init__\.py"),
+    ],
+)
+def test_an_attached_twin_never_stands_in_for_the_repository_file_in_the_analysis_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, logged: str, answer: str
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository, _ = repository_declaring(tmp_path, preparing(), {"odoo/__init__.py": "x = 1\n"})
+    twin = tmp_path / "inspector-home" / "prepared" / "odoo" / "odoo" / "__init__.py"
+    if logged != "both relative":
+        (tmp_path / "unanalysed.json").write_text(json.dumps(["odoo/__init__.py"]))
+    # "both relative": the copy's file is logged, but so is a second record of the same name beside the twin's own.
+    extra = {"absolute": [str(twin)], "relative": ["…/odoo/__init__.py"], "both relative": ["…/odoo/__init__.py", str(twin)]}[logged]
+    (tmp_path / "extra-analysis.json").write_text(json.dumps(extra))
+
+    with pytest.raises(InspectionUnknownError, match=answer):
+        inspection.inspect_repository(repository, ["odoo/__init__.py"])

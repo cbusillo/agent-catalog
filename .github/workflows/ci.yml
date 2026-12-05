@@ -23,9 +23,23 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --locked --python 3.15
       - run: command -v shellcheck || brew install shellcheck
+      - name: Inspect this repository; on a pull request only touched files block, and the rest is listed as backlog
+        env:
+          INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python-self
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              set -- --backlog --base "origin/$GITHUB_BASE_REF"
+          fi
+          status=0
+          .venv/bin/inspect-python "$@" > "$RUNNER_TEMP/self.log" || status=$?
+          cat "$RUNNER_TEMP/self.log"
+          cat "$RUNNER_TEMP/self.log" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - name: Inspect a declared dependency, then remove its declaration in an Odoo add-on
         env:
           INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python
@@ -109,6 +123,10 @@ jobs:
           test "$status" = 0
           test "$(cat "$RUNNER_TEMP/prepared-named.log")" = "clean: 1 named file of prepared-project"
           grep -Eq 'dropped [0-9]+ findings? in attached files .*ci-attached/app\.py$' "$RUNNER_TEMP/prepared-named.err"
+          # PyCharm names the copy's file after '…/' and the attached twin by its absolute path, which coverage relies on.
+          grep -hF 'Analyzing code in ' "$INSPECT_PYTHON_HOME"/runs/*/inspection-log/idea.log > "$RUNNER_TEMP/prepared-analysed.txt"
+          grep -qF 'Analyzing code in …/app.py' "$RUNNER_TEMP/prepared-analysed.txt"
+          grep -qF "Analyzing code in $INSPECT_PYTHON_HOME/prepared/ci-attached/app.py" "$RUNNER_TEMP/prepared-analysed.txt"
       - name: Inspect named and changed files, then the whole project with a backlog in an untouched file
         env:
           INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python-scoped
