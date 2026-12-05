@@ -64,3 +64,40 @@ jobs:
           test "$status" = 1
           test "$(tail -n 1 "$RUNNER_TEMP/undeclared.log")" = "1 findings"
           grep -Eq '^src/clean_project/__init__\.py:1:[0-9]+: .*\[PyPackageRequirementsInspection\]$' "$RUNNER_TEMP/undeclared.log"
+      - name: Run the tests where the macOS sandbox applies
+        run: uv run pytest
+      - name: Prepare a project whose import resolves only through a root its declared preparation attaches
+        env:
+          INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python-prepared
+        run: |
+          project="$RUNNER_TEMP/prepared-project"
+          mkdir -p "$project/.github" "$project/ide"
+          cd "$project"
+          git init -q
+          uv venv -q --python 3.15 .venv
+          printf '.venv/\n.idea/\n' > .gitignore
+          printf 'from attached_lib import greeting\n\n\ndef welcome() -> str:\n    return greeting()\n' > app.py
+          cat > ide/prepared.iml <<'XML'
+          <module type="PYTHON_MODULE" version="4"><component name="NewModuleRootManager"><content url="file://$MODULE_DIR$"><excludeFolder url="file://$MODULE_DIR$/.venv"/></content><content url="file://ATTACHED"><sourceFolder url="file://ATTACHED" isTestSource="false"/></content><orderEntry type="inheritedJdk"/><orderEntry type="sourceFolder" forTests="false"/></component></module>
+          XML
+          cat > ide/modules.xml <<'XML'
+          <project version="4"><component name="ProjectModuleManager"><modules><module fileurl="file://$PROJECT_DIR$/.idea/prepared.iml" filepath="$PROJECT_DIR$/.idea/prepared.iml"/></modules></component></project>
+          XML
+          # The attached library holds a mistake: analysing it would be a finding outside the copy, which answers UNKNOWN.
+          cat > prepare.sh <<'SH'
+          set -eu
+          attached="$XDG_CACHE_HOME/ci-attached"
+          mkdir -p "$attached/attached_lib" .idea
+          printf 'def greeting():\n    unused = 1\n    return "hello"\n' > "$attached/attached_lib/__init__.py"
+          sed "s|ATTACHED|$attached|g" ide/prepared.iml > .idea/prepared.iml
+          cp ide/modules.xml .idea/modules.xml
+          SH
+          printf '{"qualityGate": {"inspection": {"prepare": "sh prepare.sh"}}}\n' > .github/github.json
+          git add .gitignore app.py prepare.sh ide .github/github.json
+          status=0
+          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" > "$RUNNER_TEMP/prepared.log" 2> "$RUNNER_TEMP/prepared.err" || status=$?
+          cat "$RUNNER_TEMP/prepared.err" "$RUNNER_TEMP/prepared.log"
+          test "$status" = 0
+          grep -q 'preparing the copy' "$RUNNER_TEMP/prepared.err"
+          test "$(cat "$RUNNER_TEMP/prepared.log")" = "clean: prepared-project"
+          grep -q 'ci-attached' "$INSPECT_PYTHON_HOME"/runs/*/project/.idea/prepared.iml

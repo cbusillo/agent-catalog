@@ -4,17 +4,18 @@ import io
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.request
 import zipfile
 from collections.abc import Generator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
@@ -49,6 +50,10 @@ PREPARATION_KEYS: Final = ("qualityGate", "inspection", "prepare")
 PREPARATION_MAX_LENGTH: Final = 1024
 PROFILES_FOLDER: Final = Path(".idea") / "inspectionProfiles"
 WHOLE_COPY_BUT_ENVIRONMENT: Final = ("-scope", "!file:.venv//*")
+SANDBOX_EXEC: Final = Path("/usr/bin/sandbox-exec")
+DOCKER_CONFIG_PARTS: Final = ("config.json", "contexts", "cli-plugins", "buildx")
+PROCESS_GROUP_GRACE_SECONDS: Final = 10
+INTERPRETER_NAME: Final = re.compile(r"python(3(\.[0-9]+)?)?")
 ANALYZED_LINE_PREFIX: Final = "Analyzing code in …/"
 SDK_REFRESH_LOGGER: Final = "#com.jetbrains.python.sdk.PythonSdkUpdater$Trigger"
 LOG_RECORD: Final = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} \[\s*\d+]\s+[A-Z]+ - (.*)$")
@@ -519,10 +524,11 @@ def planted_files(adoption: Adoption) -> list[str]:
     return sorted(read_stored_proofs(adoption))
 
 
-def plant_proofs(destination: Path, adoption: Adoption) -> None:
+def plant_proofs(project: Path, adoption: Adoption) -> None:
     for file, text in read_stored_proofs(adoption).items():
-        (destination / file).parent.mkdir(parents=True, exist_ok=True)
-        (destination / file).write_text(text)
+        planted = inside(project, project / PLANTED_FOLDER / file)
+        planted.parent.mkdir(parents=True, exist_ok=True)
+        inside(project, planted).write_text(text)
 
 
 def require_home_apart_from(repository: Path) -> None:
@@ -724,29 +730,54 @@ def copy_environment(source: Path, destination: Path) -> None:
             copied.chmod(0o700)
 
 
-def copy_project(repository: Path, files: list[str], run: Run, exceptions: list[ScopedException]) -> list[PreparedModule]:
+@dataclass(frozen=True)
+class CopiedProject:
+    binary: set[str]
+    configuration: set[str]
+    prepared: Prepared | None
+
+
+def copy_project(repository: Path, files: list[str], run: Run, exceptions: list[ScopedException]) -> CopiedProject:
     project = run.project
     try:
         copy_files(repository, files, project)
         copy_environment(repository / ".venv", project / ".venv")
+    except OSError as error:
+        raise InspectionUnknownError(f"Could not copy {repository} and its environment into {project}: {error}") from error
+    # Classify from the repository's own state, before a preparation could add attributes or settings.
+    binary = binary_files(project, files)
+    configuration = {file for file in files if is_project_setting(project, file)}
+    try:
         prepared = prepare_copy(repository, files, run)
         inherit_private_sdk_in_modules(project, files)
-        plant_proofs(project / PLANTED_FOLDER, run.adoption)
+        plant_proofs(project, run.adoption)
         define_scopes(project, exceptions)
         set_sql_dialect_if_unset(project)
         configure_plain_project(project)
     except OSError as error:
-        raise InspectionUnknownError(f"Could not copy {repository} and its environment into {project}: {error}") from error
-    return prepared
+        raise InspectionUnknownError(f"Could not prepare the copy {project} of {repository}: {error}") from error
+    return CopiedProject(binary, configuration, prepared)
+
+
+def inside(project: Path, path: Path) -> Path:
+    if not path.resolve().is_relative_to(project.resolve()):
+        raise InspectionUnknownError(f"{path} leads outside the inspected copy {project}, so the inspector will not write there.")
+    return path
 
 
 @dataclass(frozen=True)
-class PreparedModule:
-    path: Path
+class Prepared:
     roots: tuple[Path, ...]
 
 
-def declared_preparation(project: Path) -> list[str] | None:
+@dataclass(frozen=True)
+class FileState:
+    kind: int
+    mode: int
+    digest: str
+
+
+def declared_preparation(project: Path) -> str | None:
     settings = project / PREPARATION_SETTINGS
     if not settings.is_file():
         return None
@@ -764,7 +795,7 @@ def declared_preparation(project: Path) -> list[str] | None:
     return preparation_command(value)
 
 
-def preparation_command(value: object) -> list[str]:
+def preparation_command(value: object) -> str:
     if not isinstance(value, str) or not value.strip():
         problem = "is not a command line"
     elif len(value) > PREPARATION_MAX_LENGTH:
@@ -772,74 +803,198 @@ def preparation_command(value: object) -> list[str]:
     elif not value.isprintable():
         problem = "contains a control character"
     else:
-        try:
-            return shlex.split(value)
-        except ValueError as error:
-            problem = f"cannot be split into arguments ({error})"
+        return value
     raise InspectionUnknownError(
         f"The preparation {'.'.join(PREPARATION_KEYS)} in {PREPARATION_SETTINGS} {problem}. "
-        "Declare it as one command line, which runs without a shell."
+        "Declare it as one command line for /bin/sh."
     )
 
 
-def prepare_copy(repository: Path, files: list[str], run: Run) -> list[PreparedModule]:
+def prepare_copy(repository: Path, files: list[str], run: Run) -> Prepared | None:
     project = run.project
     command = declared_preparation(project)
     if command is None:
-        return []
-    say(f"preparing the copy with the repository's {shlex.join(command)}")
+        return None
+    say(f"preparing the copy with the repository's command: {command}")
     listed = {file: file_state(project / file) for file in files}
-    made_root = run_quietly(["git", "init", "-q"], project, isolated_environment(run.home))
-    if made_root.returncode:
-        raise InspectionUnknownError(f"Could not make the copy {project} a Git root for its preparation: {made_root.stderr.strip()}")
+    environment, writable = preparation_environment(repository, run)
+    git = project / ".git"
     try:
-        prepared = run_quietly(command, project, preparation_environment(repository, run), pass_fds=run.locks)
+        made_root = run_quietly(["git", "init", "-q"], project, isolated_environment(run.home))
+        if made_root.returncode:
+            raise InspectionUnknownError(
+                f"Could not make the copy {project} a Git root for its preparation: {made_root.stderr.strip()}"
+            )
+        code, output = run_sandboxed(command, project, environment, writable, run)
     finally:
-        shutil.rmtree(project / ".git")
-    if prepared.returncode:
-        last_lines = "\n".join((prepared.stdout + prepared.stderr).splitlines()[-20:])
-        raise InspectionUnknownError(f"The repository's preparation exited {prepared.returncode} in {project}:\n{last_lines}")
+        remove_path(git)
+    if code:
+        last_lines = "\n".join(output.splitlines()[-20:])
+        hint = (
+            " This process runs in a sandbox that forbids another; run the inspection outside it."
+            if "sandbox_apply" in output
+            else ""
+        )
+        raise InspectionUnknownError(f"The repository's preparation exited {code} in {project}:{hint}\n{last_lines}")
+    require_no_links_out(project)
     changed = [file for file, state in listed.items() if file_state(project / file) != state]
     if changed:
         raise InspectionUnknownError(
-            f"The repository's preparation changed files Git lists, so the copy no longer shows the repository: "
-            f"{', '.join(changed)}. A preparation may only add files Git ignores."
+            f"The repository's preparation changed, replaced or removed files Git lists, so the copy no longer shows the "
+            f"repository: {', '.join(changed)}. A preparation may only add files."
         )
     remove_generated_profiles(project, files)
-    return [name_private_sdk(project, module) for module in generated_modules(project, files)]
+    roots: list[Path] = []
+    for module in listed_modules(project):
+        roots.extend(root for root in module_roots(project, module, files) if root not in roots)
+    require_roots_filled(roots)
+    return Prepared(tuple(roots))
 
 
-def file_state(path: Path) -> tuple[int, int] | None:
+def file_state(path: Path) -> FileState | None:
     try:
         status = path.lstat()
+        if stat.S_ISREG(status.st_mode):
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        else:
+            digest = str(path.readlink()) if stat.S_ISLNK(status.st_mode) else ""
     except FileNotFoundError:
         return None
-    return status.st_size, status.st_mtime_ns
+    return FileState(stat.S_IFMT(status.st_mode), stat.S_IMODE(status.st_mode), digest)
 
 
-def preparation_environment(repository: Path, run: Run) -> dict[str, str]:
-    environment = isolated_environment(run.home) | {
-        "UV_CACHE_DIR": callers_uv_folder(repository, "cache"),
-        "UV_PYTHON_INSTALL_DIR": callers_uv_folder(repository, "python"),
-        "UV_LINK_MODE": "copy",
-        "XDG_CACHE_HOME": str(INSPECTOR_HOME / "prepared"),
+def remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+def preparation_environment(repository: Path, run: Run) -> tuple[dict[str, str], list[Path]]:
+    temporary, docker = run.folder / "preparation-tmp", run.folder / "docker-config"
+    temporary.mkdir(exist_ok=True)
+    copy_docker_config(docker)
+    folders = {
+        "UV_CACHE_DIR": Path(callers_uv_folder(repository, "cache")),
+        "UV_PYTHON_INSTALL_DIR": Path(callers_uv_folder(repository, "python")),
+        "XDG_CACHE_HOME": INSPECTOR_HOME / "prepared",
+        "DOCKER_CONFIG": docker,
+        "TMPDIR": temporary,
     }
-    docker = Path(os.environ.get("DOCKER_CONFIG") or Path.home() / ".docker")
-    if docker.is_dir():
-        environment["DOCKER_CONFIG"] = str(docker)
-    return environment
+    for folder in folders.values():
+        folder.mkdir(parents=True, exist_ok=True)
+    environment = isolated_environment(run.home) | {name: str(folder) for name, folder in folders.items()} | {"UV_LINK_MODE": "copy"}
+    return environment, [run.project, run.home, *folders.values()]
+
+
+def copy_docker_config(destination: Path) -> None:
+    # The private copy keeps docker's settings and plugins, so a preparation cannot change the caller's.
+    source = Path(os.environ.get("DOCKER_CONFIG") or Path.home() / ".docker")
+    destination.mkdir(exist_ok=True)
+    for part in DOCKER_CONFIG_PARTS:
+        if (source / part).is_dir():
+            shutil.copytree(source / part, destination / part, symlinks=True)
+        elif (source / part).is_file():
+            shutil.copy2(source / part, destination / part)
+
+
+def sandbox_profile(writable: list[Path]) -> str:
+    def literal(path: Path) -> str:
+        return '"' + str(path.resolve()).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    allowed = " ".join(f"(subpath {literal(path)})" for path in writable)
+    return f'(version 1)(allow default)(deny file-write*)(allow file-write* {allowed} (subpath "/dev"))'
+
+
+def run_sandboxed(command: str, project: Path, environment: dict[str, str], writable: list[Path], run: Run) -> tuple[int, str]:
+    if not SANDBOX_EXEC.is_file():
+        raise InspectionUnknownError(
+            f"A declared preparation runs only inside macOS {SANDBOX_EXEC}, which this machine does not have."
+        )
+    sandboxed = [SANDBOX_EXEC, "-p", sandbox_profile(writable), "/bin/sh", "-c", command]
+    log = run.folder / "preparation.log"
+    # Output goes to a file, so a child left holding it open cannot delay the wait for the command itself.
+    try:
+        with log.open("w") as output:
+            process = subprocess.Popen(  # noqa: S603 the repository's own declared setup, confined by the sandbox
+                sandboxed,
+                cwd=project,
+                env=environment,
+                pass_fds=run.locks,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+    except OSError as error:
+        raise InspectionUnknownError(f"Could not start the repository's preparation in {project}: {error}") from error
+    try:
+        process.wait(timeout=INSPECTOR_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as error:
+        stop_process_group(process)
+        raise InspectionUnknownError(
+            f"The repository's preparation did not finish within {INSPECTOR_TIMEOUT_SECONDS} seconds in {project}."
+        ) from error
+    except BaseException:
+        stop_process_group(process)
+        raise
+    if process_group_alive(process.pid):
+        stop_process_group(process)
+        raise InspectionUnknownError(
+            f"The repository's preparation exited {process.returncode} but left processes running in {project}, "
+            "which could still change the copy. They were stopped."
+        )
+    return process.returncode, log.read_text(errors="replace")
+
+
+def process_group_alive(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop_process_group(process: subprocess.Popen[bytes]) -> None:
+    for stopping in (signal.SIGTERM, signal.SIGKILL):
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, stopping)
+        deadline = time.monotonic() + PROCESS_GROUP_GRACE_SECONDS
+        while time.monotonic() < deadline:
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=0.1)
+            if process.poll() is not None and not process_group_alive(process.pid):
+                return
+    process.wait()
+
+
+def require_no_links_out(project: Path) -> None:
+    resolved = project.resolve()
+    leaving: list[str] = []
+    for folder, folders, names in os.walk(project):
+        for name in [*folders, *names]:
+            path = Path(folder) / name
+            if path.is_symlink() and not path.resolve().is_relative_to(resolved) and not is_interpreter_link(project, path):
+                leaving.append(path.relative_to(project).as_posix())
+    if leaving:
+        raise InspectionUnknownError(
+            f"After the repository's preparation these links in {project} lead outside it, where the inspector and PyCharm "
+            f"could write through them: {', '.join(sorted(leaving))}."
+        )
+
+
+def is_interpreter_link(project: Path, path: Path) -> bool:
+    # A virtual environment's interpreter links to the base Python it was made from.
+    return path.parent == project / ".venv" / "bin" and INTERPRETER_NAME.fullmatch(path.name) is not None
 
 
 def remove_generated_profiles(project: Path, files: list[str]) -> None:
     listed = set(files)
     for profile in sorted((project / PROFILES_FOLDER).rglob("*")):
         if profile.is_file() and profile.relative_to(project).as_posix() not in listed:
-            profile.unlink()
-
-
-def generated_modules(project: Path, files: list[str]) -> list[Path]:
-    listed = set(files)
-    return [path for path in listed_modules(project) if path.relative_to(project).as_posix() not in listed]
+            inside(project, profile).unlink()
 
 
 def listed_modules(project: Path) -> list[Path]:
@@ -847,15 +1002,37 @@ def listed_modules(project: Path) -> list[Path]:
     if not modules.is_file():
         return []
     try:
-        entries = ElementTree.parse(modules).getroot().iterfind(".//module[@filepath]")  # noqa: S314 read from the private project
+        entries = list(ElementTree.parse(modules).getroot().iterfind(".//module"))  # noqa: S314 read from the private project
     except ElementTree.ParseError as error:
         raise InspectionUnknownError(f"Could not read the module list {modules}: {error}") from error
-    return [Path(os.path.normpath(entry.get("filepath", "").replace("$PROJECT_DIR$", str(project)))) for entry in entries]
+    paths: list[Path] = []
+    for entry in entries:
+        location = entry.get("filepath") or entry.get("fileurl", "").removeprefix("file://")
+        path = Path(os.path.normpath(location.replace("$PROJECT_DIR$", str(project))))
+        if not path.is_relative_to(project):
+            raise InspectionUnknownError(f"The module list {modules} names {location}, outside the inspected copy.")
+        if path not in paths:
+            paths.append(path)
+    return paths
 
 
-def name_private_sdk(project: Path, module: Path) -> PreparedModule:
+def module_roots(project: Path, module: Path, files: list[str]) -> list[Path]:
+    if module.relative_to(project).as_posix() in files:
+        try:
+            urls = read_module_settings(inside(project, module).read_bytes()).content_urls
+        except (OSError, expat.ExpatError, LookupError) as error:
+            raise InspectionUnknownError(
+                f"Could not read the module {module} after the repository's preparation: {error}"
+            ) from error
+        roots = (content_path(url, project, module) for url in urls)
+    else:
+        roots = name_private_sdk(project, module)
+    return [root for root in roots if not root.is_relative_to(project)]
+
+
+def name_private_sdk(project: Path, module: Path) -> list[Path]:
     try:
-        tree = ElementTree.parse(module)  # noqa: S314 written by the preparation in the private project
+        tree = ElementTree.parse(inside(project, module))  # noqa: S314 written by the preparation in the private project
     except (OSError, ElementTree.ParseError) as error:
         raise InspectionUnknownError(f"Could not read the module {module} the repository's preparation wrote: {error}") from error
     manager = tree.getroot().find("component[@name='NewModuleRootManager']")
@@ -869,8 +1046,7 @@ def name_private_sdk(project: Path, module: Path) -> PreparedModule:
     if not entries:
         ElementTree.SubElement(manager, "orderEntry", interpreter)
     tree.write(module, encoding="utf-8", xml_declaration=True)
-    roots = (content_path(content.get("url", ""), project, module) for content in manager.iterfind("content"))
-    return PreparedModule(module, tuple(root for root in roots if not root.is_relative_to(project)))
+    return [content_path(content.get("url", ""), project, module) for content in manager.iterfind("content")]
 
 
 def is_python_sdk_entry(entry: ElementTree.Element) -> bool:
@@ -878,7 +1054,17 @@ def is_python_sdk_entry(entry: ElementTree.Element) -> bool:
     return kind == "inheritedJdk" or (kind == "jdk" and entry.get("jdkType") == "Python SDK")
 
 
-def require_prepared_roots_kept(project: Path, prepared: list[PreparedModule]) -> None:
+def require_roots_filled(roots: list[Path]) -> None:
+    empty = [str(root) for root in roots if not root.is_dir() or next(root.iterdir(), None) is None]
+    if empty:
+        raise InspectionUnknownError(
+            f"The repository's preparation attached content roots that are missing or empty: {', '.join(empty)}."
+        )
+
+
+def require_prepared_roots_kept(project: Path, prepared: Prepared | None) -> None:
+    if prepared is None:
+        return
     # PyCharm's pyproject sync may rename the module file and rewrite its roots relative to the module during the launch.
     kept: set[Path] = set()
     for module in listed_modules(project):
@@ -887,7 +1073,7 @@ def require_prepared_roots_kept(project: Path, prepared: list[PreparedModule]) -
         except OSError, expat.ExpatError, LookupError:
             continue
         kept.update(content_path(url, project, module) for url in urls)
-    lost = [str(root) for module in prepared for root in module.roots if root not in kept]
+    lost = [str(root) for root in prepared.roots if root not in kept]
     if lost:
         raise InspectionUnknownError(
             f"After the launch no module in {project} has the content roots {', '.join(lost)} that the repository's "
@@ -895,9 +1081,9 @@ def require_prepared_roots_kept(project: Path, prepared: list[PreparedModule]) -
         )
 
 
-def launch_scope(project: Path, prepared: list[PreparedModule]) -> tuple[str, ...]:
+def launch_scope(project: Path, prepared: Prepared | None) -> tuple[str, ...]:
     # A file: pattern matches paths relative to each content root, so it cannot tell the copy from roots outside it.
-    return ("-d", str(project)) if any(module.roots for module in prepared) else WHOLE_COPY_BUT_ENVIRONMENT
+    return ("-d", str(project)) if prepared is not None and prepared.roots else WHOLE_COPY_BUT_ENVIRONMENT
 
 
 def copy_files(source: Path, files: list[str], destination: Path) -> None:
@@ -942,10 +1128,10 @@ def isolated_environment(home: Path) -> dict[str, str]:
 
 
 def set_sql_dialect_if_unset(project: Path) -> None:
-    dialects = project / ".idea" / "sqldialects.xml"
+    dialects = inside(project, project / ".idea" / "sqldialects.xml")
     if not dialects.exists():
-        dialects.parent.mkdir(exist_ok=True)
-        dialects.write_text(POSTGRESQL_DIALECT)
+        inside(project, dialects.parent).mkdir(exist_ok=True)
+        inside(project, dialects).write_text(POSTGRESQL_DIALECT)
 
 
 def is_uv_project(project: Path) -> bool:
@@ -957,8 +1143,8 @@ def define_scopes(project: Path, exceptions: list[ScopedException]) -> None:
     for exception in exceptions:
         require_pattern_safe(exception)
         scope = f'<scope name="{exception.scope}" pattern="{exception.pattern}" />'
-        (project / SCOPES_FOLDER).mkdir(parents=True, exist_ok=True)
-        (project / SCOPES_FOLDER / exception.scope_file).write_text(
+        inside(project, project / SCOPES_FOLDER).mkdir(parents=True, exist_ok=True)
+        inside(project, project / SCOPES_FOLDER / exception.scope_file).write_text(
             f'<component name="DependencyValidationManager">{scope}</component>\n'
         )
 
@@ -983,9 +1169,10 @@ def require_pattern_safe(exception: ScopedException) -> None:
 
 
 def configure_plain_project(project: Path) -> None:
-    modules = project / ".idea" / "modules.xml"
+    modules = inside(project, project / ".idea" / "modules.xml")
     if modules.exists() or is_uv_project(project):
         return
+    inside(project, modules.parent)
     # A bare directory can finish its first inspection before PyCharm assigns its interpreter.
     with tempfile.NamedTemporaryFile(mode="w", suffix=".iml", dir=modules.parent, delete=False) as module:
         module.write(
@@ -1074,10 +1261,11 @@ def inherit_private_sdk_in_modules(project: Path, files: list[str]) -> None:
                 "is not the project root, so the repository's .venv may not be its environment. Make the module inherit "
                 'the project interpreter (<orderEntry type="inheritedJdk" />) to inspect it with .venv.'
             )
-        module.write_bytes(with_inherited_sdk(text, settings.sdk_entries))
+        inside(project, module).write_bytes(with_inherited_sdk(text, settings.sdk_entries))
 
 
 def install_local_editables(repository: Path, interpreter: Path, run: Run) -> None:
+    inside(run.project, run.project / ".venv" / "lib")
     env = isolated_environment(run.home)
     listed = run_quietly(["uv", "pip", "list", "--editable", "--format", "json", "--python", interpreter], run.project, env)
     if listed.returncode:
@@ -1164,7 +1352,7 @@ def register_private_sdk(run: Run) -> None:
 
 
 def select_project_sdk(project: Path) -> None:
-    misc = project / ".idea" / "misc.xml"
+    misc = inside(project, project / ".idea" / "misc.xml")
     try:
         root = (
             ElementTree.parse(misc).getroot()  # noqa: S314 read from the private project
@@ -1176,8 +1364,8 @@ def select_project_sdk(project: Path) -> None:
             manager = ElementTree.SubElement(root, "component", name="ProjectRootManager", version="2")
         manager.set("project-jdk-name", str(project / ".venv"))
         manager.set("project-jdk-type", "Python SDK")
-        misc.parent.mkdir(exist_ok=True)
-        ElementTree.ElementTree(root).write(misc, encoding="unicode")
+        inside(project, misc.parent).mkdir(exist_ok=True)
+        ElementTree.ElementTree(root).write(inside(project, misc), encoding="unicode")
     except (OSError, ElementTree.ParseError) as error:
         raise InspectionUnknownError(f"Could not select the private interpreter in {misc}: {error}") from error
 
@@ -1222,9 +1410,8 @@ def was_read_by_pycharm(sdk: ElementTree.Element, run: Run) -> bool:
 
 def inspect_copy(repository: Path, files: list[str], run: Run) -> list[Finding]:
     exceptions = scoped_exceptions(files)
-    prepared = copy_project(repository, files, run, exceptions)
+    copied = copy_project(repository, files, run, exceptions)
     interpreter = run.project / ".venv" / "bin" / "python"
-    binary = binary_files(run.project, files)
     try:
         install_local_editables(repository, interpreter, run)
         profile, settings = write_run_settings(python_version(interpreter, run.project), run, exceptions)
@@ -1232,34 +1419,36 @@ def inspect_copy(repository: Path, files: list[str], run: Run) -> list[Finding]:
         raise InspectionUnknownError(f"Could not prepare PyCharm to inspect {run.project}: {error}") from error
     register_private_sdk(run)
     select_project_sdk(run.project)
-    scope = launch_scope(run.project, prepared)
-    findings = run_inspector(run, files + planted_paths(run.adoption), binary, profile, settings, scope)
-    require_prepared_roots_kept(run.project, prepared)
+    launch = Launch(profile, settings, copied.binary, copied.configuration, launch_scope(run.project, copied.prepared))
+    findings = run_inspector(run, files + planted_paths(run.adoption), launch)
+    require_prepared_roots_kept(run.project, copied.prepared)
     return findings
 
 
-def run_inspector(
-    run: Run,
-    expected: list[str],
-    binary: set[str],
-    profile: Path,
-    settings: dict[str, str],
-    scope: tuple[str, ...] = WHOLE_COPY_BUT_ENVIRONMENT,
-) -> list[Finding]:
+@dataclass(frozen=True)
+class Launch:
+    profile: Path
+    settings: dict[str, str]
+    binary: set[str]
+    configuration: set[str]
+    scope: tuple[str, ...] = WHOLE_COPY_BUT_ENVIRONMENT
+
+
+def run_inspector(run: Run, expected: list[str], launch: Launch) -> list[Finding]:
     project = run.project
-    configuration = {file for file in expected if is_project_setting(project, file)}
+    configuration = launch.configuration
     if configuration:
         say(f"copied as project settings: {', '.join(sorted(configuration))}")
     with tempfile.TemporaryDirectory() as output:
-        command = [INSPECTOR, project, profile, output, "-v2", "-format", "json", *scope]
+        command = [INSPECTOR, project, launch.profile, output, "-v2", "-format", "json", *launch.scope]
         with lent_license(run):
-            result = run_quietly(command, run.folder, settings, pass_fds=run.locks)
+            result = run_quietly(command, run.folder, launch.settings, pass_fds=run.locks)
         if result.returncode != 0:
             last_lines = "\n".join((result.stdout + result.stderr).splitlines()[-20:])
             raise InspectionUnknownError(f"PyCharm's inspector exited {result.returncode} on {project}:\n{last_lines}")
         require_launch_log_ordered(run)
         require_private_interpreter_read(run)
-        required = [file for file in expected if file not in configuration and file not in binary]
+        required = [file for file in expected if file not in configuration and file not in launch.binary]
         missing = unanalyzed_files(required, result.stdout, project)
         if missing:
             raise InspectionUnknownError(

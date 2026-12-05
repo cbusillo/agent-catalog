@@ -1681,19 +1681,21 @@ def test_a_repository_is_odoo_only_when_a_manifest_sits_beside_its_package_init(
 
 
 PREPARATION = """
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, subprocess
 project = pathlib.Path.cwd()
 top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
 assert pathlib.Path(top).resolve() == project.resolve(), top
-outside = pathlib.Path(sys.argv[1])
-names = ("HOME", "XDG_CACHE_HOME", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_LINK_MODE", "DOCKER_CONFIG")
-(outside / "environment.json").write_text(json.dumps({name: os.environ.get(name) for name in names}))
+odoo = pathlib.Path(os.environ["XDG_CACHE_HOME"]) / "odoo"
+(odoo / "odoo").mkdir(parents=True, exist_ok=True)
+(odoo / "odoo" / "__init__.py").write_text("")
+names = ("HOME", "TMPDIR", "XDG_CACHE_HOME", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_LINK_MODE", "DOCKER_CONFIG")
 idea = project / ".idea"
 (idea / "inspectionProfiles").mkdir(parents=True, exist_ok=True)
+(idea / "prepared-environment.json").write_text(json.dumps({name: os.environ.get(name) for name in names}))
 (idea / "inspectionProfiles" / "Project_Default.xml").write_text("<component name='InspectionProjectProfileManager' />")
 (idea / "prepared.iml").write_text(
     '<module type="PYTHON_MODULE" version="4"><component name="NewModuleRootManager">'
-    f'<content url="file://$PROJECT_DIR$" /><content url="file://{outside / 'odoo'}" />'
+    f'<content url="file://$PROJECT_DIR$" /><content url="file://{odoo}" />'
     '<orderEntry type="inheritedJdk" /><orderEntry type="sourceFolder" forTests="false" /></component></module>'
 )
 (idea / "modules.xml").write_text(
@@ -1702,6 +1704,28 @@ idea = project / ".idea"
     "</modules></component></project>"
 )
 """
+UNCONFINED_SANDBOX = (
+    "#!/bin/sh\n# Stands in for sandbox-exec: drops '-p <profile>' and runs the command unconfined.\nshift 2\nexec \"$@\"\n"
+)
+
+
+def sandbox_applies() -> bool:
+    if not inspection.SANDBOX_EXEC.is_file():
+        return False
+    probe = [inspection.SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"]
+    return subprocess.run(probe, capture_output=True, check=False).returncode == 0  # noqa: S603 fixed probe
+
+
+@pytest.fixture
+def unconfined_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "sandbox-exec"
+    fake.write_text(UNCONFINED_SANDBOX)
+    fake.chmod(0o755)
+    monkeypatch.setattr(inspection, "SANDBOX_EXEC", fake)
+    monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path / "callers-docker"))
+    (tmp_path / "callers-docker").mkdir()
+    (tmp_path / "callers-docker" / "config.json").write_text('{"currentContext": "callers"}')
 
 
 def repository_declaring(tmp_path: Path, prepare: object, extra: dict[str, str] | None = None) -> tuple[Path, list[str]]:
@@ -1715,57 +1739,96 @@ def repository_declaring(tmp_path: Path, prepare: object, extra: dict[str, str] 
     return make_repository(tmp_path / "repo", files), sorted(files)
 
 
-def outside_the_copy(tmp_path: Path) -> Path:
-    outside = tmp_path / "outside"
-    outside.mkdir(exist_ok=True)
-    return outside
+def preparing(*then: str) -> str:
+    return " && ".join([f"{shlex.quote(sys.executable)} -I prepare.py", *then])
 
 
-def preparing(tmp_path: Path) -> str:
-    return shlex.join([sys.executable, "-I", "prepare.py", str(outside_the_copy(tmp_path))])
-
-
-def test_a_declared_preparation_runs_in_a_git_root_copy_and_its_module_names_the_private_interpreter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
-    repository, listed = repository_declaring(tmp_path, preparing(tmp_path))
+def prepared_copy(tmp_path: Path, prepare: str, extra: dict[str, str] | None = None) -> tuple[Run, Any]:
+    repository, listed = repository_declaring(tmp_path, prepare, extra)
     run = run_in(tmp_path / "run")
+    return run, inspection.copy_project(repository, listed, run, [])
 
-    prepared = inspection.copy_project(repository, listed, run, [])
 
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_declared_preparation_runs_through_the_shell_in_a_git_root_copy_and_its_module_names_the_private_interpreter(
+    tmp_path: Path,
+) -> None:
+    run, copied = prepared_copy(tmp_path, preparing("test -d .git"))
+
+    odoo = tmp_path / "inspector-home" / "prepared" / "odoo"
+    assert copied.prepared == inspection.Prepared((odoo,))
     module = run.project / ".idea" / "prepared.iml"
-    assert prepared == [inspection.PreparedModule(module, (tmp_path / "outside" / "odoo",))]
     entries = [entry.attrib for entry in ElementTree.parse(module).iterfind("component/orderEntry")]  # noqa: S314 written by the code under test
     assert {"type": "jdk", "jdkName": str(run.project / ".venv"), "jdkType": "Python SDK"} in entries
     assert {"type": "inheritedJdk"} not in entries
-    assert inspection.launch_scope(run.project, prepared) == ("-d", str(run.project))
+    assert inspection.launch_scope(run.project, copied.prepared) == ("-d", str(run.project))
     assert not (run.project / ".git").exists()
     assert sorted(path.name for path in (run.project / ".idea" / "inspectionProfiles").iterdir()) == ["Tracked.xml"]
-    environment = json.loads((tmp_path / "outside" / "environment.json").read_text())
+    environment = json.loads((run.project / ".idea" / "prepared-environment.json").read_text())
     assert environment["HOME"] == str(run.home)
+    assert environment["TMPDIR"] == str(run.folder / "preparation-tmp")
     assert environment["XDG_CACHE_HOME"] == str(tmp_path / "inspector-home" / "prepared")
+    assert environment["DOCKER_CONFIG"] == str(run.folder / "docker-config")
     assert environment["UV_LINK_MODE"] == "copy"
     assert environment["UV_CACHE_DIR"]
     assert environment["UV_PYTHON_INSTALL_DIR"]
 
 
-@pytest.mark.parametrize("settings", [None, {"qualityGate": {"inspection": {"ide": "PyCharm"}}}, {"qualityGate": []}])
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_preparation_changes_only_a_private_copy_of_the_callers_docker_settings(tmp_path: Path) -> None:
+    changing = preparing('echo \'{"currentContext": "changed"}\' > "$DOCKER_CONFIG/config.json"')
+
+    run, _ = prepared_copy(tmp_path, changing)
+
+    assert json.loads((tmp_path / "callers-docker" / "config.json").read_text()) == {"currentContext": "callers"}
+    assert json.loads((run.folder / "docker-config" / "config.json").read_text()) == {"currentContext": "changed"}
+
+
+@pytest.mark.skipif(not sandbox_applies(), reason="macOS sandbox-exec cannot be applied here")
+def test_the_sandbox_refuses_a_preparation_write_outside_the_copy_its_home_and_the_shared_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    escaping = preparing(f"echo escaped > {shlex.quote(str(outside / 'escaped.txt'))}")
+
+    with pytest.raises(InspectionUnknownError, match=r"exited 1[^$]*(Operation not permitted|not permitted)"):
+        prepared_copy(tmp_path, escaping)
+    assert not (outside / "escaped.txt").exists()
+    assert (tmp_path / "inspector-home" / "prepared" / "odoo" / "odoo" / "__init__.py").is_file()
+
+
+def test_a_preparation_answers_unknown_where_the_macos_sandbox_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inspection, "SANDBOX_EXEC", tmp_path / "no-sandbox-exec")
+    monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
+
+    with pytest.raises(InspectionUnknownError, match=r"only inside macOS"):
+        prepared_copy(tmp_path, preparing())
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+@pytest.mark.parametrize(
+    "settings", [None, {"qualityGate": {"inspection": {"ide": "PyCharm"}}}, {"qualityGate": []}, {"qualityGate": "x"}]
+)
 def test_a_repository_that_declares_no_preparation_is_copied_and_launched_as_before(
     tmp_path: Path, settings: dict[str, object] | None
 ) -> None:
-    files = {"app.py": "x = 1\n"} | ({} if settings is None else {".github/github.json": json.dumps(settings)})
+    unreadable_modules = {".idea/modules.xml": "<project"}
+    files = {"app.py": "x = 1\n"} | unreadable_modules | ({} if settings is None else {".github/github.json": json.dumps(settings)})
     repository = make_repository(tmp_path / "repo", files)
     run = run_in(tmp_path / "run")
 
-    prepared = inspection.copy_project(repository, sorted(files), run, [])
+    copied = inspection.copy_project(repository, sorted(files), run, [])
 
-    assert prepared == []
-    assert inspection.launch_scope(run.project, prepared) == ("-scope", "!file:.venv//*")
+    assert copied.prepared is None
+    assert inspection.launch_scope(run.project, copied.prepared) == ("-scope", "!file:.venv//*")
+    inspection.require_prepared_roots_kept(run.project, copied.prepared)
     assert not (run.project / ".git").exists()
+    assert not (run.folder / "docker-config").exists()
 
 
-@pytest.mark.parametrize("value", [3, ["uv", "sync"], "", "   ", "uv\tsync", "uv run 'prepare", "x" * 1025])
+@pytest.mark.parametrize("value", [3, ["uv", "sync"], "", "   ", "uv\tsync", "uv sync\nuv run x", "x" * 1025])
 def test_a_preparation_that_is_not_one_command_line_answers_unknown_naming_the_key(tmp_path: Path, value: object) -> None:
     repository, listed = repository_declaring(tmp_path, value)
 
@@ -1780,52 +1843,151 @@ def test_unreadable_repository_settings_answer_unknown_since_a_preparation_may_b
         inspection.copy_project(repository, [".github/github.json"], run_in(tmp_path / "run"), [])
 
 
+@pytest.mark.usefixtures("unconfined_sandbox")
 def test_a_failed_preparation_answers_unknown_with_its_last_lines_and_leaves_no_git_root(tmp_path: Path) -> None:
-    failing = shlex.join([sys.executable, "-I", "-c", "print('docker is not running'); raise SystemExit(3)"])
-    repository, listed = repository_declaring(tmp_path, failing)
     run = run_in(tmp_path / "run")
+    repository, listed = repository_declaring(tmp_path, "echo docker is not running; exit 3")
 
     with pytest.raises(InspectionUnknownError, match=r"exited 3[^$]*docker is not running"):
         inspection.copy_project(repository, listed, run, [])
     assert not (run.project / ".git").exists()
 
 
-def test_a_preparation_that_changes_a_file_git_lists_answers_unknown_naming_it(tmp_path: Path) -> None:
-    changing = shlex.join([sys.executable, "-I", "-c", "open('app.py', 'a').write('y = 2\\n')"])
-    repository, listed = repository_declaring(tmp_path, changing)
+@pytest.mark.usefixtures("unconfined_sandbox")
+@pytest.mark.parametrize(
+    "change",
+    [
+        "printf 'x = 2\\n' > app.py && touch -r prepare.py app.py",
+        "chmod +x app.py",
+        "rm app.py && ln -s prepare.py app.py",
+        "rm app.py",
+    ],
+)
+def test_a_preparation_that_changes_a_file_git_lists_answers_unknown_naming_it(tmp_path: Path, change: str) -> None:
+    with pytest.raises(InspectionUnknownError, match=r"changed, replaced or removed files Git lists[^$]*app\.py"):
+        prepared_copy(tmp_path, change)
 
-    with pytest.raises(InspectionUnknownError, match=r"changed files Git lists[^$]*app\.py"):
-        inspection.copy_project(repository, listed, run_in(tmp_path / "run"), [])
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_files_are_classified_binary_from_the_repositorys_attributes_before_preparation(tmp_path: Path) -> None:
+    _, copied = prepared_copy(tmp_path, preparing("echo '*.py -diff' > .gitattributes"))
+
+    assert copied.binary == set()
 
 
-def test_prepared_roots_count_as_kept_in_a_module_pycharm_renamed_and_as_lost_once_no_module_has_them(
+@pytest.mark.usefixtures("unconfined_sandbox")
+@pytest.mark.parametrize(
+    "linking",
+    [
+        "mkdir -p .idea && ln -s {outside} .idea/elsewhere",
+        "mv .idea .idea-moved && ln -s {outside} .idea",
+        "ln -s {outside} inspect-python-planted-mistakes",
+        "rm -rf .venv/lib && ln -s {outside} .venv/lib",
+    ],
+)
+def test_a_link_out_of_the_copy_left_by_preparation_answers_unknown_before_the_inspector_writes(
+    tmp_path: Path, linking: str
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    with pytest.raises(InspectionUnknownError, match=r"links .* lead outside it"):
+        prepared_copy(tmp_path, linking.format(outside=shlex.quote(str(outside))))
+    assert list(outside.iterdir()) == []
+
+
+def test_the_inspector_refuses_to_write_through_a_path_that_leads_outside_the_copy(tmp_path: Path) -> None:
+    project, outside = tmp_path / "project", tmp_path / "outside"
+    project.mkdir()
+    outside.mkdir()
+    (project / ".idea").symlink_to(outside)
+
+    with pytest.raises(InspectionUnknownError, match=r"leads outside the inspected copy"):
+        inspection.set_sql_dialect_if_unset(project)
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_prepared_module_naming_an_empty_or_missing_root_answers_unknown(tmp_path: Path) -> None:
+    emptied = preparing('rm -rf "$XDG_CACHE_HOME/odoo/odoo"')
+
+    with pytest.raises(InspectionUnknownError, match=r"missing or empty: \S*prepared/odoo"):
+        prepared_copy(tmp_path, emptied)
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_listed_module_with_an_external_root_and_a_fileurl_only_entry_are_both_counted(tmp_path: Path) -> None:
+    attached = tmp_path / "inspector-home" / "prepared" / "attached"
+    tracked = (
+        '<module type="PYTHON_MODULE" version="4"><component name="NewModuleRootManager">'
+        f'<content url="file://{attached}" /><orderEntry type="inheritedJdk" /></component></module>'
+    )
+    listing = (
+        "printf '%s' '<project><component name=\"ProjectModuleManager\"><modules>"
+        '<module fileurl="file://$PROJECT_DIR$/tracked.iml" />'
+        '<module filepath="$PROJECT_DIR$/.idea/prepared.iml" />'
+        "</modules></component></project>' > .idea/modules.xml"
+    )
+    prepare = preparing(f"mkdir -p {shlex.quote(str(attached))}", f"touch {shlex.quote(str(attached / 'lib.py'))}", listing)
+
+    run, copied = prepared_copy(tmp_path, prepare, {"tracked.iml": tracked})
+
+    assert copied.prepared == inspection.Prepared((attached, tmp_path / "inspector-home" / "prepared" / "odoo"))
+    assert inspection.launch_scope(run.project, copied.prepared)[0] == "-d"
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_preparation_that_leaves_a_process_running_answers_unknown_and_the_process_is_stopped(tmp_path: Path) -> None:
+    pid_file = tmp_path / "inspector-home" / "prepared" / "worker.pid"
+    leaving = preparing(f"(sleep 60 & echo $! > {shlex.quote(str(pid_file))})")
+
+    with pytest.raises(InspectionUnknownError, match=r"left processes running"):
+        prepared_copy(tmp_path, leaving)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_preparation_that_times_out_is_stopped_with_its_children_and_leaves_no_git_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
-    repository, listed = repository_declaring(tmp_path, preparing(tmp_path))
+    monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 2)
+    pid_file = tmp_path / "inspector-home" / "prepared" / "worker.pid"
     run = run_in(tmp_path / "run")
-    prepared = inspection.copy_project(repository, listed, run, [])
-    [module] = prepared
-    [root] = module.roots
+    repository, listed = repository_declaring(tmp_path, f"mkdir -p $XDG_CACHE_HOME; sleep 60 & echo $! > {pid_file}; wait")
+
+    with pytest.raises(InspectionUnknownError, match=r"did not finish within 2 seconds"):
+        inspection.copy_project(repository, listed, run, [])
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+    assert not (run.project / ".git").exists()
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_prepared_roots_count_as_kept_in_a_module_pycharm_renamed_and_as_lost_once_no_module_has_them(tmp_path: Path) -> None:
+    run, copied = prepared_copy(tmp_path, preparing())
+    [root] = copied.prepared.roots
+    module = run.project / ".idea" / "prepared.iml"
     moved = run.project / ".idea" / "prepared@1.iml"
     relative = f"file://$MODULE_DIR$/{os.path.relpath(root, run.project)}"
-    moved.write_text(module.path.read_text().replace(f"file://{root}", relative))
+    moved.write_text(module.read_text().replace(f"file://{root}", relative))
     modules = run.project / ".idea" / "modules.xml"
     modules.write_text(modules.read_text().replace("prepared.iml", "prepared@1.iml"))
-    module.path.unlink()
-    inspection.require_prepared_roots_kept(run.project, prepared)
+    module.unlink()
+    inspection.require_prepared_roots_kept(run.project, copied.prepared)
 
     moved.write_text(moved.read_text().replace(relative, "file://$PROJECT_DIR$/elsewhere"))
 
     with pytest.raises(InspectionUnknownError, match=r"no module .* has the content roots"):
-        inspection.require_prepared_roots_kept(run.project, prepared)
+        inspection.require_prepared_roots_kept(run.project, copied.prepared)
 
 
+@pytest.mark.usefixtures("unconfined_sandbox")
 def test_a_prepared_repository_is_launched_on_the_copy_folder_and_answers_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = install_fake_pycharm(tmp_path, monkeypatch)
-    repository, _ = repository_declaring(tmp_path, preparing(tmp_path))
+    repository, _ = repository_declaring(tmp_path, preparing())
 
     assert inspection.inspect_repository(repository) == []
 
@@ -1835,6 +1997,7 @@ def test_a_prepared_repository_is_launched_on_the_copy_folder_and_answers_clean(
     assert "-scope" not in arguments
 
 
+@pytest.mark.usefixtures("unconfined_sandbox")
 def test_a_launch_that_drops_a_prepared_content_root_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     dropping = (
@@ -1842,7 +2005,22 @@ def test_a_launch_that_drops_a_prepared_content_root_answers_unknown(tmp_path: P
         "module = pathlib.Path(__file__).parent / '.idea' / 'prepared.iml'\n"
         "module.write_text(re.sub(r'<content url=\"file:///[^\"]*\" ?/>', '', module.read_text()))\n"
     )
-    repository, _ = repository_declaring(tmp_path, preparing(tmp_path), {"verify_environment.py": dropping})
+    repository, _ = repository_declaring(tmp_path, preparing(), {"verify_environment.py": dropping})
 
-    with pytest.raises(InspectionUnknownError, match=r"has the content roots \S*outside/odoo"):
+    with pytest.raises(InspectionUnknownError, match=r"has the content roots \S*prepared/odoo"):
         inspection.inspect_repository(repository)
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_signal_during_preparation_stops_it_with_its_children_and_leaves_no_git_root(tmp_path: Path) -> None:
+    pid_file = tmp_path / "inspector-home" / "prepared" / "worker.pid"
+    run = run_in(tmp_path / "run")
+    repository, listed = repository_declaring(tmp_path, f"mkdir -p $XDG_CACHE_HOME; sleep 60 & echo $! > {pid_file}; wait")
+    stopping = threading.Timer(2, os.kill, (os.getpid(), signal.SIGTERM))
+
+    with inspection.signals_stop_the_run(), pytest.raises(InspectionUnknownError, match=r"stopped by SIGTERM"):
+        stopping.start()
+        inspection.copy_project(repository, listed, run, [])
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+    assert not (run.project / ".git").exists()
