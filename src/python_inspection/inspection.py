@@ -1,3 +1,5 @@
+import argparse
+import ctypes
 import fcntl
 import hashlib
 import io
@@ -50,7 +52,9 @@ PREPARATION_KEYS: Final = ("qualityGate", "inspection", "prepare")
 PREPARATION_MAX_LENGTH: Final = 1024
 PROFILES_FOLDER: Final = Path(".idea") / "inspectionProfiles"
 WHOLE_COPY_BUT_ENVIRONMENT: Final = ("-scope", "!file:.venv//*")
+DEFAULT_BASE: Final = "origin/HEAD"
 SANDBOX_EXEC: Final = Path("/usr/bin/sandbox-exec")
+SYSTEM_LIBRARY: Final = "/usr/lib/libSystem.B.dylib"
 DOCKER_CONFIG_PARTS: Final = ("config.json", "contexts", "cli-plugins", "buildx")
 PROCESS_GROUP_GRACE_SECONDS: Final = 10
 INTERPRETER_NAME: Final = re.compile(r"python(3(\.[0-9]+)?)?")
@@ -815,6 +819,7 @@ def prepare_copy(repository: Path, files: list[str], run: Run) -> Prepared | Non
     command = declared_preparation(project)
     if command is None:
         return None
+    require_own_sandbox()
     say(f"preparing the copy with the repository's command: {command}")
     listed = {file: file_state(project / file) for file in files}
     environment, writable = preparation_environment(repository, run)
@@ -906,11 +911,32 @@ def sandbox_profile(writable: list[Path]) -> str:
     return f'(version 1)(allow default)(deny file-write*)(allow file-write* {allowed} (subpath "/dev"))'
 
 
-def run_sandboxed(command: str, project: Path, environment: dict[str, str], writable: list[Path], run: Run) -> tuple[int, str]:
+def require_own_sandbox() -> None:
     if not SANDBOX_EXEC.is_file():
         raise InspectionUnknownError(
             f"A declared preparation runs only inside macOS {SANDBOX_EXEC}, which this machine does not have."
         )
+    if process_is_sandboxed():
+        raise InspectionUnknownError(
+            "This repository declares a preparation, and this process already runs inside a macOS sandbox, which "
+            "cannot hold another; a preparation never runs unconfined. Run the inspection from an unsandboxed parent: "
+            "the rebuild launcher, or macOS CI."
+        )
+
+
+def process_is_sandboxed() -> bool:
+    # sandbox_check with no operation asks only whether any sandbox confines the process. Where it cannot be asked,
+    # sandbox-exec itself still refuses to nest, and the preparation answers UNKNOWN from its exit.
+    try:
+        check = ctypes.CDLL(SYSTEM_LIBRARY).sandbox_check
+    except OSError, AttributeError:
+        return False
+    check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    check.restype = ctypes.c_int
+    return check(os.getpid(), None, 0) != 0
+
+
+def run_sandboxed(command: str, project: Path, environment: dict[str, str], writable: list[Path], run: Run) -> tuple[int, str]:
     sandboxed = [SANDBOX_EXEC, "-p", sandbox_profile(writable), "/bin/sh", "-c", command]
     log = run.folder / "preparation.log"
     # Output goes to a file, so a child left holding it open cannot delay the wait for the command itself.
@@ -1079,6 +1105,30 @@ def require_prepared_roots_kept(project: Path, prepared: Prepared | None) -> Non
             f"After the launch no module in {project} has the content roots {', '.join(lost)} that the repository's "
             "preparation wrote, so PyCharm may have reported imports from them as unresolved."
         )
+
+
+def selected_scope(analysed: list[str]) -> tuple[str, ...]:
+    unsafe = [file for file in analysed if not PATTERN_SAFE_FOLDER.fullmatch(file)]
+    if unsafe:
+        raise InspectionUnknownError(
+            f"Cannot name {', '.join(unsafe)} in a PyCharm scope, which takes letters, digits, '.', '_', '-' and '/'. "
+            "Inspect the whole project, or rename the file."
+        )
+    return "-scope", "||".join([*(f"file:{file}" for file in analysed), f"file:{PLANTED_FOLDER}//*"])
+
+
+def attached_twins(prepared: Prepared | None, analysed: list[str]) -> frozenset[Path]:
+    # A file: pattern matches paths relative to each content root, so it also takes in an attached file at the same path.
+    roots = prepared.roots if prepared is not None else ()
+    twins = frozenset((root / file).resolve() for root in roots for file in analysed if (root / file).is_file())
+    if twins:
+        say(f"also analysed, since an attached root has the same path: {', '.join(sorted(map(str, twins)))}")
+    return twins
+
+
+def reported_path(project: Path, finding: Finding) -> Path:
+    path = Path(finding.file.removeprefix("file://"))
+    return (path if path.is_absolute() else project / path).resolve()
 
 
 def launch_scope(project: Path, prepared: Prepared | None) -> tuple[str, ...]:
@@ -1408,7 +1458,7 @@ def was_read_by_pycharm(sdk: ElementTree.Element, run: Run) -> bool:
     )
 
 
-def inspect_copy(repository: Path, files: list[str], run: Run) -> list[Finding]:
+def inspect_copy(repository: Path, files: list[str], run: Run, selected: Sequence[str] | None = None) -> list[Finding]:
     exceptions = scoped_exceptions(files)
     copied = copy_project(repository, files, run, exceptions)
     interpreter = run.project / ".venv" / "bin" / "python"
@@ -1419,8 +1469,16 @@ def inspect_copy(repository: Path, files: list[str], run: Run) -> list[Finding]:
         raise InspectionUnknownError(f"Could not prepare PyCharm to inspect {run.project}: {error}") from error
     register_private_sdk(run)
     select_project_sdk(run.project)
-    launch = Launch(profile, settings, copied.binary, copied.configuration, launch_scope(run.project, copied.prepared))
-    findings = run_inspector(run, files + planted_paths(run.adoption), launch)
+    if selected is None:
+        launch = Launch(profile, settings, copied.binary, copied.configuration, launch_scope(run.project, copied.prepared))
+        expected = files
+    else:
+        expected = list(selected)
+        analysed = [file for file in expected if file not in copied.binary and file not in copied.configuration]
+        twins = attached_twins(copied.prepared, analysed)
+        scope = selected_scope(analysed)
+        launch = Launch(profile, settings, copied.binary, copied.configuration, scope, twins)
+    findings = run_inspector(run, expected + planted_paths(run.adoption), launch)
     require_prepared_roots_kept(run.project, copied.prepared)
     return findings
 
@@ -1432,6 +1490,7 @@ class Launch:
     binary: set[str]
     configuration: set[str]
     scope: tuple[str, ...] = WHOLE_COPY_BUT_ENVIRONMENT
+    attached_twins: frozenset[Path] = frozenset()
 
 
 def run_inspector(run: Run, expected: list[str], launch: Launch) -> list[Finding]:
@@ -1456,6 +1515,13 @@ def run_inspector(run: Run, expected: list[str], launch: Launch) -> list[Finding
                 "Mark a file PyCharm should not analyse, such as a minified or lock file, -diff in the repository's .gitattributes."
             )
         findings = read_findings(Path(output))
+    twins = [finding for finding in findings if reported_path(project, finding) in launch.attached_twins]
+    if twins:
+        say(
+            f"dropped {counted(len(twins), 'finding')} in attached files analysed only because they share a selected "
+            f"file's path: {', '.join(sorted({finding.file for finding in twins}))}"
+        )
+        findings = [finding for finding in findings if finding not in twins]
     unrecognised = sorted({finding.file for finding in findings} - set(expected))
     if unrecognised:
         raise InspectionUnknownError(
@@ -1505,27 +1571,116 @@ def is_repository_finding(finding: Finding) -> bool:
     return not finding.file.startswith(f"{PLANTED_FOLDER}/")
 
 
-def proven_findings(repository: Path, files: list[str], run: Run) -> list[Finding]:
-    findings = inspect_copy(repository, files, run)
+def proven_findings(repository: Path, files: list[str], run: Run, selected: Sequence[str] | None = None) -> list[Finding]:
+    findings = inspect_copy(repository, files, run, selected)
     require_proofs_caught(findings, run)
     return findings
 
 
-def inspect_repository(repository: Path) -> list[Finding]:
-    repository = repository.resolve()
-    require_home_apart_from(repository)
+def counted(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def named_files(repository: Path, files: list[str], names: Sequence[str]) -> list[str]:
+    selected: set[str] = set()
+    problems: list[str] = []
+    for name in names:
+        given = Path(name)
+        # An absolute name may reach the repository through a linked folder, such as /tmp for /private/tmp.
+        path = given.parent.resolve() / given.name if given.is_absolute() else repository / given
+        relative = Path(os.path.normpath(path)).relative_to(repository, walk_up=True).as_posix()
+        under = [file for file in files if relative == "." or file.startswith(f"{relative}/")]
+        if relative == ".." or relative.startswith("../"):
+            problems.append(f"{name} (outside the repository)")
+        elif relative in files:
+            selected.add(relative)
+        elif under:
+            selected.update(under)
+        elif not os.path.lexists(path):
+            problems.append(f"{name} (missing)")
+        else:
+            problems.append(
+                f"{name} ({'holds no file' if path.is_dir() else 'is not a file'} Git lists, tracked or untracked and not ignored)"
+            )
+    if problems:
+        raise InspectionUnknownError(f"Cannot inspect these named paths of {repository}: {'; '.join(problems)}.")
+    return sorted(selected)
+
+
+def merge_base(repository: Path, base: str) -> str:
+    resolved = run_quietly(["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{base}^{{commit}}"], repository)
+    if resolved.returncode != 0 or not resolved.stdout.strip():
+        raise InspectionUnknownError(
+            f"Git in {repository} cannot resolve the base {base}, so it cannot tell which files changed. "
+            "Fetch it, or name the branch to compare with in --base REF."
+        )
+    found = run_quietly(["git", "merge-base", "HEAD", resolved.stdout.strip()], repository)
+    if found.returncode != 0 or not found.stdout.strip():
+        raise InspectionUnknownError(
+            f"Git in {repository} finds no merge base of HEAD with {base}, so it cannot tell which files changed. "
+            "A shallow clone needs its full history (fetch-depth: 0)."
+        )
+    return found.stdout.strip()
+
+
+@dataclass(frozen=True)
+class Changes:
+    merge_base: str
+    files: list[str]
+    removed: list[str]
+
+
+def changed_files(repository: Path, files: list[str], base: str) -> Changes:
+    point = merge_base(repository, base)
+    differ = ["git", "diff", "--name-only", "-z", "--no-renames", "--relative"]
+    # The committed range also shows a change the working tree hides, such as a submodule that is not checked out.
+    changed = git_names(repository, [*differ, point, "HEAD", "--"]) | git_names(repository, [*differ, point, "--"])
+    changed |= git_names(repository, ["git", "ls-files", "-z", "--others", "--exclude-standard", "--exclude=/.venv/"])
+    submodules = {
+        entry.split("\t", 1)[1]
+        for entry in git_names(repository, ["git", "ls-files", "-z", "--stage"])
+        if entry.startswith("160000 ")
+    }
+    listed = changed & set(files)
+    unlisted = sorted(name for name in changed - listed if name in submodules or os.path.lexists(repository / name))
+    if unlisted:
+        raise InspectionUnknownError(
+            f"Git shows changes in {repository} that are not files it lists, such as a submodule, so this tool cannot "
+            f"inspect them: {', '.join(unlisted)}."
+        )
+    return Changes(point, sorted(listed), sorted(changed - listed))
+
+
+def git_names(repository: Path, command: list[str]) -> set[str]:
+    result = run_quietly(command, repository)
+    if result.returncode != 0:
+        raise InspectionUnknownError(f"Could not list the changed files of {repository} with git: {result.stderr.strip()}")
+    return {name for name in result.stdout.split("\0") if name}
+
+
+def require_repository_interpreter(repository: Path) -> None:
     if not (repository / ".venv" / "bin" / "python").is_file():
         raise InspectionUnknownError(
             f"{repository} has no interpreter at .venv/bin/python. Run `uv sync` there, then inspect again."
         )
+
+
+def inspect_repository(repository: Path, selected: Sequence[str] | None = None) -> list[Finding]:
+    repository = repository.resolve()
+    require_home_apart_from(repository)
+    require_repository_interpreter(repository)
     files = repository_files(repository)
     require_planted_folder_free(files)
+    gone = sorted(set(selected or ()) - set(files))
+    if gone:
+        raise InspectionUnknownError(f"These selected files of {repository} changed before the launch: {', '.join(gone)}.")
     adoption = adoption_for(files)
     if adoption.odoo:
         say(f"{repository.name} holds an Odoo add-on {ODOO_MANIFEST}, so Odoo IDE and its proofs are added")
     with private_run(adoption) as run:
-        say(f"inspecting {len(files)} files of {repository.name} with {len(adoption.proofs)} planted mistakes in {run.folder}")
-        findings = proven_findings(repository, files, run)
+        asked = f"{len(files)} files" if selected is None else f"{len(selected)} of {len(files)} files"
+        say(f"inspecting {asked} of {repository.name} with {len(adoption.proofs)} planted mistakes in {run.folder}")
+        findings = proven_findings(repository, files, run, selected)
     if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
         retire_unused_builds()
     return [finding for finding in findings if is_repository_finding(finding)]
@@ -1545,14 +1700,91 @@ def signals_stop_the_run() -> Generator[None]:
             signal.signal(stopping, handler)
 
 
-def main() -> int:
-    repository = Path.cwd()
+@dataclass(frozen=True)
+class Request:
+    paths: tuple[str, ...] = ()
+    changed: bool = False
+    backlog: bool = False
+    base: str = DEFAULT_BASE
+
+
+def parse_request(arguments: Sequence[str]) -> Request:
+    parser = argparse.ArgumentParser(
+        prog="inspect-python",
+        description="Inspect the repository in the current folder with headless PyCharm: exit 0 clean, 1 findings, 2 UNKNOWN.",
+    )
+    parser.add_argument(
+        "paths", nargs="*", help="files or folders to inspect, each file fully; a folder means every file Git lists under it"
+    )
+    chosen = parser.add_mutually_exclusive_group()
+    chosen.add_argument("--changed", action="store_true", help="inspect every file that differs from the merge base with --base")
+    chosen.add_argument(
+        "--backlog",
+        action="store_true",
+        help="inspect the whole project; only findings in files that differ from the merge base with --base fail the run",
+    )
+    parser.add_argument("--base", default=DEFAULT_BASE, help=f"the branch to compare with (default {DEFAULT_BASE})")
+    parsed = parser.parse_args(arguments)
+    if parsed.paths and (parsed.changed or parsed.backlog):
+        parser.error("name paths, or use --changed or --backlog, not both")
+    if parsed.base != DEFAULT_BASE and not (parsed.changed or parsed.backlog):
+        parser.error("--base goes with --changed or --backlog")
+    return Request(tuple(parsed.paths), parsed.changed, parsed.backlog, parsed.base)
+
+
+def answer(repository: Path, request: Request) -> int:
+    if not (request.paths or request.changed or request.backlog):
+        findings = inspect_repository(repository)
+        sys.stdout.writelines(f"{finding}\n" for finding in findings)
+        sys.stdout.write(f"{len(findings)} findings\n" if findings else f"clean: {repository.name}\n")
+        return 1 if findings else 0
+    repository = repository.resolve()
+    require_repository_interpreter(repository)
+    files = repository_files(repository)
+    if request.paths:
+        selected = named_files(repository, files, request.paths)
+        return answer_for_files(repository, selected, counted(len(selected), "named file"))
+    changes = changed_files(repository, files, request.base)
+    if request.backlog:
+        return answer_with_backlog(repository, set(changes.files))
+    if not changes.files:
+        removed = f"; only removed: {', '.join(changes.removed)}" if changes.removed else ""
+        sys.stdout.write(
+            f"nothing to inspect: no file of {repository.name} differs from {changes.merge_base[:12]}, "
+            f"its merge base with {request.base}{removed}\n"
+        )
+        return 0
+    return answer_for_files(repository, changes.files, counted(len(changes.files), "changed file"))
+
+
+def answer_for_files(repository: Path, selected: list[str], described: str) -> int:
+    findings = inspect_repository(repository, selected)
+    sys.stdout.writelines(f"{finding}\n" for finding in findings)
+    verdict = f"{counted(len(findings), 'finding')} in {described}" if findings else f"clean: {described}"
+    sys.stdout.write(f"{verdict} of {repository.name}\n")
+    return 1 if findings else 0
+
+
+def answer_with_backlog(repository: Path, touched: set[str]) -> int:
+    findings = inspect_repository(repository)
+    blocking = [finding for finding in findings if finding.file in touched]
+    backlog = [finding for finding in findings if finding.file not in touched]
+    sys.stdout.writelines(f"{finding}\n" for finding in blocking)
+    if backlog:
+        files = counted(len({finding.file for finding in backlog}), "untouched file")
+        sys.stdout.write(f"backlog: {counted(len(backlog), 'finding')} in {files}, not blocking:\n")
+        sys.stdout.writelines(f"{finding}\n" for finding in backlog)
+    described = f"{counted(len(touched), 'touched file')} of {repository.name}"
+    verdict = f"{counted(len(blocking), 'finding')} in {described}" if blocking else f"clean: {described}"
+    sys.stdout.write(f"{verdict}, whole project inspected\n")
+    return 1 if blocking else 0
+
+
+def main(arguments: Sequence[str] | None = None) -> int:
+    request = parse_request(sys.argv[1:] if arguments is None else arguments)
     try:
         with signals_stop_the_run():
-            findings = inspect_repository(repository)
+            return answer(Path.cwd(), request)
     except InspectionUnknownError as error:
         sys.stderr.write(f"UNKNOWN: {error}\n")
         return 2
-    sys.stdout.writelines(f"{finding}\n" for finding in findings)
-    sys.stdout.write(f"{len(findings)} findings\n" if findings else f"clean: {repository.name}\n")
-    return 1 if findings else 0

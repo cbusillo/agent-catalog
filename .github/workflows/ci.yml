@@ -89,6 +89,8 @@ jobs:
           attached="$XDG_CACHE_HOME/ci-attached"
           mkdir -p "$attached/attached_lib" .idea
           printf 'def greeting():\n    unused = 1\n    return "hello"\n' > "$attached/attached_lib/__init__.py"
+          # An attached file at the path of the repository's app.py, which a scoped file: pattern also matches.
+          printf 'def twin():\n    unused = 1\n    return "twin"\n' > "$attached/app.py"
           sed "s|ATTACHED|$attached|g" ide/prepared.iml > .idea/prepared.iml
           cp ide/modules.xml .idea/modules.xml
           SH
@@ -101,3 +103,48 @@ jobs:
           grep -q 'preparing the copy' "$RUNNER_TEMP/prepared.err"
           test "$(cat "$RUNNER_TEMP/prepared.log")" = "clean: prepared-project"
           grep -q 'ci-attached' "$INSPECT_PYTHON_HOME"/runs/*/project/.idea/prepared.iml
+          status=0
+          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" app.py > "$RUNNER_TEMP/prepared-named.log" 2> "$RUNNER_TEMP/prepared-named.err" || status=$?
+          cat "$RUNNER_TEMP/prepared-named.err" "$RUNNER_TEMP/prepared-named.log"
+          test "$status" = 0
+          test "$(cat "$RUNNER_TEMP/prepared-named.log")" = "clean: 1 named file of prepared-project"
+          grep -Eq 'dropped [0-9]+ findings? in attached files .*ci-attached/app\.py$' "$RUNNER_TEMP/prepared-named.err"
+      - name: Inspect named and changed files, then the whole project with a backlog in an untouched file
+        env:
+          INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python-scoped
+        run: |
+          project="$RUNNER_TEMP/scoped-project"
+          mkdir -p "$project"
+          cd "$project"
+          git init -q -b main
+          git config user.name CI
+          git config user.email ci@example.invalid
+          uv venv -q --python 3.15 .venv
+          printf '.venv/\n' > .gitignore
+          printf 'def answer() -> int:\n    return 42\n' > touched.py
+          printf 'def untyped(value):\n    return value\n' > backlog.py
+          git add .gitignore touched.py backlog.py
+          git commit -qm base
+          git switch -qc work
+          printf 'def answer() -> int:\n    return 43\n' > touched.py
+          git commit -qam 'touch a clean file'
+          inspect() {
+              local name=$1 status=0
+              shift
+              "$GITHUB_WORKSPACE/.venv/bin/inspect-python" "$@" > "$RUNNER_TEMP/$name.log" 2> "$RUNNER_TEMP/$name.err" || status=$?
+              cat "$RUNNER_TEMP/$name.err" "$RUNNER_TEMP/$name.log"
+              return "$status"
+          }
+          inspect named touched.py
+          test "$(cat "$RUNNER_TEMP/named.log")" = "clean: 1 named file of scoped-project"
+          inspect backlog --backlog --base main
+          cat "$RUNNER_TEMP/backlog.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -qx 'backlog: 1 finding in 1 untouched file, not blocking:' "$RUNNER_TEMP/backlog.log"
+          grep -Eq '^backlog\.py:1:[0-9]+: .*\[PyMissingTypeHintsInspection\]$' "$RUNNER_TEMP/backlog.log"
+          test "$(tail -n 1 "$RUNNER_TEMP/backlog.log")" = "clean: 1 touched file of scoped-project, whole project inspected"
+          printf 'def untyped(value):\n    return value or None\n' > backlog.py
+          status=0
+          inspect changed --changed --base main || status=$?
+          test "$status" = 1
+          grep -Eq '^backlog\.py:1:[0-9]+: .*\[PyMissingTypeHintsInspection\]$' "$RUNNER_TEMP/changed.log"
+          test "$(tail -n 1 "$RUNNER_TEMP/changed.log")" = "1 finding in 2 changed files of scoped-project"
