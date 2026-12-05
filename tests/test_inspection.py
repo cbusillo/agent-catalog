@@ -615,15 +615,23 @@ def test_missing_pycharm_answers_unknown(
     assert "INSPECT_PYTHON_PYCHARM" in answer_unknown(capsys)
 
 
-def test_a_repository_without_an_interpreter_answers_unknown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "arguments",
+    [[], ["app.py"], ["missing.py"], ["--changed", "--base", "no-such-branch"], ["--backlog", "--base", "no-such-branch"]],
+)
+def test_a_repository_without_an_interpreter_or_a_preparation_answers_unknown_before_any_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], arguments: list[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
     (repository / ".venv" / "bin" / "python").unlink()
     monkeypatch.chdir(repository)
 
-    answer_unknown(capsys)
+    exit_code = inspection.main(arguments)
+
+    assert exit_code == 2
+    assert "has no interpreter at .venv/bin/python. Run `uv sync` there" in capsys.readouterr().err
+    assert not (inspection.INSPECTOR_HOME / "runs").exists()
 
 
 def private_interpreter_run(tmp_path: Path) -> Run:
@@ -2046,6 +2054,131 @@ def test_a_launch_that_drops_a_prepared_content_root_answers_unknown(tmp_path: P
 
     with pytest.raises(InspectionUnknownError, match=r"has the content roots \S*prepared/odoo"):
         inspection.inspect_repository(repository)
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+@pytest.mark.parametrize(("arguments", "verdict"), [([], "clean: repo"), (["app.py"], "clean: 1 named file of repo")])
+def test_a_repository_whose_preparation_makes_its_environment_needs_none_beforehand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], arguments: list[str], verdict: str
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    making = preparing(f"{shlex.quote(sys.executable)} -I -m venv .venv")
+    repository, _ = repository_declaring(tmp_path, making)
+    shutil.rmtree(repository / ".venv")
+    monkeypatch.chdir(repository)
+
+    exit_code = inspection.main(arguments)
+
+    assert capsys.readouterr().out.splitlines()[0] == verdict
+    assert exit_code == 0
+    assert not (repository / ".venv").exists()
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_preparation_that_makes_no_environment_where_the_repository_has_none_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository, _ = repository_declaring(tmp_path, preparing())
+    shutil.rmtree(repository / ".venv")
+
+    with pytest.raises(InspectionUnknownError, match=r"has no interpreter at \.venv/bin/python, and its preparation made none"):
+        inspection.inspect_repository(repository)
+
+
+def test_a_folder_git_cannot_list_without_an_interpreter_hears_about_the_interpreter_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    (repository / ".venv" / "bin" / "python").unlink()
+    shutil.rmtree(repository / ".git")
+    monkeypatch.chdir(repository)
+
+    assert inspection.main([]) == 2
+    assert "has no interpreter at .venv/bin/python. Run `uv sync` there" in capsys.readouterr().err
+
+
+def test_unreadable_settings_git_ignores_declare_nothing_and_the_run_goes_ahead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n", ".github/github.json": "not json"})
+    (repository / ".gitignore").write_text(".venv/\n.github/\n")
+
+    assert inspection.inspect_repository(repository).findings == []
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+@pytest.mark.parametrize("repository_has_one", [False, True])
+def test_a_preparation_that_leaves_an_interpreter_of_another_environment_answers_unknown(
+    tmp_path: Path, repository_has_one: bool
+) -> None:
+    other = tmp_path / "other-env"
+    venv.EnvBuilder(symlinks=True).create(other)
+    wrapper = f'#!/bin/sh\\nexec {other}/bin/python "$@"\\n'
+    writing = f"mkdir -p .venv/bin && rm -f .venv/bin/python && printf {shlex.quote(wrapper)} > .venv/bin/python"
+    reusing = preparing(writing, "chmod +x .venv/bin/python")
+    repository, listed = repository_declaring(tmp_path, reusing)
+    if not repository_has_one:
+        shutil.rmtree(repository / ".venv")
+
+    with pytest.raises(InspectionUnknownError, match=r"runs the environment \S*other-env, outside the copy"):
+        inspection.copy_project(repository, listed, run_in(tmp_path / "run"), [])
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+@pytest.mark.parametrize(
+    "linking",
+    [
+        "ln -sf {outside}/python .venv/bin/python",
+        "ln -sf {other}/bin/python .venv/bin/python && rm .venv/pyvenv.cfg",
+        "ln -sf {base} .venv/bin/python && printf 'home = {outside}\\n' > .venv/pyvenv.cfg",
+    ],
+)
+def test_an_interpreter_link_counts_as_the_environments_own_only_when_it_leads_to_the_base_its_pyvenv_names(
+    tmp_path: Path, linking: str
+) -> None:
+    outside, other = tmp_path / "outside", tmp_path / "other-env"
+    outside.mkdir()
+    (outside / "python").write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    (outside / "python").chmod(0o755)
+    venv.EnvBuilder(symlinks=True).create(other)
+    base = (other / "bin" / "python").resolve()
+    making = preparing(f"{shlex.quote(sys.executable)} -I -m venv .venv", linking.format(outside=outside, other=other, base=base))
+    repository, listed = repository_declaring(tmp_path, making)
+    shutil.rmtree(repository / ".venv")
+
+    with pytest.raises(InspectionUnknownError, match=r"lead outside it.*: \.venv/bin/python[,.]"):
+        inspection.copy_project(repository, listed, run_in(tmp_path / "run"), [])
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_the_links_a_new_environment_makes_to_its_base_interpreter_count_as_its_own(tmp_path: Path) -> None:
+    making = preparing(f"{shlex.quote(sys.executable)} -I -m venv .venv")
+    repository, listed = repository_declaring(tmp_path, making)
+    shutil.rmtree(repository / ".venv")
+    run = run_in(tmp_path / "run")
+
+    inspection.copy_project(repository, listed, run, [])
+
+    links = sorted(path.name for path in (run.project / ".venv" / "bin").iterdir() if path.is_symlink())
+    assert links
+    assert all(inspection.is_interpreter_link(run.project, run.project / ".venv" / "bin" / name) for name in links)
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_sandboxed_caller_without_an_environment_hears_why_its_preparation_cannot_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    monkeypatch.setattr(inspection, "process_is_sandboxed", lambda: True)
+    repository, _ = repository_declaring(tmp_path, preparing())
+    shutil.rmtree(repository / ".venv")
+
+    with pytest.raises(InspectionUnknownError, match=r"already runs inside a macOS sandbox"):
+        inspection.inspect_repository(repository)
+    assert not (inspection.INSPECTOR_HOME / "runs").exists()
 
 
 @pytest.mark.usefixtures("unconfined_sandbox")
