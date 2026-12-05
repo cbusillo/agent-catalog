@@ -26,7 +26,6 @@ from python_inspection.inspection import (
     ODOO_PROOFS,
     PLANTED_FOLDER,
     PROOFS,
-    Adoption,
     Finding,
     InspectionUnknownError,
     Run,
@@ -822,7 +821,7 @@ def test_personal_vm_options_and_java_settings_in_the_callers_environment_do_not
         monkeypatch.setenv(name, value)
     run = run_in(tmp_path)
 
-    _, settings = inspection.write_run_settings("3.15", run)
+    _, settings = inspection.write_run_settings("3.15", run, [])
 
     assert not set(settings.values()) & set(personal.values())
     assert "JAVA_TOOL_OPTIONS" not in settings
@@ -832,7 +831,7 @@ def test_personal_vm_options_and_java_settings_in_the_callers_environment_do_not
 def test_checks_that_answer_from_pypi_or_github_are_off_while_undeclared_imports_and_workflow_proofs_stay_checked(
     tmp_path: Path,
 ) -> None:
-    profile, _ = inspection.write_run_settings("3.15", run_in(tmp_path))
+    profile, _ = inspection.write_run_settings("3.15", run_in(tmp_path), [])
 
     tools = {tool.get("class"): tool.get("enabled") for tool in ElementTree.parse(profile).iterfind(".//inspection_tool")}  # noqa: S314 written by the code under test
     assert tools["DependenciesInspection"] == "false"
@@ -841,22 +840,95 @@ def test_checks_that_answer_from_pypi_or_github_are_off_while_undeclared_imports
     assert tools.get("IllegalJobDependency", "true") == "true"
 
 
-def test_unused_css_is_reported_outside_odoo_repositories_whose_markup_odoo_renders(tmp_path: Path) -> None:
-    def is_unused_css_checked(adoption: Adoption) -> bool:
-        run = Run(tmp_path / f"odoo-{adoption.odoo}", tmp_path / "plugins", adoption=adoption)
-        run.home.mkdir(parents=True)
-        profile, _ = inspection.write_run_settings("3.15", run)
-        tools = {tool.get("class"): tool.get("enabled") for tool in ElementTree.parse(profile).iterfind(".//inspection_tool")}  # noqa: S314 written by the code under test
-        return tools.get("CssUnusedSymbol") != "false"
+def exempted_folders(project: Path, profile: str) -> dict[str, set[str]]:
+    patterns: dict[str, str] = {}
+    for supplied in (project / ".idea" / "scopes").glob("*.xml"):
+        scope = ElementTree.parse(supplied).find("scope")  # noqa: S314 written by the code under test
+        assert scope is not None
+        patterns[scope.get("name", "")] = scope.get("pattern", "")
+    exempted: dict[str, set[str]] = {}
+    for tool in ElementTree.fromstring(profile).iterfind(".//inspection_tool"):  # noqa: S314 written by the code under test
+        scope = tool.find("scope")
+        if scope is not None and scope.get("enabled") == "false":
+            terms = patterns[scope.get("name", "")].split("||")
+            exempted[tool.get("class", "")] = {term.removeprefix("file:").removesuffix("//*") for term in terms}
+    return exempted
 
-    assert is_unused_css_checked(GENERAL)
-    assert not is_unused_css_checked(ODOO)
+
+def copied_with_exceptions(tmp_path: Path, files: dict[str, str]) -> tuple[Path, str]:
+    repository = make_repository(tmp_path / "repo", files | {".venv/pyvenv.cfg": ""})
+    listed = sorted(file for file in files if not file.startswith(".venv/"))
+    exceptions = inspection.scoped_exceptions(listed)
+    inspection.copy_project(repository, listed, tmp_path / "project", inspection.adoption_for(listed), exceptions)
+    return tmp_path / "project", inspection.profile_for("3.15", exceptions)
+
+
+def test_asserts_stay_checked_outside_test_folders_and_unused_css_outside_odoo_addons(tmp_path: Path) -> None:
+    project, profile = copied_with_exceptions(
+        tmp_path,
+        {
+            "tests/test_app.py": "",
+            "tests/helpers.py": "",
+            "addons/sales/__init__.py": "",
+            "addons/sales/__manifest__.py": "{}\n",
+            "addons/sales/tests/test_order.py": "",
+            "addons/sales/static/src/order.css": "",
+            "src/tests/runner.py": "",
+            "site/style.css": "",
+        },
+    )
+
+    assert exempted_folders(project, profile) == {
+        "AssertInspection": {"tests", "addons/sales/tests"},
+        "CssUnusedSymbol": {"addons/sales"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("files", "folders"),
+    [
+        (["tests/unit/test_app.py", "tests/unit/helpers.py"], ["tests"]),
+        (["tests/conftest.py"], ["tests"]),
+        (["addons/sales/tests/order_test.py"], ["addons/sales/tests"]),
+        (["src/tests/runner.py", "src/testing/test_app.py", "test_root.py"], []),
+    ],
+)
+def test_a_test_folder_is_the_outermost_tests_folder_holding_a_test_module(files: list[str], folders: list[str]) -> None:
+    assert inspection.find_test_folders(files) == folders
+
+
+def test_a_root_odoo_addon_exempts_the_whole_project_from_unused_css(tmp_path: Path) -> None:
+    project, profile = copied_with_exceptions(tmp_path, {"__init__.py": "", "__manifest__.py": "{}\n"})
+
+    assert exempted_folders(project, profile) == {"CssUnusedSymbol": {"*"}}
+
+
+@pytest.mark.parametrize(
+    "supplied",
+    [
+        {".idea/scopes/inspect_python_test_folders.xml": "<component />\n"},
+        {".idea/scopes/team.xml": '<component><scope name="inspect-python test folders" pattern="file:*" /></component>\n'},
+    ],
+)
+def test_a_supplied_scope_with_the_inspectors_name_answers_unknown_and_stays_unchanged(
+    tmp_path: Path, supplied: dict[str, str]
+) -> None:
+    with pytest.raises(InspectionUnknownError, match="reserves for its own scopes"):
+        copied_with_exceptions(tmp_path, {"tests/test_app.py": ""} | supplied)
+
+    for file, text in supplied.items():
+        assert (tmp_path / "repo" / file).read_text() == text
+
+
+def test_a_test_folder_a_scope_pattern_cannot_name_answers_unknown(tmp_path: Path) -> None:
+    with pytest.raises(InspectionUnknownError, match="my app/tests"):
+        copied_with_exceptions(tmp_path, {"my app/tests/test_app.py": ""})
 
 
 def test_pycharm_resolves_its_home_and_environment_inside_its_run_folder(tmp_path: Path) -> None:
     run = run_in(tmp_path)
 
-    _, settings = inspection.write_run_settings("3.15", run)
+    _, settings = inspection.write_run_settings("3.15", run, [])
 
     vm_options = Path(settings["PYCHARM_VM_OPTIONS"]).read_text().splitlines()
     assert f"-Duser.home={settings['HOME']}" in vm_options
@@ -1568,6 +1640,13 @@ def renovate_plugin_matches(content: str, patterns: list[str]) -> list[dict[str,
     for pattern in (re.compile(pattern.replace("(?<", "(?P<")) for pattern in patterns):
         found = [(groups | match.groupdict(), match[0]) for groups, text in found for match in pattern.finditer(text)]
     return [groups for groups, _ in found]
+
+
+def test_renovate_reads_the_pinned_pycharm_build() -> None:
+    renovate = json.loads((Path(__file__).parents[1] / "renovate.json").read_text())
+    manager = next(m for m in renovate["customManagers"] if m["datasourceTemplate"] == "custom.pycharm")
+    matches = renovate_plugin_matches((inspection.PACKAGE / "inspection.py").read_text(), manager["matchStrings"])
+    assert [match["currentValue"] for match in matches] == [inspection.PYCHARM_BUILD]
 
 
 def test_renovate_reads_every_plugin_pin_with_the_pinned_build() -> None:

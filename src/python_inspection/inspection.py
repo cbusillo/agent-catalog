@@ -16,51 +16,57 @@ from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Final
 from urllib.parse import urlencode
 from xml.etree import ElementTree
 from xml.parsers import expat
 
-PACKAGE = Path(__file__).resolve().parent
-PYCHARM_BUILD = "263.8311.32"
-INSPECTOR_HOME = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).resolve()
-PYCHARM = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
-INSPECTOR = PYCHARM / "Contents" / "bin" / "inspect.sh"
-USERS_JETBRAINS_CONFIG = Path.home() / "Library" / "Application Support" / "JetBrains"
-LICENSE = "pycharm.key"
-STOPPING_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
-PASSED_ENVIRONMENT = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
-INSPECTOR_TIMEOUT_SECONDS = 900
-INSPECTOR_MAX_HEAP = "6g"
-PROFILE_TEMPLATE = PACKAGE / "profile.xml"
-STORED_PROOFS = PACKAGE / "proofs.toml"
-STORED_ODOO_PROOFS = PACKAGE / "odoo-proofs.toml"
-ODOO_MANIFEST = "__manifest__.py"
-PYTHON_PACKAGE = "__init__.py"
-PLANTED_FOLDER = "inspect-python-planted-mistakes"
-ANALYZED_LINE_PREFIX = "Analyzing code in …/"
-SDK_REFRESH_LOGGER = "#com.jetbrains.python.sdk.PythonSdkUpdater$Trigger"
-LOG_RECORD = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} \[\s*\d+]\s+[A-Z]+ - (.*)$")
-SDK_REFRESH_RECORD = re.compile(
+PACKAGE: Final = Path(__file__).resolve().parent
+PYCHARM_BUILD: Final = "263.8311.32"
+INSPECTOR_HOME: Final = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).resolve()
+PYCHARM: Final = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
+INSPECTOR: Final = PYCHARM / "Contents" / "bin" / "inspect.sh"
+USERS_JETBRAINS_CONFIG: Final = Path.home() / "Library" / "Application Support" / "JetBrains"
+LICENSE: Final = "pycharm.key"
+STOPPING_SIGNALS: Final = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+PASSED_ENVIRONMENT: Final = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
+INSPECTOR_TIMEOUT_SECONDS: Final = 900
+INSPECTOR_MAX_HEAP: Final = "6g"
+PROFILE_TEMPLATE: Final = PACKAGE / "profile.xml"
+STORED_PROOFS: Final = PACKAGE / "proofs.toml"
+STORED_ODOO_PROOFS: Final = PACKAGE / "odoo-proofs.toml"
+ODOO_MANIFEST: Final = "__manifest__.py"
+PYTHON_PACKAGE: Final = "__init__.py"
+PLANTED_FOLDER: Final = "inspect-python-planted-mistakes"
+TEST_FOLDER: Final = "tests"
+TEST_MODULE: Final = re.compile(r"test_.*\.py|.*_test\.py|conftest\.py")
+SCOPES_FOLDER: Final = Path(".idea") / "scopes"
+SCOPE_NAME_PREFIX: Final = "inspect-python "
+PATTERN_SAFE_FOLDER: Final = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
+ANALYZED_LINE_PREFIX: Final = "Analyzing code in …/"
+SDK_REFRESH_LOGGER: Final = "#com.jetbrains.python.sdk.PythonSdkUpdater$Trigger"
+LOG_RECORD: Final = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} \[\s*\d+]\s+[A-Z]+ - (.*)$")
+SDK_REFRESH_RECORD: Final = re.compile(
     r"#c\.j\.p\.s\.PythonSdkUpdater\$Trigger - (Starting|Finishing) SDK refresh for '(.*?)' "
     r"(?:triggered by|originally scheduled at) "
 )
-ANALYSIS_STARTED = "STDOUT - Scanning scope…"
-ANALYSIS_FINISHED = "STDOUT - Done."
-LAUNCH_RECORDS = (
+ANALYSIS_STARTED: Final = "STDOUT - Scanning scope…"
+ANALYSIS_FINISHED: Final = "STDOUT - Done."
+LAUNCH_RECORDS: Final = (
     "IDE STARTED",
     "args: inspect ",
     f"Level DEBUG is set for the following category: {SDK_REFRESH_LOGGER}",
     "IDE SHUTDOWN",
 )
-PACKAGE_READ_REFRESH = "PythonSdkUpdateProjectActivityKt$refreshPaths$"
-MODULE_SETTINGS_APPLIED = re.compile(r"JpsProjectModelSynchronizer - Attempt \d+: Changes were successfully applied")
-MODULES_REBUILT = re.compile(r"EntitiesOrphanageImpl - Update orphanage\. (\d+) modules added")
-RESULTS_INDEX = ".descriptions.json"
-POSTGRESQL_DIALECT = (
+PACKAGE_READ_REFRESH: Final = "PythonSdkUpdateProjectActivityKt$refreshPaths$"
+MODULE_SETTINGS_APPLIED: Final = re.compile(r"JpsProjectModelSynchronizer - Attempt \d+: Changes were successfully applied")
+MODULES_REBUILT: Final = re.compile(r"EntitiesOrphanageImpl - Update orphanage\. (\d+) modules added")
+RESULTS_INDEX: Final = ".descriptions.json"
+POSTGRESQL_DIALECT: Final = (
     '<project version="4"><component name="SqlDialectMappings"><file url="PROJECT" dialect="PostgreSQL" /></component></project>\n'
 )
-MARKETPLACE_DOWNLOAD = "https://plugins.jetbrains.com/plugin/download"
-PLUGINS = {
+MARKETPLACE_DOWNLOAD: Final = "https://plugins.jetbrains.com/plugin/download"
+PLUGINS: Final = {
     "io.github.mwassong.mapper-guard": "0.1.7",
     "com.github.chbndrhnns.betterpy": "2026.11.2+263",
     "ru.meanmail.plugin.pyannotations": "2026.1",
@@ -68,8 +74,7 @@ PLUGINS = {
     "net.sjrx.intellij.plugins.systemdunitfiles": "242.261111.978",
     "dev.protsenko.security-linter": "2.0.21",
 }
-ODOO_PLUGINS = {"dev.ngocta.pycharm-odoo": "2026.8.17-263"}
-ODOO_INSPECTIONS_OFF = ("CssUnusedSymbol",)
+ODOO_PLUGINS: Final = {"dev.ngocta.pycharm-odoo": "2026.8.17-263"}
 
 
 class InspectionUnknownError(Exception):
@@ -92,13 +97,9 @@ class Adoption:
     def stored_proofs(self) -> tuple[Path, ...]:
         return (STORED_PROOFS, STORED_ODOO_PROOFS) if self.odoo else (STORED_PROOFS,)
 
-    @property
-    def inspections_off(self) -> tuple[str, ...]:
-        return ODOO_INSPECTIONS_OFF if self.odoo else ()
 
-
-GENERAL = Adoption(odoo=False)
-ODOO = Adoption(odoo=True)
+GENERAL: Final = Adoption(odoo=False)
+ODOO: Final = Adoption(odoo=True)
 
 
 @dataclass(frozen=True)
@@ -137,7 +138,7 @@ class Finding:
         return f"{self.file}:{self.line}:{self.column}: {self.description} [{self.inspection}]"
 
 
-PROOFS = {
+PROOFS: Final = {
     "the standard library resolves": ("canary.py", 5, "PyUnresolvedReferencesInspection"),
     "Mapper Guard": ("mapper_guard.py", 12, "SqlaReference"),
     "BetterPy": ("test_betterpy.py", 1, "PytestFixtureUninjectedReferenceInspection"),
@@ -152,6 +153,7 @@ PROOFS = {
     "unreachable code": ("unreachable.py", 3, "PyUnreachableCodeInspection"),
     "augmented assignment": ("augmented_assignment.py", 2, "PyAugmentAssignmentInspection"),
     "missing type hints": ("missing_type_hints.py", 1, "PyMissingTypeHintsInspection"),
+    "asserts outside tests": ("asserts.py", 2, "AssertInspection"),
     "Markdown": ("README.md", 3, "MarkdownUnresolvedFileReference"),
     ".env files": (".env.example", 2, "DotEnvDuplicateKeyInspection"),
     "ShellCheck": ("shellcheck.sh", 2, "ShellCheck"),
@@ -159,7 +161,7 @@ PROOFS = {
     "JavaScript constants": ("javascript.js", 8, "JSConstantReassignment"),
     "JavaScript declarations": ("javascript.js", 12, "JSDuplicatedDeclaration"),
 }
-ODOO_PROOFS = {
+ODOO_PROOFS: Final = {
     "Odoo manifest modules": ("odoo_proof/__manifest__.py", 3, "PyUnresolvedReferencesInspection"),
     "Odoo manifest data files": ("odoo_proof/__manifest__.py", 6, "PyUnresolvedReferencesInspection"),
     "Odoo relational models": ("odoo_proof/models.py", 12, "PyUnresolvedReferencesInspection"),
@@ -451,10 +453,48 @@ def files_marked_without_diff(git: list[str | Path], project: Path, files: list[
     return {file for file, _, value in zip(fields[0::3], fields[1::3], fields[2::3], strict=False) if value == "unset"}
 
 
-def is_odoo_repository(files: list[str]) -> bool:
+def odoo_addon_folders(files: list[str]) -> list[str]:
     listed = set(files)
     manifests = (PurePosixPath(file) for file in files if PurePosixPath(file).name == ODOO_MANIFEST)
-    return any(str(manifest.with_name(PYTHON_PACKAGE)) in listed for manifest in manifests)
+    return sorted(str(manifest.parent) for manifest in manifests if str(manifest.with_name(PYTHON_PACKAGE)) in listed)
+
+
+def is_odoo_repository(files: list[str]) -> bool:
+    return bool(odoo_addon_folders(files))
+
+
+def find_test_folders(files: list[str]) -> list[str]:
+    folders: set[str] = set()
+    for file in files:
+        path = PurePosixPath(file)
+        if TEST_MODULE.fullmatch(path.name) and TEST_FOLDER in path.parent.parts:
+            outermost = path.parent.parts.index(TEST_FOLDER)
+            folders.add(str(PurePosixPath(*path.parent.parts[: outermost + 1])))
+    return sorted(folders)
+
+
+@dataclass(frozen=True)
+class ScopedException:
+    inspection: str
+    level: str
+    scope: str
+    folders: tuple[str, ...]
+
+    @property
+    def pattern(self) -> str:
+        return "||".join("file:*//*" if folder == "." else f"file:{folder}//*" for folder in self.folders)
+
+    @property
+    def scope_file(self) -> str:
+        return f"{self.scope.replace(' ', '_').replace('-', '_')}.xml"
+
+
+def scoped_exceptions(files: list[str]) -> list[ScopedException]:
+    candidates = (
+        ScopedException("AssertInspection", "WEAK WARNING", f"{SCOPE_NAME_PREFIX}test folders", tuple(find_test_folders(files))),
+        ScopedException("CssUnusedSymbol", "WARNING", f"{SCOPE_NAME_PREFIX}Odoo add-ons", tuple(odoo_addon_folders(files))),
+    )
+    return [exception for exception in candidates if exception.folders]
 
 
 def adoption_for(files: list[str]) -> Adoption:
@@ -678,13 +718,14 @@ def copy_environment(source: Path, destination: Path) -> None:
             copied.chmod(0o700)
 
 
-def copy_project(repository: Path, files: list[str], project: Path, adoption: Adoption) -> Path:
+def copy_project(repository: Path, files: list[str], project: Path, adoption: Adoption, exceptions: list[ScopedException]) -> Path:
     environment = repository / ".venv"
     private_env = project / ".venv"
     try:
         copy_files(repository, files, project)
         inherit_private_sdk_in_modules(project, files)
         plant_proofs(project / PLANTED_FOLDER, adoption)
+        define_scopes(project, exceptions)
         set_sql_dialect_if_unset(project)
         configure_plain_project(project)
         copy_environment(environment, private_env)
@@ -699,9 +740,9 @@ def copy_files(source: Path, files: list[str], destination: Path) -> None:
         shutil.copy2(source / file, destination / file)
 
 
-def write_run_settings(version: str, run: Run) -> tuple[Path, dict[str, str]]:
+def write_run_settings(version: str, run: Run, exceptions: list[ScopedException]) -> tuple[Path, dict[str, str]]:
     profile, properties, vm_options = (run.folder / name for name in ("profile.xml", "idea.properties", "pycharm.vmoptions"))
-    profile.write_text(profile_for(version, run.adoption))
+    profile.write_text(profile_for(version, exceptions))
     properties.write_text(ide_properties(run))
     vm_options.write_text(
         f"-Xmx{INSPECTOR_MAX_HEAP}\n-Duser.home={run.home}\n-Dij.load.shell.env=false\n"
@@ -711,12 +752,14 @@ def write_run_settings(version: str, run: Run) -> tuple[Path, dict[str, str]]:
     return profile, isolated_environment(run.home) | {"PYCHARM_PROPERTIES": str(properties), "PYCHARM_VM_OPTIONS": str(vm_options)}
 
 
-def profile_for(version: str, adoption: Adoption) -> str:
-    turned_off = "".join(
-        f'    <inspection_tool class="{name}" enabled="false" level="WARNING" enabled_by_default="false" />\n'
-        for name in adoption.inspections_off
+def profile_for(version: str, exceptions: list[ScopedException]) -> str:
+    scoped = "".join(
+        f'    <inspection_tool class="{exception.inspection}" enabled="true" level="{exception.level}" enabled_by_default="true">\n'
+        f'      <scope name="{exception.scope}" level="{exception.level}" enabled="false" />\n'
+        "    </inspection_tool>\n"
+        for exception in exceptions
     )
-    return PROFILE_TEMPLATE.read_text().replace("PYTHON_VERSION", version).replace("  </profile>", f"{turned_off}  </profile>")
+    return PROFILE_TEMPLATE.read_text().replace("PYTHON_VERSION", version).replace("  </profile>", f"{scoped}  </profile>")
 
 
 def ide_properties(run: Run) -> str:
@@ -741,6 +784,36 @@ def set_sql_dialect_if_unset(project: Path) -> None:
 
 def is_uv_project(project: Path) -> bool:
     return (project / "pyproject.toml").is_file() and (project / "uv.lock").is_file()
+
+
+def define_scopes(project: Path, exceptions: list[ScopedException]) -> None:
+    require_scopes_free(project, exceptions)
+    for exception in exceptions:
+        require_pattern_safe(exception)
+        scope = f'<scope name="{exception.scope}" pattern="{exception.pattern}" />'
+        (project / SCOPES_FOLDER).mkdir(parents=True, exist_ok=True)
+        (project / SCOPES_FOLDER / exception.scope_file).write_text(
+            f'<component name="DependencyValidationManager">{scope}</component>\n'
+        )
+
+
+def require_scopes_free(project: Path, exceptions: list[ScopedException]) -> None:
+    reserved_files = {exception.scope_file for exception in exceptions}
+    for supplied in sorted((project / SCOPES_FOLDER).glob("*.xml")):
+        if supplied.name in reserved_files or SCOPE_NAME_PREFIX in supplied.read_text(errors="replace"):
+            raise InspectionUnknownError(
+                f"The repository's {SCOPES_FOLDER / supplied.name} uses a name the inspector reserves for its own scopes "
+                f"({SCOPE_NAME_PREFIX.strip()}). Rename that scope or its file, then inspect again."
+            )
+
+
+def require_pattern_safe(exception: ScopedException) -> None:
+    unsafe = [folder for folder in exception.folders if folder != "." and not PATTERN_SAFE_FOLDER.fullmatch(folder)]
+    if unsafe:
+        raise InspectionUnknownError(
+            f"Cannot name {', '.join(unsafe)} in a PyCharm scope, so {exception.inspection} cannot be turned off there. "
+            "Use letters, digits, '.', '_' or '-' in the folder names, then inspect again."
+        )
 
 
 def configure_plain_project(project: Path) -> None:
@@ -979,11 +1052,12 @@ def was_read_by_pycharm(sdk: ElementTree.Element, run: Run) -> bool:
 
 
 def inspect_copy(repository: Path, files: list[str], run: Run) -> list[Finding]:
-    interpreter = copy_project(repository, files, run.project, run.adoption)
+    exceptions = scoped_exceptions(files)
+    interpreter = copy_project(repository, files, run.project, run.adoption, exceptions)
     binary = binary_files(run.project, files)
     try:
         install_local_editables(repository, interpreter, run)
-        profile, settings = write_run_settings(python_version(interpreter, run.project), run)
+        profile, settings = write_run_settings(python_version(interpreter, run.project), run, exceptions)
     except OSError as error:
         raise InspectionUnknownError(f"Could not prepare PyCharm to inspect {run.project}: {error}") from error
     register_private_sdk(run)

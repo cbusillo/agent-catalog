@@ -20,7 +20,7 @@
     {
       "customType": "regex",
       "managerFilePatterns": ["src/python_inspection/inspection.py"],
-      "matchStrings": ["PYCHARM_BUILD = \"(?<currentValue>[0-9]+(?:\\.[0-9]+)+)\""],
+      "matchStrings": ["PYCHARM_BUILD: Final = \"(?<currentValue>[0-9]+(?:\\.[0-9]+)+)\""],
       "depNameTemplate": "PyCharm",
       "datasourceTemplate": "custom.pycharm",
       "versioningTemplate": "loose"
@@ -31,8 +31,8 @@
       "managerFilePatterns": ["src/python_inspection/inspection.py"],
       "matchStringsStrategy": "recursive",
       "matchStrings": [
-        "PYCHARM_BUILD = \"(?<pycharmBuild>[0-9.]+)\"[\\s\\S]*",
-        "PLUGINS = \\{[^}]*\\}",
+        "PYCHARM_BUILD: Final = \"(?<pycharmBuild>[0-9.]+)\"[\\s\\S]*",
+        "PLUGINS: Final = \\{[^}]*\\}",
         "\"(?<depName>[^\"]+)\": \"(?<currentValue>[^\"]+)\""
       ],
       "registryUrlTemplate": "https://plugins.jetbrains.com/api/search/updates?build=PY-{{{pycharmBuild}}}&pluginXMLId={{{depName}}}",
