@@ -76,7 +76,7 @@ jobs:
           cat "$RUNNER_TEMP/undeclared.err" "$RUNNER_TEMP/undeclared.log"
           grep -q 'holds an Odoo add-on __manifest__.py' "$RUNNER_TEMP/undeclared.err"
           test "$status" = 1
-          test "$(tail -n 1 "$RUNNER_TEMP/undeclared.log")" = "1 findings"
+          test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/undeclared.log" | tail -n 1)" = "1 findings"
           grep -Eq '^src/clean_project/__init__\.py:1:[0-9]+: .*\[PyPackageRequirementsInspection\]$' "$RUNNER_TEMP/undeclared.log"
       - name: Run the tests where the macOS sandbox applies
         run: uv run pytest
@@ -115,13 +115,14 @@ jobs:
           cat "$RUNNER_TEMP/prepared.err" "$RUNNER_TEMP/prepared.log"
           test "$status" = 0
           grep -q 'preparing the copy' "$RUNNER_TEMP/prepared.err"
-          test "$(cat "$RUNNER_TEMP/prepared.log")" = "clean: prepared-project"
+          # The answer comes before the advisory section, which lists prose notes and never changes it.
+          test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/prepared.log")" = "clean: prepared-project"
           grep -q 'ci-attached' "$INSPECT_PYTHON_HOME"/runs/*/project/.idea/prepared.iml
           status=0
           "$GITHUB_WORKSPACE/.venv/bin/inspect-python" app.py > "$RUNNER_TEMP/prepared-named.log" 2> "$RUNNER_TEMP/prepared-named.err" || status=$?
           cat "$RUNNER_TEMP/prepared-named.err" "$RUNNER_TEMP/prepared-named.log"
           test "$status" = 0
-          test "$(cat "$RUNNER_TEMP/prepared-named.log")" = "clean: 1 named file of prepared-project"
+          test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/prepared-named.log")" = "clean: 1 named file of prepared-project"
           grep -Eq 'dropped [0-9]+ findings? in attached files .*ci-attached/app\.py$' "$RUNNER_TEMP/prepared-named.err"
           # PyCharm names the copy's file after '…/' and the attached twin by its absolute path, which coverage relies on.
           grep -hF 'Analyzing code in ' "$INSPECT_PYTHON_HOME"/runs/*/inspection-log/idea.log > "$RUNNER_TEMP/prepared-analysed.txt"
@@ -144,7 +145,8 @@ jobs:
           git add .gitignore touched.py backlog.py
           git commit -qm base
           git switch -qc work
-          printf 'def answer() -> int:\n    return 43\n' > touched.py
+          # A style mistake in a comment, which a prose check shows as advisory and never counts.
+          printf 'def answer() -> int:\n    # The answer is very unique.\n    return 43\n' > touched.py
           git commit -qam 'touch a clean file'
           inspect() {
               local name=$1 status=0
@@ -154,15 +156,17 @@ jobs:
               return "$status"
           }
           inspect named touched.py
-          test "$(cat "$RUNNER_TEMP/named.log")" = "clean: 1 named file of scoped-project"
+          test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/named.log")" = "clean: 1 named file of scoped-project"
+          grep -Eqx 'advisory: [0-9]+ grammar or style notes?, never blocking:' "$RUNNER_TEMP/named.log"
+          grep -Eq '^touched\.py:2:[0-9]+: .*\[GrazieStyle\]$' "$RUNNER_TEMP/named.log"
           inspect backlog --backlog --base main
           cat "$RUNNER_TEMP/backlog.log" >> "$GITHUB_STEP_SUMMARY"
           grep -qx 'backlog: 1 finding in 1 untouched file, not blocking:' "$RUNNER_TEMP/backlog.log"
           grep -Eq '^backlog\.py:1:[0-9]+: .*\[PyMissingTypeHintsInspection\]$' "$RUNNER_TEMP/backlog.log"
-          test "$(tail -n 1 "$RUNNER_TEMP/backlog.log")" = "clean: 1 touched file of scoped-project, whole project inspected"
+          test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/backlog.log" | tail -n 1)" = "clean: 1 touched file of scoped-project, whole project inspected"
           printf 'def untyped(value):\n    return value or None\n' > backlog.py
           status=0
           inspect changed --changed --base main || status=$?
           test "$status" = 1
           grep -Eq '^backlog\.py:1:[0-9]+: .*\[PyMissingTypeHintsInspection\]$' "$RUNNER_TEMP/changed.log"
-          test "$(tail -n 1 "$RUNNER_TEMP/changed.log")" = "1 finding in 2 changed files of scoped-project"
+          test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/changed.log" | tail -n 1)" = "1 finding in 2 changed files of scoped-project"

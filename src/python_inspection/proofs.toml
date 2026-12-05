@@ -139,6 +139,14 @@ rm -rf $1/build
 Plain text with no inspections of its own, which PyCharm must still analyse.
 '''
 
+"prose.md" = '''
+# Prose
+
+The greetings is friendly.
+
+It is very unique.
+'''
+
 "sql.py" = '''
 from sqlalchemy import text
 

@@ -43,6 +43,9 @@ STORED_ODOO_PROOFS: Final = PACKAGE / "odoo-proofs.toml"
 ODOO_MANIFEST: Final = "__manifest__.py"
 PYTHON_PACKAGE: Final = "__init__.py"
 PLANTED_FOLDER: Final = "inspect-python-planted-mistakes"
+# PyCharm's grammar and style checks: their findings are shown, never counted, whatever severity they are reported at.
+# Every other inspection blocks, whatever its severity.
+ADVISORY_INSPECTIONS: Final = frozenset({"GrazieInspection", "GrazieStyle"})
 TEST_FOLDER: Final = "tests"
 TEST_MODULE: Final = re.compile(r"test_.*\.py|.*_test\.py|conftest\.py")
 SCOPES_FOLDER: Final = Path(".idea") / "scopes"
@@ -154,6 +157,10 @@ class Finding:
     def __str__(self) -> str:
         return f"{self.file}:{self.line}:{self.column}: {self.description} [{self.inspection}]"
 
+    @property
+    def is_advisory(self) -> bool:
+        return self.inspection in ADVISORY_INSPECTIONS
+
 
 PROOFS: Final = {
     "the standard library resolves": ("canary.py", 5, "PyUnresolvedReferencesInspection"),
@@ -177,6 +184,11 @@ PROOFS: Final = {
     "JavaScript names": ("javascript.js", 6, "JSUnresolvedReference"),
     "JavaScript constants": ("javascript.js", 8, "JSConstantReassignment"),
     "JavaScript declarations": ("javascript.js", 12, "JSDuplicatedDeclaration"),
+}
+# A prose check that misses its planted mistake is reported beside the answer, never as UNKNOWN, since it never blocks.
+ADVISORY_PROOFS: Final = {
+    "grammar": ("prose.md", 3, "GrazieInspection"),
+    "style": ("prose.md", 5, "GrazieStyle"),
 }
 ODOO_PROOFS: Final = {
     "Odoo manifest modules": ("odoo_proof/__manifest__.py", 3, "PyUnresolvedReferencesInspection"),
@@ -204,18 +216,23 @@ def read_findings(output: Path) -> list[Finding]:
 
 def read_report(report: Path) -> list[Finding]:
     try:
-        return [
-            Finding(
-                file=problem.get("file", "").removeprefix("file://$PROJECT_DIR$/"),
-                line=problem.get("line", 0),
-                column=problem.get("offset", 0) + 1,
-                inspection=problem["problem_class"]["id"],
-                description=problem["description"],
-            )
-            for problem in json.loads(report.read_text())["problems"]
-        ]
+        return [reported_finding(problem) for problem in json.loads(report.read_text())["problems"]]
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise InspectionUnknownError(f"PyCharm wrote a report this tool cannot read, {report.name}: {error!r}") from error
+
+
+def reported_finding(problem: dict[str, Any]) -> Finding:
+    # Every problem PyCharm writes names its severity; a report without one, or with another kind of value, is not one it wrote.
+    severity = problem["problem_class"]["severity"]
+    if not isinstance(severity, str):
+        raise TypeError(f"severity {severity!r} is not text")
+    return Finding(
+        file=problem.get("file", "").removeprefix("file://$PROJECT_DIR$/"),
+        line=problem.get("line", 0),
+        column=problem.get("offset", 0) + 1,
+        inspection=problem["problem_class"]["id"],
+        description=problem["description"],
+    )
 
 
 def require_inspections_listed(index: Path) -> None:
@@ -1619,6 +1636,27 @@ def is_repository_finding(finding: Finding) -> bool:
     return not finding.file.startswith(f"{PLANTED_FOLDER}/")
 
 
+def unproven_advisory_checks(findings: list[Finding]) -> list[str]:
+    caught = {(finding.file, finding.line, finding.inspection) for finding in findings}
+    return [name for name, (file, line, check) in ADVISORY_PROOFS.items() if (f"{PLANTED_FOLDER}/{file}", line, check) not in caught]
+
+
+@dataclass(frozen=True)
+class Inspection:
+    findings: list[Finding]
+    advisory: list[Finding]
+    unproven: list[str]
+
+    def write_advisory(self) -> None:
+        if self.advisory:
+            sys.stdout.write(f"advisory: {counted(len(self.advisory), 'grammar or style note')}, never blocking:\n")
+            sys.stdout.writelines(f"{finding}\n" for finding in self.advisory)
+        if self.unproven:
+            sys.stdout.write(
+                f"advisory: {', '.join(self.unproven)} did not catch the planted prose mistake, so its silence proves nothing\n"
+            )
+
+
 def proven_findings(
     repository: Path, files: list[str], run: Run, selected: Sequence[str] | None = None, snapshot: Snapshot | None = None
 ) -> list[Finding]:
@@ -1767,7 +1805,7 @@ def require_preparation_possible(repository: Path, files: list[str]) -> None:
         require_own_sandbox()
 
 
-def inspect_repository(repository: Path, selected: Sequence[str] | None = None, snapshot: Snapshot | None = None) -> list[Finding]:
+def inspect_repository(repository: Path, selected: Sequence[str] | None = None, snapshot: Snapshot | None = None) -> Inspection:
     repository = repository.resolve()
     require_home_apart_from(repository)
     require_repository_interpreter(repository)
@@ -1783,11 +1821,17 @@ def inspect_repository(repository: Path, selected: Sequence[str] | None = None, 
         say(f"{repository.name} holds an Odoo add-on {ODOO_MANIFEST}, so Odoo IDE and its proofs are added")
     with private_run(adoption) as run:
         asked = f"{len(files)} files" if selected is None else f"{len(selected)} of {len(files)} files"
-        say(f"inspecting {asked} of {repository.name} with {len(adoption.proofs)} planted mistakes in {run.folder}")
+        planted = f"{len(adoption.proofs)} planted mistakes and {len(ADVISORY_PROOFS)} planted prose mistakes"
+        say(f"inspecting {asked} of {repository.name} with {planted} in {run.folder}")
         findings = proven_findings(repository, files, run, selected, snapshot)
     if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
         retire_unused_builds()
-    return [finding for finding in findings if is_repository_finding(finding)]
+    repository_findings = [finding for finding in findings if is_repository_finding(finding)]
+    return Inspection(
+        findings=[finding for finding in repository_findings if not finding.is_advisory],
+        advisory=[finding for finding in repository_findings if finding.is_advisory],
+        unproven=unproven_advisory_checks(findings),
+    )
 
 
 def stop_the_run(stopping: int, _frame: object) -> None:
@@ -1838,9 +1882,11 @@ def parse_request(arguments: Sequence[str]) -> Request:
 
 def answer(repository: Path, request: Request) -> int:
     if not (request.paths or request.changed or request.backlog):
-        findings = inspect_repository(repository)
+        inspected = inspect_repository(repository)
+        findings = inspected.findings
         sys.stdout.writelines(f"{finding}\n" for finding in findings)
         sys.stdout.write(f"{len(findings)} findings\n" if findings else f"clean: {repository.name}\n")
+        inspected.write_advisory()
         return 1 if findings else 0
     repository = repository.resolve()
     require_repository_interpreter(repository)
@@ -1868,15 +1914,18 @@ def answer(repository: Path, request: Request) -> int:
 
 
 def answer_for_files(repository: Path, selected: list[str], described: str, snapshot: Snapshot) -> int:
-    findings = inspect_repository(repository, selected, snapshot)
+    inspected = inspect_repository(repository, selected, snapshot)
+    findings = inspected.findings
     sys.stdout.writelines(f"{finding}\n" for finding in findings)
     verdict = f"{counted(len(findings), 'finding')} in {described}" if findings else f"clean: {described}"
     sys.stdout.write(f"{verdict} of {repository.name}\n")
+    inspected.write_advisory()
     return 1 if findings else 0
 
 
 def answer_with_backlog(repository: Path, touched: set[str], snapshot: Snapshot) -> int:
-    findings = inspect_repository(repository, None, snapshot)
+    inspected = inspect_repository(repository, None, snapshot)
+    findings = inspected.findings
     blocking = [finding for finding in findings if finding.file in touched]
     backlog = [finding for finding in findings if finding.file not in touched]
     sys.stdout.writelines(f"{finding}\n" for finding in blocking)
@@ -1887,6 +1936,7 @@ def answer_with_backlog(repository: Path, touched: set[str], snapshot: Snapshot)
     described = f"{counted(len(touched), 'touched file')} of {repository.name}"
     verdict = f"{counted(len(blocking), 'finding')} in {described}" if blocking else f"clean: {described}"
     sys.stdout.write(f"{verdict}, whole project inspected\n")
+    inspected.write_advisory()
     return 1 if blocking else 0
 
 
