@@ -1030,6 +1030,13 @@ def test_pycharm_resolves_its_home_and_environment_inside_its_run_folder(tmp_pat
     assert Path(settings["HOME"]).is_relative_to(run.folder)
 
 
+def test_pycharms_shared_pool_has_more_workers_than_the_stalled_ci_project_has_python_files(tmp_path: Path) -> None:
+    _, settings = inspection.write_run_settings("3.15", run_in(tmp_path), [])
+
+    vm_options = Path(settings["PYCHARM_VM_OPTIONS"]).read_text().splitlines()
+    assert "-Djava.util.concurrent.ForkJoinPool.common.parallelism=64" in vm_options
+
+
 def test_the_editable_install_ignores_the_callers_uv_settings_and_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run = run_in(tmp_path)
     monkeypatch.setenv("HOME", "/personal")
@@ -1347,11 +1354,94 @@ def test_a_launch_that_times_out_says_where_pycharms_shared_pool_waits(tmp_path:
     assert str(stopped.value) == (
         f"{inspection.INSPECTOR} did not finish within 0.1 seconds in {only_run_folder()}. "
         "PyCharm's shared pool had 16 workers: 0 idle, 14 in PythonPackageManagerKt.listDeclaredPackagesAsync, "
-        "2 in code outside the Python plugin. Those 14 wait for the project's declared packages, which PyCharm reads with the "
-        "package manager and hands back on this same pool, so no worker is left to finish the read: "
-        f"{inspection.DECLARED_PACKAGES_STALL} Its threads at the limit are in {dump}."
+        "2 in code outside the Python plugin. 14 of them wait for the project's declared packages and none is idle, which "
+        f"matches {inspection.DECLARED_PACKAGES_STALL}: PyCharm reads them with the package manager and hands its exit back on "
+        f"this same pool, so no worker may be left to finish the read. Its threads at the limit are in {dump}."
     )
     assert dump.read_text() == DECLARED_PACKAGES_STALL_THREADS.read_text()
+
+
+def test_a_declared_packages_wait_below_another_python_plugin_frame_still_matches_the_stall() -> None:
+    stalled = DECLARED_PACKAGES_STALL_THREADS.read_text()
+    wait_frame = f"\tat com.jetbrains.python.packaging.management.{inspection.DECLARED_PACKAGES_WAIT}("
+    wrapped = stalled.replace(wait_frame, f"\tat com.jetbrains.python.packaging.Reads.await(Reads.kt:1)\n{wait_frame}")
+
+    assert wrapped.count("Reads.await") == stalled.count(wait_frame)
+    assert inspection.shared_pool_waits(wrapped).startswith(
+        "PyCharm's shared pool had 16 workers: 0 idle, 14 in Reads.await, 2 in code outside the Python plugin. "
+        f"14 of them wait for the project's declared packages and none is idle, which matches {inspection.DECLARED_PACKAGES_STALL}"
+    )
+
+
+def test_a_signal_during_the_thread_dump_still_stops_pycharm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 0.1)
+    dumped: list[int] = []
+
+    def stopped_while_dumping(pid: int, _run: Run, _settings: dict[str, str]) -> str:
+        dumped.append(pid)
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(HUNG_AFTER_SECONDS)
+        return "dumped"
+
+    monkeypatch.setattr(inspection, "where_pycharm_waits", stopped_while_dumping)
+
+    with (
+        inspection.signals_stop_the_run(),
+        pytest.raises(InspectionUnknownError, match=r"^The inspection was stopped by SIGTERM before it could answer\.$"),
+    ):
+        inspection.run_pycharm(["/bin/sh", "-c", "exec sleep 60"], run_in(tmp_path / "run"), {})
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(dumped[0], 0)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), RuntimeError("the summary failed")],
+)
+def test_a_thread_dump_that_raises_still_stops_pycharm_and_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 0.1)
+    dumped: list[int] = []
+
+    def failing_dump(pid: int, _run: Run, _settings: dict[str, str]) -> str:
+        dumped.append(pid)
+        raise failure
+
+    monkeypatch.setattr(inspection, "where_pycharm_waits", failing_dump)
+
+    with pytest.raises(InspectionUnknownError) as stopped:
+        inspection.run_pycharm(["/bin/sh", "-c", "exec sleep 60"], run_in(tmp_path / "run"), {})
+
+    assert str(stopped.value) == (
+        f"/bin/sh did not finish within 0.1 seconds in {tmp_path / 'run'}. Its threads could not be read: {failure!r}"
+    )
+    with pytest.raises(ProcessLookupError):
+        os.kill(dumped[0], 0)
+
+
+def test_a_child_holding_pycharms_output_cannot_hold_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(inspection, "OUTPUT_AFTER_STOP_SECONDS", 0.5)
+    holding_seconds = 60
+    holder = tmp_path / "holder.pid"
+
+    def dumped(_pid: int, _run: Run, _settings: dict[str, str]) -> str:
+        return "dumped"
+
+    monkeypatch.setattr(inspection, "where_pycharm_waits", dumped)
+    started = time.monotonic()
+
+    try:
+        with pytest.raises(InspectionUnknownError, match=r"did not finish within 0\.1 seconds .*\. dumped$"):
+            inspection.run_pycharm(
+                ["/bin/sh", "-c", f"sleep {holding_seconds} & echo $! > {holder}; exec sleep 60"], run_in(tmp_path / "run"), {}
+            )
+    finally:
+        os.kill(int(holder.read_text()), signal.SIGKILL)
+
+    assert time.monotonic() - started < holding_seconds
 
 
 def test_a_shared_pool_with_an_idle_worker_is_not_called_stalled() -> None:

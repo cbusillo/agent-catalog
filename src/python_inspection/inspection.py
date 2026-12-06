@@ -39,9 +39,15 @@ STOPPING_SIGNALS: Final = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 PASSED_ENVIRONMENT: Final = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
 INSPECTOR_TIMEOUT_SECONDS: Final = 900
 INSPECTOR_MAX_HEAP: Final = "6g"
+# PY-93208: inspections waiting for the declared packages can hold every worker of PyCharm's shared pool, the one that would
+# finish the wait. More workers than a project's Python files in flight keep one free. Remove this when the pin moves to a
+# build with JetBrains' fix (merged for build 271.4559).
+SHARED_POOL_WORKERS: Final = 64
 THREAD_DUMP: Final = PYCHARM / "Contents" / "jbr" / "Contents" / "Home" / "bin" / "jstack"
 THREAD_DUMP_TIMEOUT_SECONDS: Final = 60
 THREAD_DUMP_FILE: Final = "threads-at-time-limit.txt"
+# A process PyCharm started can keep its output open after PyCharm is killed.
+OUTPUT_AFTER_STOP_SECONDS: Final = 10
 THREAD_START: Final = re.compile(r'\n(?=")')
 SHARED_POOL_WORKER: Final = '"JobScheduler FJ pool '
 PYTHON_PLUGIN_FRAME: Final = re.compile(r"^\s+at com\.jetbrains\.python\.[\w.$]*?([\w$]+\.[\w$]+)\(", re.MULTILINE)
@@ -1482,6 +1488,7 @@ def write_run_settings(version: str, run: Run, exceptions: list[ScopedException]
     vm_options.write_text(
         f"-Xmx{INSPECTOR_MAX_HEAP}\n-Duser.home={run.home}\n-Dij.load.shell.env=false\n"
         "-Dide.inspect.activity.based.inspections.enabled=true\n"
+        f"-Djava.util.concurrent.ForkJoinPool.common.parallelism={SHARED_POOL_WORKERS}\n"
         f"-Didea.log.debug.categories={SDK_REFRESH_LOGGER}\n"
     )
     return profile, isolated_environment(run.home) | {"PYCHARM_PROPERTIES": str(properties), "PYCHARM_VM_OPTIONS": str(vm_options)}
@@ -1904,19 +1911,36 @@ def run_pycharm(command: list[str | Path], run: Run, settings: dict[str, str]) -
     except OSError as error:
         message = f"Could not run {command[0]} in {run.folder}: {error}"
         raise InspectionUnknownError(message) from error
-    with pycharm:
+    try:
+        stdout, stderr = pycharm.communicate(timeout=INSPECTOR_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as error:
+        late = f"{command[0]} did not finish within {INSPECTOR_TIMEOUT_SECONDS} seconds in {run.folder}."
         try:
-            stdout, stderr = pycharm.communicate(timeout=INSPECTOR_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired as error:
             waits = where_pycharm_waits(pycharm.pid, run, settings)
-            pycharm.kill()
-            pycharm.communicate()
-            message = f"{command[0]} did not finish within {INSPECTOR_TIMEOUT_SECONDS} seconds in {run.folder}. {waits}"
-            raise InspectionUnknownError(message) from error
-        except BaseException:
-            pycharm.kill()
+        except InspectionUnknownError:
             raise
+        except Exception as failure:
+            message = f"{late} Its threads could not be read: {failure!r}"
+            raise InspectionUnknownError(message) from failure
+        finally:
+            stop_pycharm(pycharm)
+        message = f"{late} {waits}"
+        raise InspectionUnknownError(message) from error
+    except BaseException:
+        stop_pycharm(pycharm)
+        raise
     return subprocess.CompletedProcess(command, pycharm.returncode, stdout, stderr)
+
+
+def stop_pycharm(pycharm: subprocess.Popen[str]) -> None:
+    pycharm.kill()
+    try:
+        pycharm.communicate(timeout=OUTPUT_AFTER_STOP_SECONDS)
+    except subprocess.TimeoutExpired:
+        for output in (pycharm.stdout, pycharm.stderr):
+            if output is not None:
+                output.close()
+        pycharm.wait()
 
 
 def where_pycharm_waits(pid: int, run: Run, settings: dict[str, str]) -> str:
@@ -1927,6 +1951,7 @@ def where_pycharm_waits(pid: int, run: Run, settings: dict[str, str]) -> str:
             env=settings,
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
             timeout=THREAD_DUMP_TIMEOUT_SECONDS,
         )
@@ -1955,11 +1980,12 @@ def shared_pool_waits(threads: str) -> str:
         return "Its thread dump shows no worker of PyCharm's shared pool."
     places = "".join(f", {count} in {place}" for place, count in busy.most_common())
     summary = f"PyCharm's shared pool had {len(workers)} workers: {len(idle)} idle{places}."
-    if busy[DECLARED_PACKAGES_WAIT] and not idle:
+    waiting = sum(DECLARED_PACKAGES_WAIT in worker for worker in workers if worker not in idle)
+    if waiting and not idle:
         return (
-            f"{summary} Those {busy[DECLARED_PACKAGES_WAIT]} wait for the project's declared packages, which PyCharm reads "
-            f"with the package manager and hands back on this same pool, so no worker is left to finish the read: "
-            f"{DECLARED_PACKAGES_STALL}"
+            f"{summary} {waiting} of them wait for the project's declared packages and none is idle, which matches "
+            f"{DECLARED_PACKAGES_STALL}: PyCharm reads them with the package manager and hands its exit back on this same "
+            "pool, so no worker may be left to finish the read."
         )
     return summary
 
