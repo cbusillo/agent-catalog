@@ -1,0 +1,38 @@
+# The catalog's one Ruff rule set, which the inspector runs on every repository instead of the repository's own Ruff settings.
+# It starts from every stable rule. A rule is off only where it contradicts Ruff's formatter or another rule that stays on, or
+# where Chris settled it against the style guide (agent-catalog#32). The inspector adds the target version and the exceptions
+# scoped to test folders and Odoo add-ons; see docs/python-inspection.md.
+line-length = 133
+
+[lint]
+select = ["ALL"]
+ignore = [
+    # Ruff's formatter and this rule disagree on trailing commas; `ruff format` warns about it under these settings.
+    "COM812",
+    # The style guide keeps a copyright header only where a tool or a license requires one; the LICENSE file is the source.
+    "CPY001",
+    # The style guide keeps docstrings to the ones a tool renders, which these rules would ask for on every module, class and
+    # function; the rules on how a docstring is written (D2xx, D4xx) stay on.
+    "D100",
+    "D101",
+    "D102",
+    "D103",
+    "D104",
+    "D105",
+    "D106",
+    "D107",
+    # The formatter removes the blank line this rule asks for before a class docstring, and D211 asks for none.
+    "D203",
+    # It asks for a docstring's summary on the second line, and D212 for the first; Ruff keeps D212 when both are selected.
+    "D213",
+    # They move an import used only in annotations into a TYPE_CHECKING block, which breaks code where a library reads annotations
+    # at runtime: pydantic, FastAPI, discord.py's commands and Odoo's signature readers. TC006 quotes a cast's type only so that its
+    # import can move there.
+    "TC001",
+    "TC002",
+    "TC003",
+    "TC006",
+    # It asks for a custom exception class instead of a message, and the style guide raises the specific standard exception with
+    # its message; Odoo builds a translated message where it raises. The EM rules on how that message is built stay on.
+    "TRY003",
+]

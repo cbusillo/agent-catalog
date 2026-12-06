@@ -147,6 +147,14 @@ The greetings is friendly.
 It is very unique.
 '''
 
+"ruff_proof.py" = '''
+print("planted")
+'''
+
+"ruff_format_proof.py" = '''
+VALUE = [1,2]
+'''
+
 "sql.py" = '''
 from sqlalchemy import text
 

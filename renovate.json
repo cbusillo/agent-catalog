@@ -10,6 +10,12 @@
       "groupSlug": "pycharm"
     },
     {
+      "description": "A Ruff release can add stable rules to the catalog's ALL, so it gets its own pull request, whose inspection shows the new findings.",
+      "matchPackageNames": ["ruff"],
+      "groupName": "Ruff",
+      "groupSlug": "ruff"
+    },
+    {
       "description": "Plugin updates get their own pull request, so one whose planted mistake goes uncaught does not hold back the grouped updates.",
       "matchDatasources": ["custom.jetbrains-plugin"],
       "groupName": "PyCharm plugins",

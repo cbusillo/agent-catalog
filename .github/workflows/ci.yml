@@ -11,8 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
-      - run: uv run --locked --exact --python 3.15 ruff check
-      - run: uv run ruff format --check
+      - run: uv run --locked --exact --python 3.15 ruff format --check
       - run: uv run pyright
       - run: uv run pytest
 
@@ -47,6 +46,7 @@ jobs:
           uv init "$RUNNER_TEMP/clean-project" --bare --lib --vcs git --build-backend uv --author-from none --name clean-project --python 3.15
           cd "$RUNNER_TEMP/clean-project"
           mkdir -p src/clean_project
+          # Each project's files follow the catalog's Ruff rules, so only the finding a step looks for is reported.
           cat > src/clean_project/__init__.py <<'PY'
           from docker.errors import DockerException
 
@@ -163,12 +163,14 @@ jobs:
           grep -Eq '^touched\.py:2:[0-9]+: .*\[GrazieStyle\]$' "$RUNNER_TEMP/named.log"
           inspect backlog --backlog --base main
           cat "$RUNNER_TEMP/backlog.log" >> "$GITHUB_STEP_SUMMARY"
-          grep -qx 'backlog: 1 finding in 1 untouched file, not blocking:' "$RUNNER_TEMP/backlog.log"
+          # PyCharm and Ruff each report the missing types, in one answer.
+          grep -qx 'backlog: 3 findings in 1 untouched file, not blocking:' "$RUNNER_TEMP/backlog.log"
           grep -Eq '^backlog\.py:1:[0-9]+: .*\[PyMissingTypeHintsInspection\]$' "$RUNNER_TEMP/backlog.log"
+          grep -Eq '^backlog\.py:1:[0-9]+: .*\[Ruff ANN001\]$' "$RUNNER_TEMP/backlog.log"
           test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/backlog.log" | tail -n 1)" = "clean: 1 touched file of scoped-project, whole project inspected"
           printf 'def untyped(value):\n    return value or None\n' > backlog.py
           status=0
           inspect changed --changed --base main || status=$?
           test "$status" = 1
           grep -Eq '^backlog\.py:1:[0-9]+: .*\[PyMissingTypeHintsInspection\]$' "$RUNNER_TEMP/changed.log"
-          test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/changed.log" | tail -n 1)" = "1 finding in 2 changed files of scoped-project"
+          test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/changed.log" | tail -n 1)" = "3 findings in 2 changed files of scoped-project"

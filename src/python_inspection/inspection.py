@@ -23,10 +23,12 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 from urllib.parse import urlencode
-from xml.etree import ElementTree
+from xml.etree.ElementTree import Element, ElementTree, ParseError, SubElement, parse
 from xml.parsers import expat
 
 PACKAGE: Final = Path(__file__).resolve().parent
+# Wrong arguments exit with the same status, as argparse does.
+UNKNOWN_EXIT: Final = 2
 PYCHARM_BUILD: Final = "263.8311.32"
 INSPECTOR_HOME: Final = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).resolve()
 PYCHARM: Final = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
@@ -40,6 +42,15 @@ INSPECTOR_MAX_HEAP: Final = "6g"
 PROFILE_TEMPLATE: Final = PACKAGE / "profile.xml"
 STORED_PROOFS: Final = PACKAGE / "proofs.toml"
 STORED_ODOO_PROOFS: Final = PACKAGE / "odoo-proofs.toml"
+RUFF_RULES: Final = PACKAGE / "ruff.toml"
+# The Ruff the package pins, so every repository is checked by one version of the rule set.
+RUFF: Final = (sys.executable, "-m", "ruff")
+RUFF_SUFFIXES: Final = frozenset({".py", ".pyi", ".ipynb"})
+RUFF_SETTINGS_FILE: Final = "pyproject.toml"
+RUFF_PROOF: Final = ("ruff_proof.py", 1, "Ruff T201")
+RUFF_FORMAT_PROOF: Final = ("ruff_format_proof.py", 1, "Ruff unformatted")
+# Ruff's formatter exits 1 when a file would change and 2 when one does not parse, which the linter reports.
+RUFF_FORMAT_UNPARSED: Final = 2
 ODOO_MANIFEST: Final = "__manifest__.py"
 PYTHON_PACKAGE: Final = "__init__.py"
 PLANTED_FOLDER: Final = "inspect-python-planted-mistakes"
@@ -51,6 +62,10 @@ TEST_MODULE: Final = re.compile(r"test_.*\.py|.*_test\.py|conftest\.py")
 SCOPES_FOLDER: Final = Path(".idea") / "scopes"
 SCOPE_NAME_PREFIX: Final = "inspect-python "
 PATTERN_SAFE_FOLDER: Final = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
+# One PEP 440 clause of requires-python: its operator and the major and minor parts of its version.
+REQUIRED_PYTHON_CLAUSE: Final = re.compile(r"(~=|===|==|!=|<=|>=|<|>)\s*(\d+)(?:\.(\d+))?[.*+\w-]*")
+LOWER_BOUND_OPERATORS: Final = frozenset({"~=", "===", "==", ">=", ">"})
+REQUIRED_PYTHON_FORM: Final = "Write it as PEP 440 version specifiers, such as '>=3.12', then inspect again."
 PREPARATION_SETTINGS: Final = Path(".github") / "github.json"
 PREPARATION_KEYS: Final = ("qualityGate", "inspection", "prepare")
 PREPARATION_MAX_LENGTH: Final = 1024
@@ -218,14 +233,16 @@ def read_report(report: Path) -> list[Finding]:
     try:
         return [reported_finding(problem) for problem in json.loads(report.read_text())["problems"]]
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        raise InspectionUnknownError(f"PyCharm wrote a report this tool cannot read, {report.name}: {error!r}") from error
+        message = f"PyCharm wrote a report this tool cannot read, {report.name}: {error!r}"
+        raise InspectionUnknownError(message) from error
 
 
 def reported_finding(problem: dict[str, Any]) -> Finding:
     # Every problem PyCharm writes names its severity; a report without one, or with another kind of value, is not one it wrote.
     severity = problem["problem_class"]["severity"]
     if not isinstance(severity, str):
-        raise TypeError(f"severity {severity!r} is not text")
+        message = f"severity {severity!r} is not text"
+        raise TypeError(message)
     return Finding(
         file=problem.get("file", "").removeprefix("file://$PROJECT_DIR$/"),
         line=problem.get("line", 0),
@@ -239,11 +256,11 @@ def require_inspections_listed(index: Path) -> None:
     try:
         groups = json.loads(index.read_text()).get("groups", [])
     except (OSError, ValueError, AttributeError) as error:
-        raise InspectionUnknownError(
-            f"PyCharm wrote no readable results index at {index}, so the inspection did not finish."
-        ) from error
+        message = f"PyCharm wrote no readable results index at {index}, so the inspection did not finish."
+        raise InspectionUnknownError(message) from error
     if not any(group.get("inspections") for group in groups):
-        raise InspectionUnknownError(f"PyCharm's results index {index} lists no inspections, so it checked nothing.")
+        message = f"PyCharm's results index {index} lists no inspections, so it checked nothing."
+        raise InspectionUnknownError(message)
 
 
 def analysis_records(inspector_log: str, project: Path) -> tuple[Counter[str], set[Path]]:
@@ -280,10 +297,11 @@ def require_twins_told_apart(twins: dict[str, frozenset[Path]], inspector_log: s
     in_copy, elsewhere = analysis_records(inspector_log, project)
     ambiguous = sorted(file for file, paths in twins.items() if in_copy[file] != 1 or not paths <= elsewhere)
     if ambiguous:
-        raise InspectionUnknownError(
+        message = (
             f"PyCharm's analysis log for {project} cannot tell these selected files from the attached files at the same "
             f"path, so it may not have analysed the repository's own: {', '.join(ambiguous)}. Inspect the whole project."
         )
+        raise InspectionUnknownError(message)
 
 
 @dataclass(frozen=True)
@@ -308,16 +326,16 @@ def read_inspection_log(folder: Path) -> str:
     log = folder / "idea.log"
     rotated = sorted(path.name for path in folder.glob("idea.*.log"))
     if rotated:
-        raise InspectionUnknownError(
+        message = (
             f"PyCharm rotated part of its inspection log into {', '.join(rotated)}, "
             f"so {log} cannot show whether an interpreter refresh overlapped the analysis."
         )
+        raise InspectionUnknownError(message)
     try:
         return log.read_text(errors="replace")
     except OSError as error:
-        raise InspectionUnknownError(
-            f"Could not read PyCharm's inspection log to check that no interpreter refresh overlapped the analysis: {error}"
-        ) from error
+        message = f"Could not read PyCharm's inspection log to check that no interpreter refresh overlapped the analysis: {error}"
+        raise InspectionUnknownError(message) from error
 
 
 def log_records(log: str) -> list[LogRecord]:
@@ -342,14 +360,16 @@ def unreadable_order(problem: str) -> InspectionUnknownError:
 def only_record_line(records: list[LogRecord], marker: str) -> int:
     lines = [record.line for record in records if marker in record.message]
     if len(lines) != 1:
-        raise unreadable_order(f"has {len(lines)} records with {marker!r} where exactly one was expected")
+        message = f"has {len(lines)} records with {marker!r} where exactly one was expected"
+        raise unreadable_order(message)
     return lines[0]
 
 
 def analysis_lines(records: list[LogRecord]) -> tuple[int, int]:
     started, finished = only_record_line(records, ANALYSIS_STARTED), only_record_line(records, ANALYSIS_FINISHED)
     if finished < started:
-        raise unreadable_order(f"records the end of analysis at line {finished}, before its start at line {started}")
+        message = f"records the end of analysis at line {finished}, before its start at line {started}"
+        raise unreadable_order(message)
     return started, finished
 
 
@@ -366,9 +386,8 @@ def sdk_refreshes(records: list[LogRecord]) -> list[SdkRefresh]:
         elif kind == "Finishing" and sdk in running:
             refreshes.append(started_refresh(running.pop(sdk), sdk, record.line))
         else:
-            raise unreadable_order(
-                f"records {kind.lower()} a refresh of {sdk} at line {record.line} that pairs with no other record"
-            )
+            message = f"records {kind.lower()} a refresh of {sdk} at line {record.line} that pairs with no other record"
+            raise unreadable_order(message)
     return refreshes + [started_refresh(start, sdk, None) for sdk, start in running.items()]
 
 
@@ -391,14 +410,16 @@ def require_analysis_apart_from_sdk_refreshes(refreshes: list[SdkRefresh], start
     for refresh in refreshes:
         if refresh.overlaps(started, finished):
             ending = f"to line {refresh.finished}" if refresh.finished is not None else "and never finishes"
-            raise InspectionUnknownError(
+            message = (
                 f"PyCharm's inspection log shows a refresh of the interpreter {refresh.sdk} "
                 f"from line {refresh.started} {ending}, while the analysis ran from line {started} to line {finished}. "
                 "Checks that ran during the refresh may have reported nothing. Run again."
             )
+            raise InspectionUnknownError(message)
     for refresh in refreshes:
         if refresh.finished is None:
-            raise unreadable_order(f"records a refresh of {refresh.sdk} starting at line {refresh.started} that never finishes")
+            message = f"records a refresh of {refresh.sdk} starting at line {refresh.started} that never finishes"
+            raise unreadable_order(message)
 
 
 def require_packages_read_before(refreshes: list[SdkRefresh], started: int, interpreter: str) -> None:
@@ -406,27 +427,30 @@ def require_packages_read_before(refreshes: list[SdkRefresh], started: int, inte
         refresh.sdk == interpreter and refresh.follows_package_read and refresh.finished is not None and refresh.finished < started
         for refresh in refreshes
     ):
-        raise InspectionUnknownError(
+        message = (
             f"PyCharm's inspection log shows no installed-package list of {interpreter} read successfully before the analysis "
             f"started at line {started}. Build {PYCHARM_BUILD} refreshes the interpreter again after each new package list "
             "it reads, and no such refresh finished first, so checks may have run with no packages installed. "
             "Its package error, if any, is in the log. Run again."
         )
+        raise InspectionUnknownError(message)
 
 
 def require_module_settings_applied_before(records: list[LogRecord], started: int) -> None:
     if not any(record.line < started and MODULE_SETTINGS_APPLIED.search(record.message) for record in records):
-        raise InspectionUnknownError(
+        message = (
             f"PyCharm's inspection log does not show the project's module settings applied before the analysis started "
             f"at line {started}, so the analysis may have used other modules. Run again."
         )
+        raise InspectionUnknownError(message)
     for record in records:
         rebuilt = MODULES_REBUILT.search(record.message)
         if rebuilt is not None and int(rebuilt[1]) > 0:
-            raise InspectionUnknownError(
+            message = (
                 f"PyCharm's inspection log shows at line {record.line} that it rebuilt {rebuilt[1]} module(s) it could not "
                 "load from their settings, so the analysis may have used a module without the repository's settings. Run again."
             )
+            raise InspectionUnknownError(message)
 
 
 def run_quietly(
@@ -450,9 +474,11 @@ def run_quietly(
             timeout=INSPECTOR_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired as error:
-        raise InspectionUnknownError(f"{command[0]} did not finish within {INSPECTOR_TIMEOUT_SECONDS} seconds in {cwd}.") from error
+        message = f"{command[0]} did not finish within {INSPECTOR_TIMEOUT_SECONDS} seconds in {cwd}."
+        raise InspectionUnknownError(message) from error
     except OSError as error:
-        raise InspectionUnknownError(f"Could not run {command[0]} in {cwd}: {error}") from error
+        message = f"Could not run {command[0]} in {cwd}: {error}"
+        raise InspectionUnknownError(message) from error
 
 
 def say(progress: str) -> None:
@@ -463,23 +489,26 @@ def say(progress: str) -> None:
 def repository_files(repository: Path) -> list[str]:
     result = run_quietly(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--exclude=/.venv/"], repository)
     if result.returncode != 0:
-        raise InspectionUnknownError(f"Could not list the files of {repository} with git: {result.stderr.strip()}")
+        message = f"Could not list the files of {repository} with git: {result.stderr.strip()}"
+        raise InspectionUnknownError(message)
     names = [file for file in result.stdout.split("\0") if file]
     root = repository.resolve()
     # A link Git lists is copied as the file it leads to, so that file must be the repository's own.
     leaving = sorted(file for file in names if is_link_out(repository / file, root))
     if leaving:
-        raise InspectionUnknownError(
+        message = (
             f"Git lists links in {repository} that lead outside it, to files Git does not track there, so the tool will "
             f"not inspect them as the repository's: {', '.join(leaving)}."
         )
+        raise InspectionUnknownError(message)
     files = sorted(file for file in names if (repository / file).is_file())
     for file in files:
         if file.startswith(".venv/"):
-            raise InspectionUnknownError(
+            message = (
                 f"Git tracks {file} inside the virtual environment, which PyCharm excludes from source inspection. "
                 "Move tracked source outside .venv or remove environment files from the Git index."
             )
+            raise InspectionUnknownError(message)
     return files
 
 
@@ -496,7 +525,8 @@ def binary_files(project: Path, files: list[str]) -> set[str]:
 def git_over_private_copy(project: Path, git_dir: Path) -> list[str | Path]:
     created = run_quietly(["git", "init", "-q", "--bare", git_dir], project, repository_git_environment())
     if created.returncode != 0:
-        raise InspectionUnknownError(f"Could not prepare git to classify the files of {project}: {created.stderr.strip()}")
+        message = f"Could not prepare git to classify the files of {project}: {created.stderr.strip()}"
+        raise InspectionUnknownError(message)
     return ["git", f"--git-dir={git_dir}", f"--work-tree={project}"]
 
 
@@ -507,7 +537,8 @@ def repository_git_environment() -> dict[str, str]:
 def files_with_binary_content(git: list[str | Path], project: Path) -> set[str]:
     result = run_quietly([*git, "ls-files", "-z", "--others", "--exclude=/.venv/", "--eol"], project, repository_git_environment())
     if result.returncode != 0:
-        raise InspectionUnknownError(f"Could not ask git which files in {project} are binary: {result.stderr.strip()}")
+        message = f"Could not ask git which files in {project} are binary: {result.stderr.strip()}"
+        raise InspectionUnknownError(message)
     entries = (entry.partition("\t") for entry in result.stdout.split("\0") if entry)
     return {file for line_endings, _, file in entries if "w/-text" in line_endings.split()}
 
@@ -516,9 +547,8 @@ def files_marked_without_diff(git: list[str | Path], project: Path, files: list[
     command = [*git, "check-attr", "-z", "--stdin", "diff"]
     result = run_quietly(command, project, repository_git_environment(), input_text="\0".join(files))
     if result.returncode != 0:
-        raise InspectionUnknownError(
-            f"Could not ask git which files in {project} its .gitattributes marks binary or -diff: {result.stderr.strip()}"
-        )
+        message = f"Could not ask git which files in {project} its .gitattributes marks binary or -diff: {result.stderr.strip()}"
+        raise InspectionUnknownError(message)
     fields = result.stdout.split("\0")
     return {file for file, _, value in zip(fields[0::3], fields[1::3], fields[2::3], strict=False) if value == "unset"}
 
@@ -567,6 +597,182 @@ def scoped_exceptions(files: list[str]) -> list[ScopedException]:
     return [exception for exception in candidates if exception.folders]
 
 
+def scoped_ruff_rules(files: list[str]) -> list[tuple[str, list[str]]]:
+    # Each pattern starts at the copy's root: Ruff matches a pattern without a slash against every file's name.
+    # PT009 and PT027 ask a test to check with assert, which S101 reports everywhere.
+    # pytest collects a test module whose folder is not a package, which INP001 reports.
+    scoped = [(f"./{folder}/**", ["S101", "INP001"]) for folder in find_test_folders(files)]
+    for addon in odoo_addon_folders(files):
+        under = "./" if addon == "." else f"./{addon}/"
+        # Odoo runs its tests with unittest, and pytest is not part of its runtime, so a test checks with self.assert* there.
+        # An add-on extends Odoo through the framework's underscored methods and attributes, which SLF001 reports.
+        # Odoo IDE's types, such as "odoo.model.res_partner", exist only as quoted annotations, which UP037 would unquote.
+        scoped.append((f"{under}**", ["PT009", "PT027", "SLF001", "UP037"]))
+        # Odoo reads a manifest with ast.literal_eval, so it must be one bare dict, which B018 reports as a useless expression.
+        scoped.append((f"{under}{ODOO_MANIFEST}", ["B018"]))
+        # Odoo runs a migration by a file name starting pre-, post- or end-. Making its version folder a package, as INP001
+        # asks, makes N999 report that name.
+        scoped.extend((f"{under}{migrations}/**", ["INP001"]) for migrations in ("migrations", "upgrades"))
+    return scoped
+
+
+def ruff_exceptions(files: list[str]) -> dict[str, list[str]]:
+    exceptions: dict[str, list[str]] = {}
+    for pattern, rules in scoped_ruff_rules(files):
+        merged = exceptions.setdefault(pattern, [])
+        merged.extend(rule for rule in rules if rule not in merged)
+    named = {pattern: pattern[2:].removesuffix("**").removesuffix("/") for pattern in exceptions}
+    unsafe = [pattern for pattern, path in named.items() if path and not PATTERN_SAFE_FOLDER.fullmatch(path)]
+    if unsafe:
+        message = (
+            f"Cannot name {', '.join(unsafe)} in a Ruff exception. Use letters, digits, '.', '_' or '-' in the folder names, "
+            "then inspect again."
+        )
+        raise InspectionUnknownError(message)
+    return exceptions
+
+
+def ruff_settings(version: str, files: list[str]) -> str:
+    scoped = "".join(f"{json.dumps(pattern)} = {json.dumps(rules)}\n" for pattern, rules in ruff_exceptions(files).items())
+    target = f'target-version = "py{version.replace(".", "")}"\n'
+    return f"{target}{RUFF_RULES.read_text()}\n[lint.per-file-ignores]\n{scoped}"
+
+
+def ruff_target_version(project: Path, interpreter_version: str) -> str:
+    # Ruff's rules and fixes assume the target version, so it is the lowest Python the repository supports: an import moved into a
+    # type-checking block for annotations Python 3.14 defers breaks the same module on 3.13.
+    lowest = lowest_declared_python(project)
+    if lowest is None:
+        say(
+            f"Ruff targets the interpreter's Python {interpreter_version}: {RUFF_SETTINGS_FILE} declares no lowest Python in "
+            "requires-python"
+        )
+        return interpreter_version
+    return lowest
+
+
+def lowest_declared_python(project: Path) -> str | None:
+    try:
+        with (project / RUFF_SETTINGS_FILE).open("rb") as settings:
+            required: object = tomllib.load(settings).get("project", {}).get("requires-python")
+    except FileNotFoundError:
+        return None
+    except (OSError, tomllib.TOMLDecodeError, AttributeError) as error:
+        message = f"Could not read the Python {RUFF_SETTINGS_FILE} declares: {error}"
+        raise InspectionUnknownError(message) from error
+    if required is None or required == "":
+        return None
+    if not isinstance(required, str):
+        message = f"Cannot read requires-python in {RUFF_SETTINGS_FILE}: it is not text. {REQUIRED_PYTHON_FORM}"
+        raise InspectionUnknownError(message)
+    return lowest_required_python(required)
+
+
+def lowest_required_python(required: str) -> str | None:
+    bounds: list[tuple[int, int]] = []
+    for clause in required.split(","):
+        matched = REQUIRED_PYTHON_CLAUSE.fullmatch(clause.strip())
+        if matched is None:
+            message = f"Cannot read requires-python {required!r} in {RUFF_SETTINGS_FILE}. {REQUIRED_PYTHON_FORM}"
+            raise InspectionUnknownError(message)
+        operator, major, minor = matched.groups()
+        if operator in LOWER_BOUND_OPERATORS:
+            bounds.append((int(major), int(minor or 0)))
+    if not bounds:
+        return None
+    major, minor = max(bounds)
+    return f"{major}.{minor}"
+
+
+def is_ruff_file(file: str) -> bool:
+    path = PurePosixPath(file)
+    return path.suffix in RUFF_SUFFIXES or path.name == RUFF_SETTINGS_FILE
+
+
+def ruff_findings(run: Run, settings: Path, checked: list[str]) -> list[Finding]:
+    files = [file for file in checked if is_ruff_file(file)]
+    say(f"checking {counted(len(files), 'file')} with Ruff's linter and formatter and the catalog's settings")
+    status, linted, said = ruff_report(run, settings, ["check", "--no-fix", "--exit-zero"], [*files, planted_proof(RUFF_PROOF)])
+    if status:
+        message = f"Ruff could not check {run.project}: {said}"
+        raise InspectionUnknownError(message)
+    require_ruff_proof(linted, RUFF_PROOF, said)
+    formatted = [file for file in files if PurePosixPath(file).suffix in RUFF_SUFFIXES]
+    status, unformatted, said = ruff_report(run, settings, ["format", "--check"], [*formatted, planted_proof(RUFF_FORMAT_PROOF)])
+    unparsed = [finding for finding in unformatted if finding.inspection == "Ruff invalid-syntax"]
+    failure = unexplained_format_failure(status, said, unparsed, linted)
+    if failure:
+        message = f"Ruff could not check the format of {run.project}: {failure}"
+        raise InspectionUnknownError(message)
+    unexpected = {finding.inspection for finding in unformatted} - {RUFF_FORMAT_PROOF[2], "Ruff invalid-syntax"}
+    if unexpected:
+        message = f"Ruff's formatter wrote a report this tool cannot read: {', '.join(sorted(unexpected))}"
+        raise InspectionUnknownError(message)
+    unformatted = [finding for finding in unformatted if finding not in unparsed]
+    require_ruff_proof(unformatted, RUFF_FORMAT_PROOF, said)
+    return linted + unformatted
+
+
+def unexplained_format_failure(status: int, said: str, unparsed: list[Finding], linted: list[Finding]) -> str | None:
+    if status in {0, 1}:
+        return None
+    if status != RUFF_FORMAT_UNPARSED or said:
+        return said or f"its formatter exited {status}"
+    if not unparsed:
+        return f"its formatter exited {status} without naming a file it could not parse"
+    unexplained = {finding.file for finding in unparsed} - {
+        finding.file for finding in linted if finding.inspection == "Ruff invalid-syntax"
+    }
+    if unexplained:
+        return f"its formatter could not parse {', '.join(sorted(unexplained))}, which its linter parsed"
+    return None
+
+
+def planted_proof(proof: tuple[str, int, str]) -> str:
+    return f"{PLANTED_FOLDER}/{proof[0]}"
+
+
+def ruff_report(run: Run, settings: Path, command: list[str], files: list[str]) -> tuple[int, list[Finding], str]:
+    options = ["--config", settings, "--no-cache", "--output-format", "json"]
+    result = run_quietly([*RUFF, *command, *options, "--", *files], run.project, isolated_environment(run.home))
+    said = result.stderr.strip()
+    if result.returncode not in {0, 1, 2}:
+        message = f"Ruff could not check {run.project}: {said}"
+        raise InspectionUnknownError(message)
+    try:
+        return result.returncode, [ruff_finding(run.project, problem) for problem in json.loads(result.stdout)], said
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        if result.returncode:
+            message = f"Ruff could not check {run.project}: {said}"
+            raise InspectionUnknownError(message) from error
+        message = f"Ruff wrote a report this tool cannot read: {error}"
+        raise InspectionUnknownError(message) from error
+
+
+def require_ruff_proof(findings: list[Finding], proof: tuple[str, int, str], said: str) -> None:
+    planted = planted_proof(proof)
+    if (planted, proof[1], proof[2]) not in {(finding.file, finding.line, finding.inspection) for finding in findings}:
+        message = (
+            f"Ruff did not catch its planted mistake in {planted}, so a clean answer would be false. Ruff said: {said or 'nothing'}"
+        )
+        raise InspectionUnknownError(message)
+
+
+def ruff_finding(project: Path, problem: dict[str, Any]) -> Finding:
+    code, message, location = problem["code"], problem["message"], problem["location"]
+    if not isinstance(code, str) or not isinstance(message, str):
+        explanation = f"rule {code!r} with message {message!r} is not text"
+        raise TypeError(explanation)
+    cell = problem.get("cell")
+    return Finding(
+        file=Path(problem["filename"]).resolve().relative_to(project.resolve()).as_posix(),
+        line=location["row"],
+        column=location["column"],
+        inspection=f"Ruff {code}",
+        description=message if cell is None else f"cell {cell}: {message}",
+    )
+
+
 def adoption_for(files: list[str]) -> Adoption:
     return ODOO if is_odoo_repository(files) else GENERAL
 
@@ -594,10 +800,11 @@ def require_home_apart_from(repository: Path) -> None:
     home = INSPECTOR_HOME.resolve()
     for source in (repository.resolve(), (repository / ".venv").resolve()):
         if home.is_relative_to(source) or source.is_relative_to(home):
-            raise InspectionUnknownError(
+            message = (
                 f"The inspection home {home} and source {source} are inside one another. "
                 "Set INSPECT_PYTHON_HOME to a folder separate from the repository and its environment."
             )
+            raise InspectionUnknownError(message)
 
 
 def run_installer(locks: tuple[int, ...], *options: str) -> subprocess.CompletedProcess[str]:
@@ -620,21 +827,22 @@ def install_pinned_inspector(install_lock: int) -> None:
         say(f"downloading PyCharm build {PYCHARM_BUILD}")
     result = run_installer((install_lock,))
     if result.returncode:
-        raise InspectionUnknownError(f"Could not prepare PyCharm build {PYCHARM_BUILD}: {result.stderr.strip()}")
+        message = f"Could not prepare PyCharm build {PYCHARM_BUILD}: {result.stderr.strip()}"
+        raise InspectionUnknownError(message)
     say(f"using PyCharm build {PYCHARM_BUILD}")
 
 
 def require_inspector_present() -> None:
     if not INSPECTOR.is_file():
-        raise InspectionUnknownError(
-            f"The selected PyCharm application is missing {INSPECTOR}. Set INSPECT_PYTHON_PYCHARM to the PyCharm application."
-        )
+        message = f"The selected PyCharm application is missing {INSPECTOR}. Set INSPECT_PYTHON_PYCHARM to the PyCharm application."
+        raise InspectionUnknownError(message)
 
 
 def python_version(interpreter: Path, project: Path) -> str:
     result = run_quietly([interpreter, "-I", "-B", "-c", "import sys; print('%d.%d' % sys.version_info[:2])"], project)
     if result.returncode:
-        raise InspectionUnknownError(f"Could not read the Python version from {interpreter}: {result.stderr.strip()}")
+        message = f"Could not read the Python version from {interpreter}: {result.stderr.strip()}"
+        raise InspectionUnknownError(message)
     return result.stdout.strip()
 
 
@@ -670,7 +878,8 @@ def private_run(adoption: Adoption) -> Generator[Run]:
         try:
             run = claim_run(in_use, adoption)
         except OSError as error:
-            raise InspectionUnknownError(f"Could not prepare a private inspection folder in {INSPECTOR_HOME}: {error}") from error
+            message = f"Could not prepare a private inspection folder in {INSPECTOR_HOME}: {error}"
+            raise InspectionUnknownError(message) from error
         yield run
 
 
@@ -711,7 +920,8 @@ def lend_users_license(lent: Path) -> None:
         lent.touch(mode=0o600)
         shutil.copyfile(owned, lent)
     except OSError as error:
-        raise InspectionUnknownError(f"Could not copy the PyCharm license {owned} into {lent}: {error.strerror}") from error
+        message = f"Could not copy the PyCharm license {owned} into {lent}: {error.strerror}"
+        raise InspectionUnknownError(message) from error
 
 
 def users_license() -> Path | None:
@@ -750,7 +960,8 @@ def install_adopted_plugins(adoption: Adoption, plugins: Path, partial: Path) ->
             with urllib.request.urlopen(url) as response:  # noqa: S310 a fixed https URL
                 zipfile.ZipFile(io.BytesIO(response.read())).extractall(partial)
         except (OSError, zipfile.BadZipFile) as error:
-            raise InspectionUnknownError(f"Could not install the PyCharm plugin {plugin} {version} from {url}: {error}") from error
+            message = f"Could not install the PyCharm plugin {plugin} {version} from {url}: {error}"
+            raise InspectionUnknownError(message) from error
     plugins.parent.mkdir(exist_ok=True)
     partial.rename(plugins)
 
@@ -776,7 +987,8 @@ def planted_paths(adoption: Adoption) -> list[str]:
 
 def require_planted_folder_free(files: list[str]) -> None:
     if any(file.startswith(f"{PLANTED_FOLDER}/") for file in files):
-        raise InspectionUnknownError(f"The repository has its own {PLANTED_FOLDER} folder, which this tool needs for its proofs.")
+        message = f"The repository has its own {PLANTED_FOLDER} folder, which this tool needs for its proofs."
+        raise InspectionUnknownError(message)
 
 
 def copy_environment(source: Path, destination: Path) -> None:
@@ -806,7 +1018,8 @@ def copy_project(
         if (repository / ".venv").exists():
             copy_environment(repository / ".venv", project / ".venv")
     except OSError as error:
-        raise InspectionUnknownError(f"Could not copy {repository} and its environment into {project}: {error}") from error
+        message = f"Could not copy {repository} and its environment into {project}: {error}"
+        raise InspectionUnknownError(message) from error
     if snapshot is not None:
         require_snapshot_kept(repository, snapshot)
     # Classify from the repository's own state, before a preparation could add attributes or settings.
@@ -821,32 +1034,37 @@ def copy_project(
         set_sql_dialect_if_unset(project)
         configure_plain_project(project)
     except OSError as error:
-        raise InspectionUnknownError(f"Could not prepare the copy {project} of {repository}: {error}") from error
+        message = f"Could not prepare the copy {project} of {repository}: {error}"
+        raise InspectionUnknownError(message) from error
     return CopiedProject(binary, configuration, prepared)
 
 
 def require_copied_interpreter(repository: Path, project: Path) -> None:
     interpreter = project / ".venv" / "bin" / "python"
     if not interpreter.is_file():
-        raise InspectionUnknownError(
+        message = (
             f"{repository} has no interpreter at .venv/bin/python, and its preparation made none in the copy {project}. "
             "Make the preparation create .venv, or run `uv sync` in the repository, then inspect again."
         )
+        raise InspectionUnknownError(message)
     # The interpreter must run the copy's own environment, not one a preparation reused from elsewhere.
     result = run_quietly([interpreter, "-I", "-B", "-c", "import sys; print(sys.prefix)"], project)
     if result.returncode:
-        raise InspectionUnknownError(f"Could not run the copy's interpreter {interpreter}: {result.stderr.strip()}")
+        message = f"Could not run the copy's interpreter {interpreter}: {result.stderr.strip()}"
+        raise InspectionUnknownError(message)
     prefix = Path(result.stdout.strip()).resolve()
     if not prefix.is_relative_to(project.resolve()):
-        raise InspectionUnknownError(
+        message = (
             f"The copy's interpreter {interpreter} runs the environment {prefix}, outside the copy, so its packages are not "
             "the private ones the inspection needs. Make the preparation create .venv in the copy, then inspect again."
         )
+        raise InspectionUnknownError(message)
 
 
 def inside(project: Path, path: Path) -> Path:
     if not path.resolve().is_relative_to(project.resolve()):
-        raise InspectionUnknownError(f"{path} leads outside the inspected copy {project}, so the inspector will not write there.")
+        message = f"{path} leads outside the inspected copy {project}, so the inspector will not write there."
+        raise InspectionUnknownError(message)
     return path
 
 
@@ -869,9 +1087,8 @@ def declared_preparation(project: Path) -> str | None:
     try:
         value: Any = json.loads(settings.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        raise InspectionUnknownError(
-            f"Could not read {PREPARATION_SETTINGS}, so whether the repository declares a preparation is unknown: {error}"
-        ) from error
+        message = f"Could not read {PREPARATION_SETTINGS}, so whether the repository declares a preparation is unknown: {error}"
+        raise InspectionUnknownError(message) from error
     try:
         for key in PREPARATION_KEYS:
             value = value[key]
@@ -889,10 +1106,11 @@ def preparation_command(value: object) -> str:
         problem = "contains a control character"
     else:
         return value
-    raise InspectionUnknownError(
+    message = (
         f"The preparation {'.'.join(PREPARATION_KEYS)} in {PREPARATION_SETTINGS} {problem}. "
         "Declare it as one command line for /bin/sh."
     )
+    raise InspectionUnknownError(message)
 
 
 def prepare_copy(repository: Path, files: list[str], run: Run) -> Prepared | None:
@@ -908,9 +1126,8 @@ def prepare_copy(repository: Path, files: list[str], run: Run) -> Prepared | Non
     try:
         made_root = run_quietly(["git", "init", "-q"], project, isolated_environment(run.home))
         if made_root.returncode:
-            raise InspectionUnknownError(
-                f"Could not make the copy {project} a Git root for its preparation: {made_root.stderr.strip()}"
-            )
+            message = f"Could not make the copy {project} a Git root for its preparation: {made_root.stderr.strip()}"
+            raise InspectionUnknownError(message)
         code, output = run_sandboxed(command, project, environment, writable, run)
     finally:
         remove_path(git)
@@ -921,14 +1138,16 @@ def prepare_copy(repository: Path, files: list[str], run: Run) -> Prepared | Non
             if "sandbox_apply" in output
             else ""
         )
-        raise InspectionUnknownError(f"The repository's preparation exited {code} in {project}:{hint}\n{last_lines}")
+        message = f"The repository's preparation exited {code} in {project}:{hint}\n{last_lines}"
+        raise InspectionUnknownError(message)
     require_no_links_out(project)
     changed = [file for file, state in listed.items() if file_state(project / file) != state]
     if changed:
-        raise InspectionUnknownError(
+        message = (
             f"The repository's preparation changed, replaced or removed files Git lists, so the copy no longer shows the "
             f"repository: {', '.join(changed)}. A preparation may only add files."
         )
+        raise InspectionUnknownError(message)
     remove_generated_profiles(project, files)
     roots: list[Path] = []
     for module in listed_modules(project):
@@ -994,15 +1213,15 @@ def sandbox_profile(writable: list[Path]) -> str:
 
 def require_own_sandbox() -> None:
     if not SANDBOX_EXEC.is_file():
-        raise InspectionUnknownError(
-            f"A declared preparation runs only inside macOS {SANDBOX_EXEC}, which this machine does not have."
-        )
+        message = f"A declared preparation runs only inside macOS {SANDBOX_EXEC}, which this machine does not have."
+        raise InspectionUnknownError(message)
     if process_is_sandboxed():
-        raise InspectionUnknownError(
+        message = (
             "This repository declares a preparation, and this process already runs inside a macOS sandbox, which "
             "cannot hold another; a preparation never runs unconfined. Run the inspection from an unsandboxed parent: "
             "the rebuild launcher, or macOS CI."
         )
+        raise InspectionUnknownError(message)
 
 
 def process_is_sandboxed() -> bool:
@@ -1034,23 +1253,24 @@ def run_sandboxed(command: str, project: Path, environment: dict[str, str], writ
                 start_new_session=True,
             )
     except OSError as error:
-        raise InspectionUnknownError(f"Could not start the repository's preparation in {project}: {error}") from error
+        message = f"Could not start the repository's preparation in {project}: {error}"
+        raise InspectionUnknownError(message) from error
     try:
         process.wait(timeout=INSPECTOR_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired as error:
         stop_process_group(process)
-        raise InspectionUnknownError(
-            f"The repository's preparation did not finish within {INSPECTOR_TIMEOUT_SECONDS} seconds in {project}."
-        ) from error
+        message = f"The repository's preparation did not finish within {INSPECTOR_TIMEOUT_SECONDS} seconds in {project}."
+        raise InspectionUnknownError(message) from error
     except BaseException:
         stop_process_group(process)
         raise
     if process_group_alive(process.pid):
         stop_process_group(process)
-        raise InspectionUnknownError(
+        message = (
             f"The repository's preparation exited {process.returncode} but left processes running in {project}, "
             "which could still change the copy. They were stopped."
         )
+        raise InspectionUnknownError(message)
     return process.returncode, log.read_text(errors="replace")
 
 
@@ -1086,10 +1306,11 @@ def require_no_links_out(project: Path) -> None:
             if path.is_symlink() and not path.resolve().is_relative_to(resolved) and not is_interpreter_link(project, path):
                 leaving.append(path.relative_to(project).as_posix())
     if leaving:
-        raise InspectionUnknownError(
+        message = (
             f"After the repository's preparation these links in {project} lead outside it, where the inspector and PyCharm "
             f"could write through them: {', '.join(sorted(leaving))}."
         )
+        raise InspectionUnknownError(message)
 
 
 def is_interpreter_link(project: Path, path: Path) -> bool:
@@ -1125,15 +1346,17 @@ def listed_modules(project: Path) -> list[Path]:
     if not modules.is_file():
         return []
     try:
-        entries = list(ElementTree.parse(modules).getroot().iterfind(".//module"))  # noqa: S314 read from the private project
-    except ElementTree.ParseError as error:
-        raise InspectionUnknownError(f"Could not read the module list {modules}: {error}") from error
+        entries = list(parse(modules).getroot().iterfind(".//module"))  # noqa: S314 read from the private project
+    except ParseError as error:
+        message = f"Could not read the module list {modules}: {error}"
+        raise InspectionUnknownError(message) from error
     paths: list[Path] = []
     for entry in entries:
         location = entry.get("filepath") or entry.get("fileurl", "").removeprefix("file://")
         path = Path(os.path.normpath(location.replace("$PROJECT_DIR$", str(project))))
         if not path.is_relative_to(project):
-            raise InspectionUnknownError(f"The module list {modules} names {location}, outside the inspected copy.")
+            message = f"The module list {modules} names {location}, outside the inspected copy."
+            raise InspectionUnknownError(message)
         if path not in paths:
             paths.append(path)
     return paths
@@ -1144,9 +1367,8 @@ def module_roots(project: Path, module: Path, files: list[str]) -> list[Path]:
         try:
             urls = read_module_settings(inside(project, module).read_bytes()).content_urls
         except (OSError, expat.ExpatError, LookupError) as error:
-            raise InspectionUnknownError(
-                f"Could not read the module {module} after the repository's preparation: {error}"
-            ) from error
+            message = f"Could not read the module {module} after the repository's preparation: {error}"
+            raise InspectionUnknownError(message) from error
         roots = (content_path(url, project, module) for url in urls)
     else:
         roots = name_private_sdk(project, module)
@@ -1155,24 +1377,26 @@ def module_roots(project: Path, module: Path, files: list[str]) -> list[Path]:
 
 def name_private_sdk(project: Path, module: Path) -> list[Path]:
     try:
-        tree = ElementTree.parse(inside(project, module))  # noqa: S314 written by the preparation in the private project
-    except (OSError, ElementTree.ParseError) as error:
-        raise InspectionUnknownError(f"Could not read the module {module} the repository's preparation wrote: {error}") from error
+        tree = parse(inside(project, module))  # noqa: S314 written by the preparation in the private project
+    except (OSError, ParseError) as error:
+        message = f"Could not read the module {module} the repository's preparation wrote: {error}"
+        raise InspectionUnknownError(message) from error
     manager = tree.getroot().find("component[@name='NewModuleRootManager']")
     if manager is None:
-        raise InspectionUnknownError(f"The module {module} the repository's preparation wrote has no roots.")
+        message = f"The module {module} the repository's preparation wrote has no roots."
+        raise InspectionUnknownError(message)
     interpreter = {"type": "jdk", "jdkName": str(project / ".venv"), "jdkType": "Python SDK"}
     entries = [entry for entry in manager.iterfind("orderEntry") if is_python_sdk_entry(entry)]
     for entry in entries:
         entry.attrib.clear()
         entry.attrib.update(interpreter)
     if not entries:
-        ElementTree.SubElement(manager, "orderEntry", interpreter)
+        SubElement(manager, "orderEntry", interpreter)
     tree.write(module, encoding="utf-8", xml_declaration=True)
     return [content_path(content.get("url", ""), project, module) for content in manager.iterfind("content")]
 
 
-def is_python_sdk_entry(entry: ElementTree.Element) -> bool:
+def is_python_sdk_entry(entry: Element) -> bool:
     kind = entry.get("type")
     return kind == "inheritedJdk" or (kind == "jdk" and entry.get("jdkType") == "Python SDK")
 
@@ -1180,9 +1404,8 @@ def is_python_sdk_entry(entry: ElementTree.Element) -> bool:
 def require_roots_filled(roots: list[Path]) -> None:
     empty = [str(root) for root in roots if not root.is_dir() or next(root.iterdir(), None) is None]
     if empty:
-        raise InspectionUnknownError(
-            f"The repository's preparation attached content roots that are missing or empty: {', '.join(empty)}."
-        )
+        message = f"The repository's preparation attached content roots that are missing or empty: {', '.join(empty)}."
+        raise InspectionUnknownError(message)
 
 
 def require_prepared_roots_kept(project: Path, prepared: Prepared | None) -> None:
@@ -1198,19 +1421,21 @@ def require_prepared_roots_kept(project: Path, prepared: Prepared | None) -> Non
         kept.update(content_path(url, project, module) for url in urls)
     lost = [str(root) for root in prepared.roots if root not in kept]
     if lost:
-        raise InspectionUnknownError(
+        message = (
             f"After the launch no module in {project} has the content roots {', '.join(lost)} that the repository's "
             "preparation wrote, so PyCharm may have reported imports from them as unresolved."
         )
+        raise InspectionUnknownError(message)
 
 
 def selected_scope(analysed: list[str]) -> tuple[str, ...]:
     unsafe = [file for file in analysed if not PATTERN_SAFE_FOLDER.fullmatch(file)]
     if unsafe:
-        raise InspectionUnknownError(
+        message = (
             f"Cannot name {', '.join(unsafe)} in a PyCharm scope, which takes letters, digits, '.', '_', '-' and '/'. "
             "Inspect the whole project, or rename the file."
         )
+        raise InspectionUnknownError(message)
     return "-scope", "||".join([*(f"file:{file}" for file in analysed), f"file:{PLANTED_FOLDER}//*"])
 
 
@@ -1302,19 +1527,21 @@ def require_scopes_free(project: Path, exceptions: list[ScopedException]) -> Non
     reserved_files = {exception.scope_file for exception in exceptions}
     for supplied in sorted((project / SCOPES_FOLDER).glob("*.xml")):
         if supplied.name in reserved_files or SCOPE_NAME_PREFIX in supplied.read_text(errors="replace"):
-            raise InspectionUnknownError(
+            message = (
                 f"The repository's {SCOPES_FOLDER / supplied.name} uses a name the inspector reserves for its own scopes "
                 f"({SCOPE_NAME_PREFIX.strip()}). Rename that scope or its file, then inspect again."
             )
+            raise InspectionUnknownError(message)
 
 
 def require_pattern_safe(exception: ScopedException) -> None:
     unsafe = [folder for folder in exception.folders if folder != "." and not PATTERN_SAFE_FOLDER.fullmatch(folder)]
     if unsafe:
-        raise InspectionUnknownError(
+        message = (
             f"Cannot name {', '.join(unsafe)} in a PyCharm scope, so {exception.inspection} cannot be turned off there. "
             "Use letters, digits, '.', '_' or '-' in the folder names, then inspect again."
         )
+        raise InspectionUnknownError(message)
 
 
 def configure_plain_project(project: Path) -> None:
@@ -1368,7 +1595,7 @@ def read_module_settings(text: bytes) -> ModuleSettings:
 
     parser.StartElementHandler = read_element
     parser.EndElementHandler = parser.CharacterDataHandler = parser.CommentHandler = close_opened_tags
-    parser.Parse(text, True)
+    parser.ParseFile(io.BytesIO(text))
     return settings
 
 
@@ -1405,11 +1632,12 @@ def inherit_private_sdk_in_modules(project: Path, files: list[str]) -> None:
             continue
         if not any(is_project_root(url, project, module) for url in settings.content_urls):
             names = ", ".join(repr(entry.name) for entry in settings.sdk_entries)
-            raise InspectionUnknownError(
+            message = (
                 f"The module {file} names the interpreter {names}, which this inspection does not have, and its content "
                 "is not the project root, so the repository's .venv may not be its environment. Make the module inherit "
                 'the project interpreter (<orderEntry type="inheritedJdk" />) to inspect it with .venv.'
             )
+            raise InspectionUnknownError(message)
         inside(project, module).write_bytes(with_inherited_sdk(text, settings.sdk_entries))
 
 
@@ -1418,7 +1646,8 @@ def install_local_editables(repository: Path, interpreter: Path, run: Run) -> No
     env = isolated_environment(run.home)
     listed = run_quietly(["uv", "pip", "list", "--editable", "--format", "json", "--python", interpreter], run.project, env)
     if listed.returncode:
-        raise InspectionUnknownError(f"Could not identify editable packages in the private environment: {listed.stderr.strip()}")
+        message = f"Could not identify editable packages in the private environment: {listed.stderr.strip()}"
+        raise InspectionUnknownError(message)
     packages: list[str | Path] = []
     for distribution in json.loads(listed.stdout):
         original = Path(distribution["editable_project_location"]).resolve()
@@ -1433,19 +1662,19 @@ def install_local_editables(repository: Path, interpreter: Path, run: Run) -> No
             pass_fds=run.locks,
         )
         if installed.returncode:
-            raise InspectionUnknownError(
+            message = (
                 f"Could not install editable packages from the private copy with the build backend in uv's cache {cache}. "
                 f"If uv says the backend is not in the cache, run `uv sync` in {repository}, then inspect again. "
                 f"uv said: {installed.stderr.strip()}"
             )
+            raise InspectionUnknownError(message)
 
 
 def callers_uv_folder(repository: Path, kind: str) -> str:
     found = run_quietly(["uv", kind, "dir"], repository)
     if found.returncode or not found.stdout.strip():
-        raise InspectionUnknownError(
-            f"Could not find the uv {kind} folder that built {repository}'s environment: {found.stderr.strip()}"
-        )
+        message = f"Could not find the uv {kind} folder that built {repository}'s environment: {found.stderr.strip()}"
+        raise InspectionUnknownError(message)
     return found.stdout.strip()
 
 
@@ -1463,7 +1692,8 @@ def is_made_by_uv(environment: Path) -> bool:
     try:
         settings = configuration.read_text().splitlines()
     except OSError as error:
-        raise InspectionUnknownError(f"Could not read {configuration} to tell whether uv made the environment: {error}") from error
+        message = f"Could not read {configuration} to tell whether uv made the environment: {error}"
+        raise InspectionUnknownError(message) from error
     return any(key.strip() == "uv" for key, _, _ in (line.partition("=") for line in settings))
 
 
@@ -1473,7 +1703,8 @@ def private_sdk_flavor(project: Path) -> SdkFlavor:
         return SdkFlavor("VirtualEnvSdkFlavor", {}, {})
     uv = shutil.which("uv")
     if uv is None:
-        raise InspectionUnknownError(f"uv is not on the PATH, so PyCharm cannot be given the uv interpreter for {project}.")
+        message = f"uv is not on the PATH, so PyCharm cannot be given the uv interpreter for {project}."
+        raise InspectionUnknownError(message)
     markers = {"IS_UV": "true", "UV_WORKING_DIR": str(project), "UV_VENV_PATH": str(environment)}
     return SdkFlavor("UvSdkFlavor", markers, {"uvWorkingDirectory": str(project), "venvPath": str(environment), "uvPath": uv})
 
@@ -1482,41 +1713,43 @@ def register_private_sdk(run: Run) -> None:
     project = run.project
     environment = project / ".venv"
     flavor = private_sdk_flavor(project)
-    table = ElementTree.Element("application")
-    sdk = ElementTree.SubElement(ElementTree.SubElement(table, "component", name="ProjectJdkTable"), "jdk", version="2")
-    ElementTree.SubElement(sdk, "name", value=str(environment))
-    ElementTree.SubElement(sdk, "type", value="Python SDK")
-    ElementTree.SubElement(sdk, "homePath", value=str(environment / "bin" / "python"))
-    roots = ElementTree.SubElement(sdk, "roots")
+    table = Element("application")
+    sdk = SubElement(SubElement(table, "component", name="ProjectJdkTable"), "jdk", version="2")
+    SubElement(sdk, "name", value=str(environment))
+    SubElement(sdk, "type", value="Python SDK")
+    SubElement(sdk, "homePath", value=str(environment / "bin" / "python"))
+    roots = SubElement(sdk, "roots")
     for kind in ("classPath", "sourcePath"):
-        ElementTree.SubElement(ElementTree.SubElement(roots, kind), "root", type="composite")
-    additional = ElementTree.SubElement(sdk, "additional", {"ASSOCIATED_PROJECT_PATH": str(project), **flavor.markers})
-    ElementTree.SubElement(additional, "setting", name="FLAVOR_ID", value=flavor.name)
-    ElementTree.SubElement(additional, "setting", name="FLAVOR_DATA", value=json.dumps(flavor.data))
+        SubElement(SubElement(roots, kind), "root", type="composite")
+    additional = SubElement(sdk, "additional", {"ASSOCIATED_PROJECT_PATH": str(project), **flavor.markers})
+    SubElement(additional, "setting", name="FLAVOR_ID", value=flavor.name)
+    SubElement(additional, "setting", name="FLAVOR_DATA", value=json.dumps(flavor.data))
     try:
         run.options.mkdir(parents=True, exist_ok=True)
-        ElementTree.ElementTree(table).write(run.options / "jdk.table.xml", encoding="unicode")
+        ElementTree(table).write(run.options / "jdk.table.xml", encoding="unicode")
     except OSError as error:
-        raise InspectionUnknownError(f"Could not register the private interpreter for {project} with PyCharm: {error}") from error
+        message = f"Could not register the private interpreter for {project} with PyCharm: {error}"
+        raise InspectionUnknownError(message) from error
 
 
 def select_project_sdk(project: Path) -> None:
     misc = inside(project, project / ".idea" / "misc.xml")
     try:
         root = (
-            ElementTree.parse(misc).getroot()  # noqa: S314 read from the private project
+            parse(misc).getroot()  # noqa: S314 read from the private project
             if misc.exists()
-            else ElementTree.Element("project", version="4")
+            else Element("project", version="4")
         )
         manager = root.find("component[@name='ProjectRootManager']")
         if manager is None:
-            manager = ElementTree.SubElement(root, "component", name="ProjectRootManager", version="2")
+            manager = SubElement(root, "component", name="ProjectRootManager", version="2")
         manager.set("project-jdk-name", str(project / ".venv"))
         manager.set("project-jdk-type", "Python SDK")
         inside(project, misc.parent).mkdir(exist_ok=True)
-        ElementTree.ElementTree(root).write(inside(project, misc), encoding="unicode")
-    except (OSError, ElementTree.ParseError) as error:
-        raise InspectionUnknownError(f"Could not select the private interpreter in {misc}: {error}") from error
+        ElementTree(root).write(inside(project, misc), encoding="unicode")
+    except (OSError, ParseError) as error:
+        message = f"Could not select the private interpreter in {misc}: {error}"
+        raise InspectionUnknownError(message) from error
 
 
 def expand_ide_path(value: str, run: Run) -> str:
@@ -1527,27 +1760,28 @@ def require_private_interpreter_read(run: Run) -> None:
     project = run.project
     environment = project / ".venv"
     try:
-        table = ElementTree.parse(run.options / "jdk.table.xml")  # noqa: S314 written by PyCharm in its private home
-        settings = ElementTree.parse(project / ".idea/misc.xml")  # noqa: S314 read from the private project
-    except (OSError, ElementTree.ParseError, LookupError) as error:
-        raise InspectionUnknownError(f"Could not read PyCharm's interpreter settings after the inspection: {error}") from error
+        table = parse(run.options / "jdk.table.xml")  # noqa: S314 written by PyCharm in its private home
+        settings = parse(project / ".idea/misc.xml")  # noqa: S314 read from the private project
+    except (OSError, ParseError, LookupError) as error:
+        message = f"Could not read PyCharm's interpreter settings after the inspection: {error}"
+        raise InspectionUnknownError(message) from error
     manager = settings.find("component[@name='ProjectRootManager'][@project-jdk-type='Python SDK']")
     selected = expand_ide_path(manager.get("project-jdk-name", ""), run) if manager is not None else ""
     if selected != str(environment):
-        raise InspectionUnknownError(
-            f"PyCharm finished the inspection with {selected!r} selected instead of the private interpreter {environment}."
-        )
+        message = f"PyCharm finished the inspection with {selected!r} selected instead of the private interpreter {environment}."
+        raise InspectionUnknownError(message)
     for sdk in table.iterfind("component[@name='ProjectJdkTable']/jdk"):
         name = sdk.find("name")
         if name is not None and expand_ide_path(name.get("value", ""), run) == selected and was_read_by_pycharm(sdk, run):
             return
-    raise InspectionUnknownError(
+    message = (
         f"PyCharm finished the inspection without reading the private interpreter {environment / 'bin' / 'python'}: "
         f"its SDK has no version or no site-packages path. The interpreter's error is in {run.inspection_log / 'idea.log'}."
     )
+    raise InspectionUnknownError(message)
 
 
-def was_read_by_pycharm(sdk: ElementTree.Element, run: Run) -> bool:
+def was_read_by_pycharm(sdk: Element, run: Run) -> bool:
     version = sdk.find("version")
     roots = (Path(expand_ide_path(root.get("url", "").removeprefix("file://"), run)) for root in sdk.iterfind(".//root[@url]"))
     return (
@@ -1565,9 +1799,17 @@ def inspect_copy(
     interpreter = run.project / ".venv" / "bin" / "python"
     try:
         install_local_editables(repository, interpreter, run)
-        profile, settings = write_run_settings(python_version(interpreter, run.project), run, exceptions)
+        version = python_version(interpreter, run.project)
+        profile, settings = write_run_settings(version, run, exceptions)
     except OSError as error:
-        raise InspectionUnknownError(f"Could not prepare PyCharm to inspect {run.project}: {error}") from error
+        message = f"Could not prepare PyCharm to inspect {run.project}: {error}"
+        raise InspectionUnknownError(message) from error
+    ruff = run.folder / "ruff.toml"
+    try:
+        ruff.write_text(ruff_settings(ruff_target_version(run.project, version), files))
+    except OSError as error:
+        message = f"Could not write Ruff's settings for {run.project} to {ruff}: {error}"
+        raise InspectionUnknownError(message) from error
     register_private_sdk(run)
     select_project_sdk(run.project)
     if selected is None:
@@ -1579,9 +1821,10 @@ def inspect_copy(
         twins = attached_twins(copied.prepared, analysed)
         scope = selected_scope(analysed)
         launch = Launch(profile, settings, copied.binary, copied.configuration, scope, twins)
+    linted = ruff_findings(run, ruff, expected)
     findings = run_inspector(run, expected + planted_paths(run.adoption), launch)
     require_prepared_roots_kept(run.project, copied.prepared)
-    return findings
+    return sorted(set(findings + linted))
 
 
 @dataclass(frozen=True)
@@ -1605,16 +1848,18 @@ def run_inspector(run: Run, expected: list[str], launch: Launch) -> list[Finding
             result = run_quietly(command, run.folder, launch.settings, pass_fds=run.locks)
         if result.returncode != 0:
             last_lines = "\n".join((result.stdout + result.stderr).splitlines()[-20:])
-            raise InspectionUnknownError(f"PyCharm's inspector exited {result.returncode} on {project}:\n{last_lines}")
+            message = f"PyCharm's inspector exited {result.returncode} on {project}:\n{last_lines}"
+            raise InspectionUnknownError(message)
         require_launch_log_ordered(run)
         require_private_interpreter_read(run)
         required = [file for file in expected if file not in configuration and file not in launch.binary]
         missing = unanalyzed_files(required, result.stdout, project)
         if missing:
-            raise InspectionUnknownError(
+            message = (
                 f"PyCharm finished {project} without analyzing: {', '.join(missing)}. "
                 "Mark a file PyCharm should not analyse, such as a minified or lock file, -diff in the repository's .gitattributes."
             )
+            raise InspectionUnknownError(message)
         require_twins_told_apart(launch.attached_twins, result.stdout, project)
         findings = read_findings(Path(output))
     attached = {path for paths in launch.attached_twins.values() for path in paths}
@@ -1627,10 +1872,11 @@ def run_inspector(run: Run, expected: list[str], launch: Launch) -> list[Finding
         findings = [finding for finding in findings if finding not in twins]
     unrecognised = sorted({finding.file for finding in findings} - set(expected))
     if unrecognised:
-        raise InspectionUnknownError(
+        message = (
             f"PyCharm reported problems in {project} at paths this tool did not ask about, so it cannot tell what they mean: "
             f"{', '.join(repr(file) for file in unrecognised)}"
         )
+        raise InspectionUnknownError(message)
     return findings
 
 
@@ -1639,7 +1885,8 @@ def require_launch_log_ordered(run: Run) -> None:
     try:
         require_setup_finished_before_analysis(read_inspection_log(folder), str(run.project / ".venv"))
     except InspectionUnknownError as error:
-        raise InspectionUnknownError(f"{error} The log is {folder / 'idea.log'}.") from error
+        message = f"{error} The log is {folder / 'idea.log'}."
+        raise InspectionUnknownError(message) from error
 
 
 def is_project_setting(project: Path, file: str) -> bool:
@@ -1649,8 +1896,8 @@ def is_project_setting(project: Path, file: str) -> bool:
     if path.suffix != ".xml" or ".idea" not in path.parent.parts:
         return False
     try:
-        root = ElementTree.parse(project / path).getroot()  # noqa: S314 only the element names of the private copy are used
-    except ElementTree.ParseError, OSError, LookupError:
+        root = parse(project / path).getroot()  # noqa: S314 only the element names of the private copy are used
+    except ParseError, OSError, LookupError:
         return False
     return (root.tag == "component" and bool(root.get("name"))) or (
         root.tag == "project" and root.find("component[@name]") is not None
@@ -1662,12 +1909,13 @@ def require_proofs_caught(findings: list[Finding], run: Run) -> None:
     proofs = run.adoption.proofs.items()
     failed = [name for name, (file, line, check) in proofs if (f"{PLANTED_FOLDER}/{file}", line, check) not in caught]
     if failed:
-        raise InspectionUnknownError(
+        message = (
             f"These checks did not catch their planted mistake in {PLANTED_FOLDER}, so a clean answer would be false: "
             f"{', '.join(failed)}. Look in {run.inspection_log / 'idea.log'} and check that the plugins are enabled. "
             f"To reinstall the plugin files, remove {run.plugins} once no inspection is running, since every run shares it. "
             "ShellCheck needs shellcheck on the PATH."
         )
+        raise InspectionUnknownError(message)
 
 
 def is_repository_finding(finding: Finding) -> bool:
@@ -1729,29 +1977,33 @@ def named_files(repository: Path, files: list[str], names: Sequence[str]) -> lis
                 f"{name} ({'holds no file' if path.is_dir() else 'is not a file'} Git lists, tracked or untracked and not ignored)"
             )
     if problems:
-        raise InspectionUnknownError(f"Cannot inspect these named paths of {repository}: {'; '.join(problems)}.")
+        message = f"Cannot inspect these named paths of {repository}: {'; '.join(problems)}."
+        raise InspectionUnknownError(message)
     return sorted(selected)
 
 
 def merge_base(repository: Path, base: str) -> str:
     resolved = run_quietly(["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{base}^{{commit}}"], repository)
     if resolved.returncode != 0 or not resolved.stdout.strip():
-        raise InspectionUnknownError(
+        message = (
             f"Git in {repository} cannot resolve the base {base}, so it cannot tell which files changed. "
             "Fetch it, or name the branch to compare with in --base REF."
         )
+        raise InspectionUnknownError(message)
     found = run_quietly(["git", "merge-base", "--all", "HEAD", resolved.stdout.strip()], repository)
     bases = found.stdout.split() if found.returncode == 0 else []
     if not bases:
-        raise InspectionUnknownError(
+        message = (
             f"Git in {repository} finds no merge base of HEAD with {base}, so it cannot tell which files changed. "
             "A shallow clone needs its full history (fetch-depth: 0)."
         )
+        raise InspectionUnknownError(message)
     if len(bases) > 1:
-        raise InspectionUnknownError(
+        message = (
             f"Git in {repository} finds {len(bases)} merge bases of HEAD with {base} ({', '.join(point[:12] for point in bases)}), "
             "so which files changed depends on the one chosen. Merge the base into the branch, or compare with another base."
         )
+        raise InspectionUnknownError(message)
     return bases[0]
 
 
@@ -1780,10 +2032,11 @@ def changed_files(repository: Path, files: list[str], base: str) -> Changes:
     listed = changed & set(files)
     unlisted = sorted(name for name in changed - listed if name in submodules or os.path.lexists(repository / name))
     if unlisted:
-        raise InspectionUnknownError(
+        message = (
             f"Git shows changes in {repository} that are not files it lists, such as a submodule, so this tool cannot "
             f"inspect them: {', '.join(unlisted)}."
         )
+        raise InspectionUnknownError(message)
     return Changes(point, sorted(listed), sorted(changed - listed))
 
 
@@ -1792,24 +2045,25 @@ def require_no_hidden_changes(repository: Path) -> None:
     entries = git_names(repository, ["git", "ls-files", "-z", "-v"])
     hidden = sorted(entry[2:] for entry in entries if entry[:1].islower() or entry[:1] == "S")
     if hidden:
-        raise InspectionUnknownError(
+        message = (
             f"Git in {repository} is told not to look at changes to these files (assume-unchanged or skip-worktree), so "
             f"it cannot show whether they changed: {', '.join(hidden)}. Clear the flags with git update-index, then inspect again."
         )
+        raise InspectionUnknownError(message)
 
 
 def git_names(repository: Path, command: list[str]) -> set[str]:
     result = run_quietly(command, repository)
     if result.returncode != 0:
-        raise InspectionUnknownError(f"Could not list the changed files of {repository} with git: {result.stderr.strip()}")
+        message = f"Could not list the changed files of {repository} with git: {result.stderr.strip()}"
+        raise InspectionUnknownError(message)
     return {name for name in result.stdout.split("\0") if name}
 
 
 def require_repository_interpreter(repository: Path) -> None:
     if not (repository / ".venv" / "bin" / "python").is_file():
-        raise InspectionUnknownError(
-            f"{repository} has no interpreter at .venv/bin/python. Run `uv sync` there, then inspect again."
-        )
+        message = f"{repository} has no interpreter at .venv/bin/python. Run `uv sync` there, then inspect again."
+        raise InspectionUnknownError(message)
 
 
 @dataclass(frozen=True)
@@ -1831,10 +2085,11 @@ def require_snapshot_kept(repository: Path, snapshot: Snapshot) -> None:
     moved = sorted(set(now.files) ^ set(snapshot.files))
     if now.changes is not None and snapshot.changes is not None:
         moved += sorted(set(now.changes.files) ^ set(snapshot.changes.files))
-    raise InspectionUnknownError(
+    message = (
         f"{repository} changed while the tool copied it, so the copy may not match what was selected: "
         f"{', '.join(sorted(set(moved))) or 'the merge base moved'}. Inspect again once it is still."
     )
+    raise InspectionUnknownError(message)
 
 
 def require_interpreter_unless_declared(repository: Path) -> None:
@@ -1866,7 +2121,8 @@ def inspect_repository(repository: Path, selected: Sequence[str] | None = None, 
     require_environment_or_preparation(repository, files)
     gone = sorted(set(selected or ()) - set(files))
     if gone:
-        raise InspectionUnknownError(f"These selected files of {repository} changed before the launch: {', '.join(gone)}.")
+        message = f"These selected files of {repository} changed before the launch: {', '.join(gone)}."
+        raise InspectionUnknownError(message)
     adoption = adoption_for(files)
     if adoption.odoo:
         say(f"{repository.name} holds an Odoo add-on {ODOO_MANIFEST}, so Odoo IDE and its proofs are added")
@@ -1886,7 +2142,8 @@ def inspect_repository(repository: Path, selected: Sequence[str] | None = None, 
 
 
 def stop_the_run(stopping: int, _frame: object) -> None:
-    raise InspectionUnknownError(f"The inspection was stopped by {signal.Signals(stopping).name} before it could answer.")
+    message = f"The inspection was stopped by {signal.Signals(stopping).name} before it could answer."
+    raise InspectionUnknownError(message)
 
 
 @contextmanager
@@ -1998,4 +2255,4 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return answer(Path.cwd(), request)
     except InspectionUnknownError as error:
         sys.stderr.write(f"UNKNOWN: {error}\n")
-        return 2
+        return UNKNOWN_EXIT

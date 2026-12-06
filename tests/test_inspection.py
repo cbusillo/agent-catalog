@@ -10,13 +10,14 @@ import sys
 import sysconfig
 import threading
 import time
+import tomllib
 import venv
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
-from xml.etree import ElementTree
+from xml.etree.ElementTree import SubElement, fromstring, parse
 
 import pytest
 
@@ -29,6 +30,9 @@ from python_inspection.inspection import (
     ODOO_PROOFS,
     PLANTED_FOLDER,
     PROOFS,
+    RUFF_FORMAT_PROOF,
+    RUFF_PROOF,
+    RUFF_RULES,
     Finding,
     Inspection,
     InspectionUnknownError,
@@ -191,6 +195,41 @@ def users_jetbrains_config_outside_the_real_home(tmp_path: Path, monkeypatch: py
     return config
 
 
+REAL_RUFF = inspection.RUFF
+FAKE_RUFF = """
+import json, pathlib, re, sys
+# Stands in for Ruff. Its linter reports each print as T201, and its formatter each comma without a space after it. Each
+# records the files it was asked to check beside its settings.
+command, files = sys.argv[1], sys.argv[sys.argv.index("--") + 1 :]
+record = "ruff-checked.json" if command == "check" else "ruff-formatted.json"
+pathlib.Path(sys.argv[sys.argv.index("--config") + 1]).with_name(record).write_text(json.dumps(files))
+if command == "check":
+    code, message, mistake = "T201", "`print` found", "print[(]"
+else:
+    code, message, mistake = "unformatted", "File would be reformatted", ",[^ ]"
+found = [
+    {"code": code, "message": message, "filename": str(pathlib.Path.cwd() / file), "location": {"row": row, "column": 1}}
+    for file in files
+    for row, line in enumerate(pathlib.Path(file).read_text().splitlines(), 1)
+    if re.search(mistake, line)
+]
+print(json.dumps(found))
+sys.exit(1 if found and command == "format" else 0)
+"""
+
+
+@pytest.fixture(autouse=True)
+def ruff_reports_only_prints(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path_factory.mktemp("fake-ruff") / "ruff.py"
+    fake.write_text(FAKE_RUFF)
+    monkeypatch.setattr(inspection, "RUFF", (sys.executable, "-I", str(fake)))
+
+
+@pytest.fixture
+def real_ruff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inspection, "RUFF", REAL_RUFF)
+
+
 def own_license(users_jetbrains_config: Path) -> Path:
     owned = users_jetbrains_config / "PyCharm-under-test" / inspection.LICENSE
     owned.parent.mkdir(parents=True)
@@ -225,7 +264,7 @@ def tree(path: Path) -> dict[str, float]:
 def answer_unknown(capsys: pytest.CaptureFixture[str]) -> str:
     exit_code = inspection.main([])
     errors = capsys.readouterr().err
-    assert exit_code == 2
+    assert exit_code == inspection.UNKNOWN_EXIT
     assert any(line.startswith("UNKNOWN:") for line in errors.splitlines())
     return errors
 
@@ -444,7 +483,7 @@ def test_a_report_at_a_path_the_tool_did_not_ask_about_answers_unknown(tmp_path:
 
 @pytest.mark.parametrize("linked_venv", [False, True])
 def test_the_inspector_uses_a_private_copy_of_the_installed_dependency(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked_venv: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, linked_venv: bool
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     receipt = tmp_path / "dependency-path"
@@ -497,7 +536,7 @@ def test_the_inspector_uses_a_private_copy_of_the_installed_dependency(
     assert (data / "input").stat().st_mode & 0o200 == 0
     assert tree(env) == environment_before
     assert tree(repository) == before
-    copied = ElementTree.parse(only_run_folder() / "project" / ".idea" / "misc.xml").getroot()  # noqa: S314 written by the code under test
+    copied = parse(only_run_folder() / "project" / ".idea" / "misc.xml").getroot()  # noqa: S314 written by the code under test
     assert copied.find("component[@name='Black']/option[@value='true']") is not None
 
 
@@ -629,7 +668,7 @@ def test_a_repository_without_an_interpreter_or_a_preparation_answers_unknown_be
 
     exit_code = inspection.main(arguments)
 
-    assert exit_code == 2
+    assert exit_code == inspection.UNKNOWN_EXIT
     assert "has no interpreter at .venv/bin/python. Run `uv sync` there" in capsys.readouterr().err
     assert not (inspection.INSPECTOR_HOME / "runs").exists()
 
@@ -644,18 +683,20 @@ def launch_pycharm(run: Run, *, version: str | None, site_packages: str | None, 
     inspection.register_private_sdk(run)
     inspection.select_project_sdk(run.project)
     saved = run.options / "jdk.table.xml"
-    table = ElementTree.parse(saved)  # noqa: S314 written by the code under test
+    table = parse(saved)  # noqa: S314 written by the code under test
     sdk, name = table.find("component/jdk"), table.find("component/jdk/name")
     classes = table.find("component/jdk/roots/classPath/root")
-    assert sdk is not None and name is not None and classes is not None
+    assert sdk is not None
+    assert name is not None
+    assert classes is not None
     name.set("value", str(run.project / ".venv"))
     if version is not None:
-        ElementTree.SubElement(sdk, "version", value=version)
+        SubElement(sdk, "version", value=version)
     if site_packages is not None:
-        ElementTree.SubElement(classes, "root", url=f"file://{site_packages}", type="simple")
+        SubElement(classes, "root", url=f"file://{site_packages}", type="simple")
     table.write(saved)
     misc = run.project / ".idea" / "misc.xml"
-    settings = ElementTree.parse(misc)  # noqa: S314 written by the code under test
+    settings = parse(misc)  # noqa: S314 written by the code under test
     manager = settings.find("component[@name='ProjectRootManager']")
     assert manager is not None
     manager.set("project-jdk-name", selected)
@@ -713,8 +754,8 @@ def test_a_plain_projects_interpreter_is_registered_and_selected_before_the_laun
     inspection.inspect_repository(repository)
 
     environment = only_run_folder() / "project" / ".venv"
-    table = ElementTree.parse(seen / "jdk.table.xml")  # noqa: S314 written by the code under test
-    misc = ElementTree.parse(seen / "misc.xml")  # noqa: S314 written by the code under test
+    table = parse(seen / "jdk.table.xml")  # noqa: S314 written by the code under test
+    misc = parse(seen / "misc.xml")  # noqa: S314 written by the code under test
     assert table.find(f"component/jdk/homePath[@value='{environment / 'bin' / 'python'}']") is not None
     assert table.find("component/jdk/additional/setting[@value='VirtualEnvSdkFlavor']") is not None
     assert misc.find(f"component[@project-jdk-name='{environment}']") is not None
@@ -736,7 +777,7 @@ def test_the_private_module_names_its_interpreter_since_odoo_ide_misses_addon_de
     inspection.configure_plain_project(tmp_path)
 
     [module] = (tmp_path / ".idea").glob("*.iml")
-    settings = ElementTree.parse(module)  # noqa: S314 written by the code under test
+    settings = parse(module)  # noqa: S314 written by the code under test
     entries = [entry.attrib for entry in settings.iterfind("component/orderEntry")]
     assert {"type": "jdk", "jdkName": str(tmp_path / ".venv"), "jdkType": "Python SDK"} in entries
     assert {"type": "inheritedJdk"} not in entries
@@ -829,7 +870,7 @@ def test_a_tracked_project_misc_keeps_its_other_settings_when_the_private_interp
 
     inspection.select_project_sdk(tmp_path)
 
-    settings = ElementTree.parse(misc).getroot()  # noqa: S314 written by the code under test
+    settings = parse(misc).getroot()  # noqa: S314 written by the code under test
     assert settings.find("component[@name='Black']/option[@value='true']") is not None
     manager = settings.find("component[@name='ProjectRootManager']")
     assert manager is not None
@@ -862,7 +903,7 @@ def test_checks_that_answer_from_pypi_or_github_are_off_while_undeclared_imports
 ) -> None:
     profile, _ = inspection.write_run_settings("3.15", run_in(tmp_path), [])
 
-    tools = {tool.get("class"): tool.get("enabled") for tool in ElementTree.parse(profile).iterfind(".//inspection_tool")}  # noqa: S314 written by the code under test
+    tools = {tool.get("class"): tool.get("enabled") for tool in parse(profile).iterfind(".//inspection_tool")}  # noqa: S314 written by the code under test
     assert tools["DependenciesInspection"] == "false"
     assert tools["UndefinedAction"] == "false"
     assert tools.get("PyPackageRequirementsInspection", "true") == "true"
@@ -872,11 +913,11 @@ def test_checks_that_answer_from_pypi_or_github_are_off_while_undeclared_imports
 def exempted_folders(project: Path, profile: str) -> dict[str, set[str]]:
     patterns: dict[str, str] = {}
     for supplied in (project / ".idea" / "scopes").glob("*.xml"):
-        scope = ElementTree.parse(supplied).find("scope")  # noqa: S314 written by the code under test
+        scope = parse(supplied).find("scope")  # noqa: S314 written by the code under test
         assert scope is not None
         patterns[scope.get("name", "")] = scope.get("pattern", "")
     exempted: dict[str, set[str]] = {}
-    for tool in ElementTree.fromstring(profile).iterfind(".//inspection_tool"):  # noqa: S314 written by the code under test
+    for tool in fromstring(profile).iterfind(".//inspection_tool"):  # noqa: S314 written by the code under test
         scope = tool.find("scope")
         if scope is not None and scope.get("enabled") == "false":
             terms = patterns[scope.get("name", "")].split("||")
@@ -1140,7 +1181,11 @@ class Inspections:
         self.homes: set[Path] = set()
 
     def start(self, repository: Path, home: Path, pycharm: Path) -> subprocess.Popen[str]:
-        driver = "import sys\nfrom python_inspection.inspection import main\nsys.exit(main())"
+        # The child checks with the Ruff this test uses.
+        driver = (
+            f"import sys\nfrom python_inspection import inspection\ninspection.RUFF = {inspection.RUFF!r}\n"
+            "sys.exit(inspection.main())"
+        )
         environment = os.environ | {"INSPECT_PYTHON_HOME": str(home), "INSPECT_PYTHON_PYCHARM": str(pycharm)}
         self.homes.add(home)
         self.drivers.append(subprocess.Popen([sys.executable, "-c", driver], cwd=repository, env=environment, text=True))  # noqa: S603
@@ -1163,7 +1208,9 @@ class Inspections:
 
 
 @pytest.fixture
-def inspections(monkeypatch: pytest.MonkeyPatch) -> Generator[Inspections]:
+def inspections(request: pytest.FixtureRequest) -> Generator[Inspections]:
+    # The inspections run with the test's patches, so those are restored only after the inspections stop.
+    request.getfixturevalue("monkeypatch")
     started = Inspections()
     yield started
     started.stop()
@@ -1228,7 +1275,7 @@ def test_a_signal_during_the_launch_answers_unknown_and_keeps_no_license_in_the_
         wait_for_launches(calls, 1, lambda: driver.poll() is None)
         driver.send_signal(stopping)
 
-    assert wait_for_exit(driver) == 2
+    assert wait_for_exit(driver) == inspection.UNKNOWN_EXIT
     assert Path(f"{calls}-license").exists()
     assert not (only_run_folder() / "config" / inspection.LICENSE).exists()
 
@@ -1622,7 +1669,7 @@ def test_the_inspection_reads_its_own_launch_log_and_answers_unknown_on_overlap(
     assert "while the analysis ran" in answer_unknown(capsys)
 
 
-def test_a_rotated_launch_log_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_rotated_launch_log_is_unknown(tmp_path: Path) -> None:
     shutil.copy(SETUP_FINISHED, tmp_path / "idea.log")
     (tmp_path / "idea.1.log").write_text("")
     with pytest.raises(InspectionUnknownError, match="rotated"):
@@ -1703,7 +1750,7 @@ def test_the_plugin_set_for_a_repository_without_odoo_is_the_one_without_odoo_id
         (["tests/fixtures/__manifest__.py", "tests/__init__.py", "src/tool/__init__.py"], False),
     ],
 )
-def test_a_repository_is_odoo_only_when_a_manifest_sits_beside_its_package_init(files: list[str], odoo: bool) -> None:
+def test_a_repository_is_odoo_only_when_a_manifest_sits_beside_its_package_init(files: list[str], *, odoo: bool) -> None:
     assert inspection.is_odoo_repository(files) is odoo
 
 
@@ -1786,7 +1833,7 @@ def test_a_declared_preparation_runs_through_the_shell_in_a_git_root_copy_and_it
     odoo = tmp_path / "inspector-home" / "prepared" / "odoo"
     assert copied.prepared == inspection.Prepared((odoo,))
     module = run.project / ".idea" / "prepared.iml"
-    entries = [entry.attrib for entry in ElementTree.parse(module).iterfind("component/orderEntry")]  # noqa: S314 written by the code under test
+    entries = [entry.attrib for entry in parse(module).iterfind("component/orderEntry")]  # noqa: S314 written by the code under test
     assert {"type": "jdk", "jdkName": str(run.project / ".venv"), "jdkType": "Python SDK"} in entries
     assert {"type": "inheritedJdk"} not in entries
     assert inspection.launch_scope(run.project, copied.prepared) == ("-d", str(run.project))
@@ -2095,7 +2142,7 @@ def test_a_folder_git_cannot_list_without_an_interpreter_hears_about_the_interpr
     shutil.rmtree(repository / ".git")
     monkeypatch.chdir(repository)
 
-    assert inspection.main([]) == 2
+    assert inspection.main([]) == inspection.UNKNOWN_EXIT
     assert "has no interpreter at .venv/bin/python. Run `uv sync` there" in capsys.readouterr().err
 
 
@@ -2112,7 +2159,7 @@ def test_unreadable_settings_git_ignores_declare_nothing_and_the_run_goes_ahead(
 @pytest.mark.usefixtures("unconfined_sandbox")
 @pytest.mark.parametrize("repository_has_one", [False, True])
 def test_a_preparation_that_leaves_an_interpreter_of_another_environment_answers_unknown(
-    tmp_path: Path, repository_has_one: bool
+    tmp_path: Path, *, repository_has_one: bool
 ) -> None:
     other = tmp_path / "other-env"
     venv.EnvBuilder(symlinks=True).create(other)
@@ -2188,9 +2235,10 @@ def test_a_signal_during_preparation_stops_it_with_its_children_and_leaves_no_gi
     repository, listed = repository_declaring(tmp_path, f"mkdir -p $XDG_CACHE_HOME; sleep 60 & echo $! > {pid_file}; wait")
     stopping = threading.Timer(2, os.kill, (os.getpid(), signal.SIGTERM))
 
-    with inspection.signals_stop_the_run(), pytest.raises(InspectionUnknownError, match=r"stopped by SIGTERM"):
+    with inspection.signals_stop_the_run():
         stopping.start()
-        inspection.copy_project(repository, listed, run, [])
+        with pytest.raises(InspectionUnknownError, match=r"stopped by SIGTERM"):
+            inspection.copy_project(repository, listed, run, [])
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
     assert not (run.project / ".git").exists()
@@ -2242,7 +2290,7 @@ def test_named_paths_that_are_missing_outside_or_not_listed_answer_unknown_namin
     (repository / "build").mkdir()
     (repository / "build" / "out.py").write_text("x = 1\n")
 
-    assert inspection.main(["app.py", "nope.py", "../elsewhere.py", "ignored.py", "build"]) == 2
+    assert inspection.main(["app.py", "nope.py", "../elsewhere.py", "ignored.py", "build"]) == inspection.UNKNOWN_EXIT
 
     errors = capsys.readouterr().err
     assert "nope.py (missing); ../elsewhere.py (outside the repository); ignored.py (is not a file Git lists" in errors
@@ -2258,7 +2306,7 @@ def test_a_selected_file_a_scope_cannot_name_answers_unknown_before_launch(
     repository = branched_repository(tmp_path, monkeypatch)
     (repository / "my app.py").write_text("x = 1\n")
 
-    assert inspection.main(["my app.py"]) == 2
+    assert inspection.main(["my app.py"]) == inspection.UNKNOWN_EXIT
     assert "Cannot name my app.py in a PyCharm scope" in capsys.readouterr().err
     assert not calls.exists()
 
@@ -2297,14 +2345,14 @@ def test_nothing_changed_answers_nothing_to_inspect_only_from_a_resolved_merge_b
         f"nothing to inspect: every file of repo that differs from {point[:12]}, its merge base with main, was removed: old.py\n"
     )
 
-    assert inspection.main(["--changed", "--base", "no-such-branch"]) == 2
+    assert inspection.main(["--changed", "--base", "no-such-branch"]) == inspection.UNKNOWN_EXIT
     assert "cannot resolve the base no-such-branch" in capsys.readouterr().err
     git(repository, "switch", "-q", "--orphan", "unrelated")
     (repository / "other.py").write_text("x = 1\n")
     git(repository, "add", "other.py")
     git(repository, "commit", "-qm", "unrelated history")
     git(repository, "switch", "-q", "work")
-    assert inspection.main(["--changed", "--base", "unrelated"]) == 2
+    assert inspection.main(["--changed", "--base", "unrelated"]) == inspection.UNKNOWN_EXIT
     assert "finds no merge base of HEAD with unrelated" in capsys.readouterr().err
     assert not calls.exists()
 
@@ -2318,7 +2366,7 @@ def test_a_changed_path_git_lists_as_no_file_answers_unknown(
     git(repository, "update-index", "--add", "--cacheinfo", f"160000,{head},vendor/module")
     git(repository, "commit", "-qm", "submodule")
 
-    assert inspection.main(["--changed", "--base", "main"]) == 2
+    assert inspection.main(["--changed", "--base", "main"]) == inspection.UNKNOWN_EXIT
     assert "such as a submodule, so this tool cannot inspect them: vendor/module" in capsys.readouterr().err
     assert not calls.exists()
 
@@ -2353,7 +2401,7 @@ def test_the_backlog_run_inspects_everything_and_fails_only_on_touched_files(
 def test_conflicting_choices_of_what_to_inspect_are_refused(arguments: list[str]) -> None:
     with pytest.raises(SystemExit) as refused:
         inspection.main(arguments)
-    assert refused.value.code == 2
+    assert refused.value.code == inspection.UNKNOWN_EXIT
 
 
 @pytest.mark.usefixtures("unconfined_sandbox")
@@ -2407,7 +2455,7 @@ def test_a_submodule_change_git_is_configured_to_ignore_still_answers_unknown(
     head = git(repository, "rev-parse", "HEAD").strip()
     git(repository, "update-index", "--add", "--cacheinfo", f"160000,{head},vendor/module")
 
-    assert inspection.main(["--changed", "--base", "main"]) == 2
+    assert inspection.main(["--changed", "--base", "main"]) == inspection.UNKNOWN_EXIT
     assert "cannot inspect them: vendor/module" in capsys.readouterr().err
     assert not calls.exists()
 
@@ -2422,7 +2470,7 @@ def test_a_file_git_is_told_not_to_watch_answers_unknown_for_changed_files(
     (repository / "app.py").write_text("x = 2\n")
 
     for mode in ("--changed", "--backlog"):
-        assert inspection.main([mode, "--base", "main"]) == 2
+        assert inspection.main([mode, "--base", "main"]) == inspection.UNKNOWN_EXIT
         assert "(assume-unchanged or skip-worktree)" in capsys.readouterr().err
     assert not calls.exists()
 
@@ -2449,7 +2497,7 @@ def test_criss_cross_history_with_two_merge_bases_answers_unknown(
     git(repository, "add", "new.py")
     git(repository, "commit", "-qm", "work moves on")
 
-    assert inspection.main(["--changed", "--base", "main"]) == 2
+    assert inspection.main(["--changed", "--base", "main"]) == inspection.UNKNOWN_EXIT
     assert "finds 2 merge bases of HEAD with main" in capsys.readouterr().err
     assert not calls.exists()
 
@@ -2471,11 +2519,11 @@ def test_a_repository_that_changes_while_it_is_copied_answers_unknown(
 
     cases = [
         (["--backlog", "--base", "main"], lambda: (repository / "app.py").write_text("x = 5\n"), "app.py"),
-        (["lib"], lambda: (repository / "lib" / "made.py").touch(), "lib/made.py"),
+        (["lib"], (repository / "lib" / "made.py").touch, "lib/made.py"),
     ]
     for arguments, edit, changed in cases:
         monkeypatch.setattr(inspection, "copy_files", copying_while(edit))
-        assert inspection.main(arguments) == 2
+        assert inspection.main(arguments) == inspection.UNKNOWN_EXIT
         assert (
             f"changed while the tool copied it, so the copy may not match what was selected: {changed}." in capsys.readouterr().err
         )
@@ -2494,7 +2542,7 @@ def test_a_listed_link_to_a_file_outside_the_repository_answers_unknown_in_every
     (repository / "outside.py").symlink_to(tmp_path / "elsewhere.py")
 
     for arguments in ([], ["outside.py"], ["--changed", "--base", "main"], ["--backlog", "--base", "main"]):
-        assert inspection.main(arguments) == 2
+        assert inspection.main(arguments) == inspection.UNKNOWN_EXIT
         assert (
             "lead outside it, to files Git does not track there, so the tool will not inspect them as the repository's: outside.py."
             in capsys.readouterr().err
@@ -2518,7 +2566,7 @@ def test_a_sandboxed_caller_hears_so_before_any_setup_in_every_mode(
     monkeypatch.setattr(inspection, "process_is_sandboxed", lambda: True)
 
     for arguments in ([], ["app.py"], ["--changed", "--base", "main"], ["--backlog", "--base", "main"]):
-        assert inspection.main(arguments) == 2
+        assert inspection.main(arguments) == inspection.UNKNOWN_EXIT
         assert "already runs inside a macOS sandbox" in capsys.readouterr().err
     assert not (tmp_path / "inspector-home" / "runs").exists()
     assert not calls.exists()
@@ -2634,7 +2682,7 @@ def test_a_missed_prose_proof_beside_a_missed_mandatory_proof_still_answers_unkn
     missed = {"GrazieInspection", PROOFS["unreachable code"][2]}
     set_reports(tmp_path, [report for report in planted_reports() if report[2] not in missed])
 
-    assert inspection.main(["app.py"]) == 2
+    assert inspection.main(["app.py"]) == inspection.UNKNOWN_EXIT
     captured = capsys.readouterr()
     assert "did not catch their planted mistake" in captured.err
     assert "unreachable code" in captured.err
@@ -2686,7 +2734,7 @@ def test_a_severity_that_is_not_text_is_unknown_since_the_report_is_not_one_pych
 
 
 def test_the_profile_turns_on_the_advisory_checks_each_proven_and_turns_spelling_off() -> None:
-    tools = ElementTree.parse(inspection.PROFILE_TEMPLATE).getroot().iter("inspection_tool")  # noqa: S314 the package's own profile
+    tools = parse(inspection.PROFILE_TEMPLATE).getroot().iter("inspection_tool")  # noqa: S314 the package's own profile
     enabled = {tool.get("class"): tool.get("enabled") for tool in tools}
 
     assert {check: enabled[check] for check in ADVISORY_INSPECTIONS} == dict.fromkeys(ADVISORY_INSPECTIONS, "true")
@@ -2720,3 +2768,704 @@ def test_a_tracked_dictionary_reaches_the_copy_as_a_project_setting(
     assert "copied as project settings: .idea/dictionaries/project.xml" in capsys.readouterr().err
     [copied] = (tmp_path / "inspector-home" / "runs").glob(f"*/project/{dictionary}")
     assert copied.read_text() == words
+
+
+def ruff_checked(run_folder: Path) -> list[str]:
+    return json.loads((run_folder / "ruff-checked.json").read_text())
+
+
+def ruff_formatted(run_folder: Path) -> list[str]:
+    return json.loads((run_folder / "ruff-formatted.json").read_text())
+
+
+def checked_by_ruff(tmp_path: Path, files: dict[str, str], version: str = "3.15") -> set[tuple[str, str]]:
+    run = run_in(tmp_path / "run")
+    for name, text in files.items():
+        (run.project / name).parent.mkdir(parents=True, exist_ok=True)
+        (run.project / name).write_text(text)
+    inspection.plant_proofs(run.project, GENERAL)
+    settings = run.folder / "ruff.toml"
+    settings.write_text(inspection.ruff_settings(version, sorted(files)))
+    findings = inspection.ruff_findings(run, settings, sorted(files))
+    return {(finding.file, finding.inspection.removeprefix("Ruff ")) for finding in findings if finding.file in files}
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_ruff_checks_every_stable_rule_with_the_catalogs_settings_and_never_the_repositorys(tmp_path: Path) -> None:
+    files = {
+        "ruff.toml": 'lint.select = ["F"]\nlint.ignore = ["T201"]\nline-length = 200\n',
+        "app.py": "print(1)\n",
+        "fits.py": f'TEXT = "{"x" * 124}"\n',
+        "long.py": f'TEXT = "{"x" * 125}"\n',
+    }
+
+    found = checked_by_ruff(tmp_path, files)
+
+    assert {("app.py", "T201"), ("long.py", "E501")} <= found
+    assert ("fits.py", "E501") not in found
+    assert not {code for _, code in found if code == "CPY001"}
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_ruff_asks_for_no_docstring_but_checks_how_one_is_written(tmp_path: Path) -> None:
+    files = {
+        "shop/__init__.py": "",
+        "shop/bare.py": (
+            "class Order:\n    class Line:\n        pass\n\n    def __init__(self) -> None:\n        pass\n\n"
+            "    def __len__(self) -> int:\n        return 0\n\n    def total(self) -> int:\n        return 0\n\n\n"
+            "def place() -> None:\n    pass\n"
+        ),
+        "shop/written.py": '""" Keep orders"""\n\n\ndef place() -> None:\n    """place an order"""\n',
+    }
+
+    found = {(file, code) for file, code in checked_by_ruff(tmp_path, files) if code.startswith("D")}
+
+    assert found == {
+        ("shop/written.py", "D210"),
+        ("shop/written.py", "D400"),
+        ("shop/written.py", "D403"),
+        ("shop/written.py", "D415"),
+    }
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_ruff_lets_a_standard_exception_carry_its_message_but_checks_how_the_message_is_built(tmp_path: Path) -> None:
+    files = {
+        "literal.py": 'def check() -> None:\n    raise ValueError("The order total cannot be negative.")\n',
+        "formatted.py": 'def check(total: int) -> None:\n    raise ValueError(f"The order total {total} cannot be negative.")\n',
+        "dotted.py": 'def check(total: int) -> None:\n    raise ValueError("The order total {} is negative.".format(total))\n',
+        "built.py": 'def check(total: int) -> None:\n    message = f"Total {total} is negative."\n    raise ValueError(message)\n',
+    }
+
+    found = {(file, code) for file, code in checked_by_ruff(tmp_path, files) if code.startswith(("TRY", "EM"))}
+
+    assert found == {("literal.py", "EM101"), ("formatted.py", "EM102"), ("dotted.py", "EM103")}
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_asserts_are_reported_outside_test_folders_only(tmp_path: Path) -> None:
+    files = {
+        "tests/test_app.py": "def test_app() -> None:\n    assert True\n",
+        "tests/helpers/checks.py": "assert True\n",
+        "app.py": "assert True\n",
+        "docs/tests/notes.py": "assert True\n",
+    }
+
+    asserts = {file for file, code in checked_by_ruff(tmp_path, files) if code == "S101"}
+
+    assert asserts == {"app.py", "docs/tests/notes.py"}
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_a_folder_that_is_not_a_package_is_reported_outside_test_folders_only(tmp_path: Path) -> None:
+    files = {
+        "tests/test_app.py": "def test_app() -> None:\n    pass\n",
+        "shop/tests/test_order.py": "def test_order() -> None:\n    pass\n",
+        "tools/orders.py": "ORDERS = 1\n",
+        "docs/tests/notes.py": "NOTES = 1\n",
+    }
+
+    found = {file for file, code in checked_by_ruff(tmp_path, files) if code == "INP001"}
+
+    assert found == {"tools/orders.py", "docs/tests/notes.py"}
+
+
+MIGRATION = "def migrate(cr: object, version: str) -> None:\n    pass\n"
+
+
+@pytest.mark.usefixtures("real_ruff")
+@pytest.mark.parametrize("addon", ["shop", "."])
+def test_an_odoo_manifest_may_be_a_bare_dict_and_its_migrations_need_no_package(tmp_path: Path, addon: str) -> None:
+    under = "" if addon == "." else f"{addon}/"
+    files = {
+        f"{under}__init__.py": "",
+        f"{under}__manifest__.py": '{"name": "Shop"}\n',
+        f"{under}migrations/1.0/pre-migrate.py": MIGRATION,
+        f"{under}upgrades/1.0/post-migrate.py": MIGRATION,
+        "tools/__manifest__.py": '{"name": "Not an add-on"}\n',
+        "tools/1.0/pre-migrate.py": MIGRATION,
+    }
+
+    found = checked_by_ruff(tmp_path, files)
+
+    assert {(file, code) for file, code in found if code in {"B018", "INP001"}} == {
+        ("tools/__manifest__.py", "B018"),
+        ("tools/__manifest__.py", "INP001"),
+        ("tools/1.0/pre-migrate.py", "INP001"),
+    }
+
+
+UNITTEST_CHECK = (
+    "import unittest\n\n\nclass TestShop(unittest.TestCase):\n"
+    "    def test_total(self) -> None:\n        self.assertEqual(1, 1)\n        with self.assertRaises(ValueError):\n"
+    "            int('x')\n"
+)
+
+
+@pytest.mark.usefixtures("real_ruff")
+@pytest.mark.parametrize("addon", ["shop", "."])
+def test_unittest_assertions_are_reported_outside_odoo_add_ons_only(tmp_path: Path, addon: str) -> None:
+    under = "" if addon == "." else f"{addon}/"
+    files = {
+        f"{under}__init__.py": "",
+        f"{under}__manifest__.py": '{"name": "Shop"}\n',
+        f"{under}tests/__init__.py": "",
+        f"{under}tests/test_shop.py": UNITTEST_CHECK,
+        f"{under}models/checks.py": UNITTEST_CHECK,
+    }
+    if addon != ".":
+        files |= {"tests/test_tools.py": UNITTEST_CHECK, "tools/checks.py": UNITTEST_CHECK}
+
+    found = {(file, code) for file, code in checked_by_ruff(tmp_path, files) if code in {"PT009", "PT027"}}
+
+    expected: set[str] = {"tests/test_tools.py", "tools/checks.py"} if addon != "." else set()
+    assert found == {(file, code) for file in expected for code in ("PT009", "PT027")}
+
+
+PRIVATE_CALL = "def total(order: object) -> int:\n    return order._compute_total()  # type: ignore[attr-defined]\n"
+
+
+@pytest.mark.usefixtures("real_ruff")
+@pytest.mark.parametrize("addon", ["shop", "."])
+def test_private_member_access_is_reported_outside_odoo_add_ons_only(tmp_path: Path, addon: str) -> None:
+    under = "" if addon == "." else f"{addon}/"
+    files = {
+        f"{under}__init__.py": "",
+        f"{under}__manifest__.py": '{"name": "Shop"}\n',
+        f"{under}models/order.py": PRIVATE_CALL,
+        f"{under}tests/test_order.py": PRIVATE_CALL,
+    }
+    if addon != ".":
+        files |= {"tools/orders.py": PRIVATE_CALL, "tests/test_tools.py": PRIVATE_CALL}
+
+    found = {file for file, code in checked_by_ruff(tmp_path, files) if code == "SLF001"}
+
+    assert found == ({"tools/orders.py", "tests/test_tools.py"} if addon != "." else set())
+
+
+ODOO_IDE_TYPE = 'import odoo\n\n\ndef partner_name(partner: "odoo.model.res_partner") -> str:\n    return partner.name\n'
+
+
+@pytest.mark.usefixtures("real_ruff")
+@pytest.mark.parametrize("addon", ["shop", "."])
+def test_a_quoted_odoo_ide_type_is_left_quoted_in_odoo_add_ons_only(tmp_path: Path, addon: str) -> None:
+    under = "" if addon == "." else f"{addon}/"
+    files = {f"{under}__init__.py": "", f"{under}__manifest__.py": '{"name": "Shop"}\n', f"{under}models/partner.py": ODOO_IDE_TYPE}
+    if addon != ".":
+        files |= {"tools/partners.py": ODOO_IDE_TYPE}
+
+    found = {file for file, code in checked_by_ruff(tmp_path, files) if code == "UP037"}
+
+    assert found == ({"tools/partners.py"} if addon != "." else set())
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_an_import_used_only_in_annotations_may_stay_at_runtime(tmp_path: Path) -> None:
+    files = {
+        "app.py": (
+            "from collections.abc import Callable\nfrom typing import cast\n\nfrom shop import Order\n\n\n"
+            "def run(action: Callable[[], int], order: Order) -> int:\n    return cast(int, action()) + cast(Order, order).total\n"
+        ),
+        "shop/__init__.py": "class Order:\n    total = 0\n",
+    }
+
+    assert not {code for _, code in checked_by_ruff(tmp_path, files) if code.startswith("TC")}
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_a_method_marked_as_an_override_keeps_its_parents_signature(tmp_path: Path) -> None:
+    signature = "(self, flag: bool = False, id: int = 0, a: int = 0, b: int = 0, c: int = 0, unused: int = 0) -> int"
+    body = f"    def method{signature}:\n        return flag + id + a + b + c\n"
+    files = {
+        "base.py": f"class Base:\n    def method{signature}:\n        return flag + id + a + b + c + unused\n",
+        "plain.py": f"from base import Base\n\n\nclass Plain(Base):\n{body}",
+        "marked.py": f"from typing import override\n\nfrom base import Base\n\n\nclass Marked(Base):\n    @override\n{body}",
+    }
+    rules = {"FBT001", "FBT002", "A002", "ARG002", "PLR0913", "PLR0917"}
+
+    found = checked_by_ruff(tmp_path, files)
+
+    assert {code for file, code in found if file == "plain.py"} >= rules
+    assert not {code for file, code in found if file == "marked.py"} & rules
+
+
+def test_a_root_odoo_add_on_is_excepted_from_its_root() -> None:
+    assert inspection.ruff_exceptions(["__init__.py", "__manifest__.py", "tests/test_shop.py"]) == {
+        "./tests/**": ["S101", "INP001"],
+        "./**": ["PT009", "PT027", "SLF001", "UP037"],
+        "./__manifest__.py": ["B018"],
+        "./migrations/**": ["INP001"],
+        "./upgrades/**": ["INP001"],
+    }
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_a_migration_folder_made_a_package_reports_the_name_odoo_requires(tmp_path: Path) -> None:
+    files = {
+        "shop/__init__.py": "",
+        "shop/__manifest__.py": '{"name": "Shop"}\n',
+        "shop/migrations/__init__.py": "",
+        "shop/migrations/1.0/__init__.py": "",
+        "shop/migrations/1.0/pre-migrate.py": MIGRATION,
+    }
+
+    assert ("shop/migrations/1.0/pre-migrate.py", "N999") in checked_by_ruff(tmp_path, files)
+
+
+def test_ruff_exceptions_are_scoped_by_the_folders_the_inspector_finds() -> None:
+    files = ["tests/test_app.py", "a/tests/sub/test_b.py", "shop/__init__.py", "shop/__manifest__.py", "app.py"]
+
+    assert inspection.ruff_exceptions(files) == {
+        "./a/tests/**": ["S101", "INP001"],
+        "./tests/**": ["S101", "INP001"],
+        "./shop/**": ["PT009", "PT027", "SLF001", "UP037"],
+        "./shop/__manifest__.py": ["B018"],
+        "./shop/migrations/**": ["INP001"],
+        "./shop/upgrades/**": ["INP001"],
+    }
+    assert inspection.ruff_exceptions(["app.py"]) == {}
+
+
+@pytest.mark.parametrize(
+    ("files", "pattern", "rules"),
+    [
+        (
+            ["tests/__init__.py", "tests/__manifest__.py", "tests/test_addon.py"],
+            "./tests/**",
+            ["S101", "INP001", "PT009", "PT027", "SLF001", "UP037"],
+        ),
+        (
+            ["__init__.py", "__manifest__.py", "migrations/__init__.py", "migrations/__manifest__.py"],
+            "./migrations/**",
+            ["INP001", "PT009", "PT027", "SLF001", "UP037"],
+        ),
+    ],
+)
+def test_a_folder_two_exceptions_name_keeps_the_rules_of_both(files: list[str], pattern: str, rules: list[str]) -> None:
+    assert inspection.ruff_exceptions(files)[pattern] == rules
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_a_test_folder_that_is_also_an_odoo_add_on_may_assert(tmp_path: Path) -> None:
+    files = {
+        "tests/__init__.py": "",
+        "tests/__manifest__.py": '{"name": "Tests"}\n',
+        "tests/test_addon.py": "def test_addon() -> None:\n    assert True\n",
+    }
+
+    assert not {code for _, code in checked_by_ruff(tmp_path, files) if code in {"S101", "INP001"}}
+
+
+def test_a_folder_ruff_cannot_name_answers_unknown() -> None:
+    with pytest.raises(InspectionUnknownError, match=r"Cannot name \./my app/tests/\*\* in a Ruff exception"):
+        inspection.ruff_exceptions(["my app/tests/test_app.py"])
+
+
+def test_the_catalog_rule_set_selects_all_and_turns_off_only_what_cannot_be_right() -> None:
+    rules = tomllib.loads(RUFF_RULES.read_text())
+
+    docstrings_asked_for = [f"D10{number}" for number in range(8)]
+    ignored = ["COM812", "CPY001", *docstrings_asked_for, "D203", "D213", "TC001", "TC002", "TC003", "TC006", "TRY003"]
+
+    assert rules == {"line-length": 133, "lint": {"select": ["ALL"], "ignore": ignored}}
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_ruff_warns_of_no_rule_conflicting_with_its_formatter_or_another_rule(tmp_path: Path) -> None:
+    settings = tmp_path / "ruff.toml"
+    settings.write_text(inspection.ruff_settings("3.15", ["tests/test_app.py", "shop/__init__.py", "shop/__manifest__.py"]))
+    (tmp_path / "app.py").write_text('"""App."""\n')
+    environment = inspection.isolated_environment(tmp_path)
+
+    for command in (["check", "--no-cache", "--exit-zero"], ["format", "--check", "--no-cache"]):
+        result = inspection.run_quietly([*REAL_RUFF, *command, "--config", settings, "app.py"], tmp_path, environment)
+        assert "warning" not in result.stderr
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_the_inspector_runs_the_ruff_its_package_pins(tmp_path: Path) -> None:
+    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+    pinned = next(spec.removeprefix("ruff==") for spec in project["project"]["dependencies"] if spec.startswith("ruff=="))
+
+    reported = inspection.run_quietly([*REAL_RUFF, "--version"], tmp_path).stdout
+
+    assert reported.split() == ["ruff", pinned]
+
+
+def test_ruff_settings_name_the_target_version() -> None:
+    assert inspection.ruff_settings("3.13", []).startswith('target-version = "py313"\n')
+
+
+@pytest.mark.parametrize(
+    ("required", "target"),
+    [
+        (">=3.10", "3.10"),
+        (">=3.12.4,<3.13", "3.12"),
+        (">= 3.11, != 3.12.1", "3.11"),
+        ("~=3.11.2", "3.11"),
+        ("==3.13.*", "3.13"),
+        (">3.10", "3.10"),
+        (">=3.14.0a1", "3.14"),
+        (">=3.10,>=3.12", "3.12"),
+    ],
+)
+def test_ruff_targets_the_lowest_python_the_repository_supports(tmp_path: Path, required: str, target: str) -> None:
+    (tmp_path / "pyproject.toml").write_text(f'[project]\nname = "app"\nrequires-python = "{required}"\n')
+
+    assert inspection.ruff_target_version(tmp_path, "3.15") == target
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        None,
+        '[project]\nname = "app"\n',
+        '[project]\nname = "app"\ndynamic = ["requires-python"]\n',
+        '[project]\nrequires-python = ""\n',
+        '[project]\nrequires-python = "<3.16"\n',
+        '[tool.poetry.dependencies]\npython = "^3.10"\n',
+        "[tool.ruff]\nline-length = 100\n",
+    ],
+)
+def test_ruff_targets_the_interpreters_python_and_says_so_when_no_lowest_python_is_declared(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], settings: str | None
+) -> None:
+    if settings is not None:
+        (tmp_path / "pyproject.toml").write_text(settings)
+
+    assert inspection.ruff_target_version(tmp_path, "3.15") == "3.15"
+
+    assert "Ruff targets the interpreter's Python 3.15: pyproject.toml declares no lowest Python" in capsys.readouterr().err
+
+
+def test_a_declared_lowest_python_needs_no_note(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.10"\n')
+
+    assert inspection.ruff_target_version(tmp_path, "3.15") == "3.10"
+
+    assert "Ruff targets" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("settings", "said"),
+    [
+        ('[project]\nrequires-python = "python3"\n', r"Cannot read requires-python 'python3' in pyproject\.toml"),
+        ('[project]\nrequires-python = ">=3.10,"\n', r"Cannot read requires-python '>=3\.10,'"),
+        ("[project]\nrequires-python = 3.10\n", r"Cannot read requires-python in pyproject\.toml: it is not text"),
+        ('project = "app"\n', r"Could not read the Python pyproject\.toml declares"),
+        ("[project\n", r"Could not read the Python pyproject\.toml declares"),
+    ],
+)
+def test_a_python_declaration_the_tool_cannot_read_answers_unknown(tmp_path: Path, settings: str, said: str) -> None:
+    (tmp_path / "pyproject.toml").write_text(settings)
+
+    with pytest.raises(InspectionUnknownError, match=said):
+        inspection.ruff_target_version(tmp_path, "3.15")
+
+
+@pytest.mark.parametrize(
+    ("settings", "target"), [({"pyproject.toml": '[project]\nrequires-python = ">=3.10"\n'}, "py310"), ({}, "py315")]
+)
+def test_an_inspection_runs_ruff_for_the_lowest_python_the_repository_supports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: dict[str, str], target: str
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n", **settings})
+
+    assert inspection.inspect_repository(repository).findings == []
+
+    assert (only_run_folder() / "ruff.toml").read_text().startswith(f'target-version = "{target}"\n')
+
+
+def test_ruff_settings_that_cannot_be_written_are_named_in_the_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+
+    def refuse(*_: object) -> str:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(inspection, "ruff_settings", refuse)
+
+    with pytest.raises(InspectionUnknownError, match=r"Could not write Ruff's settings for .* to .*ruff\.toml: .*No space left"):
+        inspection.inspect_repository(repository)
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_ruff_reports_an_annotation_python_3_9_cannot_run_only_when_the_repository_supports_it(tmp_path: Path) -> None:
+    files = {"app.py": "def first(values: list[int]) -> int | None:\n    return values[0] if values else None\n"}
+
+    assert ("app.py", "FA102") in checked_by_ruff(tmp_path, files, version="3.9")
+    assert ("app.py", "FA102") not in checked_by_ruff(tmp_path / "newer", files, version="3.10")
+
+
+def test_ruff_findings_are_counted_with_pycharms_in_named_files_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "print(1)\n", "other.py": "print(2)\n", "notes.txt": "x\n"})
+    monkeypatch.chdir(repository)
+
+    assert inspection.main(["app.py"]) == 1
+
+    assert capsys.readouterr().out == "app.py:1:1: `print` found [Ruff T201]\n1 finding in 1 named file of repo\n"
+    (run,) = (tmp_path / "inspector-home" / "runs").iterdir()
+    assert ruff_checked(run) == ["app.py", f"{PLANTED_FOLDER}/{RUFF_PROOF[0]}"]
+
+
+def test_a_file_ruffs_formatter_would_change_is_a_finding_in_named_files_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    files = {"app.py": "x = 1\nVALUE = [1,2]\n", "other.py": "VALUE = [3,4]\n", "pyproject.toml": "[tool.x]\nv = [1,2]\n"}
+    monkeypatch.chdir(make_repository(tmp_path / "repo", files))
+
+    assert inspection.main(["app.py", "pyproject.toml"]) == 1
+
+    assert capsys.readouterr().out == (
+        "app.py:2:1: File would be reformatted [Ruff unformatted]\n1 finding in 2 named files of repo\n"
+    )
+    (run,) = (tmp_path / "inspector-home" / "runs").iterdir()
+    assert ruff_formatted(run) == ["app.py", f"{PLANTED_FOLDER}/{RUFF_FORMAT_PROOF[0]}"]
+    assert ruff_checked(run) == ["app.py", "pyproject.toml", f"{PLANTED_FOLDER}/{RUFF_PROOF[0]}"]
+
+
+def test_a_file_ruffs_formatter_would_change_is_backlog_when_untouched_and_counts_when_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = branched_repository(tmp_path, monkeypatch)
+    (repository / "lib" / "util.py").write_text("z = [3,4]\n")
+    git(repository, "commit", "-qam", "base format")
+    git(repository, "branch", "-qf", "main")
+    (repository / "old.py").write_text("y = 3\n")
+    git(repository, "commit", "-qam", "touch a clean file")
+
+    assert inspection.main(["--backlog", "--base", "main"]) == 0
+    assert capsys.readouterr().out == (
+        "backlog: 1 finding in 1 untouched file, not blocking:\n"
+        "lib/util.py:1:1: File would be reformatted [Ruff unformatted]\n"
+        "clean: 1 touched file of repo, whole project inspected\n"
+    )
+
+    (repository / "lib" / "util.py").write_text("z = [4,5]\n")
+    assert inspection.main(["--changed", "--base", "main"]) == 1
+    assert capsys.readouterr().out.splitlines()[-2:] == [
+        "lib/util.py:1:1: File would be reformatted [Ruff unformatted]",
+        "1 finding in 2 changed files of repo",
+    ]
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_ruffs_formatter_holds_files_to_double_quotes_and_the_catalogs_line_length(tmp_path: Path) -> None:
+    fits = f"RESULT = max({'a' * 58}, {'b' * 59})\n"
+    files = {
+        "formatted.py": 'VALUE = "double"\n',
+        "quoted.py": "FIRST = 1\nVALUE = 'single'\n",
+        "fits.py": fits,
+        "long.py": fits.replace("b" * 59, "b" * 60),
+        "broken.py": "def broken(:\n",
+        "pyproject.toml": "[project]\nname='x'\n",
+    }
+    assert len(fits.removesuffix("\n")) == tomllib.loads(RUFF_RULES.read_text())["line-length"]
+
+    found = {(file, code) for file, code in checked_by_ruff(tmp_path, files) if code in {"unformatted", "Q000", "invalid-syntax"}}
+
+    assert found == {
+        ("quoted.py", "unformatted"),
+        ("quoted.py", "Q000"),
+        ("long.py", "unformatted"),
+        ("broken.py", "invalid-syntax"),
+    }
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_ruffs_formatter_names_the_first_line_it_would_change_and_leaves_syntax_errors_to_the_linter(tmp_path: Path) -> None:
+    run = run_in(tmp_path / "run")
+    run.project.mkdir()
+    (run.project / "app.py").write_text("FIRST = 1\nSECOND = 2\nVALUE = [1,2]\n")
+    (run.project / "broken.py").write_text("def broken(:\n")
+    inspection.plant_proofs(run.project, GENERAL)
+    settings = run.folder / "ruff.toml"
+    settings.write_text(inspection.ruff_settings("3.15", ["app.py", "broken.py"]))
+
+    findings = [str(finding) for finding in inspection.ruff_findings(run, settings, ["app.py", "broken.py"])]
+
+    assert [finding for finding in findings if finding.startswith("app.py:")] == [
+        "app.py:3:12: File would be reformatted [Ruff unformatted]"
+    ]
+    # The formatter reports a file it cannot parse as the linter does, and only the linter's report is kept.
+    assert [finding for finding in findings if finding.startswith("broken.py:")] == [
+        "broken.py:1:12: Expected a parameter or the end of the parameter list [Ruff invalid-syntax]",
+        "broken.py:2:1: unexpected EOF while parsing [Ruff invalid-syntax]",
+    ]
+
+
+UNPARSED_APP = (
+    "{'code': 'invalid-syntax', 'message': 'Expected an expression', 'filename': str(pathlib.Path.cwd() / 'app.py'), "
+    "'location': {'row': 1, 'column': 5}}"
+)
+PLANTED_REPORT = (
+    "{'code': %r, 'message': 'planted', 'filename': str(pathlib.Path.cwd() / '%s/%s'), 'location': {'row': 1, 'column': 1}}"
+)
+
+
+def ruff_that_cannot_parse_app(said: str) -> str:
+    planted_lint = PLANTED_REPORT % ("T201", PLANTED_FOLDER, RUFF_PROOF[0])
+    planted_format = PLANTED_REPORT % ("unformatted", PLANTED_FOLDER, RUFF_FORMAT_PROOF[0])
+    return (
+        "import json, pathlib, sys\n"
+        'if sys.argv[1] == "check":\n'
+        f"    print(json.dumps([{planted_lint}, {UNPARSED_APP}]))\n"
+        "else:\n"
+        f"    print(json.dumps([{planted_format}, {UNPARSED_APP}]))\n"
+        f"    sys.stderr.write({said!r})\n"
+        "    sys.exit(2)\n"
+    )
+
+
+@pytest.mark.parametrize("said", ["", "error: Failed to format other.py"])
+def test_the_formatters_exit_2_is_excused_only_for_files_the_linter_also_cannot_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, said: str
+) -> None:
+    run = run_in(tmp_path / "run")
+    run.project.mkdir()
+    (run.project / "app.py").write_text("x = \n")
+    inspection.plant_proofs(run.project, GENERAL)
+    monkeypatch.setattr(inspection, "RUFF", (sys.executable, "-I", "-c", ruff_that_cannot_parse_app(said)))
+    settings = run.folder / "ruff.toml"
+    settings.write_text(inspection.ruff_settings("3.15", ["app.py"]))
+
+    if said:
+        with pytest.raises(
+            InspectionUnknownError, match=r"Ruff could not check the format of .*: error: Failed to format other\.py"
+        ):
+            inspection.ruff_findings(run, settings, ["app.py"])
+    else:
+        found = inspection.ruff_findings(run, settings, ["app.py"])
+        assert [str(finding) for finding in found if finding.file == "app.py"] == [
+            "app.py:1:5: Expected an expression [Ruff invalid-syntax]"
+        ]
+
+
+FORMAT_PROOF_FOUND = (
+    "import json, pathlib; print(json.dumps([{'code': '%s', 'message': 'File would be reformatted', 'filename': "
+    f"str(pathlib.Path.cwd() / '{PLANTED_FOLDER}/{RUFF_FORMAT_PROOF[0]}'), 'location': {{'row': 1, 'column': 1}}}}]))"
+)
+
+
+FORMAT_PROOF_AND_UNPARSED_APP = (
+    f"import json, pathlib; print(json.dumps([{PLANTED_REPORT % ('unformatted', PLANTED_FOLDER, RUFF_FORMAT_PROOF[0])}, "
+    f"{UNPARSED_APP}]))"
+)
+
+
+@pytest.mark.parametrize(
+    ("formatter", "said"),
+    [
+        ("print('[]')", r"Ruff did not catch its planted mistake in inspect-python-planted-mistakes/ruff_format_proof\.py"),
+        ("sys.stderr.write('format failed'); sys.exit(2)", r"Ruff could not check .*: format failed"),
+        (f"{FORMAT_PROOF_FOUND % 'unformatted'}; sys.exit(2)", r"Ruff could not check the format of .*without naming a file"),
+        (f"{FORMAT_PROOF_AND_UNPARSED_APP}; sys.exit(2)", r"its formatter could not parse app\.py, which its linter parsed"),
+        (
+            f"{FORMAT_PROOF_AND_UNPARSED_APP}; sys.stderr.write('format failed'); sys.exit(2)",
+            r"Ruff could not check .*: format failed",
+        ),
+        (FORMAT_PROOF_FOUND % "E501", r"Ruff's formatter wrote a report this tool cannot read: Ruff E501"),
+        ("print('not json'); sys.exit(1)", r"Ruff could not check "),
+        ("sys.exit(3)", r"Ruff could not check "),
+    ],
+)
+def test_a_ruff_format_check_that_proves_nothing_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, formatter: str, said: str
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    script = f"import sys\nif sys.argv[1] == 'check':\n    exec({FAKE_RUFF!r})\n{formatter}\n"
+    monkeypatch.setattr(inspection, "RUFF", (sys.executable, "-I", "-c", script))
+
+    with pytest.raises(InspectionUnknownError, match=said):
+        inspection.inspect_repository(repository)
+
+
+def test_ruff_findings_in_untouched_files_are_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = branched_repository(tmp_path, monkeypatch)
+    (repository / "lib" / "util.py").write_text("print(3)\n")
+    git(repository, "commit", "-qam", "base print")
+    git(repository, "branch", "-qf", "main")
+    (repository / "old.py").write_text("y = 3\n")
+    git(repository, "commit", "-qam", "touch a clean file")
+
+    assert inspection.main(["--backlog", "--base", "main"]) == 0
+    assert capsys.readouterr().out == (
+        "backlog: 1 finding in 1 untouched file, not blocking:\n"
+        "lib/util.py:1:1: `print` found [Ruff T201]\n"
+        "clean: 1 touched file of repo, whole project inspected\n"
+    )
+
+    (repository / "lib" / "util.py").write_text("print(4)\n")
+    assert inspection.main(["--changed", "--base", "main"]) == 1
+    assert capsys.readouterr().out.splitlines()[-1] == "1 finding in 2 changed files of repo"
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_real_ruff_findings_decide_the_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    monkeypatch.chdir(make_repository(tmp_path / "repo", {"app.py": "print(1)\n"}))
+
+    assert inspection.main([]) == 1
+
+    out = capsys.readouterr().out.splitlines()
+    assert "app.py:1:1: `print` found [Ruff T201]" in out
+    assert out[-1].endswith(" findings")
+
+
+@pytest.mark.parametrize(
+    ("script", "said"),
+    [
+        ("print('[]')", r"Ruff did not catch its planted mistake in inspect-python-planted-mistakes/ruff_proof\.py"),
+        ("import sys; sys.stderr.write('ruff failed'); sys.exit(2)", r"Ruff could not check .*: ruff failed"),
+        ("print('not json')", r"Ruff wrote a report this tool cannot read"),
+        ("print('[{\"code\": null}]')", r"Ruff wrote a report this tool cannot read"),
+    ],
+)
+def test_a_ruff_run_that_proves_nothing_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, said: str
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    monkeypatch.setattr(inspection, "RUFF", (sys.executable, "-I", "-c", script))
+
+    with pytest.raises(InspectionUnknownError, match=said):
+        inspection.inspect_repository(repository)
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_a_python_version_the_pinned_ruff_does_not_know_answers_unknown(tmp_path: Path) -> None:
+    with pytest.raises(InspectionUnknownError, match=r"(?s)Ruff could not check .*py399"):
+        checked_by_ruff(tmp_path, {"app.py": "x = 1\n"}, version="3.99")
+
+
+def test_a_notebook_finding_names_its_cell(tmp_path: Path) -> None:
+    problem = {
+        "code": "T201",
+        "message": "`print` found",
+        "filename": str(tmp_path / "a.ipynb"),
+        "location": {"row": 1, "column": 1},
+    }
+
+    finding = inspection.ruff_finding(tmp_path, problem | {"cell": 2})
+
+    assert str(finding) == "a.ipynb:1:1: cell 2: `print` found [Ruff T201]"
+
+
+@pytest.mark.parametrize(("code", "message"), [(None, "`print` found"), ("T201", None), (["T201"], "`print` found")])
+def test_a_ruff_problem_whose_rule_or_message_is_not_text_is_not_read(tmp_path: Path, code: object, message: object) -> None:
+    problem = {"code": code, "message": message, "filename": str(tmp_path / "a.py"), "location": {"row": 1, "column": 1}}
+
+    with pytest.raises(TypeError, match="is not text"):
+        inspection.ruff_finding(tmp_path, problem)

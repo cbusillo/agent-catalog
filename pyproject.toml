@@ -2,6 +2,8 @@
 name = "agent-catalog"
 version = "0.1.0"
 requires-python = ">=3.15"
+# The inspector runs this Ruff with the catalog's rule set; Renovate moves the pin in its own pull request.
+dependencies = ["ruff==0.17.6"]
 
 [project.scripts]
 inspect-python = "python_inspection.inspection:main"
@@ -11,26 +13,11 @@ requires = ["uv_build>=0.13,<0.14"]
 build-backend = "uv_build"
 
 [dependency-groups]
-dev = ["ruff", "pyright", "pytest"]
+dev = ["pyright", "pytest"]
 
+# Formatting only: the inspector lints with the catalog's rule set in src/python_inspection/ruff.toml.
 [tool.ruff]
 line-length = 133
-
-[tool.ruff.lint]
-select = [
-    "E", "F",
-    "ANN", "UP", "B", "I", "G", "BLE",
-    "FURB", "SIM", "C4", "PERF",
-    "DTZ",
-    "S",
-    "PTH",
-    "T20", "ERA",
-    "C90",
-    "RUF",
-]
-
-[tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101"]
 
 [tool.pyright]
 typeCheckingMode = "strict"
