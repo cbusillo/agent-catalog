@@ -22,7 +22,6 @@ PULL = {
     "headRefName": "t/run",
     "headRepository": {"name": "tester"},
     "headRepositoryOwner": {"login": "owner"},
-    "baseRefName": "main",
 }
 FAILED_LOG = (
     'slow\tRun the check\t﻿2026-12-06T17:59:59.1Z ##[group]Run test "$outcome" = pass\n'
@@ -69,11 +68,15 @@ sha = path.split("/commits/")[1].split("/")[0] if "/commits/" in path else head
 if path.startswith("apps/"):
     answer = {"id": scenario["apps"][path.removeprefix("apps/")]}
 elif "/rules/branches/" in path:
-    answer = [scenario.get("rules", [])]
+    base = path.split("/rules/branches/")[1]
+    answer = [phase.get("rules", scenario.get("rules_for", {}).get(base, scenario.get("rules", [])))]
 elif "/branches/" in path:
     answer = scenario.get("branch", {"protected": False})
 elif "/pulls/" in path:
-    answer = {"head": {"sha": head}}
+    answer = {"head": {"sha": head}, "base": {"ref": phase.get("base", "main")}}
+elif "/jobs" in path:
+    run_id = path.split("/actions/runs/")[1].split("/")[0]
+    answer = [{"jobs": [{"name": name} for name in phase.get("jobs", {}).get(run_id, [])]}]
 elif "/git/ref/heads/" in path:
     answer = {"object": {"sha": phase.get("tip", head)}}
 elif "/check-runs" in path:
@@ -106,7 +109,7 @@ RED = [run("fast"), run("slow", outcome="failure", job=12)]
 
 
 def workflow_page(*runs: tuple[str, str]) -> dict[str, object]:
-    return {"workflow_runs": [{"name": name, "status": status} for name, status in runs]}
+    return {"workflow_runs": [{"id": name, "name": name, "status": status} for name, status in runs]}
 
 
 def watched(
@@ -177,7 +180,7 @@ def test_watch_with_checks_still_running_at_its_bound_is_unknown_and_exits_nonze
 
 
 def test_watch_waits_for_a_workflow_still_queued_after_other_checks_finished(tmp_path: Path) -> None:
-    queued = [{"workflow_runs": [{"name": "deploy-preview", "status": "queued"}]}]
+    queued = [workflow_page(("deploy-preview", "queued"))]
     status, out, _ = watched(
         tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}, "workflows": queued}, {"shown": NEW, "runs": {NEW: RED}}), "-i", "0"
     )
@@ -249,7 +252,7 @@ def test_unreadable_required_checks_are_named_in_the_result_and_refuse_required(
     only_status, only_out, _ = watched(tmp_path / "only", hidden, "--required")
 
     assert status == 0
-    assert last_line(out).startswith("GitHub did not say all the checks that are required")
+    assert last_line(out).startswith("GitHub did not say all the checks that main requires")
     assert only_status == UNKNOWN_EXIT
     assert "--required needs" in last_line(only_out)
 
@@ -405,6 +408,7 @@ def test_required_ignores_optional_workflows_and_statuses_still_pending(tmp_path
         "runs": {NEW: GREEN},
         "statuses": {NEW: optional_status},
         "workflows": [workflow_page(("nightly", "queued"))],
+        "jobs": {"nightly": ["nightly-build"]},
     }
 
     status, out, _ = watched(
@@ -467,5 +471,49 @@ def test_watch_records_its_own_completed_run_where_the_tester_asks(tmp_path: Pat
     status, _, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: RED}}), "-i", "0", record=record)
 
     runs = [json.loads(line) for line in record.read_text().splitlines()]
-    expected = {"script": str(WATCH), "sha256": hashlib.sha256(WATCH.read_bytes()).hexdigest(), "head": NEW, "exit_status": 1}
+    expected = {
+        "script": str(WATCH),
+        "sha256": hashlib.sha256(WATCH.read_bytes()).hexdigest(),
+        "pull_request": PULL["url"],
+        "head": NEW,
+        "exit_status": 1,
+    }
     assert (status, runs) == (1, [expected])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        ({"shown": NEW, "runs": {NEW: GREEN}, "base": "strict"},),
+        ({"shown": NEW, "runs": {NEW: GREEN}, "rules": REQUIRE_DEPLOY},),
+    ],
+    ids=["retargeted", "rule-added"],
+)
+def test_base_branch_and_its_requirements_are_read_again_during_the_wait(
+    tmp_path: Path, change: tuple[dict[str, object], ...]
+) -> None:
+    scenario = phases({"shown": NEW, "runs": {NEW: GREEN}}, *change, rules_for={"strict": REQUIRE_DEPLOY})
+
+    status, out, _ = watched(tmp_path, scenario, "-i", "1", "--timeout", "2s")
+
+    assert status == UNKNOWN_EXIT
+    assert "Required checks have not started" in last_line(out)
+    assert "deploy" in last_line(out)
+
+
+@pytest.mark.parametrize("jobs", [["slow"], []], ids=["rerun-of-a-required-job", "jobs-not-listed-yet"])
+def test_required_waits_for_a_workflow_that_may_produce_a_required_check(tmp_path: Path, jobs: list[str]) -> None:
+    protection = {"required_status_checks": {"enforcement_level": "everyone", "contexts": ["slow"]}}
+    state: dict[str, object] = {
+        "shown": NEW,
+        "runs": {NEW: GREEN},
+        "workflows": [workflow_page(("checks", "queued"))],
+        "jobs": {"checks": jobs},
+    }
+
+    status, out, _ = watched(
+        tmp_path, phases(state, branch={"protected": True, "protection": protection}), "--required", "-i", "1", "--timeout", "1s"
+    )
+
+    assert status == UNKNOWN_EXIT
+    assert "checks" in last_line(out)

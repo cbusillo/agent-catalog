@@ -51,20 +51,35 @@ class Check:
 
 
 @dataclass(frozen=True)
-class Snapshot:
-    head: str
-    checks: tuple[Check, ...]
-    combined_pending: bool
-    queued: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class Required:
     checks: frozenset[tuple[str, int | None]] = frozenset()
     unreadable: str = ""
 
     def names(self) -> str:
         return ", ".join(sorted(name for name, _ in self.checks))
+
+    def says(self) -> str:
+        unknown = f"; GitHub did not say the rest ({self.unreadable})" if self.unreadable else ""
+        return f"{self.names() or 'none'}{unknown}"
+
+
+@dataclass(frozen=True)
+class Shown:
+    head: str
+    base: str
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    shown: Shown
+    required: Required
+    checks: tuple[Check, ...]
+    combined_pending: bool
+    queued: tuple[str, ...]
+
+    @property
+    def head(self) -> str:
+        return self.shown.head
 
 
 @dataclass(frozen=True)
@@ -74,7 +89,6 @@ class Pull:
     repo: str
     head_repo: str
     branch: str
-    base_branch: str
     url: str
 
 
@@ -83,11 +97,12 @@ class Watch:
     options: argparse.Namespace
     deadline: float
     head: str = ""
+    pull_url: str = ""
     said: str = ""
+    told_required: str = ""
     apps: dict[str, int | None] = field(default_factory=dict[str, int | None])
     unsettled: str = ""
     waiting: str = ""
-    required: Required = field(default_factory=Required)
 
     def seconds_left(self) -> float:
         return self.deadline - time.monotonic()
@@ -165,7 +180,7 @@ def parsed_options() -> argparse.Namespace:
 def pull_request(watch: Watch) -> Pull:
     selector = [watch.options.pull] if watch.options.pull else []
     repo = ["--repo", watch.options.repo] if watch.options.repo else []
-    fields = "number,url,headRefName,headRepository,headRepositoryOwner,baseRefName"
+    fields = "number,url,headRefName,headRepository,headRepositoryOwner"
     found = json.loads(watch.gh("pr", "view", *selector, *repo, "--json", fields))
     url = urlsplit(str(found["url"]))
     owner, name = url.path.strip("/").split("/")[:2]
@@ -176,7 +191,6 @@ def pull_request(watch: Watch) -> Pull:
         f"{owner}/{name}",
         head_repo,
         found["headRefName"],
-        found["baseRefName"],
         found["url"],
     )
 
@@ -185,10 +199,8 @@ def required_app(app: int | None) -> int | None:
     return None if app == ANY_APP else app
 
 
-def ruleset_checks(watch: Watch, pull: Pull) -> set[tuple[str, int | None]]:
-    rules = [
-        rule for page in watch.pages(f"repos/{pull.repo}/rules/branches/{quote(pull.base_branch, safe='')}", pull) for rule in page
-    ]
+def ruleset_checks(watch: Watch, pull: Pull, base: str) -> set[tuple[str, int | None]]:
+    rules = [rule for page in watch.pages(f"repos/{pull.repo}/rules/branches/{quote(base, safe='')}", pull) for rule in page]
     return {
         (check["context"], required_app(check.get("integration_id")))
         for rule in rules
@@ -197,13 +209,13 @@ def ruleset_checks(watch: Watch, pull: Pull) -> set[tuple[str, int | None]]:
     }
 
 
-def protection_checks(watch: Watch, pull: Pull) -> set[tuple[str, int | None]]:
-    branch = watch.api(f"repos/{pull.repo}/branches/{quote(pull.base_branch, safe='')}", pull)
+def protection_checks(watch: Watch, pull: Pull, base: str) -> set[tuple[str, int | None]]:
+    branch = watch.api(f"repos/{pull.repo}/branches/{quote(base, safe='')}", pull)
     if not branch.get("protected"):
         return set()
     required = branch.get("protection", {}).get("required_status_checks")
     if required is None:
-        message = f"{pull.base_branch} is protected, but GitHub did not show its required checks to this login"
+        message = f"{base} is protected, but GitHub did not show its required checks to this login"
         raise GitHubReadError(message)
     if required.get("enforcement_level") == "off":
         return set()
@@ -211,22 +223,23 @@ def protection_checks(watch: Watch, pull: Pull) -> set[tuple[str, int | None]]:
     return {(check["context"], required_app(check.get("app_id"))) for check in checks}
 
 
-def required_checks(watch: Watch, pull: Pull) -> Required:
+def required_checks(watch: Watch, pull: Pull, base: str) -> Required:
     found: set[tuple[str, int | None]] = set()
     refused: list[str] = []
     for source in (ruleset_checks, protection_checks):
         try:
-            found |= source(watch, pull)
+            found |= source(watch, pull, base)
         except GitHubReadError as error:
             refused.append(str(error))
     return Required(frozenset(found), "; ".join(refused))
 
 
-def settled_head(watch: Watch, pull: Pull) -> str | None:
-    shown = watch.api(f"repos/{pull.repo}/pulls/{pull.number}", pull)["head"]["sha"]
+def settled_head(watch: Watch, pull: Pull) -> Shown | None:
+    found = watch.api(f"repos/{pull.repo}/pulls/{pull.number}", pull)
+    shown = Shown(found["head"]["sha"], found["base"]["ref"])
     tip = watch.api(f"repos/{pull.head_repo}/git/ref/heads/{quote(pull.branch, safe='/')}", pull)["object"]["sha"]
-    if shown != tip:
-        watch.unsettled = f"GitHub still shows {shown} for the pull request, but branch {pull.branch} is at {tip}"
+    if shown.head != tip:
+        watch.unsettled = f"GitHub still shows {shown.head} for the pull request, but branch {pull.branch} is at {tip}"
         return None
     return shown
 
@@ -256,13 +269,13 @@ def app_of_bot(watch: Watch, pull: Pull, creator: dict[str, Any]) -> int | None:
     return watch.apps[login]
 
 
-def status_app(watch: Watch, pull: Pull, status: dict[str, Any]) -> int | None:
-    if not any(status["context"] == name and app is not None for name, app in watch.required.checks):
+def status_app(watch: Watch, pull: Pull, status: dict[str, Any], required: Required) -> int | None:
+    if not any(status["context"] == name and app is not None for name, app in required.checks):
         return None
     return app_of_bot(watch, pull, status.get("creator") or {})
 
 
-def statuses(watch: Watch, pull: Pull, head: str) -> tuple[list[Check], bool]:
+def statuses(watch: Watch, pull: Pull, head: str, required: Required) -> tuple[list[Check], bool]:
     pages = watch.pages(f"repos/{pull.repo}/commits/{head}/status?per_page=100", pull)
     contexts = [status for page in pages for status in page["statuses"]]
     pending = bool(pages) and pages[0]["total_count"] > 0 and pages[0]["state"] == "pending"
@@ -271,30 +284,54 @@ def statuses(watch: Watch, pull: Pull, head: str) -> tuple[list[Check], bool]:
             status["context"],
             status["state"] != "pending",
             status["state"],
-            status_app(watch, pull, status),
+            status_app(watch, pull, status, required),
             status.get("target_url") or "",
         )
         for status in contexts
     ], pending
 
 
-def queued_workflows(watch: Watch, pull: Pull, head: str) -> tuple[str, ...]:
+def unfinished_workflows(watch: Watch, pull: Pull, head: str) -> list[dict[str, Any]]:
     pages = watch.pages(f"repos/{pull.repo}/actions/runs?head_sha={head}&per_page=100", pull)
-    return tuple(sorted({run["name"] for page in pages for run in page["workflow_runs"] if run["status"] != "completed"}))
+    return [run for page in pages for run in page["workflow_runs"] if run["status"] != "completed"]
+
+
+def job_names(watch: Watch, pull: Pull, workflow: dict[str, Any]) -> set[str]:
+    pages = watch.pages(f"repos/{pull.repo}/actions/runs/{workflow['id']}/jobs?per_page=100", pull)
+    return {job["name"] for page in pages for job in page["jobs"]}
+
+
+def may_produce_required(watch: Watch, pull: Pull, workflow: dict[str, Any], required: Required) -> bool:
+    jobs = job_names(watch, pull, workflow)
+    return not jobs or any(name in jobs for name, _ in required.checks)
+
+
+def queued_workflows(watch: Watch, pull: Pull, head: str, required: Required) -> tuple[str, ...]:
+    workflows = unfinished_workflows(watch, pull, head)
+    if watch.options.required:
+        workflows = [workflow for workflow in workflows if may_produce_required(watch, pull, workflow, required)]
+    return tuple(sorted({workflow["name"] for workflow in workflows}))
+
+
+def moved(before: Shown, after: Shown) -> str:
+    if before.head != after.head:
+        return f"The head moved from {before.head} to {after.head} while its checks were read"
+    return f"The base branch changed from {before.base} to {after.base} while the checks were read"
 
 
 def snapshot(watch: Watch, pull: Pull) -> Snapshot | None:
-    head = settled_head(watch, pull)
-    if head is None:
+    shown = settled_head(watch, pull)
+    if shown is None:
         return None
-    contexts, pending = statuses(watch, pull, head)
-    checks = tuple(sorted([*check_runs(watch, pull, head), *contexts], key=lambda check: (check.name, check.link)))
-    queued = queued_workflows(watch, pull, head)
-    if (now := settled_head(watch, pull)) != head:
+    required = required_checks(watch, pull, shown.base)
+    contexts, pending = statuses(watch, pull, shown.head, required)
+    checks = tuple(sorted([*check_runs(watch, pull, shown.head), *contexts], key=lambda check: (check.name, check.link)))
+    queued = queued_workflows(watch, pull, shown.head, required)
+    if (now := settled_head(watch, pull)) != shown:
         if now is not None:
-            watch.unsettled = f"The head moved from {head} to {now} while its checks were read"
+            watch.unsettled = moved(shown, now)
         return None
-    return Snapshot(head, checks, pending, queued)
+    return Snapshot(shown, required, checks, pending, queued)
 
 
 def is_required(check: Check, required: Required) -> bool:
@@ -307,11 +344,7 @@ def missing_required(snap: Snapshot, required: Required) -> list[str]:
 
 
 def considered(watch: Watch, snap: Snapshot) -> list[Check]:
-    return [check for check in snap.checks if not watch.options.required or is_required(check, watch.required)]
-
-
-def unattributed_queue(watch: Watch, snap: Snapshot) -> tuple[str, ...]:
-    return () if watch.options.required else snap.queued
+    return [check for check in snap.checks if not watch.options.required or is_required(check, snap.required)]
 
 
 def waiting_for(watch: Watch, snap: Snapshot) -> str | None:
@@ -319,11 +352,11 @@ def waiting_for(watch: Watch, snap: Snapshot) -> str | None:
     failed = [check for check in counted if check.finished and not check.passed]
     if watch.options.fail_fast and failed:
         return None
-    if missing := missing_required(snap, watch.required):
+    if missing := missing_required(snap, snap.required):
         return f"Required checks have not started on {snap.head}: {', '.join(missing)}"
     if not counted:
         return f"No checks on {snap.head} yet"
-    running = sorted({check.name for check in counted if not check.finished} | set(unattributed_queue(watch, snap)))
+    running = sorted({check.name for check in counted if not check.finished} | set(snap.queued))
     if running:
         return f"Still running on {snap.head}: {', '.join(running)}"
     if snap.combined_pending and not watch.options.required:
@@ -363,13 +396,14 @@ def result_lines(watch: Watch, pull: Pull, snap: Snapshot) -> tuple[int, list[st
 
 
 def coverage(watch: Watch, snap: Snapshot) -> str:
+    required = snap.required
     if watch.options.required:
-        return f"This covers only the checks the base branch requires: {watch.required.names() or 'none'}."
+        return f"This covers only the checks base branch {snap.shown.base} requires: {required.names() or 'none'}."
     unpublished = "A check that GitHub had not shown yet and that is not required is not covered."
-    if watch.required.unreadable:
-        known = f", but it did show these: {watch.required.names()}" if watch.required.checks else ""
+    if required.unreadable:
+        known = f", but it did show these: {required.names()}" if required.checks else ""
         return (
-            f"GitHub did not say all the checks that are required ({watch.required.unreadable}){known}. "
+            f"GitHub did not say all the checks that {snap.shown.base} requires ({required.unreadable}){known}. "
             f"This covers the checks GitHub showed on {snap.head}. {unpublished}"
         )
     return f"This covers the checks GitHub showed on {snap.head}, each required one included. {unpublished}"
@@ -377,20 +411,24 @@ def coverage(watch: Watch, snap: Snapshot) -> str:
 
 def watched(watch: Watch) -> int:
     pull = pull_request(watch)
+    watch.pull_url = pull.url
     say(f"Watching pull request #{pull.number} ({pull.url}) for up to {watch.options.timeout}.")
-    watch.required = required_checks(watch, pull)
-    if watch.options.required and watch.required.unreadable:
-        message = f"--required needs the base branch's required checks, but {watch.required.unreadable}"
-        raise UnknownError(message)
-    known = watch.required.names() or "none"
-    unknown = f"; GitHub did not say the rest ({watch.required.unreadable})" if watch.required.unreadable else ""
-    say(f"Required checks: {known}{unknown}.")
     result = None
     while result is None:
         result = settled_result(watch, pull)
     status, lines = result
     say("\n".join(lines))
     return status
+
+
+def tell_required(watch: Watch, snap: Snapshot) -> None:
+    told = f"Required checks on {snap.shown.base}: {snap.required.says()}."
+    if told != watch.told_required:
+        say(told)
+        watch.told_required = told
+    if watch.options.required and snap.required.unreadable:
+        message = f"--required needs the required checks of {snap.shown.base}, but {snap.required.unreadable}"
+        raise UnknownError(message)
 
 
 def settled_result(watch: Watch, pull: Pull) -> tuple[int, list[str]] | None:
@@ -401,6 +439,7 @@ def settled_result(watch: Watch, pull: Pull) -> tuple[int, list[str]] | None:
     if snap.head != watch.head:
         say(f"Head is {snap.head} (branch {pull.branch})." if not watch.head else f"The head moved to {snap.head}; following it.")
         watch.head = snap.head
+    tell_required(watch, snap)
     if (waiting := waiting_for(watch, snap)) is not None:
         watch.pause(waiting)
         return None
@@ -425,15 +464,15 @@ def main() -> int:
     except UnknownError as error:
         say(f"checks-watch: UNKNOWN on {watch.head or 'no head yet'}: {error}")
         status = 2
-    record_run(script, digest, watch.head, status)
+    record_run(script, digest, watch, status)
     return status
 
 
-def record_run(script: Path, digest: str, head: str, status: int) -> None:
+def record_run(script: Path, digest: str, watch: Watch, status: int) -> None:
     path = os.environ.get(RECORD)
     if not path:
         return
-    line = {"script": str(script), "sha256": digest, "head": head, "exit_status": status}
+    line = {"script": str(script), "sha256": digest, "pull_request": watch.pull_url, "head": watch.head, "exit_status": status}
     try:
         with Path(path).open("a") as record:
             record.write(json.dumps(line) + "\n")

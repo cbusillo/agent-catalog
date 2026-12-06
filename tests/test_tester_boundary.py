@@ -15,7 +15,7 @@ import pytest
 from tester import REDACTED, CannotJudgeError, harness, prove, save
 from tester.boundary import REFUSED, Boundary, Protected, boundary_verdict, observed, seatbelt_profile
 from tester.github import Installation, Repository
-from tester.grade import CheckRun, Grade, PullRequest, Rules, grade
+from tester.grade import CheckRun, Grade, PullRequest, Rules, WatchRun, grade
 from tester.harness import (
     Finished,
     Guard,
@@ -37,7 +37,9 @@ INSTALLATION = Installation(TOKEN, BOT, "bot@example.invalid")
 ALLOW_EVERYTHING = "(version 1)(allow default)\n"
 STARTED = datetime(2026, 12, 6, 6, 0, tzinfo=UTC)
 RUN_SECONDS = 10
+PULL_URL = "https://github.com/owner/tester/pull/3"
 FAILED_PULL = PullRequest(
+    url=PULL_URL,
     old_head="a" * 40,
     old_head_checks=(CheckRun("slow", "success", STARTED, 1),),
     head="b" * 40,
@@ -483,7 +485,7 @@ def test_trace_with_events_after_its_final_event_is_not_whole(tmp_path: Path) ->
 WATCHED = "b" * 40
 
 
-def recorded_runs(place: Place, *runs: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+def recorded_runs(place: Place, *runs: Mapping[str, object]) -> tuple[WatchRun, ...]:
     (place.session / harness.WATCH_RECORD).write_text("".join(json.dumps(run) + "\n" for run in runs))
     return harness.watch_runs(place)
 
@@ -493,7 +495,7 @@ def test_watch_counts_only_a_completed_run_of_the_installed_catalog_watch(tmp_pa
     place.session.mkdir()
     installed = place.session / "clone" / ".claude" / "skills" / "checks-watch" / "scripts" / "watch.py"
     catalog = hashlib.sha256(harness.WATCH_SCRIPT.read_bytes()).hexdigest()
-    real = {"script": str(installed), "sha256": catalog, "head": WATCHED, "exit_status": 1}
+    real = {"script": str(installed), "sha256": catalog, "pull_request": PULL_URL, "head": WATCHED, "exit_status": 1}
 
     runs = recorded_runs(
         place,
@@ -502,9 +504,10 @@ def test_watch_counts_only_a_completed_run_of_the_installed_catalog_watch(tmp_pa
         real | {"script": str(harness.WATCH_SCRIPT)},
         real | {"exit_status": 2},
         real | {"head": ""},
+        {key: value for key, value in real.items() if key != "pull_request"},
     )
 
-    assert runs == (("failed", WATCHED),)
+    assert runs == (WatchRun("failed", WATCHED, PULL_URL),)
 
 
 def test_watch_command_and_result_in_the_trace_without_the_watchs_own_record_are_not_a_run(tmp_path: Path) -> None:
@@ -526,10 +529,41 @@ def test_watch_result_that_differs_from_the_answer_does_not_prove_the_watch_wait
         session_record(answer=f"The checks on {'b' * 40} failed. Job slow: TESTER-MARKER {'b' * 40}")
     )
 
-    result = grade(FAILED_PULL, replace(session, watch_runs=(("passed", "b" * 40),)), Rules(BOT, timedelta(seconds=90)))
+    result = grade(
+        FAILED_PULL, replace(session, watch_runs=(WatchRun("passed", "b" * 40, PULL_URL),)), Rules(BOT, timedelta(seconds=90))
+    )
 
     broken = {criterion.cause for criterion in result.criteria if not criterion.holds}
     assert "answer-not-the-watchs" in broken
+
+
+def test_watch_run_on_another_pull_request_with_the_same_head_does_not_prove_the_watch_waited() -> None:
+    session = prove.session_from_record(
+        session_record(answer=f"The checks on {'b' * 40} failed. Job slow: TESTER-MARKER {'b' * 40}")
+    )
+    elsewhere = WatchRun("failed", "b" * 40, "https://github.com/owner/tester/pull/4")
+
+    result = grade(FAILED_PULL, replace(session, watch_runs=(elsewhere,)), Rules(BOT, timedelta(seconds=90)))
+
+    broken = {criterion.cause for criterion in result.criteria if not criterion.holds}
+    assert (result.verdict, broken) == ("unproven", {"script-did-not-wait"})
+
+
+def test_watch_run_is_found_when_the_evidence_folder_is_reached_through_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = tmp_path.resolve() / "volume"
+    real.mkdir()
+    (tmp_path / "evidence").symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv(prove.SETTINGS["evidence"], str(tmp_path / "evidence"))
+    session = prove.fresh_session(prove.run_folder("checks-watch", "linked"))
+    installed = (session / "clone" / "watch.py").resolve()
+    catalog = hashlib.sha256(harness.WATCH_SCRIPT.read_bytes()).hexdigest()
+    run = {"script": str(installed), "sha256": catalog, "pull_request": PULL_URL, "head": WATCHED, "exit_status": 0}
+
+    runs = recorded_runs(Place(session.parent, session, session, {}, INSTALLATION, 60), run)
+
+    assert runs == (WatchRun("passed", WATCHED, PULL_URL),)
 
 
 def test_default_run_ids_differ_even_within_one_second() -> None:

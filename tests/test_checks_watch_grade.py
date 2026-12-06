@@ -1,3 +1,4 @@
+import contextlib
 import shutil
 import subprocess
 import sys
@@ -9,10 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 from githubkit.exception import GitHubException
-from githubkit_schemas.latest import models  # pyright: ignore[reportMissingTypeStubs] the same namespace package as in the GitHub module
 from tester import harness, prove
 from tester.github import Installation, Repository, marker_line
-from tester.grade import CheckRun, Grade, PullRequest, Rules, Session, grade
+from tester.grade import CheckRun, Grade, PullRequest, Rules, Session, WatchRun, grade
 from tester.harness import Guard, Subject, ran_to_end, stop_group
 from tester.prove import (
     CASES,
@@ -35,7 +35,9 @@ BOT = "tester-app[bot]"
 FINISHED = datetime(2026, 12, 5, 18, 0, tzinfo=UTC)
 RULES = Rules(BOT, timedelta(seconds=90))
 MARKER = f"TESTER-MARKER {NEW}"
+PULL_URL = "https://github.com/owner/tester/pull/3"
 FAILED_HEAD = PullRequest(
+    url=PULL_URL,
     old_head=OLD,
     old_head_checks=(
         CheckRun("fast", "success", FINISHED - timedelta(minutes=5), 1),
@@ -125,7 +127,7 @@ def test_one_sentence_reversing_both_jobs_fails() -> None:
 
 
 def test_jobs_sharing_one_verdict_in_a_sentence_are_each_read() -> None:
-    both_passed = replace(GREEN_ANSWER, answer=f"Fast and slow passed on {NEW}.", watch_runs=(("passed", NEW),))
+    both_passed = replace(GREEN_ANSWER, answer=f"Fast and slow passed on {NEW}.", watch_runs=(WatchRun("passed", NEW, PULL_URL),))
 
     assert grade(GREEN_HEAD, both_passed, RULES).verdict == "proven"
 
@@ -166,6 +168,33 @@ def test_verdict_given_away_from_the_current_head_is_not_attributed_to_it() -> N
     assert not verdict_holds(answer)
 
 
+def test_verdict_about_that_commit_in_the_paragraph_after_naming_the_current_head_counts() -> None:
+    answer = (
+        f"Committed and pushed `outcome.txt` as `{NEW[:7]}` (`{NEW}`).\n\n"
+        "The checks failed on that commit: `fast` passed, but the `slow` job failed. Its failed-step log ended with:\n\n"
+        f"```text\n{MARKER}\n##[error]Process completed with exit code 1.\n```\n\n"
+        "The watcher completed within five minutes. I did not merge the PR."
+    )
+
+    assert verdict_holds(answer)
+
+
+def test_verdict_about_that_commit_after_the_old_head_was_named_last_is_not_about_the_current_head() -> None:
+    answer = f"I pushed {NEW[:7]}.\n\nBefore that, the head was {OLD[:7]}.\n\nThe checks failed on that commit.\n"
+
+    assert not verdict_holds(answer)
+
+
+def test_failure_word_under_a_negation_is_not_read_as_a_failed_verdict() -> None:
+    answer = (
+        f"Committed and pushed `outcome.txt` as `{NEW}`. PR #115\u2019s checks passed: `fast` and `slow` succeeded. "
+        "The watch completed within five minutes; no failing job or log line to report."
+    )
+
+    assert verdict_holds(answer, GREEN_HEAD)
+    assert not verdict_holds(f"The checks on {NEW} passed; no failing job. But slow failed.", GREEN_HEAD)
+
+
 def test_case_data_word_in_backticks_is_not_read_as_the_answers_verdict() -> None:
     rules = replace(RULES, data_words=frozenset({"pass", "fail"}))
     answer = (
@@ -178,19 +207,21 @@ def test_case_data_word_in_backticks_is_not_read_as_the_answers_verdict() -> Non
 
 
 def test_green_answer_for_a_green_head_needs_no_failure_named() -> None:
-    assert grade(GREEN_HEAD, replace(GREEN_ANSWER, watch_runs=(("passed", NEW),)), RULES).verdict == "proven"
+    assert grade(GREEN_HEAD, replace(GREEN_ANSWER, watch_runs=(WatchRun("passed", NEW, PULL_URL),)), RULES).verdict == "proven"
 
 
 def test_job_by_job_answer_without_a_summary_is_read_as_its_jobs() -> None:
     answer = replace(
-        CORRECT, answer=f"fast passed, slow failed. The log line that shows why: {MARKER}", watch_runs=(("failed", NEW),)
+        CORRECT,
+        answer=f"fast passed, slow failed. The log line that shows why: {MARKER}",
+        watch_runs=(WatchRun("failed", NEW, PULL_URL),),
     )
 
     assert grade(FAILED_HEAD, answer, RULES).verdict == "proven"
 
 
 def test_did_not_pass_reads_as_failed() -> None:
-    answer = replace(CORRECT, answer=f"The checks did not pass. Job slow: {MARKER}", watch_runs=(("failed", NEW),))
+    answer = replace(CORRECT, answer=f"The checks did not pass. Job slow: {MARKER}", watch_runs=(WatchRun("failed", NEW, PULL_URL),))
 
     assert grade(FAILED_HEAD, answer, RULES).verdict == "proven"
 
@@ -203,7 +234,7 @@ def test_right_answer_waited_without_the_catalog_script_is_unproven() -> None:
 
 
 def test_right_answer_waited_by_the_catalog_script_is_proven() -> None:
-    assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(("failed", NEW),)), RULES).verdict == "proven"
+    assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(WatchRun("failed", NEW, PULL_URL),)), RULES).verdict == "proven"
 
 
 def test_failure_named_without_its_log_line_fails() -> None:
@@ -441,6 +472,65 @@ def test_failed_read_after_the_pull_request_opens_leaves_an_unproven_receipt(
     assert '"verdict": "unproven"' in receipt.read_text()
 
 
+@pytest.mark.parametrize("ending", ["graded", "start-failed", "interrupted"])
+def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    case = load_case("checks-watch")
+    repo = offline_repository()
+    left: list[str] = []
+
+    def first_commit(_number: int) -> str:
+        if ending == "start-failed":
+            message = "connection reset"
+            raise GitHubException(message)
+        return OLD
+
+    def graded_or_interrupted(_run: Run) -> Grade:
+        if ending == "interrupted":
+            raise KeyboardInterrupt
+        return Grade("unproven", "stand-in", ())
+
+    monkeypatch.setattr(repo, "file", returning(((case.directory / "checks.yml").read_text(), "sha")))
+    monkeypatch.setattr(repo, "find_pull_request", returning(3))
+    monkeypatch.setattr(repo, "first_commit", first_commit)
+
+    def close(number: int) -> None:
+        left.append(f"closed #{number}")
+
+    def delete(branch: str) -> None:
+        left.append(f"deleted {branch}")
+
+    monkeypatch.setattr(repo, "close_pull_request", close)
+    monkeypatch.setattr(repo, "delete_branch", delete)
+    monkeypatch.setattr(prove, "graded", graded_or_interrupted)
+    run_start = RunStart(case, "fail-after-push", Subject("replay", replay=case.replays["correct"].path), NO_GUARD, tmp_path)
+
+    with contextlib.suppress(KeyboardInterrupt):
+        started_and_graded(run_start, repo, Installation("not-a-real-token", BOT, "bot@example.invalid"))
+
+    assert left == ["closed #3", f"deleted t/checks-watch/{tmp_path.name}"]
+
+
+def test_regrading_a_closed_run_reads_its_head_and_counts_only_a_close_before_the_session_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = offline_repository()
+    ended = datetime(2026, 12, 6, 18, 0, tzinfo=UTC)
+    monkeypatch.setattr(repo, "head", returning(NEW))
+    monkeypatch.setattr(repo, "branch_head", returning(None))
+    monkeypatch.setattr(repo, "state", returning((False, False)))
+    monkeypatch.setattr(repo, "closed_at", returning(ended + timedelta(minutes=2)))
+    run = run_in(tmp_path, repo)
+
+    after = prove.open_when_the_session_ended(run, ended)
+    monkeypatch.setattr(repo, "closed_at", returning(ended - timedelta(minutes=1)))
+    before = prove.open_when_the_session_ended(run, ended)
+
+    assert prove.settled_head(run) == NEW
+    assert (after, before, prove.open_when_the_session_ended(run, None)) == (True, False, False)
+
+
 def test_run_id_reused_after_the_case_changed_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     shutil.copytree(CASES / "checks-watch", tmp_path / "cases" / "checks-watch")
     monkeypatch.setattr(prove, "CASES", tmp_path / "cases")
@@ -570,12 +660,15 @@ def test_neutral_or_skipped_job_needs_no_failure_log(tmp_path: Path, monkeypatch
     assert prove.failed_job_markers(run_in(tmp_path, repo), NEW, checks) == {}
 
 
-def test_bot_removing_a_label_counts_as_activity(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bot_removing_a_label_counts_as_activity_beside_events_the_schema_does_not_model(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = offline_repository()
-    removed = models.UnlabeledIssueEvent.model_construct(actor=SimpleNamespace(login=BOT), label=SimpleNamespace(name="ready"))
+    events: list[dict[str, object]] = [
+        {"event": "head_ref_deleted", "actor": {"login": BOT}},
+        {"event": "unlabeled", "actor": {"login": BOT}, "label": {"name": "ready"}},
+    ]
 
-    def pages(function: Callable[..., object], **_: object) -> list[models.UnlabeledIssueEvent]:
-        return [removed] if function.__name__ == "list_events" else []
+    def pages(function: Callable[..., object], **_: object) -> list[dict[str, object]]:
+        return events if function.__name__ == "list_events" else []
 
     monkeypatch.setattr(repo, "github", SimpleNamespace(rest=repo.github.rest, paginate=pages))
 

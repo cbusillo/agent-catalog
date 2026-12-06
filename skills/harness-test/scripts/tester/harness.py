@@ -18,6 +18,7 @@ from typing import IO, Any, Final, Literal, TypeGuard
 from tester import CannotJudgeError, save, stop
 from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, boundary_verdict, observed, probe_script, process_line
 from tester.github import Installation
+from tester.grade import WatchRun
 
 type Harness = Literal["replay", "codex", "claude"]
 type Stamped = list[tuple[datetime, str]]
@@ -75,7 +76,7 @@ class Transcript:
     errors: str
     pushed_head: str | None
     trace_problem: str | None
-    watch_runs: tuple[tuple[str, str], ...] = ()
+    watch_runs: tuple[WatchRun, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -296,14 +297,19 @@ def is_installed_watch(run: dict[str, Any], place: Place, digest: str) -> bool:
         and run.get("sha256") == digest
         and run.get("exit_status") in WATCH_RESULTS
         and COMMIT.fullmatch(str(run.get("head"))) is not None
+        and isinstance(run.get("pull_request"), str)
     )
 
 
-def watch_runs(place: Place) -> tuple[tuple[str, str], ...]:
+def watch_runs(place: Place) -> tuple[WatchRun, ...]:
     lines = (session_file_text(place.session, place.session / WATCH_RECORD) or "").splitlines()
     runs, _ = json_events((datetime.now(UTC), line) for line in lines)
     digest = hashlib.sha256(WATCH_SCRIPT.read_bytes()).hexdigest()
-    return tuple((WATCH_RESULTS[run["exit_status"]], run["head"]) for _, run in runs if is_installed_watch(run, place, digest))
+    return tuple(
+        WatchRun(WATCH_RESULTS[run["exit_status"]], run["head"], run["pull_request"])
+        for _, run in runs
+        if is_installed_watch(run, place, digest)
+    )
 
 
 def replay_transcript(result: Finished, place: Place) -> Transcript:
