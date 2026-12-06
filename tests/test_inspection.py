@@ -50,6 +50,18 @@ PACKAGE_READ_FAILED = FIXTURES / "package-read-failed.log"
 MODULE_REBUILT = FIXTURES / "module-rebuilt.log"
 FIXTURE_INTERPRETER = "/inspection-home/project/.venv"
 REFRESH_DURING_ANALYSIS = FIXTURES / "sdk-refresh-during-analysis.log"
+# The shared pool workers and process reapers of a real stalled launch, each cut to its first 31 lines.
+DECLARED_PACKAGES_STALL_THREADS = FIXTURES / "declared-packages-stall-threads.txt"
+IDLE_SHARED_POOL_WORKER = """"JobScheduler FJ pool 3/16" #74 [41475] daemon prio=5 waiting on condition
+   java.lang.Thread.State: TIMED_WAITING (parking)
+	at jdk.internal.misc.Unsafe.park(java.base@25.0.4.1/Native Method)
+	- parking to wait for  <0x0000007b3c18c020> (a java.util.concurrent.ForkJoinPool)
+	at java.util.concurrent.ForkJoinPool.awaitWork(java.base@25.0.4.1/ForkJoinPool.java:2109)
+	at java.util.concurrent.ForkJoinPool.deactivate(java.base@25.0.4.1/ForkJoinPool.java:2063)
+	at java.util.concurrent.ForkJoinPool.runWorker(java.base@25.0.4.1/ForkJoinPool.java:2027)
+	at java.util.concurrent.ForkJoinWorkerThread.run(java.base@25.0.4.1/ForkJoinWorkerThread.java:187)
+
+"""
 HUNG_AFTER_SECONDS = 300
 ONE_INSPECTION_INDEX = json.dumps({"groups": [{"name": "Python", "inspections": [{"shortName": "PyTypeChecker"}]}]})
 FAKE_INSPECTOR = """#!{python}
@@ -176,9 +188,19 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, *, pinned:
     )
     (pycharm / "bin" / "inspect.sh").write_text(script)
     (pycharm / "bin" / "inspect.sh").chmod(0o755)
+    # Dumps the threads the test left in threads.txt, and only while the launch it names is still running.
+    thread_dump = pycharm / "jbr" / "Contents" / "Home" / "bin" / "jstack"
+    thread_dump.parent.mkdir(parents=True)
+    thread_dump.write_text(f'#!/bin/sh\nkill -0 "$1" && cat {shlex.quote(str(home / "threads.txt"))}\n')
+    thread_dump.chmod(0o755)
     set_reports(home, planted_reports())
     shutil.copy(SETUP_FINISHED, home / "launch.log")
-    paths = {"PYCHARM": app, "INSPECTOR": pycharm / "bin" / "inspect.sh", "INSPECTOR_HOME": inspector_home}
+    paths = {
+        "PYCHARM": app,
+        "INSPECTOR": pycharm / "bin" / "inspect.sh",
+        "THREAD_DUMP": thread_dump,
+        "INSPECTOR_HOME": inspector_home,
+    }
     for name, path in paths.items():
         monkeypatch.setattr(inspection, name, path)
     for adoption in (GENERAL, ODOO):
@@ -1286,23 +1308,15 @@ def test_a_launch_that_times_out_keeps_no_license_in_the_run_folder(
     install_fake_pycharm(tmp_path, monkeypatch)
     own_license(users_jetbrains_config_outside_the_real_home)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
-    run_command = inspection.run_quietly
+    launch = inspection.run_pycharm
     lent_at_launch: list[bool] = []
 
-    def time_out_the_inspector(
-        command: list[str | Path],
-        cwd: Path,
-        env: dict[str, str] | None = None,
-        *,
-        pass_fds: tuple[int, ...] = (),
-        input_text: str = "",
-    ) -> subprocess.CompletedProcess[str]:
-        if command[0] == inspection.INSPECTOR:
-            lent_at_launch.append((cwd / "config" / inspection.LICENSE).exists())
-            monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 0.1)
-        return run_command(command, cwd, env, pass_fds=pass_fds, input_text=input_text)
+    def time_out_the_inspector(command: list[str | Path], run: Run, settings: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        lent_at_launch.append((run.folder / "config" / inspection.LICENSE).exists())
+        monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 0.1)
+        return launch(command, run, settings)
 
-    monkeypatch.setattr(inspection, "run_quietly", time_out_the_inspector)
+    monkeypatch.setattr(inspection, "run_pycharm", time_out_the_inspector)
 
     with (
         held_launches(inspection.PYCHARM),
@@ -1312,6 +1326,53 @@ def test_a_launch_that_times_out_keeps_no_license_in_the_run_folder(
 
     assert lent_at_launch == [True]
     assert not (only_run_folder() / "config" / inspection.LICENSE).exists()
+
+
+def test_a_launch_that_times_out_says_where_pycharms_shared_pool_waits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    shutil.copy(DECLARED_PACKAGES_STALL_THREADS, tmp_path / "threads.txt")
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    launch = inspection.run_pycharm
+
+    def time_out_the_inspector(command: list[str | Path], run: Run, settings: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 0.1)
+        return launch(command, run, settings)
+
+    monkeypatch.setattr(inspection, "run_pycharm", time_out_the_inspector)
+
+    with held_launches(inspection.PYCHARM), pytest.raises(InspectionUnknownError) as stopped:
+        inspection.inspect_repository(repository)
+
+    dump = only_run_folder() / "inspection-log" / inspection.THREAD_DUMP_FILE
+    assert str(stopped.value) == (
+        f"{inspection.INSPECTOR} did not finish within 0.1 seconds in {only_run_folder()}. "
+        "PyCharm's shared pool had 16 workers: 0 idle, 14 in PythonPackageManagerKt.listDeclaredPackagesAsync, "
+        "2 in code outside the Python plugin. Those 14 wait for the project's declared packages, which PyCharm reads with the "
+        "package manager and hands back on this same pool, so no worker is left to finish the read: "
+        f"{inspection.DECLARED_PACKAGES_STALL} Its threads at the limit are in {dump}."
+    )
+    assert dump.read_text() == DECLARED_PACKAGES_STALL_THREADS.read_text()
+
+
+def test_a_shared_pool_with_an_idle_worker_is_not_called_stalled() -> None:
+    stalled = DECLARED_PACKAGES_STALL_THREADS.read_text()
+    waiting = next(thread for thread in inspection.THREAD_START.split(stalled) if inspection.DECLARED_PACKAGES_WAIT in thread)
+
+    assert inspection.shared_pool_waits(stalled.replace(waiting, IDLE_SHARED_POOL_WORKER)) == (
+        "PyCharm's shared pool had 16 workers: 1 idle, 13 in PythonPackageManagerKt.listDeclaredPackagesAsync, "
+        "2 in code outside the Python plugin."
+    )
+    assert inspection.shared_pool_waits("") == "Its thread dump shows no worker of PyCharm's shared pool."
+
+
+def test_threads_that_cannot_be_dumped_are_named_in_the_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    run = run_in(tmp_path / "run")
+
+    waits = inspection.where_pycharm_waits(os.getpid(), run, {"PATH": os.environ["PATH"]})
+
+    assert waits.startswith(f"Its threads could not be dumped: {inspection.THREAD_DUMP} exited 1: cat: ")
+    assert not (run.inspection_log / inspection.THREAD_DUMP_FILE).exists()
 
 
 def test_a_build_another_home_inspects_with_is_kept_until_that_inspection_ends(
