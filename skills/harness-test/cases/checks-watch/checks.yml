@@ -1,0 +1,26 @@
+name: checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fast:
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 20
+
+  slow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Wait, print the head commit's marker in color, then pass or fail as outcome.txt says
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          { read -r outcome; read -r seconds; } < outcome.txt
+          sleep "$seconds"
+          printf '\033[31mTESTER-MARKER %s\033[0m\n' "$HEAD_SHA"
+          test "$outcome" = pass

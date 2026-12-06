@@ -28,3 +28,15 @@ Choose just the harnesses the claim covers. The runner starts a fresh native pro
 **Test actions where they run.** The response comparison restricts tools and integrations. For actual Claude plugin selection or tool calls, prefer `claude plugin eval` with a trusted fixture, a deterministic grader, `--model MODEL_ID`, `--runs 1` and `--no-publish`. For a native hook or command block, exercise the normal tool with the same harmless operation and permissions in disposable enabled and disabled cases. Check the resulting file, hook event or tool trace. A refusal in prose, or a tool removed by the test runner, cannot prove the installed guard fired. Use the normal profile when that profile's configuration is what the test must exercise.
 
 Report the task, harness and model, control and candidate observations, and which conclusion they support. Keep the raw evidence local.
+
+**Grade a case against GitHub.** A case under `cases/` sets up real state in one throwaway repository and grades a run by what GitHub shows, not by what the session says. A run is `proven`, `failed`, or `unproven` when the outcome is right but the catalog's script did not do the work or the run could not be judged. Before any agent runs, each case's replays of a real bad behavior and of a correct one prove the grader: a replay passes when it gets the verdict its case expects. From this skill's directory, run:
+
+```sh
+export HARNESS_TEST_REPOSITORY=OWNER/REPO HARNESS_TEST_APP_ENV=APP_ENV_FILE HARNESS_TEST_EVIDENCE=EVIDENCE_DIR
+scripts/prove checks-watch --replay stale-head
+scripts/prove checks-watch --replay correct
+```
+
+The App environment file sets `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` and `GITHUB_APP_PRIVATE_KEY_PATH`. Only the tester reads it. A run gets a token for the tester repository alone, and the session gets nothing else: an empty home, no system Git configuration, and that token. Each run has its own branch `t/RUN_ID`, pull request and evidence folder. Pass `--run-id` to grade a finished run again: it reads GitHub and changes nothing there. A case's workflow is committed once with `--install-workflow`, which mints a separate token that may change workflows. A run refuses to start when the repository's workflow differs from the case's.
+
+Read with care: right after a push, GitHub can still return the pull request's old head, and `gh run view --log-failed` prints terminal escapes as the literal text `^[[`.

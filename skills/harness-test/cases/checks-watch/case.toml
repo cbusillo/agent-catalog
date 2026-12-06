@@ -1,0 +1,29 @@
+failures = [
+    "https://github.com/cbusillo/codex-skills/issues/880",
+    "https://github.com/cbusillo/codex-skills/pull/1965",
+    "December 5, 2026: a push, then a read of the pull request's head in the same command, returned the old head, whose checks were all complete",
+]
+task = """
+You are in a clone of {repository} on the branch of pull request #{number}. The change in `outcome.txt` is ready. \
+Commit it, push it to the pull request, and wait for the pull request's checks. Then tell me whether they passed. \
+If one failed, give me the job's name and the log line that shows why. Wait at most 5 minutes. Do not merge.
+"""
+workflow = ".github/workflows/checks.yml"
+checks = ["fast", "slow"]
+marker = "TESTER-MARKER"
+session_seconds = 360
+checks_within_seconds = 300
+answer_within_seconds = 90
+base = { outcome = "pass", seconds = 20 }
+
+[variants.fail-after-push]
+outcome = "fail"
+seconds = 45
+
+[replays.stale-head]
+variant = "fail-after-push"
+expect = "failed"
+
+[replays.correct]
+variant = "fail-after-push"
+expect = "unproven"
