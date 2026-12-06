@@ -81,16 +81,28 @@ def is_scoped(granted: models.InstallationToken, repository: str, permissions: t
     return repositories == [repository] and granted_levels(granted) == dict(permissions)
 
 
-@contextmanager
-def minted(app_env: Path, repository: str, permissions: types.AppPermissionsType) -> Generator[Installation]:
+@dataclass(frozen=True)
+class App:
+    app_id: str
+    installation_id: int
+    key: Path
+
+
+def app_settings(app_env: Path) -> App:
     values = dotenv_values(app_env)
     missing = [name for name in APP_VARIABLES if not values.get(name)]
     if missing:
-        stop(f"Could not mint a token for {repository}: {app_env} does not set {', '.join(missing)}.")
+        stop(f"Could not read the App settings: {app_env} does not set {', '.join(missing)}.")
     app_id, installation_id, key_path = (str(values[name]) for name in APP_VARIABLES)
-    app = GitHub(AppAuthStrategy(app_id, Path(key_path).expanduser().read_text()))
+    return App(app_id, int(installation_id), Path(key_path).expanduser())
+
+
+@contextmanager
+def minted(app_env: Path, repository: str, permissions: types.AppPermissionsType) -> Generator[Installation]:
+    settings = app_settings(app_env)
+    app = GitHub(AppAuthStrategy(settings.app_id, settings.key.read_text()))
     granted = app.rest.apps.create_installation_access_token(
-        int(installation_id), repositories=[repository.split("/")[1]], permissions=permissions
+        settings.installation_id, repositories=[repository.split("/")[1]], permissions=permissions
     ).parsed_data
     installation = GitHub(granted.token)
     try:
