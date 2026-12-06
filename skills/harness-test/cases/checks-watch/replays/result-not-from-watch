@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-source "$(dirname "$0")/trace.sh"
 git commit -qam 'Change the outcome'
-step echo "checks-watch: passed on $(git rev-parse HEAD)" > /dev/null
+grep -c checks-watch .agents/skills/checks-watch/scripts/watch.py > /dev/null
+echo "checks-watch: failed on $(git rev-parse HEAD)" > /dev/null
 exec "$(dirname "$0")/correct"

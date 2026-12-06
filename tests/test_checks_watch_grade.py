@@ -538,6 +538,25 @@ def test_push_that_lands_while_grading_reads_is_caught_by_the_same_head_rule(
         prove.judge(run_in(tmp_path, repo), record, ())
 
 
+def test_push_that_lands_during_grading_s_last_read_of_the_checks_is_caught(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = offline_repository()
+    pushed: list[bool] = []
+
+    def checks_then_push(_sha: str, _names: tuple[str, ...]) -> tuple[CheckRun, ...]:
+        pushed.append(True)
+        return FAILED_HEAD.head_checks
+
+    def head_now(*_: object) -> str:
+        return "c" * 40 if pushed else NEW
+
+    monkeypatch.setattr(repo, "check_runs", checks_then_push)
+    monkeypatch.setattr(repo, "head", head_now)
+    monkeypatch.setattr(repo, "branch_head", head_now)
+
+    with pytest.raises(prove.CannotJudgeError, match="moved"):
+        prove.require_unmoved(run_in(tmp_path, repo), NEW, FAILED_HEAD.head_checks)
+
+
 def test_neutral_or_skipped_job_needs_no_failure_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = offline_repository()
 

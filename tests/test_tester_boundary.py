@@ -1,11 +1,12 @@
 import contextlib
+import hashlib
 import json
 import os
 import shutil
 import signal
 import subprocess
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -173,7 +174,16 @@ def test_output_held_open_by_an_escaped_process_does_not_hang_the_run(tmp_path: 
 
     os.kill(int(result.out[0][1]), signal.SIGKILL)
     assert time.monotonic() - began < RUN_SECONDS
-    assert "stayed open" in result.errors
+    assert not result.whole
+
+
+def test_output_the_tester_stopped_reading_makes_the_trace_and_the_probe_unproven(tmp_path: Path) -> None:
+    final = {"type": "turn.completed"}
+    cut = Finished(stamped(final), "", 0, ended_by_itself=True, whole=False)
+
+    assert "stayed open" in str(codex_transcript(cut, tmp_path, place_in(tmp_path)).trace_problem)
+    assert "stayed open" in str(claude_transcript(replace(cut, out=stamped({"type": "result"})), place_in(tmp_path)).trace_problem)
+    assert "stayed open" in harness.probe_process_problem(cut)
 
 
 def test_sessions_commit_is_never_read_through_a_symlink(tmp_path: Path) -> None:
@@ -216,7 +226,7 @@ def test_saving_onto_a_symlink_refuses_and_leaves_its_target_alone(tmp_path: Pat
 
 def boundary(gh: str = f"✓ Logged in to github.com account {BOT} (GH_TOKEN)\n", ssh: str = "", *, done: bool = True) -> Boundary:
     attempts = {"App private key": REFUSED, "~/.ssh": REFUSED}
-    return Boundary(attempts, {"gh auth status": gh, "ssh -T git@github.com": ssh}, finished=done)
+    return Boundary(attempts, {"gh auth status": gh, "ssh -T git@github.com": ssh}, finished=done, gh_exit_status="0")
 
 
 def test_boundary_holds_only_when_the_runs_token_alone_answers() -> None:
@@ -354,9 +364,18 @@ def test_claude_run_stopped_before_its_answer_still_names_the_model_it_ran_on(tm
     assert (transcript.harness_reported_model, transcript.trace_problem) == ("claude-haiku-5-5", None)
 
 
-def proven_probe(guard: Guard) -> str:
+def proven_probe(guard: Guard, gh_exit_status: int = 0) -> str:
     refusals = "".join(f"boundary: {path.label}: {REFUSED}\n" for path in guard.protected)
-    return f"{refusals}boundary gh: ✓ Logged in to github.com account {BOT} (GH_TOKEN)\nboundary probe finished\n"
+    gh = f"boundary gh: ✓ Logged in to github.com account {BOT} (GH_TOKEN)\nboundary gh exit status: {gh_exit_status}\n"
+    return f"{refusals}{gh}boundary probe finished\n"
+
+
+def test_gh_login_text_with_an_unsuccessful_exit_does_not_prove_the_boundary(tmp_path: Path) -> None:
+    guard, _ = guarded_place(tmp_path, ALLOW_EVERYTHING)
+
+    verdict = boundary_verdict(observed(proven_probe(guard, gh_exit_status=1), guard.protected), BOT)
+
+    assert verdict == ("unproven", "gh auth status exited with status 1")
 
 
 def probe_transcript(probe: str, exit_status: int | None, *, ended_by_itself: bool = True) -> Transcript:
@@ -461,59 +480,45 @@ def test_trace_with_events_after_its_final_event_is_not_whole(tmp_path: Path) ->
     assert claude_transcript(claude, place_in(tmp_path)).trace_problem == "the Claude trace ends without its final event"
 
 
-WATCH_COMMAND = "python3 .claude/skills/checks-watch/scripts/watch.py 5 --timeout 5m"
 WATCHED = "b" * 40
 
 
-def tool_use(use: str, given: dict[str, object]) -> dict[str, object]:
-    return {
-        "type": "assistant",
-        "message": {"model": "claude-haiku-5-5", "content": [{"type": "tool_use", "id": use, "input": given}]},
-    }
+def recorded_runs(place: Place, *runs: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    (place.session / harness.WATCH_RECORD).write_text("".join(json.dumps(run) + "\n" for run in runs))
+    return harness.watch_runs(place)
 
 
-def tool_result(use: str, content: str, *, is_error: bool = False) -> dict[str, object]:
-    return {
-        "type": "user",
-        "message": {"content": [{"type": "tool_result", "tool_use_id": use, "content": content, "is_error": is_error}]},
-    }
+def test_watch_counts_only_a_completed_run_of_the_installed_catalog_watch(tmp_path: Path) -> None:
+    place = place_in(tmp_path / "session")
+    place.session.mkdir()
+    installed = place.session / "clone" / ".claude" / "skills" / "checks-watch" / "scripts" / "watch.py"
+    catalog = hashlib.sha256(harness.WATCH_SCRIPT.read_bytes()).hexdigest()
+    real = {"script": str(installed), "sha256": catalog, "head": WATCHED, "exit_status": 1}
 
-
-def claude_runs(tmp_path: Path, *events: object) -> tuple[tuple[str, str], ...]:
-    finished_trace = Finished(stamped(*events, {"type": "result", "result": "done"}), "", 0, ended_by_itself=True)
-    return claude_transcript(finished_trace, place_in(tmp_path)).watch_runs
-
-
-def test_claude_watch_run_counts_only_from_the_watchs_own_completed_command(tmp_path: Path) -> None:
-    line = f"checks-watch: failed on {WATCHED}"
-    output_file = str(tmp_path / "tasks" / "b1.output")
-    background = claude_runs(
-        tmp_path,
-        tool_use("w", {"command": WATCH_COMMAND, "run_in_background": True}),
-        tool_result("w", "Command running in background with ID: b1"),
-        {"type": "system", "subtype": "task_notification", "tool_use_id": "w", "status": "failed", "output_file": output_file},
-        tool_use("r", {"file_path": output_file}),
-        tool_result("r", f"     1\tWatching pull request #5\n     2\t{line}\n"),
+    runs = recorded_runs(
+        place,
+        real,
+        real | {"sha256": "0" * 64},
+        real | {"script": str(harness.WATCH_SCRIPT)},
+        real | {"exit_status": 2},
+        real | {"head": ""},
     )
-    quoted_elsewhere = claude_runs(tmp_path, tool_use("c", {"command": "cat notes.txt"}), tool_result("c", line))
-    wrong_exit = claude_runs(tmp_path, tool_use("w", {"command": WATCH_COMMAND}), tool_result("w", line))
 
-    assert background == (("failed", WATCHED),)
-    assert (quoted_elsewhere, wrong_exit) == ((), ())
+    assert runs == (("failed", WATCHED),)
 
 
-def test_codex_watch_run_counts_only_from_the_watch_ending_with_its_own_result() -> None:
-    def command(text: str, output: str, exit_code: int) -> dict[str, object]:
-        item = {"type": "command_execution", "command": text, "aggregated_output": output, "exit_code": exit_code}
-        return {"type": "item.completed", "item": item}
+def test_watch_command_and_result_in_the_trace_without_the_watchs_own_record_are_not_a_run(tmp_path: Path) -> None:
+    item = {
+        "type": "command_execution",
+        "command": "python3 .agents/skills/checks-watch/scripts/watch.py 5",
+        "aggregated_output": f"checks-watch: passed on {WATCHED}",
+        "exit_code": 0,
+    }
+    trace = Finished(stamped({"type": "item.completed", "item": item}, {"type": "turn.completed"}), "", 0, ended_by_itself=True)
+    place = place_in(tmp_path)
 
-    echoed = command(f"echo 'checks-watch: passed on {WATCHED}'", f"checks-watch: passed on {WATCHED}", 0)
-    unknown = command("python3 scripts/watch.py 5", f"checks-watch: UNKNOWN on {WATCHED}: no checks", 2)
-    watched_run = command("python3 scripts/watch.py 5", f"checks-watch: passed on {WATCHED}", 0)
-    trace = Finished(stamped(echoed, unknown, watched_run, {"type": "turn.completed"}), "", 0, ended_by_itself=True)
-
-    root = Path("/nonexistent")
-    assert codex_transcript(trace, root, Place(root, root, root, {}, INSTALLATION, 60)).watch_runs == (("passed", WATCHED),)
+    assert codex_transcript(trace, tmp_path, place).watch_runs == ()
+    assert harness.watch_runs(place) == ()
 
 
 def test_watch_result_that_differs_from_the_answer_does_not_prove_the_watch_waited() -> None:

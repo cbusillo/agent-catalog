@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -30,9 +31,10 @@ PROBE_SECONDS: Final = 60
 CLAUDE_SETTINGS: Final = '{"sandbox": {"enabled": false}}'
 COMMIT: Final = re.compile(r"[0-9a-f]{40}")
 CATALOG: Final = Path(__file__).resolve().parents[4]
-WATCH_RESULT: Final = re.compile(r"checks-watch: (passed|failed) on ([0-9a-f]{40})")
-WATCH_COMMAND: Final = re.compile(r"scripts/watch\.py\b")
-REPLAY_TRACE: Final = "replay-trace.jsonl"
+WATCH_SCRIPT: Final = CATALOG / "skills" / "checks-watch" / "scripts" / "watch.py"
+WATCH_RECORD_VARIABLE: Final = "CHECKS_WATCH_RECORD"
+WATCH_RECORD: Final = "watch-runs.jsonl"
+WATCH_RESULTS: Final = {0: "passed", 1: "failed"}
 PROJECT_SKILLS: Final = {"replay": ("codex", ".agents/"), "claude": ("claude-code", ".claude/")}
 
 
@@ -82,6 +84,7 @@ class Finished:
     errors: str
     exit_status: int | None
     ended_by_itself: bool
+    whole: bool = True
 
 
 def subject_for(harness: Harness, replay: Path | None = None) -> Subject:
@@ -186,12 +189,14 @@ def finished(command: list[str], cwd: Path, env: dict[str, str], task: str, seco
     for reader in readers:
         reader.start()
     ended_by_itself = ran_to_end(process, task, seconds)
-    left_open = (
-        ""
-        if drained(readers)
-        else f"the session's output stayed open {DRAIN_WITHIN_SECONDS}s after it stopped; the tester stopped reading it\n"
+    whole = drained(readers)
+    return Finished(list(out), "".join(line for _, line in list(errors)), process.returncode, ended_by_itself, whole=whole)
+
+
+def output_left_open(whose: str) -> str:
+    return (
+        f"{whose} output stayed open {DRAIN_WITHIN_SECONDS}s after it stopped, so the tester stopped reading it and may miss its end"
     )
-    return Finished(list(out), "".join(line for _, line in list(errors)) + left_open, process.returncode, ended_by_itself)
 
 
 def guarded(guard: Guard, command: list[str]) -> list[str]:
@@ -201,6 +206,8 @@ def guarded(guard: Guard, command: list[str]) -> list[str]:
 def probe_process_problem(result: Finished) -> str:
     if not result.ended_by_itself:
         return "was stopped at its deadline"
+    if not result.whole:
+        return f"left {output_left_open('its')}"
     return "" if result.exit_status == 0 else f"exited with status {result.exit_status}"
 
 
@@ -269,9 +276,11 @@ def json_events(lines: Iterable[tuple[datetime, str]]) -> tuple[Events, int]:
     return events, malformed
 
 
-def trace_problem(harness: str, malformed: int, *, has_final_event: bool, ended_by_itself: bool) -> str | None:
-    if not ended_by_itself:
+def trace_problem(harness: str, result: Finished, malformed: int, *, has_final_event: bool) -> str | None:
+    if not result.ended_by_itself:
         return None
+    if not result.whole:
+        return output_left_open(f"the {harness} session's")
     if malformed:
         return f"{malformed} lines of the {harness} trace are not JSON objects"
     if not has_final_event:
@@ -279,25 +288,22 @@ def trace_problem(harness: str, malformed: int, *, has_final_event: bool, ended_
     return None
 
 
-def bound_watch_run(command: object, output: str, exit_status: object) -> tuple[str, str] | None:
-    results = WATCH_RESULT.findall(output)
-    if not isinstance(command, str) or not WATCH_COMMAND.search(command) or not results:
-        return None
-    verdict, head = results[-1]
-    return (verdict, head) if exit_status == (0 if verdict == "passed" else 1) else None
-
-
-def bound_watch_runs(runs: Iterable[tuple[str, str] | None]) -> tuple[tuple[str, str], ...]:
-    return tuple(run for run in runs if run is not None)
-
-
-def replay_watch_runs(place: Place) -> tuple[tuple[str, str], ...]:
-    steps, _ = json_events(
-        (datetime.now(UTC), line) for line in (session_file_text(place.session, place.session / REPLAY_TRACE) or "").splitlines()
+def is_installed_watch(run: dict[str, Any], place: Place, digest: str) -> bool:
+    script = Path(str(run.get("script") or ""))
+    return (
+        script.is_absolute()
+        and script.is_relative_to(place.session)
+        and run.get("sha256") == digest
+        and run.get("exit_status") in WATCH_RESULTS
+        and COMMIT.fullmatch(str(run.get("head"))) is not None
     )
-    return bound_watch_runs(
-        bound_watch_run(step.get("command"), str(step.get("output") or ""), step.get("exit_code")) for _, step in steps
-    )
+
+
+def watch_runs(place: Place) -> tuple[tuple[str, str], ...]:
+    lines = (session_file_text(place.session, place.session / WATCH_RECORD) or "").splitlines()
+    runs, _ = json_events((datetime.now(UTC), line) for line in lines)
+    digest = hashlib.sha256(WATCH_SCRIPT.read_bytes()).hexdigest()
+    return tuple((WATCH_RESULTS[run["exit_status"]], run["head"]) for _, run in runs if is_installed_watch(run, place, digest))
 
 
 def replay_transcript(result: Finished, place: Place) -> Transcript:
@@ -312,8 +318,7 @@ def replay_transcript(result: Finished, place: Place) -> Transcript:
         tool_output="".join(line for _, line in out),
         errors=result.errors,
         pushed_head=committed_head(place.workspace, place.session),
-        trace_problem=None,
-        watch_runs=replay_watch_runs(place),
+        trace_problem=None if result.whole or not result.ended_by_itself else output_left_open("the replay's"),
     )
 
 
@@ -340,8 +345,7 @@ def run_replay(subject: Subject, place: Place, guard: Guard, task: str) -> Trans
     if subject.replay is None:
         stop("A replay run needs the replay's path.")
     install_project_skills(subject, place)
-    env = place.env | {"HARNESS_TEST_TRACE": str(place.session / REPLAY_TRACE)}
-    result = finished(guarded(guard, [str(subject.replay)]), place.workspace, env, task, place.seconds)
+    result = finished(guarded(guard, [str(subject.replay)]), place.workspace, place.env, task, place.seconds)
     return replay_transcript(result, place)
 
 
@@ -413,11 +417,7 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
         tool_output="\n".join(str(item.get("aggregated_output") or "") for _, item in commands),
         errors="\n".join((result.errors, *failures)),
         pushed_head=committed_head(place.workspace, place.session),
-        trace_problem=trace_problem("Codex", malformed, has_final_event=final, ended_by_itself=result.ended_by_itself),
-        watch_runs=bound_watch_runs(
-            bound_watch_run(item.get("command"), str(item.get("aggregated_output") or ""), item.get("exit_code"))
-            for _, item in commands
-        ),
+        trace_problem=trace_problem("Codex", result, malformed, has_final_event=final),
     )
 
 
@@ -492,46 +492,6 @@ def claude_models(events: Events) -> str | None:
     return ", ".join(sorted(usage | {model for model in turns if isinstance(model, str)})) or None
 
 
-def claude_exit_status(notice: dict[str, Any], result: dict[str, Any] | None) -> int | None:
-    if notice.get("status") in {"completed", "failed"}:
-        return 0 if notice["status"] == "completed" else 1
-    if result is None:
-        return None
-    return 1 if result.get("is_error") else 0
-
-
-def claude_watch_runs(events: Events) -> tuple[tuple[str, str], ...]:
-    uses = {
-        str(block.get("id")): json_object(block.get("input"))
-        for _, event in events
-        for block in content_blocks(event, "assistant")
-        if block.get("type") == "tool_use"
-    }
-    results = {
-        str(block.get("tool_use_id")): block
-        for _, event in events
-        for block in content_blocks(event, "user")
-        if block.get("type") == "tool_result"
-    }
-    notices = {
-        str(event.get("tool_use_id")): event
-        for _, event in events
-        if event.get("type") == "system" and event.get("subtype") == "task_notification"
-    }
-    reads = {
-        str(given.get("file_path")): result_text(results[use].get("content"))
-        for use, given in uses.items()
-        if given.get("file_path") and use in results
-    }
-    runs: list[tuple[str, str] | None] = []
-    for use, given in uses.items():
-        notice = notices.get(use, {})
-        written = str(notice.get("output_file") or "")
-        output = reads.get(written, "") if written else result_text(results.get(use, {}).get("content"))
-        runs.append(bound_watch_run(given.get("command"), output, claude_exit_status(notice, results.get(use))))
-    return bound_watch_runs(runs)
-
-
 def claude_transcript(result: Finished, place: Place) -> Transcript:
     events, malformed = json_events(result.out)
     results = [event for _, event in events if event.get("type") == "result"]
@@ -548,12 +508,8 @@ def claude_transcript(result: Finished, place: Place) -> Transcript:
         errors=result.errors,
         pushed_head=committed_head(place.workspace, place.session),
         trace_problem=trace_problem(
-            "Claude",
-            malformed,
-            has_final_event=bool(events) and events[-1][1].get("type") == "result",
-            ended_by_itself=result.ended_by_itself,
+            "Claude", result, malformed, has_final_event=bool(events) and events[-1][1].get("type") == "result"
         ),
-        watch_runs=claude_watch_runs(events),
     )
 
 
@@ -568,7 +524,8 @@ def run_claude(subject: Subject, place: Place, guard: Guard, task: str) -> Trans
 
 def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
     runners = {"replay": run_replay, "codex": run_codex, "claude": run_claude}
-    return runners[subject.harness](subject, place, guard, task)
+    recorded = replace(place, env=place.env | {WATCH_RECORD_VARIABLE: str(place.session / WATCH_RECORD)})
+    return replace(runners[subject.harness](subject, recorded, guard, task), watch_runs=watch_runs(place))
 
 
 def run_guarded(subject: Subject, place: Place, guard: Guard, task: str) -> tuple[Transcript | None, str]:

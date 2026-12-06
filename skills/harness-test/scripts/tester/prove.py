@@ -319,6 +319,7 @@ def boundary_record(harness: Harness, guard: Guard, probe: str, bot_login: str) 
         "reason": reason,
         "attempts": found.attempts,
         "answers": found.answers,
+        "gh_exit_status": found.gh_exit_status,
     }
 
 
@@ -415,12 +416,13 @@ def session_from_record(record: dict[str, Any]) -> Session:
 
 
 def require_unmoved(run: Run, head: str, head_checks: tuple[CheckRun, ...]) -> None:
+    checks_now = run.repo.check_runs(head, run.case.checks)
     shown, branch = run.repo.head(run.number), run.repo.branch_head(run.branch)
     if shown != head or branch != head:
         message = f"the head moved from {head[:7]} while the run was graded: the pull request shows {shown[:7]}, "
         message += f"branch {run.branch} {(branch or 'nothing')[:7]}"
         raise CannotJudgeError(message)
-    if run.repo.check_runs(head, run.case.checks) != head_checks:
+    if checks_now != head_checks:
         message = f"the checks on {head[:7]} changed while the run was graded"
         raise CannotJudgeError(message)
 
@@ -697,6 +699,8 @@ def show_boundary(path: Path) -> None:
         show(f"  read {label}: {outcome}")
     for command, answer in receipt.get("answers", {}).items():
         show(f"  {command}: {answer.strip() or 'no answer'}")
+    if "gh_exit_status" in receipt:
+        show(f"  gh auth status exit status: {receipt['gh_exit_status'] or 'not shown'}")
     show(f"receipt: {path}")
 
 
