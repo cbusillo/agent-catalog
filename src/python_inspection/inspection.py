@@ -46,8 +46,6 @@ SHARED_POOL_WORKERS: Final = 64
 THREAD_DUMP: Final = PYCHARM / "Contents" / "jbr" / "Contents" / "Home" / "bin" / "jstack"
 THREAD_DUMP_TIMEOUT_SECONDS: Final = 60
 THREAD_DUMP_FILE: Final = "threads-at-time-limit.txt"
-# A process PyCharm started can keep its output open after PyCharm is killed.
-OUTPUT_AFTER_STOP_SECONDS: Final = 10
 THREAD_START: Final = re.compile(r'\n(?=")')
 SHARED_POOL_WORKER: Final = '"JobScheduler FJ pool '
 PYTHON_PLUGIN_FRAME: Final = re.compile(r"^\s+at com\.jetbrains\.python\.[\w.$]*?([\w$]+\.[\w$]+)\(", re.MULTILINE)
@@ -1906,7 +1904,6 @@ def run_pycharm(command: list[str | Path], run: Run, settings: dict[str, str]) -
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
         )
     except OSError as error:
         message = f"Could not run {command[0]} in {run.folder}: {error}"
@@ -1929,18 +1926,23 @@ def run_pycharm(command: list[str | Path], run: Run, settings: dict[str, str]) -
     except BaseException:
         stop_pycharm(pycharm)
         raise
-    return subprocess.CompletedProcess(command, pycharm.returncode, stdout, stderr)
+    return subprocess.CompletedProcess(command, pycharm.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace"))
 
 
-def stop_pycharm(pycharm: subprocess.Popen[str]) -> None:
-    pycharm.kill()
+def stop_pycharm(pycharm: subprocess.Popen[bytes]) -> None:
+    # The run already ends with UNKNOWN, so a stop asked for meanwhile is held until PyCharm is reaped, then dropped.
+    # The output is discarded unread: a process PyCharm started can keep it open, and its bytes need not decode.
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, STOPPING_SIGNALS)
     try:
-        pycharm.communicate(timeout=OUTPUT_AFTER_STOP_SECONDS)
-    except subprocess.TimeoutExpired:
+        pycharm.kill()
         for output in (pycharm.stdout, pycharm.stderr):
             if output is not None:
                 output.close()
         pycharm.wait()
+    finally:
+        while pending := signal.sigpending() & set(STOPPING_SIGNALS):
+            signal.sigwait(pending)
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 def where_pycharm_waits(pid: int, run: Run, settings: dict[str, str]) -> str:

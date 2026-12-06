@@ -1421,9 +1421,61 @@ def test_a_thread_dump_that_raises_still_stops_pycharm_and_answers_unknown(
         os.kill(dumped[0], 0)
 
 
+def recorded_dumps(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    dumped: list[int] = []
+
+    def dump(pid: int, _run: Run, _settings: dict[str, str]) -> str:
+        dumped.append(pid)
+        return "dumped"
+
+    monkeypatch.setattr(inspection, "where_pycharm_waits", dump)
+    return dumped
+
+
+def test_output_that_does_not_decode_leaves_the_time_limit_answer_and_its_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 0.1)
+    dumped = recorded_dumps(monkeypatch)
+
+    with pytest.raises(InspectionUnknownError, match=r"^/bin/sh did not finish within 0\.1 seconds in .*\. dumped$"):
+        inspection.run_pycharm(
+            ["/bin/sh", "-c", r"printf '\377\376' >&2; printf 'a\377'; exec sleep 60"], run_in(tmp_path / "run"), {}
+        )
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(dumped[0], 0)
+
+
+def test_output_that_does_not_decode_is_read_with_replacement_characters(tmp_path: Path) -> None:
+    finished = inspection.run_pycharm(["/bin/sh", "-c", r"printf 'a\377'; printf '\376b' >&2"], run_in(tmp_path / "run"), {})
+
+    assert (finished.returncode, finished.stdout, finished.stderr) == (0, "a\ufffd", "\ufffdb")
+
+
+def test_a_stop_signal_while_pycharm_is_being_stopped_leaves_the_time_limit_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 0.1)
+    dumped = recorded_dumps(monkeypatch)
+
+    def killed_and_stopped(process: subprocess.Popen[bytes]) -> None:
+        process.send_signal(signal.SIGKILL)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(subprocess.Popen, "kill", killed_and_stopped)
+
+    with inspection.signals_stop_the_run():
+        with pytest.raises(InspectionUnknownError, match=r"^/bin/sh did not finish within 0\.1 seconds in .*\. dumped$"):
+            inspection.run_pycharm(["/bin/sh", "-c", "exec sleep 60"], run_in(tmp_path / "run"), {})
+        time.sleep(0.1)
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(dumped[0], 0)
+
+
 def test_a_child_holding_pycharms_output_cannot_hold_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 0.1)
-    monkeypatch.setattr(inspection, "OUTPUT_AFTER_STOP_SECONDS", 0.5)
     holding_seconds = 60
     holder = tmp_path / "holder.pid"
 
