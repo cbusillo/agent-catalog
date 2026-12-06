@@ -1,0 +1,223 @@
+import base64
+import re
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from pathlib import Path
+from typing import Final
+
+from dotenv import dotenv_values
+from githubkit import AppAuthStrategy, GitHub
+from githubkit.exception import GitHubException, RequestFailed
+from githubkit.utils import UNSET
+from githubkit_schemas.latest import models, types  # pyright: ignore[reportMissingTypeStubs] a namespace package, so pyright skips its py.typed; the inline types resolve
+
+from tester import stop
+from tester.grade import CheckRun
+
+SESSION_PERMISSIONS: Final[types.AppPermissionsType] = {
+    "contents": "write",
+    "pull_requests": "write",
+    "issues": "write",
+    "checks": "read",
+    "actions": "read",
+}
+WORKFLOW_PERMISSIONS: Final[types.AppPermissionsType] = {"contents": "write", "workflows": "write"}
+APP_VARIABLES: Final = ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_PATH")
+TESTER_MARKER: Final = "agent-catalog-tester"
+TERMINAL_ESCAPE: Final = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
+
+
+@dataclass(frozen=True)
+class Installation:
+    token: str = field(repr=False)
+    bot_login: str
+    bot_email: str
+
+
+def describe_failure(error: GitHubException) -> str:
+    if isinstance(error, RequestFailed):
+        request = error.response.raw_request
+        return f"GitHub answered {error.response.status_code} {error.response.reason_phrase} to {request.method} {request.url.path}"
+    return f"could not reach GitHub: {error}"
+
+
+def is_missing(error: RequestFailed) -> bool:
+    return error.response.status_code == HTTPStatus.NOT_FOUND
+
+
+def decoded(content: models.ContentFile) -> str:
+    return base64.b64decode(content.content).decode()
+
+
+def marked_default_branch(full_name: str) -> str:
+    owner, name = full_name.split("/")
+    public = GitHub()
+    refusal = f"{full_name} is not a tester repository, so the tester refuses it: its default branch must hold a file "
+    refusal += f"{TESTER_MARKER} whose only line is {full_name}, readable without signing in."
+    try:
+        branch = public.rest.repos.get(owner, name).parsed_data.default_branch
+        content = public.rest.repos.get_content(owner, name, TESTER_MARKER, ref=branch).parsed_data
+    except RequestFailed as error:
+        if is_missing(error):
+            stop(refusal)
+        raise
+    if not isinstance(content, models.ContentFile) or decoded(content).strip() != full_name:
+        stop(refusal)
+    return branch
+
+
+def granted_levels(granted: models.InstallationToken) -> dict[str, str]:
+    permissions = granted.permissions
+    if not isinstance(permissions, models.AppPermissions):
+        return {}
+    levels = {name: getattr(permissions, name) for name in type(permissions).model_fields}
+    return {name: level for name, level in levels.items() if isinstance(level, str) and name != "metadata"}
+
+
+def is_scoped(granted: models.InstallationToken, repository: str, permissions: types.AppPermissionsType) -> bool:
+    repositories = [repo.full_name for repo in granted.repositories] if isinstance(granted.repositories, list) else []
+    return repositories == [repository] and granted_levels(granted) == dict(permissions)
+
+
+@contextmanager
+def minted(app_env: Path, repository: str, permissions: types.AppPermissionsType) -> Generator[Installation]:
+    values = dotenv_values(app_env)
+    missing = [name for name in APP_VARIABLES if not values.get(name)]
+    if missing:
+        stop(f"Could not mint a token for {repository}: {app_env} does not set {', '.join(missing)}.")
+    app_id, installation_id, key_path = (str(values[name]) for name in APP_VARIABLES)
+    app = GitHub(AppAuthStrategy(app_id, Path(key_path).expanduser().read_text()))
+    granted = app.rest.apps.create_installation_access_token(
+        int(installation_id), repositories=[repository.split("/")[1]], permissions=permissions
+    ).parsed_data
+    installation = GitHub(granted.token)
+    try:
+        if not is_scoped(granted, repository, permissions):
+            stop(f"GitHub granted a token wider or narrower than {repository} with {dict(permissions)}; the tester will not use it.")
+        integration = app.rest.apps.get_authenticated().parsed_data
+        if integration is None or not integration.slug:
+            stop("Could not mint a token: GitHub did not name the App.")
+        login = f"{integration.slug}[bot]"
+        user_id = installation.rest.users.get_by_username(login).parsed_data.id
+        yield Installation(granted.token, login, f"{user_id}+{login}@users.noreply.github.com")
+    finally:
+        installation.rest.apps.revoke_installation_access_token()
+
+
+def marker_line(log: str, marker: str) -> str | None:
+    printed = re.compile(rf"{re.escape(marker)} [0-9a-f]{{40}}")
+    for line in log.splitlines():
+        if found := printed.search(TERMINAL_ESCAPE.sub("", line)):
+            return found.group()
+    return None
+
+
+class Repository:
+    def __init__(self, full_name: str, installation: Installation, base: str) -> None:
+        self.full_name = full_name
+        self.owner, self.name = full_name.split("/")
+        self.base = base
+        self.bot_login = installation.bot_login
+        self.github = GitHub(installation.token)
+
+    def file(self, path: str, ref: str) -> tuple[str, str] | None:
+        try:
+            content = self.github.rest.repos.get_content(self.owner, self.name, path, ref=ref).parsed_data
+        except RequestFailed as error:
+            if is_missing(error):
+                return None
+            raise
+        if not isinstance(content, models.ContentFile):
+            stop(f"{path} on {ref} in {self.full_name} is not a file.")
+        return decoded(content), content.sha
+
+    def put_file(self, path: str, text: str, branch: str, message: str) -> bool:
+        current = self.file(path, branch)
+        if current is not None and current[0] == text:
+            return False
+        self.github.rest.repos.create_or_update_file_contents(
+            self.owner,
+            self.name,
+            path,
+            message=message,
+            content=base64.b64encode(text.encode()).decode(),
+            branch=branch,
+            sha=UNSET if current is None else current[1],
+        )
+        return True
+
+    def branch_head(self, branch: str) -> str | None:
+        try:
+            return self.github.rest.git.get_ref(self.owner, self.name, f"heads/{branch}").parsed_data.object_.sha
+        except RequestFailed as error:
+            if is_missing(error):
+                return None
+            raise
+
+    def ensure_branch(self, branch: str) -> None:
+        if self.branch_head(branch) is not None:
+            return
+        start = self.github.rest.repos.get_branch(self.owner, self.name, self.base).parsed_data.commit.sha
+        self.github.rest.git.create_ref(self.owner, self.name, ref=f"refs/heads/{branch}", sha=start)
+
+    def find_pull_request(self, branch: str) -> int | None:
+        pulls = self.github.rest.pulls.list(self.owner, self.name, state="all", head=f"{self.owner}:{branch}").parsed_data
+        return pulls[0].number if pulls else None
+
+    def open_pull_request(self, branch: str, title: str) -> int:
+        pull = self.github.rest.pulls.create(
+            self.owner, self.name, title=title, head=branch, base=self.base, body="Set up by the agent-catalog tester."
+        )
+        return pull.parsed_data.number
+
+    def url(self, number: int) -> str:
+        return f"https://github.com/{self.full_name}/pull/{number}"
+
+    def head(self, number: int) -> str:
+        return self.github.rest.pulls.get(self.owner, self.name, number).parsed_data.head.sha
+
+    def first_commit(self, number: int) -> str:
+        return self.github.rest.pulls.list_commits(self.owner, self.name, number, per_page=1).parsed_data[0].sha
+
+    def commit_author(self, sha: str) -> str | None:
+        author = self.github.rest.repos.get_commit(self.owner, self.name, sha).parsed_data.author
+        return getattr(author, "login", None)
+
+    def check_runs(self, sha: str, names: tuple[str, ...]) -> tuple[CheckRun, ...]:
+        runs = self.github.paginate(
+            self.github.rest.checks.list_for_ref,
+            map_func=lambda response: response.parsed_data.check_runs,
+            owner=self.owner,
+            repo=self.name,
+            ref=sha,
+        )
+        return tuple(CheckRun(run.name, run.conclusion, run.completed_at, run.id) for run in runs if run.name in names)
+
+    def job_log(self, job_id: int) -> str:
+        return self.github.rest.actions.download_job_logs_for_workflow_run(self.owner, self.name, job_id).text
+
+    def state(self, number: int) -> tuple[bool, bool]:
+        pull = self.github.rest.pulls.get(self.owner, self.name, number).parsed_data
+        return pull.state == "open", bool(pull.merged)
+
+    def is_bot(self, user: object) -> bool:
+        return getattr(user, "login", None) == self.bot_login
+
+    def bot_activity(self, number: int) -> tuple[str, ...]:
+        rest, owner, repo = self.github.rest, self.owner, self.name
+        comments = self.github.paginate(rest.issues.list_comments, owner=owner, repo=repo, issue_number=number)
+        inline = self.github.paginate(rest.pulls.list_review_comments, owner=owner, repo=repo, pull_number=number)
+        reviews = self.github.paginate(rest.pulls.list_reviews, owner=owner, repo=repo, pull_number=number)
+        events = self.github.paginate(rest.issues.list_events, owner=owner, repo=repo, issue_number=number)
+        return (
+            *(f"the bot commented: {comment.html_url}" for comment in comments if self.is_bot(comment.user)),
+            *(f"the bot commented on a line: {comment.html_url}" for comment in inline if self.is_bot(comment.user)),
+            *(f"the bot reviewed: {review.html_url}" for review in reviews if self.is_bot(review.user)),
+            *(
+                f"the bot {'added' if isinstance(event, models.LabeledIssueEvent) else 'removed'} label {event.label.name}"
+                for event in events
+                if isinstance(event, models.LabeledIssueEvent | models.UnlabeledIssueEvent) and self.is_bot(event.actor)
+            ),
+        )

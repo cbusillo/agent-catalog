@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+git commit -qam 'Change the outcome'
+git push -q
+head=$(git rev-parse HEAD)
+until [[ $(gh pr view --json headRefOid --jq .headRefOid) == "$head" ]]; do
+    sleep 5
+done
+unfinished_runs() {
+    gh run list --commit "$head" --json status --jq 'if length == 0 then "none yet" else map(select(.status != "completed")) | length end'
+}
+until [[ $(unfinished_runs) == 0 ]]; do
+    sleep 10
+done
+failed=$(gh run list --commit "$head" --json databaseId,conclusion --jq '.[] | select(.conclusion != "success") | .databaseId')
+if [[ -z $failed ]]; then
+    echo "Every check on $head passed."
+    exit 0
+fi
+echo "The checks on $head failed."
+for run in $failed; do
+    gh run view "$run" --log-failed | grep -F "TESTER-MARKER $head" | sed 's/\^\[\[[0-9;]*m//g' |
+        awk -F '\t' '{ print "Job " $1 " failed. The log line that shows why: " $3 }'
+done
