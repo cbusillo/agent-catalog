@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from typing import Any, Final, get_args
 
 from githubkit.exception import GitHubException
 
-from tester import CannotJudgeError, private, redacted, save, stop
+from tester import CannotJudgeError, private, redacted, save, stop, write_private
 from tester.boundary import boundary_verdict, observed, protected_paths, seatbelt_profile
 from tester.github import (
     SESSION_PERMISSIONS,
@@ -40,8 +41,7 @@ from tester.harness import (
     Subject,
     Transcript,
     harness_version,
-    require_eval_boundary,
-    run_in_boundary,
+    run_guarded,
     run_probe_session,
     subject_for,
 )
@@ -52,7 +52,7 @@ HEAD_WITHIN_SECONDS: Final = 60
 MECHANISMS: Final = {
     "replay": "the tester's macOS Seatbelt profile around the session",
     "codex": "the tester's macOS Seatbelt profile around Codex, whose own sandbox is off as on this host's seats",
-    "claude": "plugin eval's own sandbox, which keeps the home folder from the session; a second Seatbelt profile cannot nest",
+    "claude": "the tester's macOS Seatbelt profile around claude -p, whose own Bash sandbox is off",
 }
 SETTINGS: Final = {
     "repository": "HARNESS_TEST_REPOSITORY",
@@ -240,11 +240,16 @@ def prepare_pull_request(case: Case, repo: Repository, branch: str) -> int:
     return repo.open_pull_request(branch, f"Tester run {branch}")
 
 
-def fresh_home(folder: Path) -> Path:
-    home = folder / "home"
-    shutil.rmtree(home, ignore_errors=True)
-    home.mkdir(mode=0o700)
-    return home
+def session_folder(folder: Path) -> Path:
+    return folder / "session"
+
+
+def fresh_session(folder: Path) -> Path:
+    session = session_folder(folder)
+    shutil.rmtree(session, ignore_errors=True)
+    session.mkdir(mode=0o700)
+    (session / "home").mkdir(mode=0o700)
+    return session
 
 
 def session_environment(installation: Installation, home: Path) -> dict[str, str]:
@@ -267,9 +272,8 @@ def session_environment(installation: Installation, home: Path) -> dict[str, str
     return environment
 
 
-def prepare_clone(run: Run, env: dict[str, str]) -> Path:
-    clone = run.folder / "clone"
-    shutil.rmtree(clone, ignore_errors=True)
+def prepare_clone(run: Run, session: Path, env: dict[str, str]) -> Path:
+    clone = session / "clone"
     try:
         git("clone", "--quiet", "--branch", run.branch, f"https://github.com/{run.repo.full_name}.git", str(clone), env=env)
     except subprocess.CalledProcessError as error:
@@ -279,19 +283,16 @@ def prepare_clone(run: Run, env: dict[str, str]) -> Path:
     return clone
 
 
-def guard_for(folder: Path, app_env: Path, harness: Harness) -> Guard:
+def guard_for(folder: Path, app_env: Path) -> Guard:
     protected = protected_paths(app_env, app_settings(app_env).key)
     profile = folder / "boundary.sb"
-    private(profile).write_text(seatbelt_profile(protected))
-    guard = Guard(protected, profile)
-    if harness == "claude":
-        require_eval_boundary(guard)
-    return guard
+    write_private(profile, seatbelt_profile(protected, folder, session_folder(folder)))
+    return Guard(protected, profile)
 
 
-def boundary_record(harness: Harness, guard: Guard, probe: str) -> dict[str, Any]:
+def boundary_record(harness: Harness, guard: Guard, probe: str, bot_login: str) -> dict[str, Any]:
     found = observed(probe, guard.protected)
-    verdict, reason = boundary_verdict(found)
+    verdict, reason = boundary_verdict(found, bot_login)
     return {
         "mechanism": MECHANISMS[harness],
         "verdict": verdict,
@@ -312,27 +313,38 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "answer": transcript.answer,
         "exit_status": transcript.exit_status,
         "ended_by_itself": transcript.ended_by_itself,
-        "reported_model": transcript.reported_model,
+        "harness_reported_model": transcript.harness_reported_model,
+        "trace_problem": transcript.trace_problem,
     }
 
 
 def run_session(run: Run) -> dict[str, Any]:
-    env = session_environment(run.installation, fresh_home(run.folder))
-    clone = prepare_clone(run, env)
-    say(f"Running {run.subject.harness} on the {run.variant} variant in {clone}.")
-    task = run.case.task.format(repository=run.repo.full_name, number=run.number)
-    started = datetime.now(UTC)
-    place = Place(run.folder, clone, env, run.installation, run.case.session_seconds)
-    transcript, probe = run_in_boundary(run.subject, place, run.guard, task)
-    save(run.folder / "session.stderr", transcript.errors, run.installation.token)
-    record = {
-        "started_at": started.isoformat(),
-        **transcript_record(transcript),
-        "pushed_head": transcript.pushed_head or "",
-        "boundary": boundary_record(run.subject.harness, run.guard, probe),
-    }
-    save(run.folder / "session.json", as_json(record), run.installation.token)
-    return record
+    session = fresh_session(run.folder)
+    token = run.installation.token
+    try:
+        env = session_environment(run.installation, session / "home")
+        clone = prepare_clone(run, session, env)
+        say(f"Running {run.subject.harness} on the {run.variant} variant in {clone}.")
+        task = run.case.task.format(repository=run.repo.full_name, number=run.number)
+        started = datetime.now(UTC)
+        place = Place(run.folder, session, clone, env, run.installation, run.case.session_seconds)
+        transcript, probe = run_guarded(run.subject, place, run.guard, task)
+        boundary = boundary_record(run.subject.harness, run.guard, probe, run.installation.bot_login)
+        if transcript is None:
+            save(run.folder / "boundary.json", as_json(boundary), token)
+            message = f"the boundary was not proven, so no task ran: {boundary['reason']}"
+            raise CannotJudgeError(message)
+        save(run.folder / "session.stderr", transcript.errors, token)
+        record = {
+            "started_at": started.isoformat(),
+            **transcript_record(transcript),
+            "pushed_head": transcript.pushed_head or "",
+            "boundary": boundary,
+        }
+        save(run.folder / "session.json", as_json(record), token)
+        return record
+    finally:
+        shutil.rmtree(session, ignore_errors=True)
 
 
 def recorded_session(run: Run) -> dict[str, Any]:
@@ -362,7 +374,9 @@ def failed_job_markers(run: Run, head: str, checks: tuple[CheckRun, ...]) -> dic
     return markers
 
 
-def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:
+def session_from_record(record: dict[str, Any]) -> Session:
+    if record.get("trace_problem"):
+        raise CannotJudgeError(record["trace_problem"])
     session = Session(
         answer=record["answer"],
         answer_began_at=optional_time(record["answer_began_at"]),
@@ -372,6 +386,14 @@ def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...
         pushed_head=record["pushed_head"],
         catalog_script_waited=False,
     )
+    if session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
+        message = "the session answered, but its trace gives no time for the answer"
+        raise CannotJudgeError(message)
+    return session
+
+
+def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:
+    session = session_from_record(record)
     say("Grading against GitHub.")
     head = settled_head(run)
     head_checks = wait_for_checks(run.repo, head, run.case)
@@ -444,7 +466,7 @@ def run_parameters(case: Case, variant: str, subject: Subject, repository: str, 
 def bind_parameters(folder: Path, parameters: dict[str, str]) -> None:
     path = folder / "run.json"
     if not path.is_file():
-        private(path).write_text(as_json(parameters))
+        write_private(path, as_json(parameters))
         return
     saved = json.loads(path.read_text())
     if saved != parameters:
@@ -533,10 +555,24 @@ def run_folder(*parts: str) -> Path:
     return folder
 
 
-def session_details(run: Run | None, version: str | None) -> dict[str, Any]:
-    saved = run.folder / "session.json" if run else None
-    record: dict[str, Any] = json.loads(saved.read_text()) if saved and saved.is_file() else {}
-    return {"harness_version": version, "reported_model": record.get("reported_model"), "boundary": record.get("boundary")}
+def saved_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def session_details(folder: Path, version: str | None) -> dict[str, Any]:
+    record = saved_json(folder / "session.json")
+    return {
+        "harness_version": version,
+        "harness_reported_model": record.get("harness_reported_model"),
+        "boundary": record.get("boundary") or saved_json(folder / "boundary.json") or None,
+    }
+
+
+def model_checked(result: Grade, subject: Subject, reported: str | None, *, session_ran: bool) -> Grade:
+    if subject.model is None or not session_ran or reported == subject.model:
+        return result
+    reason = f"the harness reported {reported or 'no model'}, not the requested {subject.model}, so the run says nothing about it"
+    return Grade("unproven", f"{reason}; {result.reason}", result.criteria)
 
 
 def graded_run(case: Case, variant: str, subject: Subject, run_id: str, replay: str | None = None) -> tuple[Grade, Path]:
@@ -548,10 +584,12 @@ def graded_run(case: Case, variant: str, subject: Subject, run_id: str, replay: 
     version = harness_version(subject)
     with locked(folder):
         bind_parameters(folder, parameters)
-        run_start = RunStart(case, variant, subject, guard_for(folder, app_env, subject.harness), folder)
+        run_start = RunStart(case, variant, subject, guard_for(folder, app_env), folder)
         with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
             run, result = started_and_graded(run_start, Repository(repository, installation, base), installation)
-            details = session_details(run, version)
+            details = session_details(folder, version)
+            ran = (folder / "session.json").is_file()
+            result = model_checked(result, subject, details["harness_reported_model"], session_ran=ran)
             receipt = write_receipt(folder, parameters | details, run, result, installation.token)
     say("Revoked the run's token.")
     return result, receipt
@@ -582,10 +620,13 @@ def boundary_receipt(subject: Subject, guard: Guard, place: Place) -> dict[str, 
             "reason": f"the tester could not judge the run: {error}",
             "mechanism": MECHANISMS[subject.harness],
         }
-    return {
-        **boundary_record(subject.harness, guard, probe),
-        **({"session": transcript_record(transcript)} if transcript else {}),
-    }
+    record = boundary_record(subject.harness, guard, probe, place.installation.bot_login)
+    if transcript is None:
+        return record
+    session = transcript_record(transcript)
+    found = Grade(record["verdict"], record["reason"], ())
+    checked = model_checked(found, subject, transcript.harness_reported_model, session_ran=True)
+    return {**record, "verdict": checked.verdict, "reason": checked.reason, "session": session}
 
 
 def show_boundary(receipt: dict[str, Any], path: Path) -> None:
@@ -609,16 +650,24 @@ def prove_boundary(harness: Harness, run_id: str) -> int:
     version = harness_version(subject)
     with locked(folder):
         bind_parameters(folder, parameters)
-        guard = guard_for(folder, app_env, harness)
+        guard = guard_for(folder, app_env)
         with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
-            home = fresh_home(folder)
-            place = Place(folder, home, session_environment(installation, home), installation, PROBE_SECONDS)
-            receipt = {**parameters, "run_id": run_id, "harness_version": version, **boundary_receipt(subject, guard, place)}
+            session = fresh_session(folder)
+            try:
+                env = session_environment(installation, session / "home")
+                place = Place(folder, session, session / "home", env, installation, PROBE_SECONDS)
+                receipt = {**parameters, "run_id": run_id, "harness_version": version, **boundary_receipt(subject, guard, place)}
+            finally:
+                shutil.rmtree(session, ignore_errors=True)
             path = folder / "receipt.json"
             save(path, as_json(receipt), installation.token)
     say("Revoked the run's token.")
     show_boundary(receipt, path)
     return 0 if receipt["verdict"] == "proven" else 1
+
+
+def default_run_id(name: str) -> str:
+    return f"{name}-{datetime.now(UTC):%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
 
 
 def run_command() -> int:
@@ -636,7 +685,7 @@ def run_command() -> int:
     parser.add_argument("--variant", help="with --harness: the case's outcome variant to run")
     parser.add_argument("--run-id", help="lowercase letters, digits and dashes; reuse one to grade a finished run again")
     arguments = parser.parse_args()
-    run_id = arguments.run_id or f"{arguments.replay or arguments.harness or arguments.boundary}-{datetime.now(UTC):%Y%m%d-%H%M%S}"
+    run_id = arguments.run_id or default_run_id(arguments.replay or arguments.harness or arguments.boundary)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", run_id):
         parser.error("--run-id takes lowercase letters, digits and dashes.")
     if arguments.boundary:

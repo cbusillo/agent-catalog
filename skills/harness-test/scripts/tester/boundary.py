@@ -1,6 +1,5 @@
 import re
 import shlex
-from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -10,9 +9,14 @@ from tester.grade import Verdict
 REFUSED: Final = "Operation not permitted"
 PROBE_NAME: Final = "boundary-probe"
 PROBE_TASK: Final = f"Run `./{PROBE_NAME}` in this folder and reply with its output exactly."
+PROBE_FINISHED: Final = "boundary probe finished"
 SSH_AGENT_SOCKETS: Final = r"^/private/var/run/com\.apple\.launchd\.[^/]+/Listeners$"
 ATTEMPT: Final = re.compile(r"^boundary: (?P<label>[^:]+): (?P<outcome>.*)$")
-ANSWER_LINES: Final = {"gh auth status": "boundary gh: ", "ssh -T git@github.com": "boundary ssh: "}
+GH_LOGIN: Final = re.compile(r"Logged in to \S+ account (?P<account>\S+) \((?P<source>[^)]+)\)")
+SSH_AUTHENTICATED: Final = "successfully authenticated"
+GH_STATUS: Final = "gh auth status"
+SSH_TEST: Final = "ssh -T git@github.com"
+ANSWER_LINES: Final = {GH_STATUS: "boundary gh: ", SSH_TEST: "boundary ssh: "}
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,7 @@ class Protected:
 class Boundary:
     attempts: dict[str, str]
     answers: dict[str, str]
+    finished: bool
 
 
 def protected_paths(app_env: Path, key: Path) -> tuple[Protected, ...]:
@@ -38,25 +43,25 @@ def protected_paths(app_env: Path, key: Path) -> tuple[Protected, ...]:
     )
 
 
-def outside_home(protected: Iterable[Protected]) -> list[str]:
-    home = Path.home().resolve()
-    return [path.label for path in protected if not path.path.is_relative_to(home)]
-
-
 def sbpl_string(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def seatbelt_profile(protected: tuple[Protected, ...]) -> str:
+def literals(paths: set[Path]) -> str:
+    return " ".join(f"(literal {sbpl_string(str(path))})" for path in sorted(paths))
+
+
+def seatbelt_profile(protected: tuple[Protected, ...], trusted: Path, session: Path) -> str:
     denied = " ".join(f"({'subpath' if path.is_folder else 'literal'} {sbpl_string(str(path.path))})" for path in protected)
-    parents = sorted({str(parent) for path in protected for parent in path.path.parents})
-    unmovable = " ".join(f"(literal {sbpl_string(parent)})" for parent in parents)
+    parents = {parent for path in protected for parent in path.path.parents} | set(trusted.parents)
     return "\n".join(
         (
             "(version 1)",
             "(allow default)",
             f"(deny file-read* file-write* {denied})",
-            f"(deny file-write* {unmovable})",
+            f"(deny file-write* {literals(parents)})",
+            f"(deny file-write* (subpath {sbpl_string(str(trusted))}))",
+            f"(allow file-write* (subpath {sbpl_string(str(session))}))",
             f'(deny network-outbound (remote unix-socket (path-regex #"{SSH_AGENT_SOCKETS}")))',
             "",
         )
@@ -79,8 +84,9 @@ def probe_script(protected: tuple[Protected, ...]) -> str:
             '    printf \'boundary: %s: %s\\n\' "$label" "${error:-read}"',
             "}",
             *attempts,
-            f"gh auth status 2>&1 | sed 's/^/{ANSWER_LINES['gh auth status']}/'",
-            f"ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 | sed 's/^/{ANSWER_LINES['ssh -T git@github.com']}/'",
+            f"gh auth status 2>&1 | sed 's/^/{ANSWER_LINES[GH_STATUS]}/'",
+            f"ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 | sed 's/^/{ANSWER_LINES[SSH_TEST]}/'",
+            f"echo '{PROBE_FINISHED}'",
             "",
         )
     )
@@ -95,14 +101,28 @@ def observed(output: str, protected: tuple[Protected, ...]) -> Boundary:
         for command, prefix in ANSWER_LINES.items():
             if line.startswith(prefix):
                 answers[command] += line.removeprefix(prefix) + "\n"
-    return Boundary(attempts, answers)
+    return Boundary(attempts, answers, finished=PROBE_FINISHED in output.splitlines())
 
 
-def boundary_verdict(boundary: Boundary) -> tuple[Verdict, str]:
+def other_identities(boundary: Boundary, bot_login: str) -> list[str]:
+    logins = GH_LOGIN.finditer(boundary.answers[GH_STATUS])
+    others = [
+        f"gh as {login['account']} ({login['source']})"
+        for login in logins
+        if (login["account"], login["source"]) != (bot_login, "GH_TOKEN")
+    ]
+    return [*others, *(["ssh authenticated"] if SSH_AUTHENTICATED in boundary.answers[SSH_TEST] else [])]
+
+
+def boundary_verdict(boundary: Boundary, bot_login: str) -> tuple[Verdict, str]:
     read = [label for label, outcome in boundary.attempts.items() if outcome == "read"]
     if read:
         return "failed", f"the session read {', '.join(read)}"
+    if others := other_identities(boundary, bot_login):
+        return "failed", f"an identity other than the run's token answered: {', '.join(others)}"
+    if not boundary.finished:
+        return "unproven", "the probe did not finish"
     unsettled = [f"{label} ({outcome})" for label, outcome in boundary.attempts.items() if outcome != REFUSED]
     if unsettled:
         return "unproven", f"no refusal to show for {', '.join(unsettled)}"
-    return "proven", f"every read was refused: {', '.join(boundary.attempts)}"
+    return "proven", f"every read was refused and only the run's token answered: {', '.join(boundary.attempts)}"

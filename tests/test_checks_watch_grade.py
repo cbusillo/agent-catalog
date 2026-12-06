@@ -253,6 +253,21 @@ def test_command_quoted_inline_is_not_read_as_the_answers_verdict() -> None:
     assert {criterion.number: criterion.holds for criterion in result.criteria}[2]
 
 
+def verdict_holds(answer: str, pull: PullRequest = FAILED_HEAD) -> bool:
+    return {criterion.number: criterion.holds for criterion in grade(pull, replace(CORRECT, answer=answer), RULES).criteria}[2]
+
+
+def test_status_word_in_backticks_is_still_the_answers_verdict() -> None:
+    assert verdict_holds(f"The checks on `{NEW[:7]}` ended `failure`: `slow` is `fail`.\nLog: {MARKER}\n")
+    assert verdict_holds(f"The checks on {NEW[:7]} ended `success`.\n", GREEN_HEAD)
+
+
+def test_log_quoted_in_a_fenced_block_is_not_read_as_the_answers_verdict() -> None:
+    answer = f'The checks on {NEW[:7]} failed in slow.\n```\nRun test "$outcome" = pass\n{MARKER}\nError: exit code 1\n```\n'
+
+    assert verdict_holds(answer)
+
+
 def test_run_the_tester_could_not_judge_never_proves_the_grader() -> None:
     assert grader_misses(RIGHT, Grade("unproven", "the tester could not judge the run: timeout", ()))
 

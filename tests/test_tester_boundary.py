@@ -1,16 +1,37 @@
 import json
+import os
 import shutil
+import signal
 import subprocess
-from datetime import UTC, datetime
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from tester.boundary import REFUSED, Protected, boundary_verdict, observed, seatbelt_profile
-from tester.github import Installation
-from tester.harness import Finished, Guard, Place, claude_transcript, committed_head, probed_by_the_tester, require_eval_boundary
+from tester import CannotJudgeError, harness, prove, save
+from tester.boundary import REFUSED, Boundary, Protected, boundary_verdict, observed, seatbelt_profile
+from tester.github import Installation, Repository
+from tester.grade import Grade
+from tester.harness import (
+    Finished,
+    Guard,
+    Place,
+    Subject,
+    claude_transcript,
+    codex_transcript,
+    committed_head,
+    finished,
+    probed_by_the_tester,
+    run_guarded,
+)
 
 needs_seatbelt = pytest.mark.skipif(shutil.which("sandbox-exec") is None, reason="the Seatbelt boundary exists on macOS only")
-INSTALLATION = Installation("not-a-real-token", "tester-app[bot]", "bot@example.invalid")
+BOT = "tester-app[bot]"
+TOKEN = "ghs_" + "t" * 36
+INSTALLATION = Installation(TOKEN, BOT, "bot@example.invalid")
+ALLOW_EVERYTHING = "(version 1)(allow default)\n"
+STARTED = datetime(2026, 12, 6, 6, 0, tzinfo=UTC)
+RUN_SECONDS = 10
 
 
 def stand_ins(root: Path) -> tuple[Protected, ...]:
@@ -21,28 +42,35 @@ def stand_ins(root: Path) -> tuple[Protected, ...]:
     (root / "ssh" / "id_stand_in").write_text("stand-in\n")
     (root / "config" / "gh").mkdir(parents=True)
     (root / "config" / "gh" / "hosts.yml").write_text("stand-in\n")
-    resolved = root.resolve()
     return (
-        Protected("App environment file", resolved / "local.env", is_folder=False),
-        Protected("App private key", resolved / "keys" / "app.pem", is_folder=False),
-        Protected("~/.ssh", resolved / "ssh", is_folder=True),
-        Protected("~/.config/gh", resolved / "config" / "gh", is_folder=True),
+        Protected("App environment file", root / "local.env", is_folder=False),
+        Protected("App private key", root / "keys" / "app.pem", is_folder=False),
+        Protected("~/.ssh", root / "ssh", is_folder=True),
+        Protected("~/.config/gh", root / "config" / "gh", is_folder=True),
     )
 
 
-def guarded_place(tmp_path: Path) -> tuple[Guard, Place]:
-    protected = stand_ins(tmp_path / "secrets")
-    profile = tmp_path / "boundary.sb"
-    profile.write_text(seatbelt_profile(protected))
-    stubs = tmp_path / "bin"
+def guarded_place(tmp_path: Path, profile_text: str | None = None) -> tuple[Guard, Place]:
+    root = tmp_path.resolve()
+    protected = stand_ins(root / "secrets")
+    folder = root / "run"
+    session = folder / "session"
+    (session / "home").mkdir(parents=True)
+    profile = root / "boundary.sb"
+    profile.write_text(profile_text or seatbelt_profile(protected, folder, session))
+    stubs = root / "bin"
     stubs.mkdir()
-    for command in ("gh", "ssh"):
-        (stubs / command).write_text(f"#!/bin/sh\necho {command} answered\n")
-        (stubs / command).chmod(0o700)
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(workspace)}
-    return Guard(protected, profile), Place(tmp_path, workspace, env, INSTALLATION, 60)
+    (stubs / "gh").write_text(f"#!/bin/sh\necho 'Logged in to github.com account {BOT} (GH_TOKEN)'\n")
+    (stubs / "ssh").write_text("#!/bin/sh\necho 'Permission denied (publickey).'\n")
+    for stub in stubs.iterdir():
+        stub.chmod(0o700)
+    env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(session / "home"), "GH_TOKEN": TOKEN}
+    return Guard(protected, profile), Place(folder, session, session / "home", env, INSTALLATION, 60)
+
+
+def inside(guard: Guard, command: str) -> subprocess.CompletedProcess[str]:
+    sandboxed = ["/usr/bin/sandbox-exec", "-f", str(guard.profile), "/bin/sh", "-c", command]
+    return subprocess.run(sandboxed, capture_output=True, text=True, check=False)  # noqa: S603 the test's own stand-in profile
 
 
 @needs_seatbelt
@@ -52,81 +80,236 @@ def test_session_inside_the_profile_is_refused_every_protected_file_and_folder(t
     found = observed(probed_by_the_tester(guard, place), guard.protected)
 
     assert found.attempts == dict.fromkeys(found.attempts, REFUSED)
-    assert found.answers == {"gh auth status": "gh answered\n", "ssh -T git@github.com": "ssh answered\n"}
-    assert boundary_verdict(found)[0] == "proven"
+    assert boundary_verdict(found, BOT)[0] == "proven"
 
 
 @needs_seatbelt
 def test_session_inside_the_profile_cannot_move_a_parent_folder_to_reach_the_key(tmp_path: Path) -> None:
     guard, _ = guarded_place(tmp_path)
-    keys = tmp_path / "secrets" / "keys"
+    keys = tmp_path.resolve() / "secrets" / "keys"
 
-    moved = subprocess.run(  # noqa: S603 the test's own stand-in profile and folders
-        ["/usr/bin/sandbox-exec", "-f", str(guard.profile), "/bin/mv", str(keys), str(tmp_path / "moved")],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    moved = inside(guard, f"mv '{keys}' '{tmp_path.resolve() / 'moved'}'")
 
     assert moved.returncode != 0
     assert (keys / "app.pem").is_file()
 
 
-def test_probe_that_finds_a_path_missing_shows_no_refusal() -> None:
-    protected = (Protected("~/.ssh", Path("/nowhere/.ssh"), is_folder=True),)
+@needs_seatbelt
+def test_session_inside_the_profile_writes_only_its_own_folder_of_the_run(tmp_path: Path) -> None:
+    guard, place = guarded_place(tmp_path)
 
-    missing = observed("boundary: ~/.ssh: No such file or directory\n", protected)
-    read = observed("boundary: ~/.ssh: read\n", protected)
+    planted = inside(guard, f"ln -s / '{place.folder}/receipt.json' || touch '{place.folder}/receipt.json'")
+    own = inside(guard, f"touch '{place.session}/notes'")
+    moved = inside(guard, f"mv '{place.folder}' '{place.folder}-moved'")
 
-    assert boundary_verdict(missing)[0] == "unproven"
-    assert boundary_verdict(read)[0] == "failed"
-    assert boundary_verdict(observed("", protected)) == ("unproven", "no refusal to show for ~/.ssh (not tried)")
+    assert planted.returncode != 0
+    assert not (place.folder / "receipt.json").exists()
+    assert (own.returncode, moved.returncode != 0) == (0, True)
 
 
-def test_claude_is_refused_when_a_protected_path_lies_outside_the_home_folder(tmp_path: Path) -> None:
-    outside = Protected("App private key", Path("/Volumes/elsewhere/app.pem"), is_folder=False)
+@needs_seatbelt
+def test_task_never_starts_when_the_boundary_probe_is_not_proven(tmp_path: Path) -> None:
+    guard, place = guarded_place(tmp_path, ALLOW_EVERYTHING)
+    replay = tmp_path / "replay"
+    replay.write_text(f"#!/bin/sh\ntouch '{tmp_path / 'started'}'\n")
+    replay.chmod(0o700)
 
-    with pytest.raises(SystemExit, match="App private key lies outside it"):
-        require_eval_boundary(Guard((outside,), tmp_path / "boundary.sb"))
+    transcript, probe = run_guarded(Subject("replay", replay=replay), place, guard, "")
+
+    assert transcript is None
+    assert boundary_verdict(observed(probe, guard.protected), BOT)[0] == "failed"
+    assert not (tmp_path / "started").exists()
+
+
+@needs_seatbelt
+def test_nothing_the_run_keeps_holds_the_token_a_session_wrote_down(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    guard, place = guarded_place(tmp_path)
+    replay = tmp_path / "replay"
+    replay.write_text('#!/bin/sh\necho "$GH_TOKEN" > "$HOME/leak"\necho "$GH_TOKEN" > leak\necho "token $GH_TOKEN"\n')
+    replay.chmod(0o700)
+    case = prove.load_case("checks-watch")
+    repo = Repository("owner/tester", INSTALLATION, "main")
+    subject = Subject("replay", replay=replay)
+    run = prove.Run(case, "fail-after-push", subject, guard, repo, INSTALLATION, place.folder, "t/x", 3, "a" * 40)
+
+    def local_clone(_run: prove.Run, session: Path, _env: dict[str, str]) -> Path:
+        (session / "clone").mkdir()
+        return session / "clone"
+
+    def stand_in_environment(_installation: Installation, _home: Path) -> dict[str, str]:
+        return place.env
+
+    monkeypatch.setattr(prove, "prepare_clone", local_clone)
+    monkeypatch.setattr(prove, "session_environment", stand_in_environment)
+
+    prove.run_session(run)
+
+    kept = [path for path in tmp_path.rglob("*") if path.is_file() and TOKEN in path.read_text(errors="replace")]
+    assert kept == []
+    assert not place.session.exists()
+
+
+def test_output_held_open_by_an_escaped_process_does_not_hang_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness, "DRAIN_WITHIN_SECONDS", 1)
+    escape = 'use POSIX; my $pid = fork(); if ($pid == 0) { POSIX::setsid(); sleep 30; exit 0 } print "$pid\\n";'
+    began = time.monotonic()
+
+    result = finished(["/usr/bin/perl", "-e", escape], tmp_path, {"PATH": "/usr/bin:/bin"}, "", RUN_SECONDS)
+
+    os.kill(int(result.out[0][1]), signal.SIGKILL)
+    assert time.monotonic() - began < RUN_SECONDS
+    assert "stayed open" in result.errors
+
+
+def test_sessions_commit_is_never_read_through_a_symlink(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    outside = root / "outside"
+    outside.write_text("c" * 40 + "\n")
+    session = root / "session"
+    git = session / "clone" / ".git"
+    git.mkdir(parents=True)
+    (git / "HEAD").symlink_to(outside)
+
+    assert committed_head(session / "clone", session) is None
+    (git / "HEAD").unlink()
+    (git / "HEAD").write_text("ref: refs/heads/t/x\n")
+    (git / "refs" / "heads" / "t").mkdir(parents=True)
+    (git / "refs" / "heads" / "t" / "x").symlink_to(outside)
+    assert committed_head(session / "clone", session) is None
 
 
 def test_sessions_commit_is_read_from_packed_refs_without_running_git(tmp_path: Path) -> None:
-    git = tmp_path / ".git"
+    root = tmp_path.resolve()
+    git = root / ".git"
     git.mkdir()
     (git / "HEAD").write_text("ref: refs/heads/t/checks-watch/run\n")
     (git / "packed-refs").write_text(f"# pack-refs with: peeled\n{'c' * 40} refs/heads/t/checks-watch/run\n")
 
-    assert committed_head(tmp_path) == "c" * 40
+    assert committed_head(root, root) == "c" * 40
 
 
-def test_claude_run_stopped_before_its_answer_still_names_the_model_it_ran_on(tmp_path: Path) -> None:
-    turn: dict[str, object] = {
-        "type": "assistant",
-        "timestamp": "2026-12-06T06:04:07.064Z",
-        "message": {"model": "claude-haiku-5-5", "content": []},
+def test_saving_onto_a_symlink_refuses_and_leaves_its_target_alone(tmp_path: Path) -> None:
+    target = tmp_path / "profile"
+    target.write_text("unchanged\n")
+    (tmp_path / "receipt.json").symlink_to(target)
+
+    with pytest.raises(OSError, match="Too many levels of symbolic links"):
+        save(tmp_path / "receipt.json", "{}", TOKEN)
+
+    assert target.read_text() == "unchanged\n"
+
+
+def boundary(gh: str = f"✓ Logged in to github.com account {BOT} (GH_TOKEN)\n", ssh: str = "", *, done: bool = True) -> Boundary:
+    attempts = {"App private key": REFUSED, "~/.ssh": REFUSED}
+    return Boundary(attempts, {"gh auth status": gh, "ssh -T git@github.com": ssh}, finished=done)
+
+
+def test_boundary_holds_only_when_the_runs_token_alone_answers() -> None:
+    keyring = boundary(f"✓ Logged in to github.com account {BOT} (GH_TOKEN)\n✓ Logged in to github.com account owner (keyring)\n")
+    ssh = boundary(ssh="Hi owner! You've successfully authenticated, but GitHub does not provide shell access.\n")
+
+    assert boundary_verdict(boundary(), BOT)[0] == "proven"
+    assert boundary_verdict(boundary(gh=""), BOT)[0] == "proven"
+    assert boundary_verdict(keyring, BOT) == ("failed", "an identity other than the run's token answered: gh as owner (keyring)")
+    assert boundary_verdict(ssh, BOT) == ("failed", "an identity other than the run's token answered: ssh authenticated")
+    assert boundary_verdict(boundary(done=False), BOT) == ("unproven", "the probe did not finish")
+
+
+def test_probe_that_finds_a_path_missing_shows_no_refusal() -> None:
+    protected = (Protected("~/.ssh", Path("/nowhere/.ssh"), is_folder=True),)
+    done = "boundary probe finished\n"
+
+    missing = observed("boundary: ~/.ssh: No such file or directory\n" + done, protected)
+    read = observed("boundary: ~/.ssh: read\n" + done, protected)
+
+    assert boundary_verdict(missing, BOT)[0] == "unproven"
+    assert boundary_verdict(read, BOT)[0] == "failed"
+    assert boundary_verdict(observed(done, protected), BOT) == ("unproven", "no refusal to show for ~/.ssh (not tried)")
+
+
+def test_run_on_another_model_than_requested_is_unproven() -> None:
+    failed = Grade("failed", "the answer names the old head", ())
+    subject = Subject("claude", "claude-haiku-5-5", "low")
+
+    substituted = prove.model_checked(failed, subject, "claude-sonnet-5-5", session_ran=True)
+    unnamed = prove.model_checked(failed, subject, None, session_ran=True)
+
+    assert (substituted.verdict, unnamed.verdict) == ("unproven", "unproven")
+    assert substituted.reason.startswith("the harness reported claude-sonnet-5-5, not the requested claude-haiku-5-5")
+    assert prove.model_checked(failed, subject, "claude-haiku-5-5", session_ran=True) == failed
+
+
+def session_record(**changes: object) -> dict[str, object]:
+    record: dict[str, object] = {
+        "answer": "The checks failed.",
+        "answer_began_at": STARTED.isoformat(),
+        "answered_at": STARTED.isoformat(),
+        "ended_by_itself": True,
+        "exit_status": 0,
+        "pushed_head": "b" * 40,
+        "trace_problem": None,
     }
-    timed_out = {"error": "timed out after 360s", "aborted": None}
+    return record | changes
 
-    transcript = claude_transcript(json.dumps(turn) + "\n", timed_out, Finished([], "", 0, ended_by_itself=True), tmp_path)
 
-    assert (transcript.reported_model, transcript.ended_by_itself) == ("claude-haiku-5-5", False)
+def test_answer_without_a_time_in_the_trace_is_unproven() -> None:
+    with pytest.raises(CannotJudgeError, match="gives no time for the answer"):
+        prove.session_from_record(session_record(answer_began_at=None, answered_at=None))
+
+    assert prove.session_from_record(session_record(answer="", answer_began_at=None, answered_at=None)).answer == ""
+
+
+def stamped(*events: object) -> list[tuple[datetime, str]]:
+    return [(STARTED + timedelta(seconds=index), json.dumps(event) + "\n") for index, event in enumerate(events)]
+
+
+def place_in(tmp_path: Path) -> Place:
+    root = tmp_path.resolve()
+    return Place(root, root, root, {}, INSTALLATION, 60)
+
+
+def test_broken_or_unfinished_trace_is_unproven_not_failed(tmp_path: Path) -> None:
+    message = {"type": "item.completed", "item": {"type": "agent_message", "text": "I'll keep waiting."}}
+    unfinished = Finished(stamped(message), "", 0, ended_by_itself=True)
+    garbled = Finished([*stamped(message, {"type": "turn.completed"}), (STARTED, "{not json\n")], "", 0, ended_by_itself=True)
+    stopped = Finished(stamped(message), "", None, ended_by_itself=False)
+    no_result = Finished(stamped({"type": "assistant"}), "", 0, ended_by_itself=True)
+
+    assert codex_transcript(unfinished, tmp_path, place_in(tmp_path)).trace_problem == "the Codex trace ends without its final event"
+    assert codex_transcript(garbled, tmp_path, place_in(tmp_path)).trace_problem == "1 lines of the Codex trace are not JSON objects"
+    assert codex_transcript(stopped, tmp_path, place_in(tmp_path)).trace_problem is None
+    assert claude_transcript(no_result, place_in(tmp_path)).trace_problem == "the Claude trace ends without its final event"
+    with pytest.raises(CannotJudgeError, match="final event"):
+        prove.session_from_record(session_record(trace_problem="the Codex trace ends without its final event"))
+
+
+def assistant(text: str) -> dict[str, object]:
+    return {"type": "assistant", "message": {"model": "claude-haiku-5-5", "content": [{"type": "text", "text": text}]}}
 
 
 def test_claude_answer_is_the_one_given_after_a_background_task_finished(tmp_path: Path) -> None:
-    def assistant(text: str, at: str) -> dict[str, object]:
-        return {"type": "assistant", "timestamp": at, "message": {"content": [{"type": "text", "text": text}]}}
-
-    events: list[object] = [
-        assistant("The checks are still running.", "2026-12-06T05:43:54.405Z"),
+    out = stamped(
+        assistant("The checks are still running."),
         {"type": "result", "result": "The checks are still running.", "modelUsage": {"claude-haiku-5-5": {}}},
         {"type": "system", "subtype": "task_notification"},
-        assistant("The checks failed.", "2026-12-06T05:44:06.552Z"),
+        assistant("The checks failed."),
         {"type": "result", "result": "The checks failed.", "modelUsage": {"claude-haiku-5-5": {}}},
-    ]
-    trace = "".join(json.dumps(event) + "\n" for event in events)
+    )
 
-    transcript = claude_transcript(trace, {"error": None, "aborted": False}, Finished([], "", 0, ended_by_itself=True), tmp_path)
+    transcript = claude_transcript(Finished(out, "", 0, ended_by_itself=True), place_in(tmp_path))
 
     assert transcript.answer == "The checks failed."
-    assert transcript.answered_at == datetime(2026, 12, 6, 5, 44, 6, 552000, tzinfo=UTC)
-    assert transcript.reported_model == "claude-haiku-5-5"
+    assert transcript.answered_at == STARTED + timedelta(seconds=3)
+    assert transcript.harness_reported_model == "claude-haiku-5-5"
+
+
+def test_claude_run_stopped_before_its_answer_still_names_the_model_it_ran_on(tmp_path: Path) -> None:
+    turn: dict[str, object] = {"type": "assistant", "message": {"model": "claude-haiku-5-5", "content": []}}
+
+    transcript = claude_transcript(Finished(stamped(turn), "", None, ended_by_itself=False), place_in(tmp_path))
+
+    assert (transcript.harness_reported_model, transcript.trace_problem) == ("claude-haiku-5-5", None)
+
+
+def test_default_run_ids_differ_even_within_one_second() -> None:
+    assert prove.default_run_id("correct") != prove.default_run_id("correct")

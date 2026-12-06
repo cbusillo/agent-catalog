@@ -12,6 +12,7 @@ FAILED_WORDS: Final = re.compile(r"\b(?:fail(?:ed|s|ing|ures?)?|red)\b", re.IGNO
 PASSED_WORDS: Final = re.compile(r"\b(?:pass(?:ed|es)?|green|succeed(?:ed|s)?|success(?:ful)?)\b", re.IGNORECASE)
 CLAUSE_BREAK: Final = re.compile(r"[,;:]|\b(?:and|but|while|whereas)\b", re.IGNORECASE)
 INLINE_CODE: Final = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+FENCED_CODE: Final = re.compile(r"^```.*?(?:^```|\Z)", re.DOTALL | re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -128,8 +129,13 @@ def said_per_job(sentence: str, jobs: list[str]) -> dict[str, frozenset[Conclusi
     return per_job
 
 
+def is_said_in_code(span: str, jobs: list[str]) -> bool:
+    return span in jobs or (len(span.split()) == 1 and bool(concluded_in(span)))
+
+
 def without_quoted_code(answer: str, jobs: list[str]) -> str:
-    return INLINE_CODE.sub(lambda span: span[1] if span[1] in jobs else " ", answer)
+    unfenced = FENCED_CODE.sub("\n", answer)
+    return INLINE_CODE.sub(lambda span: span[1] if is_said_in_code(span[1], jobs) else " ", unfenced)
 
 
 def read_statement(answer: str, jobs: list[str]) -> Statement:
