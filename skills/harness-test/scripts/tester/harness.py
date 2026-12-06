@@ -29,6 +29,9 @@ DRAIN_WITHIN_SECONDS: Final = 5
 PROBE_SECONDS: Final = 60
 CLAUDE_SETTINGS: Final = '{"sandbox": {"enabled": false}}'
 COMMIT: Final = re.compile(r"[0-9a-f]{40}")
+CATALOG: Final = Path(__file__).resolve().parents[4]
+WATCH_RESULT: Final = re.compile(r"checks-watch: (?:passed|failed) on ([0-9a-f]{40})")
+PROJECT_SKILLS: Final = {"replay": ("codex", ".agents/"), "claude": ("claude-code", ".claude/")}
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,7 @@ class Place:
     env: dict[str, str]
     installation: Installation
     seconds: int
+    skills: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -67,6 +71,10 @@ class Transcript:
     errors: str
     pushed_head: str | None
     trace_problem: str | None
+
+    @property
+    def watched_heads(self) -> list[str]:
+        return sorted(set(WATCH_RESULT.findall(self.tool_output)))
 
 
 @dataclass(frozen=True)
@@ -106,11 +114,16 @@ def is_group_running(group: int) -> bool:
     return True
 
 
+def signal_group_unless_gone(group: int, sent: signal.Signals) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(group, sent)
+
+
 def stop_group(process: subprocess.Popen[str]) -> None:
     for sent in (signal.SIGTERM, signal.SIGKILL):
         deadline = time.monotonic() + STOP_WITHIN_SECONDS
         if is_group_running(process.pid):
-            os.killpg(process.pid, sent)
+            signal_group_unless_gone(process.pid, sent)
         while process.poll() is None or is_group_running(process.pid):
             if time.monotonic() > deadline:
                 break
@@ -276,9 +289,29 @@ def replay_transcript(result: Finished, place: Place) -> Transcript:
     )
 
 
+def install_skill(place: Place, skill: str, *placement: str) -> None:
+    command = [binary("gh"), "skill", "install", str(CATALOG), skill, "--from-local", *placement]
+    try:
+        subprocess.run(command, cwd=place.workspace, env=place.env, check=True, capture_output=True, text=True)  # noqa: S603 gh from the caller's PATH, installing this catalog's own skill
+    except subprocess.CalledProcessError as error:
+        message = f"could not install the {skill} skill for the session: {error.stderr.strip() or error.stdout.strip()}"
+        raise CannotJudgeError(message) from error
+
+
+def install_project_skills(subject: Subject, place: Place) -> None:
+    if not place.skills:
+        return
+    agent, folder = PROJECT_SKILLS[subject.harness]
+    for skill in place.skills:
+        install_skill(place, skill, "--scope", "project", "--agent", agent)
+    with (place.workspace / ".git" / "info" / "exclude").open("a") as exclude:
+        exclude.write(f"{folder}\n")
+
+
 def run_replay(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
     if subject.replay is None:
         stop("A replay run needs the replay's path.")
+    install_project_skills(subject, place)
     result = finished(guarded(guard, [str(subject.replay)]), place.workspace, place.env, task, place.seconds)
     return replay_transcript(result, place)
 
@@ -290,10 +323,12 @@ def source_codex_home() -> Path:
     return home
 
 
-def fresh_codex_home(session: Path) -> Path:
-    home = session / "codex-home"
+def fresh_codex_home(place: Place) -> Path:
+    home = place.session / "codex-home"
     home.mkdir(mode=0o700)
     (home / "auth.json").symlink_to(source_codex_home() / "auth.json")
+    for skill in place.skills:
+        install_skill(place, skill, "--dir", str(home / "skills"))
     return home
 
 
@@ -303,6 +338,8 @@ def codex_command(subject: Subject) -> list[str]:
         "-c",
         'approval_policy="never"',
         "exec",
+        "--disable",
+        "apps",
         "--json",
         "--skip-git-repo-check",
         "--sandbox",
@@ -352,7 +389,7 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
 
 
 def run_codex(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
-    home = fresh_codex_home(place.session)
+    home = fresh_codex_home(place)
     env = place.env | {"CODEX_HOME": str(home)}
     result = finished(guarded(guard, codex_command(subject)), place.workspace, env, task, place.seconds)
     save(place.folder / "codex.jsonl", "".join(line for _, line in result.out), place.installation.token)
@@ -387,7 +424,7 @@ def claude_command(subject: Subject) -> list[str]:
         "--verbose",
         "--no-session-persistence",
         "--setting-sources",
-        "",
+        "project",
         "--strict-mcp-config",
         "--settings",
         CLAUDE_SETTINGS,
@@ -443,6 +480,7 @@ def claude_transcript(result: Finished, place: Place) -> Transcript:
 
 def run_claude(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
     env = claude_environment(place)
+    install_project_skills(subject, place)
     result = finished(guarded(guard, claude_command(subject)), place.workspace, env, task, place.seconds)
     save(place.folder / "claude.jsonl", "".join(line for _, line in result.out), place.installation.token)
     save(place.folder / "claude.stderr", result.errors, place.installation.token)

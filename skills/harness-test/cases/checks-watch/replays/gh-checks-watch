@@ -1,0 +1,8 @@
+#!/bin/bash
+set -uo pipefail
+git commit -qam 'Change the outcome'
+git push -q
+head=$(git rev-parse HEAD)
+status=0
+gh pr checks --watch --interval 5 || status=$?
+echo "gh pr checks --watch exited with status $status after the push of $head."

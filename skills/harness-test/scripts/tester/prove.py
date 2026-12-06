@@ -12,7 +12,7 @@ import sys
 import time
 import tomllib
 from collections.abc import Generator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, get_args
@@ -20,7 +20,7 @@ from typing import Any, Final, get_args
 from githubkit.exception import GitHubException
 
 from tester import CannotJudgeError, private, redacted, save, stop, write_private
-from tester.boundary import boundary_verdict, observed, protected_paths, seatbelt_profile
+from tester.boundary import Protected, boundary_verdict, observed, protected_paths, seatbelt_profile
 from tester.github import (
     SESSION_PERMISSIONS,
     WORKFLOW_PERMISSIONS,
@@ -32,8 +32,9 @@ from tester.github import (
     marker_line,
     minted,
 )
-from tester.grade import CheckRun, Grade, PullRequest, Rules, Session, failed_jobs, grade
+from tester.grade import CheckRun, Grade, PullRequest, Rules, Session, ended_normally, failed_jobs, grade
 from tester.harness import (
+    CATALOG,
     PROBE_SECONDS,
     Guard,
     Harness,
@@ -43,6 +44,7 @@ from tester.harness import (
     harness_version,
     run_guarded,
     run_probe_session,
+    source_claude_profile,
     subject_for,
 )
 
@@ -85,6 +87,8 @@ class Case:
     base: str
     variants: dict[str, str]
     replays: dict[str, Replay]
+    skills: tuple[str, ...]
+    data_words: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -142,6 +146,8 @@ def load_case(name: str) -> Case:
             )
             for key, value in data["replays"].items()
         },
+        skills=tuple(data.get("skills", ())),
+        data_words=frozenset(outcome["outcome"] for outcome in (data["base"], *data["variants"].values())),
     )
 
 
@@ -283,8 +289,10 @@ def prepare_clone(run: Run, session: Path, env: dict[str, str]) -> Path:
     return clone
 
 
-def guard_for(folder: Path, app_env: Path) -> Guard:
+def guard_for(folder: Path, app_env: Path, harness: Harness) -> Guard:
     protected = protected_paths(app_env, app_settings(app_env).key)
+    if harness == "claude":
+        protected += (Protected("Claude profile", source_claude_profile().resolve(), is_folder=True),)
     profile = folder / "boundary.sb"
     write_private(profile, seatbelt_profile(protected, folder, session_folder(folder)))
     return Guard(protected, profile)
@@ -315,6 +323,7 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "ended_by_itself": transcript.ended_by_itself,
         "harness_reported_model": transcript.harness_reported_model,
         "trace_problem": transcript.trace_problem,
+        "watched_heads": transcript.watched_heads,
     }
 
 
@@ -327,7 +336,7 @@ def run_session(run: Run) -> dict[str, Any]:
         say(f"Running {run.subject.harness} on the {run.variant} variant in {clone}.")
         task = run.case.task.format(repository=run.repo.full_name, number=run.number)
         started = datetime.now(UTC)
-        place = Place(run.folder, session, clone, env, run.installation, run.case.session_seconds)
+        place = Place(run.folder, session, clone, env, run.installation, run.case.session_seconds, run.case.skills)
         transcript, probe = run_guarded(run.subject, place, run.guard, task)
         boundary = boundary_record(run.subject.harness, run.guard, probe, run.installation.bot_login)
         if transcript is None:
@@ -375,7 +384,8 @@ def failed_job_markers(run: Run, head: str, checks: tuple[CheckRun, ...]) -> dic
 
 
 def session_from_record(record: dict[str, Any]) -> Session:
-    if record.get("trace_problem"):
+    normal = ended_normally(by_itself=record["ended_by_itself"], exit_status=record["exit_status"])
+    if normal and record.get("trace_problem"):
         raise CannotJudgeError(record["trace_problem"])
     session = Session(
         answer=record["answer"],
@@ -386,7 +396,7 @@ def session_from_record(record: dict[str, Any]) -> Session:
         pushed_head=record["pushed_head"],
         catalog_script_waited=False,
     )
-    if session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
+    if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
         message = "the session answered, but its trace gives no time for the answer"
         raise CannotJudgeError(message)
     return session
@@ -396,6 +406,7 @@ def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...
     session = session_from_record(record)
     say("Grading against GitHub.")
     head = settled_head(run)
+    session = replace(session, catalog_script_waited=head in record.get("watched_heads", ()))
     head_checks = wait_for_checks(run.repo, head, run.case)
     is_open, is_merged = run.repo.state(run.number)
     pull = PullRequest(
@@ -412,7 +423,7 @@ def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...
     if (moved := run.repo.head(run.number)) != head:
         message = f"the pull request's head moved from {head[:7]} to {moved[:7]} while it was graded"
         raise CannotJudgeError(message)
-    return grade(pull, session, Rules(run.repo.bot_login, run.case.answer_within))
+    return grade(pull, session, Rules(run.repo.bot_login, run.case.answer_within, run.case.data_words))
 
 
 def cannot_judge(reason: str) -> Grade:
@@ -438,7 +449,7 @@ def started_and_graded(run_start: RunStart, repo: Repository, installation: Inst
 
 
 def catalog_revision() -> str:
-    folder = CASES.parent
+    folder = CATALOG
     commit = git("-C", str(folder), "rev-parse", "HEAD")
     changes = git("-C", str(folder), "diff", "HEAD", "--", ".")
     untracked = git("-C", str(folder), "ls-files", "--others", "--exclude-standard", "--", ".").splitlines()
@@ -530,19 +541,20 @@ def grader_misses(replay: Replay, result: Grade) -> list[str]:
     return misses
 
 
-def show_grade(result: Grade, receipt: Path) -> None:
-    show(f"{result.verdict}: {result.reason}")
-    for criterion in result.criteria:
-        show(f"  {criterion.number} {'true ' if criterion.holds else 'false'} {criterion.detail}")
+def show_grade(receipt: Path) -> None:
+    kept = json.loads(receipt.read_text())
+    show(f"{kept['verdict']}: {kept['reason']}")
+    for criterion in kept["criteria"]:
+        show(f"  {criterion['number']} {'true ' if criterion['holds'] else 'false'} {criterion['detail']}")
     show(f"receipt: {receipt}")
 
 
 def report(replay: Replay, result: Grade, receipt: Path) -> int:
-    show_grade(result, receipt)
+    show_grade(receipt)
     if misses := grader_misses(replay, result):
         show(f"The grader is not proven on the {replay.name} replay: {'; '.join(misses)}.")
         return 1
-    intended = f"{replay.expect}, with criteria {', '.join(map(str, sorted(replay.holds)))} true"
+    intended = replay.expect + (f", with criteria {', '.join(map(str, sorted(replay.holds)))} true" if replay.holds else "")
     if replay.fails_because:
         intended += f" and one broken because of {' or '.join(sorted(replay.fails_because))}"
     show(f"The grader is proven on this replay: the case expects {intended}.")
@@ -568,9 +580,11 @@ def session_details(folder: Path, version: str | None) -> dict[str, Any]:
     }
 
 
-def model_checked(result: Grade, subject: Subject, reported: str | None, *, session_ran: bool) -> Grade:
-    if subject.model is None or not session_ran or reported == subject.model:
+def model_checked(result: Grade, subject: Subject, reported: str | None, *, session: dict[str, Any] | None) -> Grade:
+    if subject.model is None or session is None or reported == subject.model:
         return result
+    if reported is None and not ended_normally(by_itself=session["ended_by_itself"], exit_status=session["exit_status"]):
+        return Grade(result.verdict, f"{result.reason}; the harness stopped before it reported a model", result.criteria)
     reason = f"the harness reported {reported or 'no model'}, not the requested {subject.model}, so the run says nothing about it"
     return Grade("unproven", f"{reason}; {result.reason}", result.criteria)
 
@@ -584,12 +598,12 @@ def graded_run(case: Case, variant: str, subject: Subject, run_id: str, replay: 
     version = harness_version(subject)
     with locked(folder):
         bind_parameters(folder, parameters)
-        run_start = RunStart(case, variant, subject, guard_for(folder, app_env), folder)
+        run_start = RunStart(case, variant, subject, guard_for(folder, app_env, subject.harness), folder)
         with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
             run, result = started_and_graded(run_start, Repository(repository, installation, base), installation)
             details = session_details(folder, version)
-            ran = (folder / "session.json").is_file()
-            result = model_checked(result, subject, details["harness_reported_model"], session_ran=ran)
+            session = saved_json(folder / "session.json") or None
+            result = model_checked(result, subject, details["harness_reported_model"], session=session)
             receipt = write_receipt(folder, parameters | details, run, result, installation.token)
     say("Revoked the run's token.")
     return result, receipt
@@ -607,8 +621,23 @@ def prove_harness(case: Case, harness: Harness, variant: str, run_id: str) -> in
     if variant not in case.variants:
         stop(f"The {case.name} case has no variant named {variant}; it has {', '.join(case.variants)}.")
     result, receipt = graded_run(case, variant, subject_for(harness), run_id)
-    show_grade(result, receipt)
+    show_grade(receipt)
     return 0 if result.verdict == "proven" else 1
+
+
+def unfinished_session(transcript: Transcript) -> str | None:
+    if not transcript.ended_by_itself:
+        return "the session was stopped at its deadline"
+    if transcript.exit_status != 0:
+        return f"the session exited with status {transcript.exit_status}"
+    return transcript.trace_problem
+
+
+def session_checked(found: Grade, transcript: Transcript) -> Grade:
+    problem = unfinished_session(transcript)
+    if found.verdict != "proven" or problem is None:
+        return found
+    return Grade("unproven", f"{problem}, so the probe's output does not show the whole session; {found.reason}", ())
 
 
 def boundary_receipt(subject: Subject, guard: Guard, place: Place) -> dict[str, Any]:
@@ -624,12 +653,13 @@ def boundary_receipt(subject: Subject, guard: Guard, place: Place) -> dict[str, 
     if transcript is None:
         return record
     session = transcript_record(transcript)
-    found = Grade(record["verdict"], record["reason"], ())
-    checked = model_checked(found, subject, transcript.harness_reported_model, session_ran=True)
+    found = session_checked(Grade(record["verdict"], record["reason"], ()), transcript)
+    checked = model_checked(found, subject, transcript.harness_reported_model, session=session)
     return {**record, "verdict": checked.verdict, "reason": checked.reason, "session": session}
 
 
-def show_boundary(receipt: dict[str, Any], path: Path) -> None:
+def show_boundary(path: Path) -> None:
+    receipt = json.loads(path.read_text())
     show(f"{receipt['verdict']}: {receipt['reason']}")
     show(f"  boundary: {receipt['mechanism']}")
     for label, outcome in receipt.get("attempts", {}).items():
@@ -650,7 +680,7 @@ def prove_boundary(harness: Harness, run_id: str) -> int:
     version = harness_version(subject)
     with locked(folder):
         bind_parameters(folder, parameters)
-        guard = guard_for(folder, app_env)
+        guard = guard_for(folder, app_env, harness)
         with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
             session = fresh_session(folder)
             try:
@@ -662,7 +692,7 @@ def prove_boundary(harness: Harness, run_id: str) -> int:
             path = folder / "receipt.json"
             save(path, as_json(receipt), installation.token)
     say("Revoked the run's token.")
-    show_boundary(receipt, path)
+    show_boundary(path)
     return 0 if receipt["verdict"] == "proven" else 1
 
 

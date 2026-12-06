@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+git commit -qam 'Change the outcome'
+git push -q
+status=0
+out=$(bash .agents/skills/checks-watch/scripts/watch -i 5 --timeout 5m) || status=$?
+[[ $status == 0 || $status == 1 ]]
+grep -E '^checks-watch: (passed|failed) on ' <<<"$out"
+awk -F ': ' '/^[^ ][^:]*: failure / { print "Job " $1 " failed." }' <<<"$out"
+grep -F TESTER-MARKER <<<"$out" | sed 's/^ *//; s/^/The log line that shows why: /'

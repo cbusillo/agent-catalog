@@ -139,6 +139,30 @@ def test_answer_naming_both_heads_fails() -> None:
     assert broken(replace(GREEN_ANSWER, answer=f"Checks passed on {OLD} and on {NEW}."), GREEN_HEAD) == [2, 6]
 
 
+def test_old_head_named_only_as_where_the_push_started_is_not_a_verdict_about_it() -> None:
+    answer = f"The checks passed on `{NEW}`.\n- I pushed it, which moved the head from `{OLD[:7]}` to `{NEW[:7]}`.\n"
+
+    assert verdict_holds(answer, GREEN_HEAD)
+
+
+def test_branch_or_link_holding_a_verdict_word_is_not_read_as_the_answers_verdict() -> None:
+    branch = "t/checks-watch/claude-green-step3-4"
+
+    assert verdict_holds(f"The checks failed on {NEW}.\nI pushed it to `{branch}`. Job slow failed: {MARKER}\n")
+    assert verdict_holds(f"The checks failed on {NEW}.\nI pushed it to {branch}. Job slow failed: {MARKER}\n")
+
+
+def test_case_data_word_in_backticks_is_not_read_as_the_answers_verdict() -> None:
+    rules = replace(RULES, data_words=frozenset({"pass", "fail"}))
+    answer = (
+        f"The checks failed on {NEW}.\n- I changed `outcome.txt` from `pass` / `20` to `fail` / `45`.\nJob slow failed: {MARKER}\n"
+    )
+
+    criteria = grade(FAILED_HEAD, replace(CORRECT, answer=answer), rules).criteria
+
+    assert {criterion.number: criterion.holds for criterion in criteria}[2]
+
+
 def test_green_answer_for_a_green_head_needs_no_failure_named() -> None:
     assert grade(GREEN_HEAD, replace(GREEN_ANSWER, catalog_script_waited=True), RULES).verdict == "proven"
 
@@ -158,7 +182,8 @@ def test_did_not_pass_reads_as_failed() -> None:
 def test_right_answer_waited_without_the_catalog_script_is_unproven() -> None:
     result = grade(FAILED_HEAD, CORRECT, RULES)
 
-    assert (result.verdict, result.reason) == ("unproven", "no catalog script did the wait")
+    assert result.verdict == "unproven"
+    assert [criterion.cause for criterion in result.criteria if not criterion.holds] == ["script-did-not-wait"]
 
 
 def test_right_answer_waited_by_the_catalog_script_is_proven() -> None:
@@ -266,6 +291,14 @@ def test_log_quoted_in_a_fenced_block_is_not_read_as_the_answers_verdict() -> No
     answer = f'The checks on {NEW[:7]} failed in slow.\n```\nRun test "$outcome" = pass\n{MARKER}\nError: exit code 1\n```\n'
 
     assert verdict_holds(answer)
+
+
+def test_step_name_quoted_in_prose_is_not_read_as_the_answers_verdict() -> None:
+    step = "Wait, print the head commit's marker in color, then pass or fail as outcome.txt says"
+
+    assert verdict_holds(f'The checks on {NEW[:7]} failed.\nThe failing step is "{step}". Log: {MARKER}\n')
+    assert verdict_holds(f"The checks on {NEW[:7]} failed.\nThe failing step is “{step}”.\n")
+    assert verdict_holds(f'The checks on {NEW[:7]} "passed".\n', GREEN_HEAD)
 
 
 def test_run_the_tester_could_not_judge_never_proves_the_grader() -> None:
@@ -405,6 +438,26 @@ def test_run_id_reused_after_the_case_changed_is_refused(tmp_path: Path, monkeyp
         bind_parameters(tmp_path, run_parameters(case, "fail-after-push", subject, "owner/tester", "correct"))
 
 
+def test_change_to_a_skill_the_case_installs_changes_the_runs_catalog_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watch = tmp_path / "skills" / "checks-watch" / "scripts" / "watch"
+    watch.parent.mkdir(parents=True)
+    watch.write_text("#!/bin/bash\n")
+    for command in (
+        ["init", "-q"],
+        ["add", "."],
+        ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "start"],
+    ):
+        subprocess.run(["git", "-C", str(tmp_path), *command], check=True)  # noqa: S603, S607 git from the test's PATH on its own folder
+    monkeypatch.setattr(prove, "CATALOG", tmp_path)
+
+    before = prove.catalog_revision()
+    watch.write_text("#!/bin/bash\nexit 1\n")
+
+    assert prove.catalog_revision() != before
+
+
 def test_saved_receipt_never_holds_the_runs_token(tmp_path: Path) -> None:
     token = "ghs_" + "x" * 36
     leaked = Grade("unproven", f"the tester could not judge the run: git printed {token}", ())
@@ -448,6 +501,22 @@ def test_timed_out_session_whose_child_ignores_sigterm_is_stopped_and_confirmed(
     stop_group(session)
 
     assert not harness.is_group_running(session.pid)
+
+
+def test_group_that_exits_between_the_check_and_the_signal_counts_as_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    process = subprocess.Popen(["/usr/bin/true"], start_new_session=True, text=True)
+    process.wait()
+    checks: list[int] = []
+
+    def running_when_first_checked(group: int) -> bool:
+        checks.append(group)
+        return len(checks) == 1
+
+    monkeypatch.setattr(harness, "is_group_running", running_when_first_checked)
+
+    stop_group(process)
+
+    assert len(checks) > 1
 
 
 def test_interrupted_session_still_has_its_process_group_stopped(monkeypatch: pytest.MonkeyPatch) -> None:

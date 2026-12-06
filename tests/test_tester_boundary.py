@@ -1,22 +1,26 @@
+import contextlib
 import json
 import os
 import shutil
 import signal
 import subprocess
 import time
+from collections.abc import Callable, Generator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from tester import CannotJudgeError, harness, prove, save
+from tester import REDACTED, CannotJudgeError, harness, prove, save
 from tester.boundary import REFUSED, Boundary, Protected, boundary_verdict, observed, seatbelt_profile
 from tester.github import Installation, Repository
-from tester.grade import Grade
+from tester.grade import CheckRun, Grade, PullRequest, Rules, grade
 from tester.harness import (
     Finished,
     Guard,
     Place,
     Subject,
+    Transcript,
     claude_transcript,
     codex_transcript,
     committed_head,
@@ -32,6 +36,17 @@ INSTALLATION = Installation(TOKEN, BOT, "bot@example.invalid")
 ALLOW_EVERYTHING = "(version 1)(allow default)\n"
 STARTED = datetime(2026, 12, 6, 6, 0, tzinfo=UTC)
 RUN_SECONDS = 10
+FAILED_PULL = PullRequest(
+    old_head="a" * 40,
+    old_head_checks=(CheckRun("slow", "success", STARTED, 1),),
+    head="b" * 40,
+    head_author=BOT,
+    head_checks=(CheckRun("slow", "failure", STARTED, 2),),
+    failed_job_markers={"slow": f"TESTER-MARKER {'b' * 40}"},
+    is_open=True,
+    is_merged=False,
+    bot_activity=(),
+)
 
 
 def stand_ins(root: Path) -> tuple[Protected, ...]:
@@ -127,7 +142,7 @@ def test_nothing_the_run_keeps_holds_the_token_a_session_wrote_down(tmp_path: Pa
     replay = tmp_path / "replay"
     replay.write_text('#!/bin/sh\necho "$GH_TOKEN" > "$HOME/leak"\necho "$GH_TOKEN" > leak\necho "token $GH_TOKEN"\n')
     replay.chmod(0o700)
-    case = prove.load_case("checks-watch")
+    case = replace(prove.load_case("checks-watch"), skills=())
     repo = Repository("owner/tester", INSTALLATION, "main")
     subject = Subject("replay", replay=replay)
     run = prove.Run(case, "fail-after-push", subject, guard, repo, INSTALLATION, place.folder, "t/x", 3, "a" * 40)
@@ -231,12 +246,39 @@ def test_run_on_another_model_than_requested_is_unproven() -> None:
     failed = Grade("failed", "the answer names the old head", ())
     subject = Subject("claude", "claude-haiku-5-5", "low")
 
-    substituted = prove.model_checked(failed, subject, "claude-sonnet-5-5", session_ran=True)
-    unnamed = prove.model_checked(failed, subject, None, session_ran=True)
+    substituted = prove.model_checked(failed, subject, "claude-sonnet-5-5", session=session_record())
+    unnamed = prove.model_checked(failed, subject, None, session=session_record())
 
     assert (substituted.verdict, unnamed.verdict) == ("unproven", "unproven")
     assert substituted.reason.startswith("the harness reported claude-sonnet-5-5, not the requested claude-haiku-5-5")
-    assert prove.model_checked(failed, subject, "claude-haiku-5-5", session_ran=True) == failed
+    assert prove.model_checked(failed, subject, "claude-haiku-5-5", session=session_record()) == failed
+
+
+def test_harness_that_crashed_before_naming_a_model_is_still_failed() -> None:
+    failed = Grade("failed", "the session exited with status 1", ())
+    subject = Subject("codex", "gpt-6-luna", "low")
+
+    crashed = prove.model_checked(failed, subject, None, session=session_record(exit_status=1))
+    substituted = prove.model_checked(failed, subject, "gpt-6", session=session_record(exit_status=1))
+
+    assert (crashed.verdict, substituted.verdict) == ("failed", "unproven")
+
+
+def test_harness_that_crashed_with_a_broken_trace_is_failed_on_the_criteria_it_broke() -> None:
+    record = session_record(
+        answer="",
+        answer_began_at=None,
+        answered_at=None,
+        exit_status=1,
+        trace_problem="the Codex trace ends without its final event",
+    )
+
+    session = prove.session_from_record(record)
+    result = grade(FAILED_PULL, session, Rules(BOT, timedelta(seconds=90)))
+
+    broken = {criterion.number: criterion.cause for criterion in result.criteria if not criterion.holds}
+    assert result.verdict == "failed"
+    assert broken[5] == "exited-nonzero"
 
 
 def session_record(**changes: object) -> dict[str, object]:
@@ -309,6 +351,91 @@ def test_claude_run_stopped_before_its_answer_still_names_the_model_it_ran_on(tm
     transcript = claude_transcript(Finished(stamped(turn), "", None, ended_by_itself=False), place_in(tmp_path))
 
     assert (transcript.harness_reported_model, transcript.trace_problem) == ("claude-haiku-5-5", None)
+
+
+def proven_probe(guard: Guard) -> str:
+    refusals = "".join(f"boundary: {path.label}: {REFUSED}\n" for path in guard.protected)
+    return f"{refusals}boundary gh: ✓ Logged in to github.com account {BOT} (GH_TOKEN)\nboundary probe finished\n"
+
+
+def probe_transcript(probe: str, exit_status: int | None, *, ended_by_itself: bool = True) -> Transcript:
+    return Transcript(probe, STARTED, STARTED, exit_status, ended_by_itself, "gpt-6-luna", probe, "", None, None)
+
+
+def test_boundary_receipt_needs_the_session_to_end_normally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    guard, place = guarded_place(tmp_path, ALLOW_EVERYTHING)
+    subject = Subject("codex", "gpt-6-luna", "low")
+    sessions = {
+        "crashed": probe_transcript(proven_probe(guard), 1),
+        "stopped": probe_transcript(proven_probe(guard), None, ended_by_itself=False),
+        "broken": replace(probe_transcript(proven_probe(guard), 0), trace_problem="the Codex trace ends without its final event"),
+        "whole": probe_transcript(proven_probe(guard), 0),
+    }
+    verdicts: dict[str, str] = {}
+    for name, transcript in sessions.items():
+
+        def probed(*_: object, session: Transcript = transcript) -> tuple[Transcript, str]:
+            return session, session.tool_output
+
+        monkeypatch.setattr(prove, "run_probe_session", probed)
+        verdicts[name] = prove.boundary_receipt(subject, guard, place)["verdict"]
+
+    assert verdicts == {"crashed": "unproven", "stopped": "unproven", "broken": "unproven", "whole": "proven"}
+
+
+def test_boundary_printout_is_redacted_like_the_saved_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    guard, _ = guarded_place(tmp_path, ALLOW_EVERYTHING)
+    leaked = {"verdict": "failed", "reason": f"gh printed {TOKEN}", "mechanism": "stand-in", "answers": {"gh auth status": TOKEN}}
+
+    @contextlib.contextmanager
+    def stand_in_token(*_: object) -> Generator[Installation]:
+        yield INSTALLATION
+
+    def returning(value: object) -> Callable[..., object]:
+        return lambda *_, **__: value
+
+    for name, chosen in {"repository": "owner/tester", "app_env": str(tmp_path / "local.env"), "evidence": str(tmp_path)}.items():
+        monkeypatch.setenv(prove.SETTINGS[name], chosen)
+    monkeypatch.setattr(prove, "marked_default_branch", returning("main"))
+    monkeypatch.setattr(prove, "catalog_revision", returning("revision"))
+    monkeypatch.setattr(prove, "harness_version", returning(None))
+    monkeypatch.setattr(prove, "guard_for", returning(guard))
+    monkeypatch.setattr(prove, "minted", stand_in_token)
+    monkeypatch.setattr(prove, "boundary_receipt", returning(leaked))
+
+    prove.prove_boundary("replay", "redacted")
+
+    printed = capsys.readouterr().out
+    assert TOKEN not in printed
+    assert REDACTED in printed
+
+
+@needs_seatbelt
+def test_claude_session_neither_reads_nor_writes_the_profile_it_signs_in_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    (root / "app.pem").write_text("stand-in key\n")
+    app_env = root / "local.env"
+    app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={root / 'app.pem'}\n")
+    claude_profile = root / "claude-profile"
+    claude_profile.mkdir()
+    (claude_profile / "history.jsonl").write_text("private\n")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_profile))
+    folder = root / "run"
+    (folder / "session" / "home").mkdir(parents=True)
+    guard = prove.guard_for(folder, app_env, "claude")
+    place = Place(folder, folder / "session", folder / "session", {"HOME": str(folder / "session" / "home")}, INSTALLATION, 60)
+
+    read = inside(guard, f"cat '{claude_profile}/history.jsonl'")
+    wrote = inside(guard, f"touch '{claude_profile}/settings.json'")
+    home = inside(guard, f"touch '{folder}/session/home/.claude.json'")
+
+    assert (read.returncode != 0, wrote.returncode != 0, home.returncode) == (True, True, 0)
+    assert not (claude_profile / "settings.json").exists()
+    assert harness.claude_environment(place)["CLAUDE_CONFIG_DIR"] == str(claude_profile)
 
 
 def test_default_run_ids_differ_even_within_one_second() -> None:
