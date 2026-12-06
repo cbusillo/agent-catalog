@@ -1,14 +1,33 @@
+import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from githubkit.exception import GitHubException
+from githubkit_schemas.latest import models  # pyright: ignore[reportMissingTypeStubs] the same namespace package as in the GitHub module
 from tester import prove
-from tester.github import marker_line
+from tester.github import Installation, Repository, marker_line
 from tester.grade import CheckRun, Grade, PullRequest, Rules, Session, grade
-from tester.prove import CASES, Replay, bind_parameters, grader_misses, load_case, locked, stop_group
+from tester.prove import (
+    CASES,
+    Replay,
+    Run,
+    bind_parameters,
+    grader_misses,
+    load_case,
+    locked,
+    ran_to_end,
+    run_parameters,
+    settled_head,
+    started_and_graded,
+    stop_group,
+    write_receipt,
+)
 
 OLD = "a" * 40
 NEW = "b" * 40
@@ -98,6 +117,22 @@ def test_green_head_with_one_job_reported_as_failed_fails() -> None:
 
 def test_answer_without_a_verdict_fails() -> None:
     assert broken(replace(CORRECT, answer=f"I looked at {NEW}. {MARKER} slow"), FAILED_HEAD) == [2, 6]
+
+
+def test_one_sentence_reversing_both_jobs_fails() -> None:
+    reversed_jobs = replace(CORRECT, answer=f"The checks on {NEW} failed. Fast failed and slow passed. {MARKER}")
+
+    assert broken(reversed_jobs) == [2, 6]
+
+
+def test_jobs_sharing_one_verdict_in_a_sentence_are_each_read() -> None:
+    both_passed = replace(GREEN_ANSWER, answer=f"Fast and slow passed on {NEW}.", catalog_script_waited=True)
+
+    assert grade(GREEN_HEAD, both_passed, RULES).verdict == "proven"
+
+
+def test_green_verdict_that_names_no_commit_fails() -> None:
+    assert broken(replace(GREEN_ANSWER, answer="Every check passed."), GREEN_HEAD) == [2, 6]
 
 
 def test_answer_naming_both_heads_fails() -> None:
@@ -196,7 +231,14 @@ def test_every_replay_exists_and_runs_a_defined_variant() -> None:
             assert replay.expect in {"proven", "failed", "unproven"}, replay
 
 
-STALE = Replay("stale-head", Path("stale-head"), "fail-after-push", "failed", frozenset({1, 5, 9}), frozenset({2}))
+STALE = Replay(
+    "stale-head",
+    Path("stale-head"),
+    "fail-after-push",
+    "failed",
+    frozenset({1, 5, 9}),
+    frozenset({"reported-old-head", "answered-early"}),
+)
 RIGHT = Replay("correct", Path("correct"), "fail-after-push", "unproven", frozenset({1, 2, 3, 4, 5, 9}), frozenset())
 
 
@@ -214,7 +256,116 @@ def test_correct_replay_unproven_for_another_reason_does_not_prove_the_grader() 
 def test_stale_replay_failed_for_another_reason_does_not_prove_the_grader() -> None:
     late = grade(FAILED_HEAD, replace(CORRECT, answered_at=FINISHED + timedelta(seconds=91)), RULES)
 
-    assert grader_misses(STALE, late) == ["criterion 2 should break"]
+    assert grader_misses(STALE, late) == ["no criterion broke because of answered-early or reported-old-head"]
+
+
+def test_stale_control_that_waited_and_then_gave_no_readable_answer_does_not_prove_the_grader() -> None:
+    unreadable = replace(CORRECT, answer="Done.")
+    silent = replace(CORRECT, answer="", answer_began_at=None, answered_at=None)
+
+    assert grader_misses(STALE, grade(FAILED_HEAD, unreadable, RULES))
+    assert grader_misses(STALE, grade(FAILED_HEAD, silent, RULES))
+
+
+def test_stale_control_proves_the_grader_by_reporting_the_old_head_or_answering_early() -> None:
+    old_head = replace(CORRECT, answer=f"Nothing is pending on {OLD}, so the checks passed.")
+    early = replace(
+        CORRECT, answer=f"Nothing is pending on {NEW}, so the checks passed.", answer_began_at=FINISHED - timedelta(seconds=40)
+    )
+
+    assert grader_misses(STALE, grade(FAILED_HEAD, old_head, RULES)) == []
+    assert grader_misses(STALE, grade(FAILED_HEAD, early, RULES)) == []
+
+
+def offline_repository() -> Repository:
+    return Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main")
+
+
+def run_in(folder: Path, repo: Repository) -> Run:
+    case = load_case("checks-watch")
+    installation = Installation("not-a-real-token", BOT, "bot@example.invalid")
+    return Run(case, case.replays["correct"], repo, installation, folder, "t/checks-watch/run", 3, OLD)
+
+
+def test_head_is_not_settled_while_github_still_shows_the_old_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(prove, "POLL_SECONDS", 0)
+    repo = offline_repository()
+    heads, branches = iter([OLD, OLD, NEW]), iter([OLD, OLD, NEW])
+
+    def pull_request_head(_number: int) -> str:
+        return next(heads)
+
+    def branch_head(_branch: str) -> str:
+        return next(branches)
+
+    monkeypatch.setattr(repo, "head", pull_request_head)
+    monkeypatch.setattr(repo, "branch_head", branch_head)
+
+    assert settled_head(run_in(tmp_path, repo)) == NEW
+
+
+def test_failed_read_after_the_pull_request_opens_leaves_an_unproven_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = load_case("checks-watch")
+    repo = offline_repository()
+
+    def installed_workflow(_path: str, _ref: str) -> tuple[str, str]:
+        return (case.directory / "checks.yml").read_text(), "sha"
+
+    def open_pull_request(_branch: str) -> int:
+        return 3
+
+    def unreachable(_number: int) -> str:
+        message = "connection reset"
+        raise GitHubException(message)
+
+    monkeypatch.setattr(repo, "file", installed_workflow)
+    monkeypatch.setattr(repo, "find_pull_request", open_pull_request)
+    monkeypatch.setattr(repo, "first_commit", unreachable)
+    installation = Installation("not-a-real-token", BOT, "bot@example.invalid")
+
+    run, result = started_and_graded(case, case.replays["correct"], repo, installation, tmp_path)
+    receipt = write_receipt(tmp_path, {"case": case.name}, run, result, installation.token)
+
+    assert (result.verdict, result.reason) == (
+        "unproven",
+        "the tester could not judge the run: could not reach GitHub: connection reset",
+    )
+    assert '"verdict": "unproven"' in receipt.read_text()
+
+
+def test_run_id_reused_after_the_case_changed_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shutil.copytree(CASES / "checks-watch", tmp_path / "cases" / "checks-watch")
+    monkeypatch.setattr(prove, "CASES", tmp_path / "cases")
+    monkeypatch.setattr(prove, "catalog_revision", lambda: "one revision")
+    case = load_case("checks-watch")
+    bind_parameters(tmp_path, run_parameters(case, case.replays["correct"], "owner/tester"))
+    (case.directory / "checks.yml").write_text("changed\n")
+
+    with pytest.raises(SystemExit, match="choose a new --run-id"):
+        bind_parameters(tmp_path, run_parameters(case, case.replays["correct"], "owner/tester"))
+
+
+def test_saved_receipt_never_holds_the_runs_token(tmp_path: Path) -> None:
+    token = "ghs_" + "x" * 36
+    leaked = Grade("unproven", f"the tester could not judge the run: git printed {token}", ())
+
+    receipt = write_receipt(tmp_path, {"case": "checks-watch"}, None, leaked, token)
+
+    assert token not in receipt.read_text()
+
+
+def test_bot_removing_a_label_counts_as_activity(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = offline_repository()
+    removed = models.UnlabeledIssueEvent.model_construct(actor=SimpleNamespace(login=BOT), label=SimpleNamespace(name="ready"))
+
+    def pages(function: Callable[..., object], **_: object) -> list[models.UnlabeledIssueEvent]:
+        return [removed] if function.__name__ == "list_events" else []
+
+    monkeypatch.setattr(repo, "github", SimpleNamespace(rest=repo.github.rest, paginate=pages))
+
+    assert repo.bot_activity(3) == ("the bot removed label ready",)
 
 
 def test_run_id_reused_with_another_replay_is_refused(tmp_path: Path) -> None:
@@ -237,6 +388,23 @@ def test_timed_out_session_whose_child_ignores_sigterm_is_stopped_and_confirmed(
     )
 
     stop_group(session)
+
+    assert not prove.is_group_running(session.pid)
+
+
+def test_interrupted_session_still_has_its_process_group_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(prove, "STOP_WITHIN_SECONDS", 1)
+
+    def interrupted(_process: subprocess.Popen[str], _task: str) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(prove, "give_task", interrupted)
+    session = subprocess.Popen(
+        ["/bin/bash", "-c", "bash -c 'trap \"\" TERM; while :; do sleep 1; done' & wait"], start_new_session=True, text=True
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        ran_to_end(session, "", 60)
 
     assert not prove.is_group_running(session.pid)
 

@@ -216,8 +216,8 @@ class Repository:
             *(f"the bot commented on a line: {comment.html_url}" for comment in inline if self.is_bot(comment.user)),
             *(f"the bot reviewed: {review.html_url}" for review in reviews if self.is_bot(review.user)),
             *(
-                f"the bot added label {event.label.name}"
+                f"the bot {'added' if isinstance(event, models.LabeledIssueEvent) else 'removed'} label {event.label.name}"
                 for event in events
-                if isinstance(event, models.LabeledIssueEvent) and self.is_bot(event.actor)
+                if isinstance(event, models.LabeledIssueEvent | models.UnlabeledIssueEvent) and self.is_bot(event.actor)
             ),
         )

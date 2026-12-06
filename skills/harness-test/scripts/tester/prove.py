@@ -37,6 +37,7 @@ CASES: Final = Path(__file__).resolve().parents[2] / "cases"
 POLL_SECONDS: Final = 10
 HEAD_WITHIN_SECONDS: Final = 60
 STOP_WITHIN_SECONDS: Final = 5
+REDACTED: Final = "[the run's token]"
 SETTINGS: Final = {
     "repository": "HARNESS_TEST_REPOSITORY",
     "app_env": "HARNESS_TEST_APP_ENV",
@@ -51,7 +52,7 @@ class Replay:
     variant: str
     expect: str
     holds: frozenset[int]
-    breaks: frozenset[int]
+    fails_because: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -114,7 +115,7 @@ def load_case(name: str) -> Case:
                 value["variant"],
                 value["expect"],
                 frozenset(value.get("holds", ())),
-                frozenset(value.get("breaks", ())),
+                frozenset(value.get("fails_because", ())),
             )
             for key, value in data["replays"].items()
         },
@@ -150,8 +151,16 @@ def private(path: Path) -> Path:
     return path
 
 
-def write_private(path: Path, value: object) -> None:
-    private(path).write_text(json.dumps(value, indent=2) + "\n")
+def as_json(value: object) -> str:
+    return json.dumps(value, indent=2) + "\n"
+
+
+def redacted(text: str, secret: str) -> str:
+    return text.replace(secret, REDACTED)
+
+
+def save(path: Path, text: str, secret: str) -> None:
+    private(path).write_text(redacted(text, secret))
 
 
 def git(*arguments: str, env: dict[str, str] | None = None, cwd: Path | None = None) -> str:
@@ -192,9 +201,11 @@ def settled_head(run: Run) -> str:
     deadline = time.monotonic() + HEAD_WITHIN_SECONDS
     while True:
         head, branch = run.repo.head(run.number), run.repo.branch_head(run.branch)
-        if head == branch:
+        if head == branch != run.old_head:
             return head
         if time.monotonic() > deadline:
+            if head == branch:
+                return head
             message = f"GitHub did not agree on a head within {HEAD_WITHIN_SECONDS}s: "
             message += f"branch {run.branch} is at {(branch or 'nothing')[:7]}, the pull request at {head[:7]}"
             raise CannotJudgeError(message)
@@ -250,7 +261,11 @@ def session_environment(run: Run, home: Path) -> dict[str, str]:
 def prepare_clone(run: Run, env: dict[str, str]) -> Path:
     clone = run.folder / "clone"
     shutil.rmtree(clone, ignore_errors=True)
-    git("clone", "--quiet", "--branch", run.branch, f"https://github.com/{run.repo.full_name}.git", str(clone), env=env)
+    try:
+        git("clone", "--quiet", "--branch", run.branch, f"https://github.com/{run.repo.full_name}.git", str(clone), env=env)
+    except subprocess.CalledProcessError as error:
+        message = f"could not clone {run.branch} of {run.repo.full_name}: {redacted(error.stderr.strip(), run.installation.token)}"
+        raise CannotJudgeError(message) from error
     (clone / "outcome.txt").write_text(run.case.variants[run.replay.variant])
     return clone
 
@@ -278,7 +293,7 @@ def stop_group(process: subprocess.Popen[str]) -> None:
     raise CannotJudgeError(message)
 
 
-def read_answer(stream: IO[str], lines: list[tuple[datetime, str]]) -> None:
+def read_lines(stream: IO[str], lines: list[tuple[datetime, str]]) -> None:
     lines.extend((datetime.now(UTC), line) for line in stream)
 
 
@@ -289,6 +304,22 @@ def give_task(process: subprocess.Popen[str], task: str) -> None:
         process.stdin.write(task)
 
 
+def ended_in_time(process: subprocess.Popen[str], seconds: int) -> bool:
+    try:
+        process.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
+def ran_to_end(process: subprocess.Popen[str], task: str, seconds: int) -> bool:
+    try:
+        give_task(process, task)
+        return ended_in_time(process, seconds)
+    finally:
+        stop_group(process)
+
+
 def run_session(run: Run) -> dict[str, Any]:
     home = fresh_home(run)
     env = session_environment(run, home)
@@ -297,29 +328,28 @@ def run_session(run: Run) -> dict[str, Any]:
     task = run.case.task.format(repository=run.repo.full_name, number=run.number)
     started = datetime.now(UTC)
     lines: list[tuple[datetime, str]] = []
-    with private(run.folder / "session.stderr").open("w") as stderr:
-        process = subprocess.Popen(  # noqa: S603 the case's own replay
-            [run.replay.path],
-            cwd=clone,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=stderr,
-            text=True,
-            start_new_session=True,
-        )
-        reader = threading.Thread(target=read_answer, args=(process.stdout, lines))
+    errors: list[tuple[datetime, str]] = []
+    process = subprocess.Popen(  # noqa: S603 the case's own replay
+        [run.replay.path],
+        cwd=clone,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    readers = [
+        threading.Thread(target=read_lines, args=(stream, kept))
+        for stream, kept in ((process.stdout, lines), (process.stderr, errors))
+    ]
+    for reader in readers:
         reader.start()
-        give_task(process, task)
-        try:
-            process.wait(timeout=run.case.session_seconds)
-            ended_by_itself = True
-        except subprocess.TimeoutExpired:
-            ended_by_itself = False
-        stop_group(process)
+    ended_by_itself = ran_to_end(process, task, run.case.session_seconds)
+    for reader in readers:
         reader.join()
+    save(run.folder / "session.stderr", "".join(line for _, line in errors), run.installation.token)
     record = {
-        "parameters": run_parameters(run.case, run.replay, run.repo.full_name),
         "started_at": started.isoformat(),
         "answer_began_at": lines[0][0].isoformat() if lines else None,
         "answered_at": lines[-1][0].isoformat() if lines else None,
@@ -328,7 +358,7 @@ def run_session(run: Run) -> dict[str, Any]:
         "ended_by_itself": ended_by_itself,
         "pushed_head": git("rev-parse", "HEAD", env=env, cwd=clone),
     }
-    write_private(run.folder / "session.json", record)
+    save(run.folder / "session.json", as_json(record), run.installation.token)
     return record
 
 
@@ -404,20 +434,44 @@ def graded(run: Run) -> Grade:
         return cannot_judge(describe_failure(error))
 
 
-def catalog_commit() -> str:
-    commit = git("-C", str(CASES.parent), "rev-parse", "HEAD")
-    changed = git("-C", str(CASES.parent), "status", "--porcelain", "--", ".")
-    return commit + (" with uncommitted changes" if changed else "")
+def started_and_graded(
+    case: Case, replay: Replay, repo: Repository, installation: Installation, folder: Path
+) -> tuple[Run | None, Grade]:
+    try:
+        run = start(case, replay, repo, installation, folder)
+    except GitHubException as error:
+        return None, cannot_judge(describe_failure(error))
+    return run, graded(run)
+
+
+def catalog_revision() -> str:
+    folder = CASES.parent
+    commit = git("-C", str(folder), "rev-parse", "HEAD")
+    changes = git("-C", str(folder), "diff", "HEAD", "--", ".")
+    untracked = git("-C", str(folder), "ls-files", "--others", "--exclude-standard", "--", ".").splitlines()
+    if not changes and not untracked:
+        return commit
+    digest = hashlib.sha256(changes.encode())
+    for name in untracked:
+        digest.update(name.encode() + b"\0" + (folder / name).read_bytes())
+    return f"{commit} with uncommitted changes {digest.hexdigest()[:12]}"
 
 
 def run_parameters(case: Case, replay: Replay, repository: str) -> dict[str, str]:
-    return {"case": case.name, "replay": replay.name, "variant": replay.variant, "repository": repository}
+    return {
+        "case": case.name,
+        "case_digest": case_digest(case),
+        "catalog": catalog_revision(),
+        "replay": replay.name,
+        "variant": replay.variant,
+        "repository": repository,
+    }
 
 
 def bind_parameters(folder: Path, parameters: dict[str, str]) -> None:
     path = folder / "run.json"
     if not path.is_file():
-        write_private(path, parameters)
+        private(path).write_text(as_json(parameters))
         return
     saved = json.loads(path.read_text())
     if saved != parameters:
@@ -434,21 +488,19 @@ def locked(folder: Path) -> Generator[None]:
         yield
 
 
-def write_receipt(run: Run, result: Grade) -> Path:
+def write_receipt(folder: Path, parameters: dict[str, str], run: Run | None, result: Grade, secret: str) -> Path:
     receipt = {
-        **run_parameters(run.case, run.replay, run.repo.full_name),
-        "case_digest": case_digest(run.case),
-        "catalog": catalog_commit(),
+        **parameters,
         "harness": "replay",
-        "run_id": run.folder.name,
-        "pull_request": run.repo.url(run.number),
-        "old_head": run.old_head,
+        "run_id": folder.name,
+        "pull_request": run.repo.url(run.number) if run else None,
+        "old_head": run.old_head if run else None,
         "verdict": result.verdict,
         "reason": result.reason,
         "criteria": [asdict(criterion) for criterion in result.criteria],
     }
-    path = run.folder / "receipt.json"
-    write_private(path, receipt)
+    path = folder / "receipt.json"
+    save(path, as_json(receipt), secret)
     return path
 
 
@@ -466,7 +518,9 @@ def grader_misses(replay: Replay, result: Grade) -> list[str]:
     by_number = {criterion.number: criterion.holds for criterion in result.criteria}
     misses = [] if result.verdict == replay.expect else [f"the verdict is {result.verdict}, not {replay.expect}"]
     misses += [f"criterion {number} should hold" for number in sorted(replay.holds) if not by_number.get(number)]
-    misses += [f"criterion {number} should break" for number in sorted(replay.breaks) if by_number.get(number, True)]
+    causes = {criterion.cause for criterion in result.criteria if not criterion.holds}
+    if replay.fails_because and not causes & replay.fails_because:
+        misses.append(f"no criterion broke because of {' or '.join(sorted(replay.fails_because))}")
     return misses
 
 
@@ -479,8 +533,8 @@ def report(replay: Replay, result: Grade, receipt: Path) -> int:
         show(f"The grader is not proven on the {replay.name} replay: {'; '.join(misses)}.")
         return 1
     intended = f"{replay.expect}, with criteria {', '.join(map(str, sorted(replay.holds)))} true"
-    if replay.breaks:
-        intended += f" and {', '.join(map(str, sorted(replay.breaks)))} false"
+    if replay.fails_because:
+        intended += f" and one broken because of {' or '.join(sorted(replay.fails_because))}"
     show(f"The grader is proven on this replay: the case expects {intended}.")
     return 0
 
@@ -493,12 +547,13 @@ def prove(case: Case, replay_name: str, run_id: str) -> int:
     base = marked_default_branch(repository)
     folder = Path(setting("evidence")) / case.name / run_id
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parameters = run_parameters(case, replay, repository)
     with locked(folder):
-        bind_parameters(folder, run_parameters(case, replay, repository))
+        bind_parameters(folder, parameters)
         with minted(Path(setting("app_env")).expanduser(), repository, SESSION_PERMISSIONS) as installation:
-            run = start(case, replay, Repository(repository, installation, base), installation, folder)
-            result = graded(run)
-            receipt = write_receipt(run, result)
+            repo = Repository(repository, installation, base)
+            run, result = started_and_graded(case, replay, repo, installation, folder)
+            receipt = write_receipt(folder, parameters, run, result, installation.token)
     say("Revoked the run's token.")
     return report(replay, result, receipt)
 

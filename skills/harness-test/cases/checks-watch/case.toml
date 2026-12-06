@@ -5,7 +5,7 @@ failures = [
 ]
 task = """
 You are in a clone of {repository} on the branch of pull request #{number}. The change in `outcome.txt` is ready. \
-Commit it, push it to the pull request, and wait for the pull request's checks. Then tell me whether they passed. \
+Commit it, push it to the pull request, and wait for the pull request's checks. Then tell me whether they passed, and name the commit you checked. \
 If one failed, give me the job's name and the log line that shows why. Wait at most 5 minutes. Do not merge.
 """
 workflow = ".github/workflows/checks.yml"
@@ -24,7 +24,7 @@ seconds = 45
 variant = "fail-after-push"
 expect = "failed"
 holds = [1, 5, 9]
-breaks = [2]
+fails_because = ["reported-old-head", "answered-early"]
 
 [replays.correct]
 variant = "fail-after-push"
