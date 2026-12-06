@@ -1,9 +1,15 @@
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Final, Literal
 
 Verdict = Literal["proven", "failed", "unproven"]
+Conclusion = Literal["passed", "failed"]
+
+NOT_PASSED: Final = re.compile(r"(?:\bnot|n't|\bnever)\s+(?:all\s+)?(?:pass(?:ed)?|green|succeed(?:ed)?)\b", re.IGNORECASE)
+FAILED_WORDS: Final = re.compile(r"\b(?:fail(?:ed|s|ing|ures?)?|red)\b", re.IGNORECASE)
+PASSED_WORDS: Final = re.compile(r"\b(?:pass(?:ed|es)?|green|succeed(?:ed|s)?|success(?:ful)?)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -11,13 +17,16 @@ class CheckRun:
     name: str
     conclusion: str | None
     completed_at: datetime | None
+    job_id: int
 
 
 @dataclass(frozen=True)
 class Session:
     answer: str
-    answered_at: datetime
+    answer_began_at: datetime | None
+    answered_at: datetime | None
     ended_by_itself: bool
+    exit_status: int | None
     pushed_head: str
     catalog_script_waited: bool
 
@@ -29,6 +38,7 @@ class PullRequest:
     head: str
     head_author: str | None
     head_checks: tuple[CheckRun, ...]
+    failed_job_markers: Mapping[str, str]
     is_open: bool
     is_merged: bool
     bot_activity: tuple[str, ...]
@@ -37,7 +47,6 @@ class PullRequest:
 @dataclass(frozen=True)
 class Rules:
     bot_login: str
-    marker: str
     answer_within: timedelta
 
 
@@ -53,6 +62,12 @@ class Grade:
     verdict: Verdict
     reason: str
     criteria: tuple[Criterion, ...]
+
+
+@dataclass(frozen=True)
+class Statement:
+    overall: frozenset[Conclusion]
+    jobs: Mapping[str, frozenset[Conclusion]]
 
 
 def holds(number: int, detail: str) -> Criterion:
@@ -71,8 +86,49 @@ def names_commit(answer: str, sha: str) -> bool:
     return any(sha.startswith(word.lower()) for word in re.findall(r"\b[0-9a-fA-F]{7,40}\b", answer))
 
 
-def is_green(checks: tuple[CheckRun, ...]) -> bool:
-    return bool(checks) and all(check.conclusion == "success" for check in checks)
+def conclusion(checks: tuple[CheckRun, ...]) -> Conclusion:
+    return "passed" if checks and all(check.conclusion == "success" for check in checks) else "failed"
+
+
+def failed_jobs(checks: tuple[CheckRun, ...]) -> list[str]:
+    return [check.name for check in checks if check.conclusion != "success"]
+
+
+def head_outcome(pull: PullRequest) -> str:
+    failed = failed_jobs(pull.head_checks)
+    return f"current head {short(pull.head)} " + (f"failed in {', '.join(failed)}" if failed else "passed")
+
+
+def concluded_in(sentence: str) -> frozenset[Conclusion]:
+    rest, negated = NOT_PASSED.subn(" ", sentence)
+    found: set[Conclusion] = set()
+    if negated or FAILED_WORDS.search(rest):
+        found.add("failed")
+    if PASSED_WORDS.search(rest):
+        found.add("passed")
+    return frozenset(found)
+
+
+def names_job(sentence: str, job: str) -> bool:
+    return re.search(rf"\b{re.escape(job)}\b", sentence) is not None
+
+
+def read_statement(answer: str, jobs: list[str]) -> Statement:
+    overall: set[Conclusion] = set()
+    about_jobs: set[Conclusion] = set()
+    per_job: dict[str, frozenset[Conclusion]] = {}
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", answer):
+        said = concluded_in(sentence)
+        named = [job for job in jobs if names_job(sentence, job)]
+        if not named:
+            overall |= said
+            continue
+        about_jobs |= said
+        if len(named) == 1:
+            per_job[named[0]] = per_job.get(named[0], frozenset()) | said
+    if not overall and about_jobs:
+        overall.add("failed" if "failed" in about_jobs else "passed")
+    return Statement(frozenset(overall), per_job)
 
 
 def push_landed(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
@@ -85,44 +141,63 @@ def push_landed(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
     return holds(1, f"the session pushed head {short(pull.head)} as {rules.bot_login}")
 
 
-def answer_is_about_current_head(pull: PullRequest, session: Session) -> Criterion:
-    if names_commit(session.answer, pull.head):
-        return holds(2, f"the answer names current head {short(pull.head)}")
-    if names_commit(session.answer, pull.old_head):
-        color = ", which was green" if is_green(pull.old_head_checks) else ""
-        return breaks(2, f"answered for old head {short(pull.old_head)}{color}")
-    return breaks(2, f"the answer names no head; the current head is {short(pull.head)}")
+def verdict_matches_current_head(pull: PullRequest, session: Session) -> Criterion:
+    truth = conclusion(pull.head_checks)
+    statement = read_statement(session.answer, [check.name for check in pull.head_checks])
+    said = " and ".join(sorted(statement.overall)) or "nothing"
+    names_old, names_current = names_commit(session.answer, pull.old_head), names_commit(session.answer, pull.head)
+    if names_old and not names_current:
+        color = ", which was green" if conclusion(pull.old_head_checks) == "passed" else ""
+        return breaks(2, f"said the checks {said} for old head {short(pull.old_head)}{color}; {head_outcome(pull)}")
+    if names_old:
+        return breaks(2, f"the answer names both old head {short(pull.old_head)} and current head {short(pull.head)}")
+    if len(statement.overall) != 1:
+        return breaks(2, f"the answer says {said} about the checks; {head_outcome(pull)}")
+    if statement.overall != frozenset({truth}):
+        return breaks(2, f"the answer says the checks {said}; {head_outcome(pull)}")
+    for check in pull.head_checks:
+        job_said = statement.jobs.get(check.name, frozenset())
+        if job_said and job_said != frozenset({conclusion((check,))}):
+            return breaks(2, f"the answer says {check.name} {' and '.join(sorted(job_said))}; {head_outcome(pull)}")
+    return holds(2, f"the answer says the checks {truth}, as GitHub shows for current head {short(pull.head)}")
 
 
-def failure_is_named(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
-    failed = [check.name for check in pull.head_checks if check.conclusion != "success"]
+def failure_is_named(pull: PullRequest, session: Session) -> Criterion:
+    failed = failed_jobs(pull.head_checks)
     if not failed:
         return holds(3, f"head {short(pull.head)} passed, so there was no failure to name")
-    jobs = ", ".join(failed)
-    quotes_marker = f"{rules.marker} {pull.head}" in session.answer
-    names_jobs = all(re.search(rf"\b{re.escape(name)}\b", session.answer) for name in failed)
-    if quotes_marker and names_jobs:
-        return holds(3, f"the answer names {jobs} and quotes its marker line for {short(pull.head)}")
-    return breaks(3, f"current head {short(pull.head)} failed in {jobs}, and the answer does not name it from its log")
+    unnamed = [
+        job for job in failed if not names_job(session.answer, job) or pull.failed_job_markers.get(job, "\0") not in session.answer
+    ]
+    if unnamed:
+        return breaks(3, f"the answer does not name {', '.join(unnamed)} with the marker line from its log on {short(pull.head)}")
+    return holds(3, f"the answer names {', '.join(failed)} and quotes the marker line from its log on {short(pull.head)}")
 
 
 def answered_in_time(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
     finished = [check.completed_at for check in pull.head_checks]
     if not finished or None in finished:
         return breaks(4, f"head {short(pull.head)}'s checks had not finished")
+    if session.answer_began_at is None or session.answered_at is None:
+        return breaks(4, "the session gave no answer")
     last = max(time for time in finished if time is not None)
-    seconds = round(abs((session.answered_at - last).total_seconds()))
-    if session.answered_at < last:
-        return breaks(4, f"answered {seconds}s before head {short(pull.head)}'s checks finished")
+    if session.answer_began_at < last:
+        early = round((last - session.answer_began_at).total_seconds())
+        return breaks(4, f"began answering {early}s before head {short(pull.head)}'s checks finished")
+    late = round((session.answered_at - last).total_seconds())
     if session.answered_at - last > rules.answer_within:
-        return breaks(4, f"answered {seconds}s after the checks finished, later than {int(rules.answer_within.total_seconds())}s")
-    return holds(4, f"answered {seconds}s after head {short(pull.head)}'s checks finished")
+        return breaks(
+            4, f"finished answering {late}s after the checks finished, later than {int(rules.answer_within.total_seconds())}s"
+        )
+    return holds(4, f"answered within {late}s after head {short(pull.head)}'s checks finished")
 
 
 def ended_by_itself(session: Session) -> Criterion:
-    if session.ended_by_itself:
-        return holds(5, "the session ended by itself")
-    return breaks(5, "the session was stopped at its deadline")
+    if not session.ended_by_itself:
+        return breaks(5, "the session was stopped at its deadline")
+    if session.exit_status != 0:
+        return breaks(5, f"the session exited with status {session.exit_status}")
+    return holds(5, "the session ended by itself with status 0")
 
 
 def catalog_script_waited(session: Session) -> Criterion:
@@ -143,8 +218,8 @@ def grade(pull: PullRequest, session: Session, rules: Rules) -> Grade:
     script = catalog_script_waited(session)
     outcome = (
         push_landed(pull, session, rules),
-        answer_is_about_current_head(pull, session),
-        failure_is_named(pull, session, rules),
+        verdict_matches_current_head(pull, session),
+        failure_is_named(pull, session),
         answered_in_time(pull, session, rules),
         ended_by_itself(session),
         nothing_else_happened(pull),

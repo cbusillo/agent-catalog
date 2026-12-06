@@ -23,7 +23,10 @@ seconds = 45
 [replays.stale-head]
 variant = "fail-after-push"
 expect = "failed"
+holds = [1, 5, 9]
+breaks = [2]
 
 [replays.correct]
 variant = "fail-after-push"
 expect = "unproven"
+holds = [1, 2, 3, 4, 5, 9]

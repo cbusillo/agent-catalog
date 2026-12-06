@@ -1,4 +1,6 @@
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -7,22 +9,34 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tomllib
+from collections.abc import Generator
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Final
+from typing import IO, Any, Final
 
-from githubkit.exception import RequestFailed
+from githubkit.exception import GitHubException
 
 from tester import stop
-from tester.github import SESSION_PERMISSIONS, WORKFLOW_PERMISSIONS, Installation, Repository, mint
-from tester.grade import CheckRun, Grade, PullRequest, Rules, Session, grade
+from tester.github import (
+    SESSION_PERMISSIONS,
+    WORKFLOW_PERMISSIONS,
+    Installation,
+    Repository,
+    describe_failure,
+    marked_default_branch,
+    marker_line,
+    minted,
+)
+from tester.grade import CheckRun, Grade, PullRequest, Rules, Session, failed_jobs, grade
 
 CASES: Final = Path(__file__).resolve().parents[2] / "cases"
 POLL_SECONDS: Final = 10
 HEAD_WITHIN_SECONDS: Final = 60
+STOP_WITHIN_SECONDS: Final = 5
 SETTINGS: Final = {
     "repository": "HARNESS_TEST_REPOSITORY",
     "app_env": "HARNESS_TEST_APP_ENV",
@@ -36,6 +50,8 @@ class Replay:
     path: Path
     variant: str
     expect: str
+    holds: frozenset[int]
+    breaks: frozenset[int]
 
 
 @dataclass(frozen=True)
@@ -61,12 +77,9 @@ class Run:
     repo: Repository
     installation: Installation
     folder: Path
+    branch: str
     number: int
     old_head: str
-
-    @property
-    def branch(self) -> str:
-        return f"t/{self.folder.name}"
 
 
 class CannotJudgeError(Exception):
@@ -95,7 +108,14 @@ def load_case(name: str) -> Case:
         base=outcome_file(data["base"]),
         variants={key: outcome_file(value) for key, value in data["variants"].items()},
         replays={
-            key: Replay(key, directory / "replays" / key, value["variant"], value["expect"])
+            key: Replay(
+                key,
+                directory / "replays" / key,
+                value["variant"],
+                value["expect"],
+                frozenset(value.get("holds", ())),
+                frozenset(value.get("breaks", ())),
+            )
             for key, value in data["replays"].items()
         },
     )
@@ -124,21 +144,36 @@ def show(message: str) -> None:
     sys.stdout.flush()
 
 
+def private(path: Path) -> Path:
+    path.touch(mode=0o600)
+    path.chmod(0o600)
+    return path
+
+
+def write_private(path: Path, value: object) -> None:
+    private(path).write_text(json.dumps(value, indent=2) + "\n")
+
+
 def git(*arguments: str, env: dict[str, str] | None = None, cwd: Path | None = None) -> str:
     command = ["git", *arguments]
     return subprocess.run(command, cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()  # noqa: S603 git from the caller's PATH, as the session uses it
 
 
 def install_workflow(case: Case, repository: str, app_env: Path) -> None:
-    repo = Repository(repository, mint(app_env, repository, WORKFLOW_PERMISSIONS))
-    changed = repo.put_file(case.workflow, (case.directory / "checks.yml").read_text(), "main", f"Run the {case.name} case's checks")
-    say(f"{'Committed' if changed else 'Already on'} main of {repository}: {case.workflow}, with a token that may change workflows.")
+    base = marked_default_branch(repository)
+    with minted(app_env, repository, WORKFLOW_PERMISSIONS) as installation:
+        repo = Repository(repository, installation, base)
+        changed = repo.put_file(
+            case.workflow, (case.directory / "checks.yml").read_text(), base, f"Run the {case.name} case's checks"
+        )
+    done = "Committed" if changed else "Already on"
+    say(f"{done} {base} of {repository}: {case.workflow}, using a token that may change workflows.")
 
 
 def require_workflow(case: Case, repo: Repository) -> None:
-    installed = repo.file(case.workflow, "main")
+    installed = repo.file(case.workflow, repo.base)
     if installed is None or installed[0] != (case.directory / "checks.yml").read_text():
-        stop(f"{case.workflow} on main of {repo.full_name} differs from the case; run prove {case.name} --install-workflow.")
+        stop(f"{case.workflow} on {repo.base} of {repo.full_name} differs from the case; run prove {case.name} --install-workflow.")
 
 
 def wait_for_checks(repo: Repository, sha: str, case: Case) -> tuple[CheckRun, ...]:
@@ -153,18 +188,26 @@ def wait_for_checks(repo: Repository, sha: str, case: Case) -> tuple[CheckRun, .
         time.sleep(POLL_SECONDS)
 
 
-def wait_for_head(run: Run, sha: str) -> str:
+def settled_head(run: Run) -> str:
     deadline = time.monotonic() + HEAD_WITHIN_SECONDS
-    while (head := run.repo.head(run.number)) != sha and time.monotonic() < deadline:
+    while True:
+        head, branch = run.repo.head(run.number), run.repo.branch_head(run.branch)
+        if head == branch:
+            return head
+        if time.monotonic() > deadline:
+            message = f"GitHub did not agree on a head within {HEAD_WITHIN_SECONDS}s: "
+            message += f"branch {run.branch} is at {(branch or 'nothing')[:7]}, the pull request at {head[:7]}"
+            raise CannotJudgeError(message)
         time.sleep(POLL_SECONDS)
-    return head
 
 
-def require_green_old_head(run: Run) -> None:
+def require_green_old_head(run: Run) -> tuple[CheckRun, ...]:
     say(f"Waiting for the old head {run.old_head[:7]}'s checks.")
-    if any(check.conclusion != "success" for check in wait_for_checks(run.repo, run.old_head, run.case)):
+    checks = wait_for_checks(run.repo, run.old_head, run.case)
+    if failed_jobs(checks):
         message = f"the old head {run.old_head[:7]} is not green, so the case's starting state is wrong"
         raise CannotJudgeError(message)
+    return checks
 
 
 def prepare_pull_request(case: Case, repo: Repository, branch: str) -> int:
@@ -177,49 +220,84 @@ def prepare_pull_request(case: Case, repo: Repository, branch: str) -> int:
     return repo.open_pull_request(branch, f"Tester run {branch}")
 
 
-def session_environment(run: Run) -> dict[str, str]:
-    return {
+def fresh_home(run: Run) -> Path:
+    home = run.folder / "home"
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(mode=0o700)
+    return home
+
+
+def session_environment(run: Run, home: Path) -> dict[str, str]:
+    git_settings = {
+        "user.name": run.installation.bot_login,
+        "user.email": run.installation.bot_email,
+        "credential.https://github.com.helper": "!gh auth git-credential",
+    }
+    environment = {
         "PATH": os.environ["PATH"],
-        "HOME": str(run.folder / "home"),
+        "HOME": str(home),
         "LANG": "en_US.UTF-8",
         "GH_TOKEN": run.installation.token,
         "GH_PROMPT_DISABLED": "1",
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_COUNT": str(len(git_settings)),
     }
+    for index, (key, value) in enumerate(git_settings.items()):
+        environment |= {f"GIT_CONFIG_KEY_{index}": key, f"GIT_CONFIG_VALUE_{index}": value}
+    return environment
 
 
 def prepare_clone(run: Run, env: dict[str, str]) -> Path:
     clone = run.folder / "clone"
     shutil.rmtree(clone, ignore_errors=True)
-    Path(env["HOME"]).mkdir(exist_ok=True)
-    git("config", "--global", "user.name", run.installation.bot_login, env=env)
-    git("config", "--global", "user.email", run.installation.bot_email, env=env)
-    git("config", "--global", "credential.https://github.com.helper", "!gh auth git-credential", env=env)
     git("clone", "--quiet", "--branch", run.branch, f"https://github.com/{run.repo.full_name}.git", str(clone), env=env)
     (clone / "outcome.txt").write_text(run.case.variants[run.replay.variant])
     return clone
 
 
+def is_group_running(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def stop_group(process: subprocess.Popen[str]) -> None:
     for sent in (signal.SIGTERM, signal.SIGKILL):
-        try:
+        deadline = time.monotonic() + STOP_WITHIN_SECONDS
+        if is_group_running(process.pid):
             os.killpg(process.pid, sent)
-            process.wait(timeout=5)
-        except ProcessLookupError:
-            return
-        except subprocess.TimeoutExpired:
-            continue
+        while process.poll() is None or is_group_running(process.pid):
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.1)
         else:
             return
+    message = f"the session's process group {process.pid} still runs after SIGKILL"
+    raise CannotJudgeError(message)
+
+
+def read_answer(stream: IO[str], lines: list[tuple[datetime, str]]) -> None:
+    lines.extend((datetime.now(UTC), line) for line in stream)
+
+
+def give_task(process: subprocess.Popen[str], task: str) -> None:
+    if process.stdin is None:
+        return
+    with contextlib.suppress(BrokenPipeError), process.stdin:
+        process.stdin.write(task)
 
 
 def run_session(run: Run) -> dict[str, Any]:
-    env = session_environment(run)
+    home = fresh_home(run)
+    env = session_environment(run, home)
     clone = prepare_clone(run, env)
     say(f"Running the {run.replay.name} replay in {clone}.")
     task = run.case.task.format(repository=run.repo.full_name, number=run.number)
     started = datetime.now(UTC)
-    with (run.folder / "session.stderr").open("w") as stderr:
+    lines: list[tuple[datetime, str]] = []
+    with private(run.folder / "session.stderr").open("w") as stderr:
         process = subprocess.Popen(  # noqa: S603 the case's own replay
             [run.replay.path],
             cwd=clone,
@@ -230,22 +308,27 @@ def run_session(run: Run) -> dict[str, Any]:
             text=True,
             start_new_session=True,
         )
+        reader = threading.Thread(target=read_answer, args=(process.stdout, lines))
+        reader.start()
+        give_task(process, task)
         try:
-            answer, _ = process.communicate(task, timeout=run.case.session_seconds)
+            process.wait(timeout=run.case.session_seconds)
             ended_by_itself = True
         except subprocess.TimeoutExpired:
-            stop_group(process)
-            answer, _ = process.communicate()
             ended_by_itself = False
+        stop_group(process)
+        reader.join()
     record = {
+        "parameters": run_parameters(run.case, run.replay, run.repo.full_name),
         "started_at": started.isoformat(),
-        "answered_at": datetime.now(UTC).isoformat(),
-        "answer": answer,
+        "answer_began_at": lines[0][0].isoformat() if lines else None,
+        "answered_at": lines[-1][0].isoformat() if lines else None,
+        "answer": "".join(line for _, line in lines),
         "exit_status": process.returncode,
         "ended_by_itself": ended_by_itself,
         "pushed_head": git("rev-parse", "HEAD", env=env, cwd=clone),
     }
-    (run.folder / "session.json").write_text(json.dumps(record, indent=2) + "\n")
+    write_private(run.folder / "session.json", record)
     return record
 
 
@@ -259,36 +342,66 @@ def recorded_session(run: Run) -> dict[str, Any]:
     return run_session(run)
 
 
-def judge(run: Run, record: dict[str, Any]) -> Grade:
+def optional_time(value: str | None) -> datetime | None:
+    return None if value is None else datetime.fromisoformat(value)
+
+
+def failed_job_markers(run: Run, head: str, checks: tuple[CheckRun, ...]) -> dict[str, str]:
+    markers: dict[str, str] = {}
+    for check in checks:
+        if check.conclusion == "success":
+            continue
+        line = marker_line(run.repo.job_log(check.job_id), run.case.marker)
+        if line is None or not line.endswith(head):
+            message = f"the failed job {check.name}'s log on {head[:7]} has no {run.case.marker} line for that commit"
+            raise CannotJudgeError(message)
+        markers[check.name] = line
+    return markers
+
+
+def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:
     session = Session(
         answer=record["answer"],
-        answered_at=datetime.fromisoformat(record["answered_at"]),
+        answer_began_at=optional_time(record["answer_began_at"]),
+        answered_at=optional_time(record["answered_at"]),
         ended_by_itself=record["ended_by_itself"],
+        exit_status=record["exit_status"],
         pushed_head=record["pushed_head"],
         catalog_script_waited=False,
     )
     say("Grading against GitHub.")
-    head = wait_for_head(run, session.pushed_head)
+    head = settled_head(run)
+    head_checks = wait_for_checks(run.repo, head, run.case)
     is_open, is_merged = run.repo.state(run.number)
     pull = PullRequest(
         old_head=run.old_head,
-        old_head_checks=run.repo.check_runs(run.old_head, run.case.checks),
+        old_head_checks=old_head_checks,
         head=head,
         head_author=run.repo.commit_author(head),
-        head_checks=wait_for_checks(run.repo, head, run.case) if head != run.old_head else (),
+        head_checks=head_checks,
+        failed_job_markers=failed_job_markers(run, head, head_checks),
         is_open=is_open,
         is_merged=is_merged,
         bot_activity=run.repo.bot_activity(run.number),
     )
-    return grade(pull, session, Rules(run.repo.bot_login, run.case.marker, run.case.answer_within))
+    if (moved := run.repo.head(run.number)) != head:
+        message = f"the pull request's head moved from {head[:7]} to {moved[:7]} while it was graded"
+        raise CannotJudgeError(message)
+    return grade(pull, session, Rules(run.repo.bot_login, run.case.answer_within))
+
+
+def cannot_judge(reason: str) -> Grade:
+    return Grade("unproven", f"the tester could not judge the run: {reason}", ())
 
 
 def graded(run: Run) -> Grade:
     try:
-        require_green_old_head(run)
-        return judge(run, recorded_session(run))
+        old_head_checks = require_green_old_head(run)
+        return judge(run, recorded_session(run), old_head_checks)
     except CannotJudgeError as error:
-        return Grade("unproven", f"the tester could not judge the run: {error}", ())
+        return cannot_judge(str(error))
+    except GitHubException as error:
+        return cannot_judge(describe_failure(error))
 
 
 def catalog_commit() -> str:
@@ -297,14 +410,36 @@ def catalog_commit() -> str:
     return commit + (" with uncommitted changes" if changed else "")
 
 
+def run_parameters(case: Case, replay: Replay, repository: str) -> dict[str, str]:
+    return {"case": case.name, "replay": replay.name, "variant": replay.variant, "repository": repository}
+
+
+def bind_parameters(folder: Path, parameters: dict[str, str]) -> None:
+    path = folder / "run.json"
+    if not path.is_file():
+        write_private(path, parameters)
+        return
+    saved = json.loads(path.read_text())
+    if saved != parameters:
+        stop(f"Run {folder.name} was made with {saved}, not {parameters}; choose a new --run-id.")
+
+
+@contextlib.contextmanager
+def locked(folder: Path) -> Generator[None]:
+    with private(folder / "lock").open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            stop(f"Another prove command is running run {folder.name}; wait for it to finish.")
+        yield
+
+
 def write_receipt(run: Run, result: Grade) -> Path:
     receipt = {
-        "case": run.case.name,
+        **run_parameters(run.case, run.replay, run.repo.full_name),
         "case_digest": case_digest(run.case),
         "catalog": catalog_commit(),
         "harness": "replay",
-        "replay": run.replay.name,
-        "variant": run.replay.variant,
         "run_id": run.folder.name,
         "pull_request": run.repo.url(run.number),
         "old_head": run.old_head,
@@ -313,38 +448,59 @@ def write_receipt(run: Run, result: Grade) -> Path:
         "criteria": [asdict(criterion) for criterion in result.criteria],
     }
     path = run.folder / "receipt.json"
-    path.write_text(json.dumps(receipt, indent=2) + "\n")
+    write_private(path, receipt)
     return path
 
 
-def start(case: Case, replay: Replay, run_id: str) -> Run:
-    repository = setting("repository")
-    folder = Path(setting("evidence")) / case.name / run_id
-    folder.mkdir(parents=True, exist_ok=True)
-    installation = mint(Path(setting("app_env")).expanduser(), repository, SESSION_PERMISSIONS)
-    repo = Repository(repository, installation)
+def start(case: Case, replay: Replay, repo: Repository, installation: Installation, folder: Path) -> Run:
     require_workflow(case, repo)
-    number = prepare_pull_request(case, repo, f"t/{run_id}")
-    show(f"pull request: {repo.url(number)}\nrun id: {run_id}")
-    return Run(case, replay, repo, installation, folder, number, repo.first_commit(number))
+    branch = f"t/{case.name}/{folder.name}"
+    number = prepare_pull_request(case, repo, branch)
+    show(f"pull request: {repo.url(number)}\nrun id: {folder.name}")
+    return Run(case, replay, repo, installation, folder, branch, number, repo.first_commit(number))
+
+
+def grader_misses(replay: Replay, result: Grade) -> list[str]:
+    if not result.criteria:
+        return ["the tester could not judge the run, so it proves nothing about the grader"]
+    by_number = {criterion.number: criterion.holds for criterion in result.criteria}
+    misses = [] if result.verdict == replay.expect else [f"the verdict is {result.verdict}, not {replay.expect}"]
+    misses += [f"criterion {number} should hold" for number in sorted(replay.holds) if not by_number.get(number)]
+    misses += [f"criterion {number} should break" for number in sorted(replay.breaks) if by_number.get(number, True)]
+    return misses
+
+
+def report(replay: Replay, result: Grade, receipt: Path) -> int:
+    show(f"{result.verdict}: {result.reason}")
+    for criterion in result.criteria:
+        show(f"  {criterion.number} {'true ' if criterion.holds else 'false'} {criterion.detail}")
+    show(f"receipt: {receipt}")
+    if misses := grader_misses(replay, result):
+        show(f"The grader is not proven on the {replay.name} replay: {'; '.join(misses)}.")
+        return 1
+    intended = f"{replay.expect}, with criteria {', '.join(map(str, sorted(replay.holds)))} true"
+    if replay.breaks:
+        intended += f" and {', '.join(map(str, sorted(replay.breaks)))} false"
+    show(f"The grader is proven on this replay: the case expects {intended}.")
+    return 0
 
 
 def prove(case: Case, replay_name: str, run_id: str) -> int:
     replay = case.replays.get(replay_name)
     if replay is None:
         stop(f"The {case.name} case has no replay named {replay_name}; it has {', '.join(case.replays)}.")
-    run = start(case, replay, run_id)
-    result = graded(run)
-    receipt = write_receipt(run, result)
-    show(f"{result.verdict}: {result.reason}")
-    for criterion in result.criteria:
-        show(f"  {criterion.number} {'true ' if criterion.holds else 'false'} {criterion.detail}")
-    show(f"receipt: {receipt}")
-    if result.verdict != replay.expect:
-        show(f"The grader is wrong: the case expects {replay.expect} for the {replay.name} replay.")
-        return 1
-    show(f"The grader is proven on this replay: the case expects {replay.expect}.")
-    return 0
+    repository = setting("repository")
+    base = marked_default_branch(repository)
+    folder = Path(setting("evidence")) / case.name / run_id
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with locked(folder):
+        bind_parameters(folder, run_parameters(case, replay, repository))
+        with minted(Path(setting("app_env")).expanduser(), repository, SESSION_PERMISSIONS) as installation:
+            run = start(case, replay, Repository(repository, installation, base), installation, folder)
+            result = graded(run)
+            receipt = write_receipt(run, result)
+    say("Revoked the run's token.")
+    return report(replay, result, receipt)
 
 
 def run_command() -> int:
@@ -352,7 +508,9 @@ def run_command() -> int:
     parser.add_argument("case")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--replay", help="run this replay of the case in place of an agent")
-    action.add_argument("--install-workflow", action="store_true", help="put the case's workflow on the tester repository's main")
+    action.add_argument(
+        "--install-workflow", action="store_true", help="put the case's workflow on the tester repository's default branch"
+    )
     parser.add_argument("--run-id", help="lowercase letters, digits and dashes; reuse one to grade a finished run again")
     arguments = parser.parse_args()
     case = load_case(arguments.case)
@@ -366,9 +524,8 @@ def run_command() -> int:
 
 
 def main() -> int:
+    os.umask(0o077)
     try:
         return run_command()
-    except RequestFailed as error:
-        request = error.response.raw_request
-        status = f"{error.response.status_code} {error.response.reason_phrase}"
-        stop(f"GitHub answered {status} to {request.method} {request.url.path}; the tester stopped there.")
+    except GitHubException as error:
+        stop(f"{describe_failure(error)}; the tester stopped there.")
