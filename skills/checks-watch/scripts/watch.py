@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from typing import Any, NoReturn
+from urllib.parse import quote, urlsplit
+
+PASSING = frozenset({"success", "neutral", "skipped"})
+LONGEST_SECONDS = 24 * 3600
+LOG_LINES = 25
+DURATION = re.compile(r"(\d+)([smh]?)")
+UNITS = {"": 1, "s": 1, "m": 60, "h": 3600}
+TIMESTAMP = re.compile(r"^﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ")
+COLOR = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
+
+
+def say(message: str) -> None:
+    sys.stdout.write(f"{message}\n")
+    sys.stdout.flush()
+
+
+class UnknownError(Exception):
+    pass
+
+
+class GitHubReadError(UnknownError):
+    pass
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    finished: bool
+    conclusion: str
+    app: int | None = None
+    link: str = ""
+    job: int | None = None
+
+    @property
+    def passed(self) -> bool:
+        return self.conclusion in PASSING
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    head: str
+    checks: tuple[Check, ...]
+    combined_pending: bool
+    queued: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Required:
+    checks: frozenset[tuple[str, int | None]] = frozenset()
+    unreadable: str = ""
+
+    def names(self) -> str:
+        return ", ".join(sorted(name for name, _ in self.checks))
+
+
+@dataclass(frozen=True)
+class Pull:
+    number: int
+    host: str
+    repo: str
+    head_repo: str
+    branch: str
+    base_branch: str
+    url: str
+
+
+@dataclass
+class Watch:
+    options: argparse.Namespace
+    deadline: float
+    head: str = ""
+    said: str = ""
+    unsettled: str = ""
+    waiting: str = ""
+    required: Required = field(default_factory=Required)
+
+    def seconds_left(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def gh(self, *arguments: str) -> str:
+        left = self.seconds_left()
+        if left <= 0:
+            raise UnknownError(self.ran_out(f"before gh {' '.join(arguments[:2])}"))
+        try:
+            done = subprocess.run(["gh", *arguments], capture_output=True, text=True, timeout=left, check=False)  # noqa: S603, S607 gh from the caller's PATH, as the agent uses it
+        except subprocess.TimeoutExpired as error:
+            raise UnknownError(self.ran_out(f"while gh {' '.join(arguments[:2])} had not answered")) from error
+        if done.returncode != 0:
+            message = f"gh {' '.join(arguments[:2])} failed: {' '.join(done.stderr.split())}"
+            raise GitHubReadError(message)
+        return done.stdout
+
+    def api(self, path: str, pull: Pull) -> dict[str, Any]:
+        return json.loads(self.gh("api", "--hostname", pull.host, path))
+
+    def pages(self, path: str, pull: Pull) -> list[Any]:
+        return json.loads(self.gh("api", "--hostname", pull.host, "--paginate", "--slurp", path))
+
+    def say_once(self, message: str) -> None:
+        if message != self.said:
+            say(message)
+        self.said = message
+
+    def ran_out(self, during: str) -> str:
+        if self.waiting:
+            return f"{self.waiting}, and --timeout {self.options.timeout} ran out"
+        return f"--timeout {self.options.timeout} ran out {during}"
+
+    def pause(self, waiting: str) -> None:
+        self.waiting = waiting
+        left = self.seconds_left()
+        if left <= 0:
+            raise UnknownError(self.ran_out(""))
+        self.say_once(f"{waiting}.")
+        time.sleep(min(self.options.interval, left))
+
+
+def seconds_in(text: str) -> int | None:
+    found = DURATION.fullmatch(text)
+    if found is None:
+        return None
+    seconds = int(found[1]) * UNITS[found[2]]
+    return seconds if seconds <= LONGEST_SECONDS else None
+
+
+def refuse(message: str) -> NoReturn:
+    say(f"checks-watch: UNKNOWN on no head yet: {message}")
+    sys.exit(2)
+
+
+def parsed_options() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="watch.py", description="Wait for a pull request's checks on its current head.")
+    parser.add_argument("pull", nargs="?", help="a pull request number, URL or branch, as gh pr checks takes it")
+    parser.add_argument("-R", "--repo", help="[HOST/]OWNER/REPO")
+    parser.add_argument("-i", "--interval", default="10", help="seconds between reads (default 10)")
+    parser.add_argument("--timeout", default="30m", help="how long to wait in all, such as 300, 300s, 5m or 1h (default 30m)")
+    parser.add_argument("--fail-fast", action="store_true", help="end at the first failed check")
+    parser.add_argument("--required", action="store_true", help="only the checks the base branch requires")
+    parser.add_argument("--watch", action="store_true", help="accepted as gh pr checks takes it; the watch always waits")
+    options = parser.parse_args()
+    timeout, interval = seconds_in(options.timeout), seconds_in(options.interval)
+    if timeout is None:
+        refuse(f"--timeout takes a duration up to 24h such as 300, 300s, 5m or 1h, not {options.timeout}")
+    if interval is None:
+        refuse(f"--interval takes a duration up to 24h such as 10 or 10s, not {options.interval}")
+    options.bound, options.interval = timeout, interval
+    return options
+
+
+def pull_request(watch: Watch) -> Pull:
+    selector = [watch.options.pull] if watch.options.pull else []
+    repo = ["--repo", watch.options.repo] if watch.options.repo else []
+    fields = "number,url,headRefName,headRepository,headRepositoryOwner,baseRefName"
+    found = json.loads(watch.gh("pr", "view", *selector, *repo, "--json", fields))
+    url = urlsplit(str(found["url"]))
+    owner, name = url.path.strip("/").split("/")[:2]
+    head_repo = f"{found['headRepositoryOwner']['login']}/{found['headRepository']['name']}"
+    return Pull(
+        found["number"],
+        url.hostname or "github.com",
+        f"{owner}/{name}",
+        head_repo,
+        found["headRefName"],
+        found["baseRefName"],
+        found["url"],
+    )
+
+
+def ruleset_checks(watch: Watch, pull: Pull) -> set[tuple[str, int | None]]:
+    rules = [
+        rule for page in watch.pages(f"repos/{pull.repo}/rules/branches/{quote(pull.base_branch, safe='')}", pull) for rule in page
+    ]
+    return {
+        (check["context"], check.get("integration_id"))
+        for rule in rules
+        if rule.get("type") == "required_status_checks"
+        for check in rule.get("parameters", {}).get("required_status_checks", [])
+    }
+
+
+def protection_checks(watch: Watch, pull: Pull) -> set[tuple[str, int | None]]:
+    branch = watch.api(f"repos/{pull.repo}/branches/{quote(pull.base_branch, safe='')}", pull)
+    if not branch.get("protected"):
+        return set()
+    required = branch.get("protection", {}).get("required_status_checks")
+    if required is None:
+        message = f"{pull.base_branch} is protected, but GitHub did not show its required checks to this login"
+        raise GitHubReadError(message)
+    if required.get("enforcement_level") == "off":
+        return set()
+    checks: set[tuple[str, int | None]] = set()
+    checks.update((context, None) for context in required.get("contexts", []))
+    checks.update((check["context"], check.get("app_id")) for check in required.get("checks", []))
+    return checks
+
+
+def required_checks(watch: Watch, pull: Pull) -> Required:
+    try:
+        return Required(frozenset(ruleset_checks(watch, pull) | protection_checks(watch, pull)))
+    except GitHubReadError as error:
+        return Required(unreadable=str(error))
+
+
+def settled_head(watch: Watch, pull: Pull) -> str | None:
+    shown = watch.api(f"repos/{pull.repo}/pulls/{pull.number}", pull)["head"]["sha"]
+    tip = watch.api(f"repos/{pull.head_repo}/git/ref/heads/{quote(pull.branch, safe='/')}", pull)["object"]["sha"]
+    if shown != tip:
+        watch.unsettled = f"GitHub still shows {shown} for the pull request, but branch {pull.branch} is at {tip}"
+        return None
+    return shown
+
+
+def check_runs(watch: Watch, pull: Pull, head: str) -> list[Check]:
+    pages = watch.pages(f"repos/{pull.repo}/commits/{head}/check-runs?per_page=100", pull)
+    return [
+        Check(
+            run["name"],
+            run["status"] == "completed",
+            run.get("conclusion") or run["status"],
+            run.get("app", {}).get("id"),
+            run.get("html_url") or "",
+            run["id"] if run.get("app", {}).get("slug") == "github-actions" else None,
+        )
+        for page in pages
+        for run in page["check_runs"]
+    ]
+
+
+def statuses(watch: Watch, pull: Pull, head: str) -> tuple[list[Check], bool]:
+    pages = watch.pages(f"repos/{pull.repo}/commits/{head}/status?per_page=100", pull)
+    contexts = [status for page in pages for status in page["statuses"]]
+    pending = bool(pages) and pages[0]["total_count"] > 0 and pages[0]["state"] == "pending"
+    return [
+        Check(status["context"], status["state"] != "pending", status["state"], link=status.get("target_url") or "")
+        for status in contexts
+    ], pending
+
+
+def queued_workflows(watch: Watch, pull: Pull, head: str) -> tuple[str, ...]:
+    pages = watch.pages(f"repos/{pull.repo}/actions/runs?head_sha={head}&per_page=100", pull)
+    return tuple(sorted({run["name"] for page in pages for run in page["workflow_runs"] if run["status"] != "completed"}))
+
+
+def snapshot(watch: Watch, pull: Pull) -> Snapshot | None:
+    head = settled_head(watch, pull)
+    if head is None:
+        return None
+    contexts, pending = statuses(watch, pull, head)
+    checks = tuple(sorted([*check_runs(watch, pull, head), *contexts], key=lambda check: (check.name, check.link)))
+    return Snapshot(head, checks, pending, queued_workflows(watch, pull, head))
+
+
+def is_required(check: Check, required: Required) -> bool:
+    return any(check.name == name and app in {None, check.app} for name, app in required.checks)
+
+
+def missing_required(snap: Snapshot, required: Required) -> list[str]:
+    present = {(check.name, check.app) for check in snap.checks} | {(check.name, None) for check in snap.checks}
+    return sorted(name for name, app in required.checks if (name, app) not in present)
+
+
+def considered(watch: Watch, snap: Snapshot) -> list[Check]:
+    return [check for check in snap.checks if not watch.options.required or is_required(check, watch.required)]
+
+
+def waiting_for(watch: Watch, snap: Snapshot) -> str | None:
+    counted = considered(watch, snap)
+    failed = [check for check in counted if check.finished and not check.passed]
+    if watch.options.fail_fast and failed:
+        return None
+    if missing := missing_required(snap, watch.required):
+        return f"Required checks have not started on {snap.head}: {', '.join(missing)}"
+    if not counted:
+        return f"No checks on {snap.head} yet"
+    running = sorted({check.name for check in counted if not check.finished} | set(snap.queued))
+    if running:
+        return f"Still running on {snap.head}: {', '.join(running)}"
+    if snap.combined_pending:
+        return f"GitHub still counts the commit statuses on {snap.head} as pending"
+    return None
+
+
+def failed_step_log(watch: Watch, pull: Pull, job: int) -> list[str]:
+    try:
+        log = watch.gh("run", "view", "--job", str(job), "--repo", f"{pull.host}/{pull.repo}", "--log-failed")
+    except GitHubReadError as error:
+        return [f"Its log could not be read: {error}"]
+    lines = [COLOR.sub("", TIMESTAMP.sub("", line.split("\t", 2)[-1])) for line in log.splitlines()]
+    shown: list[str] = []
+    in_command = False
+    for line in lines:
+        if line.startswith("##[group]"):
+            in_command = True
+        elif line.startswith("##[endgroup]"):
+            in_command = False
+        elif not in_command:
+            shown.append(line)
+    return ["End of its failed step's log:", *shown[-LOG_LINES:]]
+
+
+def result_lines(watch: Watch, pull: Pull, snap: Snapshot) -> tuple[int, list[str]]:
+    counted = considered(watch, snap)
+    failed = any(check.finished and not check.passed for check in counted)
+    lines = [f"checks-watch: {'failed' if failed else 'passed'} on {snap.head}"]
+    for check in counted:
+        lines.append(f"{check.name}: {check.conclusion if check.finished else 'running'} {check.link}".rstrip())
+        job = check.job
+        if check.finished and not check.passed and job is not None:
+            lines += [f"  {line}" for line in failed_step_log(watch, pull, job)]
+    if watch.required.unreadable:
+        lines.append(
+            f"GitHub did not say which checks are required ({watch.required.unreadable}), so this covers the checks that ran."
+        )
+    return (1 if failed else 0), lines
+
+
+def watched(watch: Watch) -> int:
+    pull = pull_request(watch)
+    say(f"Watching pull request #{pull.number} ({pull.url}) for up to {watch.options.timeout}.")
+    watch.required = required_checks(watch, pull)
+    if watch.options.required and watch.required.unreadable:
+        message = f"--required needs the base branch's required checks, but {watch.required.unreadable}"
+        raise UnknownError(message)
+    known = watch.required.names() or "none"
+    say(f"Required checks: {f'unknown ({watch.required.unreadable})' if watch.required.unreadable else known}.")
+    result = None
+    while result is None:
+        result = settled_result(watch, pull)
+    status, lines = result
+    say("\n".join(lines))
+    return status
+
+
+def settled_result(watch: Watch, pull: Pull) -> tuple[int, list[str]] | None:
+    snap = snapshot(watch, pull)
+    if snap is None:
+        watch.pause(watch.unsettled)
+        return None
+    if snap.head != watch.head:
+        say(f"Head is {snap.head} (branch {pull.branch})." if not watch.head else f"The head moved to {snap.head}; following it.")
+        watch.head = snap.head
+    if (waiting := waiting_for(watch, snap)) is not None:
+        watch.pause(waiting)
+        return None
+    if snapshot(watch, pull) != snap:
+        return None
+    result = result_lines(watch, pull, snap)
+    if snapshot(watch, pull) != snap:
+        return None
+    if watch.seconds_left() <= 0:
+        message = f"the result for {snap.head} came after --timeout {watch.options.timeout} ran out"
+        raise UnknownError(message)
+    return result
+
+
+def main() -> int:
+    options = parsed_options()
+    watch = Watch(options, time.monotonic() + options.bound)
+    try:
+        return watched(watch)
+    except UnknownError as error:
+        say(f"checks-watch: UNKNOWN on {watch.head or 'no head yet'}: {error}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

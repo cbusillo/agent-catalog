@@ -43,4 +43,6 @@ gh skill install "$catalog" "$skill" --from-local --scope project --agent codex
 gh skill install "$catalog" "$skill" --from-local --scope project --agent claude-code
 ```
 
+`gh skill install` copies a skill's files without their executable bit, so a skill says how to run its scripts, for example with `bash`.
+
 Installing `start-work` makes the guidance available to the agent. Command blocking requires a separately configured harness rule.
