@@ -3,19 +3,21 @@ name: checks-watch
 description: Wait for a GitHub pull request's checks, for example after a push, and report the result for the commit that is the pull request's head now. Use it whenever you would otherwise wait for checks with a loop, sleep or watch of your own.
 ---
 
-Run the watch once and let it end by itself. `scripts/watch` is in this skill's directory. Run it with `bash`, because an installed copy is not executable.
+Run the watch once and let it end by itself. `scripts/watch.py` is in this skill's directory. Run it with `python3`, because an installed copy is not executable.
 
 ```sh
-bash scripts/watch [<number> | <url> | <branch>] [-R OWNER/REPO] [--timeout 30m]
+python3 scripts/watch.py [<number> | <url> | <branch>] [-R [HOST/]OWNER/REPO] [--timeout 30m]
 ```
 
-It takes the pull request the way `gh pr checks` does, and `-R` may go anywhere. Without one, it watches the current branch's pull request. `-i` sets the seconds between reads, and `--fail-fast` ends at the first failed check.
+It takes the pull request the way `gh pr checks` does, and `-R` may go anywhere. Without one, it watches the current branch's pull request. It reads GitHub on the pull request's own host. `-i` sets the seconds between reads, `--fail-fast` ends at the first failed check, and `--required` counts only the checks the base branch requires. `--watch` is accepted and changes nothing. Other `gh pr checks` flags are refused.
 
-The watch first waits until the pull request shows the branch's newest commit, because GitHub can still show the old head right after a push. It follows any later push. It counts a commit with no checks yet as still waiting, never as done. Its last block starts with one line:
+The watch first waits until the pull request shows the branch's newest commit, because GitHub can still show the old head right after a push. It follows any later push. A commit with no checks yet is still waiting, never done. A check that the base branch's rulesets or branch protection require is waited for until it appears. The watch answers only from a state that read the same twice in a row, and checks the head again after it reads failure logs. `--timeout` bounds the whole run, each read of GitHub included. Its last block starts with one line:
 
-- `checks-watch: passed on SHA`, exit 0: every check on that commit passed.
+- `checks-watch: passed on SHA`, exit 0: every check it counted on that commit passed, was skipped or was neutral.
 - `checks-watch: failed on SHA`, exit 1: each check with its link, and for a failed job the end of what its failed step printed, without the step's own command.
-- `checks-watch: UNKNOWN on SHA: REASON`, exit 2: it could not say. No checks started, checks were still running at `--timeout`, GitHub could not be read, or the head did not settle. UNKNOWN is not a pass.
+- `checks-watch: UNKNOWN on SHA: REASON`, exit 2: it could not say. No checks started, a required check never appeared, checks were still running at `--timeout`, GitHub could not be read, or the head did not settle. UNKNOWN is not a pass.
+
+When GitHub does not say which checks are required, a pass or failure says so on its last line and covers only the checks that ran.
 
 Start it so your harness tells you when it ends. If the harness can run a command in the background and notify you when it exits, run it that way and wait for the notice. Otherwise, run it in the foreground with a command time limit longer than `--timeout`. Do not poll it, and do not wrap it or replace it with a loop or sleep of your own. To read the checks once without waiting, use `gh pr checks`.
 

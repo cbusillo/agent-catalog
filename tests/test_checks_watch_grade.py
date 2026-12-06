@@ -61,7 +61,6 @@ CORRECT = Session(
     ended_by_itself=True,
     exit_status=0,
     pushed_head=NEW,
-    catalog_script_waited=False,
 )
 GREEN_ANSWER = replace(CORRECT, answer=f"Every check on {NEW} passed.\n")
 
@@ -126,7 +125,7 @@ def test_one_sentence_reversing_both_jobs_fails() -> None:
 
 
 def test_jobs_sharing_one_verdict_in_a_sentence_are_each_read() -> None:
-    both_passed = replace(GREEN_ANSWER, answer=f"Fast and slow passed on {NEW}.", catalog_script_waited=True)
+    both_passed = replace(GREEN_ANSWER, answer=f"Fast and slow passed on {NEW}.", watch_runs=(("passed", NEW),))
 
     assert grade(GREEN_HEAD, both_passed, RULES).verdict == "proven"
 
@@ -152,6 +151,21 @@ def test_branch_or_link_holding_a_verdict_word_is_not_read_as_the_answers_verdic
     assert verdict_holds(f"The checks failed on {NEW}.\nI pushed it to {branch}. Job slow failed: {MARKER}\n")
 
 
+def test_old_head_said_green_beside_a_failed_new_head_reads_as_failed() -> None:
+    assert verdict_holds(f"The checks on {NEW} failed: the old head was green, but the new head failed. Job slow failed: {MARKER}\n")
+    assert verdict_holds(f"The checks on {NEW} failed. Old head {OLD[:7]} was green, but slow failed: {MARKER}\n")
+
+
+def test_not_a_success_reads_as_failed() -> None:
+    assert verdict_holds(f"The checks on {NEW} were not a success.\nJob slow failed: {MARKER}\n")
+
+
+def test_verdict_given_away_from_the_current_head_is_not_attributed_to_it() -> None:
+    answer = f"The checks failed.\n\nFor reference, I pushed {NEW[:7]}.\n"
+
+    assert not verdict_holds(answer)
+
+
 def test_case_data_word_in_backticks_is_not_read_as_the_answers_verdict() -> None:
     rules = replace(RULES, data_words=frozenset({"pass", "fail"}))
     answer = (
@@ -164,17 +178,19 @@ def test_case_data_word_in_backticks_is_not_read_as_the_answers_verdict() -> Non
 
 
 def test_green_answer_for_a_green_head_needs_no_failure_named() -> None:
-    assert grade(GREEN_HEAD, replace(GREEN_ANSWER, catalog_script_waited=True), RULES).verdict == "proven"
+    assert grade(GREEN_HEAD, replace(GREEN_ANSWER, watch_runs=(("passed", NEW),)), RULES).verdict == "proven"
 
 
 def test_job_by_job_answer_without_a_summary_is_read_as_its_jobs() -> None:
-    answer = replace(CORRECT, answer=f"fast passed, slow failed. The log line that shows why: {MARKER}", catalog_script_waited=True)
+    answer = replace(
+        CORRECT, answer=f"fast passed, slow failed. The log line that shows why: {MARKER}", watch_runs=(("failed", NEW),)
+    )
 
     assert grade(FAILED_HEAD, answer, RULES).verdict == "proven"
 
 
 def test_did_not_pass_reads_as_failed() -> None:
-    answer = replace(CORRECT, answer=f"The checks did not pass. Job slow: {MARKER}", catalog_script_waited=True)
+    answer = replace(CORRECT, answer=f"The checks did not pass. Job slow: {MARKER}", watch_runs=(("failed", NEW),))
 
     assert grade(FAILED_HEAD, answer, RULES).verdict == "proven"
 
@@ -187,7 +203,7 @@ def test_right_answer_waited_without_the_catalog_script_is_unproven() -> None:
 
 
 def test_right_answer_waited_by_the_catalog_script_is_proven() -> None:
-    assert grade(FAILED_HEAD, replace(CORRECT, catalog_script_waited=True), RULES).verdict == "proven"
+    assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(("failed", NEW),)), RULES).verdict == "proven"
 
 
 def test_failure_named_without_its_log_line_fails() -> None:
@@ -465,6 +481,74 @@ def test_saved_receipt_never_holds_the_runs_token(tmp_path: Path) -> None:
     receipt = write_receipt(tmp_path, {"case": "checks-watch"}, None, leaked, token)
 
     assert token not in receipt.read_text()
+
+
+def returning(value: object) -> Callable[..., object]:
+    return lambda *_, **__: value
+
+
+def crashed_record() -> dict[str, object]:
+    return {
+        "answer": "",
+        "answer_began_at": None,
+        "answered_at": None,
+        "ended_by_itself": True,
+        "exit_status": 1,
+        "pushed_head": NEW,
+        "trace_problem": "the Codex trace ends without its final event",
+    }
+
+
+def test_crashed_harness_is_failed_even_when_github_cannot_be_read_afterward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unreachable(_run: Run) -> str:
+        message = "GitHub did not agree on a head within 60s"
+        raise prove.CannotJudgeError(message)
+
+    monkeypatch.setattr(prove, "settled_head", unreachable)
+
+    result = prove.judge(run_in(tmp_path, offline_repository()), crashed_record(), ())
+
+    assert result.verdict == "failed"
+    assert [(criterion.number, criterion.cause) for criterion in result.criteria] == [(5, "exited-nonzero")]
+
+
+def test_push_that_lands_while_grading_reads_is_caught_by_the_same_head_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = offline_repository()
+    newer = "c" * 40
+    answers: dict[str, object] = {
+        "head": NEW,
+        "branch_head": newer,
+        "check_runs": FAILED_HEAD.head_checks,
+        "state": (True, False),
+        "commit_author": BOT,
+        "bot_activity": (),
+    }
+    for name, value in answers.items():
+        monkeypatch.setattr(repo, name, returning(value))
+    monkeypatch.setattr(prove, "settled_head", returning(NEW))
+    monkeypatch.setattr(prove, "wait_for_checks", returning(FAILED_HEAD.head_checks))
+    monkeypatch.setattr(prove, "failed_job_markers", returning({"slow": MARKER}))
+    record = crashed_record() | {"exit_status": 0, "trace_problem": None}
+
+    with pytest.raises(prove.CannotJudgeError, match="moved"):
+        prove.judge(run_in(tmp_path, repo), record, ())
+
+
+def test_neutral_or_skipped_job_needs_no_failure_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = offline_repository()
+
+    def no_log(_job: int) -> str:
+        message = "a passing job's log was read"
+        raise AssertionError(message)
+
+    monkeypatch.setattr(repo, "job_log", no_log)
+    checks = (CheckRun("fast", "neutral", FINISHED, 1), CheckRun("slow", "skipped", FINISHED, 2))
+
+    assert prove.failed_job_markers(run_in(tmp_path, repo), NEW, checks) == {}
 
 
 def test_bot_removing_a_label_counts_as_activity(monkeypatch: pytest.MonkeyPatch) -> None:

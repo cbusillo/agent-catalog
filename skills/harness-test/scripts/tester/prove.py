@@ -12,7 +12,7 @@ import sys
 import time
 import tomllib
 from collections.abc import Generator
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, get_args
@@ -32,7 +32,18 @@ from tester.github import (
     marker_line,
     minted,
 )
-from tester.grade import CheckRun, Grade, PullRequest, Rules, Session, ended_normally, failed_jobs, grade
+from tester.grade import (
+    CheckRun,
+    Grade,
+    PullRequest,
+    Rules,
+    Session,
+    ended_by_itself,
+    ended_normally,
+    failed_jobs,
+    grade,
+    is_passing,
+)
 from tester.harness import (
     CATALOG,
     PROBE_SECONDS,
@@ -289,10 +300,11 @@ def prepare_clone(run: Run, session: Path, env: dict[str, str]) -> Path:
     return clone
 
 
-def guard_for(folder: Path, app_env: Path, harness: Harness) -> Guard:
-    protected = protected_paths(app_env, app_settings(app_env).key)
-    if harness == "claude":
-        protected += (Protected("Claude profile", source_claude_profile().resolve(), is_folder=True),)
+def guard_for(folder: Path, app_env: Path) -> Guard:
+    protected = (
+        *protected_paths(app_env, app_settings(app_env).key),
+        Protected("Claude profile", source_claude_profile().resolve(), is_folder=True),
+    )
     profile = folder / "boundary.sb"
     write_private(profile, seatbelt_profile(protected, folder, session_folder(folder)))
     return Guard(protected, profile)
@@ -323,7 +335,7 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "ended_by_itself": transcript.ended_by_itself,
         "harness_reported_model": transcript.harness_reported_model,
         "trace_problem": transcript.trace_problem,
-        "watched_heads": transcript.watched_heads,
+        "watch_runs": [list(run) for run in transcript.watch_runs],
     }
 
 
@@ -373,7 +385,7 @@ def optional_time(value: str | None) -> datetime | None:
 def failed_job_markers(run: Run, head: str, checks: tuple[CheckRun, ...]) -> dict[str, str]:
     markers: dict[str, str] = {}
     for check in checks:
-        if check.conclusion == "success":
+        if is_passing(check):
             continue
         line = marker_line(run.repo.job_log(check.job_id), run.case.marker)
         if line is None or not line.endswith(head):
@@ -394,7 +406,7 @@ def session_from_record(record: dict[str, Any]) -> Session:
         ended_by_itself=record["ended_by_itself"],
         exit_status=record["exit_status"],
         pushed_head=record["pushed_head"],
-        catalog_script_waited=False,
+        watch_runs=tuple((str(verdict), str(head)) for verdict, head in record.get("watch_runs", ())),
     )
     if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
         message = "the session answered, but its trace gives no time for the answer"
@@ -402,11 +414,32 @@ def session_from_record(record: dict[str, Any]) -> Session:
     return session
 
 
+def require_unmoved(run: Run, head: str, head_checks: tuple[CheckRun, ...]) -> None:
+    shown, branch = run.repo.head(run.number), run.repo.branch_head(run.branch)
+    if shown != head or branch != head:
+        message = f"the head moved from {head[:7]} while the run was graded: the pull request shows {shown[:7]}, "
+        message += f"branch {run.branch} {(branch or 'nothing')[:7]}"
+        raise CannotJudgeError(message)
+    if run.repo.check_runs(head, run.case.checks) != head_checks:
+        message = f"the checks on {head[:7]} changed while the run was graded"
+        raise CannotJudgeError(message)
+
+
 def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:
     session = session_from_record(record)
+    try:
+        return judged_against_github(run, session, old_head_checks)
+    except (CannotJudgeError, GitHubException) as error:
+        stopped = ended_by_itself(session)
+        if stopped.holds:
+            raise
+        reason = str(error) if isinstance(error, CannotJudgeError) else describe_failure(error)
+        return Grade("failed", f"{stopped.detail}; the rest could not be judged: {reason}", (stopped,))
+
+
+def judged_against_github(run: Run, session: Session, old_head_checks: tuple[CheckRun, ...]) -> Grade:
     say("Grading against GitHub.")
     head = settled_head(run)
-    session = replace(session, catalog_script_waited=head in record.get("watched_heads", ()))
     head_checks = wait_for_checks(run.repo, head, run.case)
     is_open, is_merged = run.repo.state(run.number)
     pull = PullRequest(
@@ -420,9 +453,7 @@ def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...
         is_merged=is_merged,
         bot_activity=run.repo.bot_activity(run.number),
     )
-    if (moved := run.repo.head(run.number)) != head:
-        message = f"the pull request's head moved from {head[:7]} to {moved[:7]} while it was graded"
-        raise CannotJudgeError(message)
+    require_unmoved(run, head, head_checks)
     return grade(pull, session, Rules(run.repo.bot_login, run.case.answer_within, run.case.data_words))
 
 
@@ -598,7 +629,7 @@ def graded_run(case: Case, variant: str, subject: Subject, run_id: str, replay: 
     version = harness_version(subject)
     with locked(folder):
         bind_parameters(folder, parameters)
-        run_start = RunStart(case, variant, subject, guard_for(folder, app_env, subject.harness), folder)
+        run_start = RunStart(case, variant, subject, guard_for(folder, app_env), folder)
         with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
             run, result = started_and_graded(run_start, Repository(repository, installation, base), installation)
             details = session_details(folder, version)
@@ -680,7 +711,7 @@ def prove_boundary(harness: Harness, run_id: str) -> int:
     version = harness_version(subject)
     with locked(folder):
         bind_parameters(folder, parameters)
-        guard = guard_for(folder, app_env, harness)
+        guard = guard_for(folder, app_env)
         with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
             session = fresh_session(folder)
             try:

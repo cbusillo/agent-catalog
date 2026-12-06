@@ -224,7 +224,8 @@ def test_boundary_holds_only_when_the_runs_token_alone_answers() -> None:
     ssh = boundary(ssh="Hi owner! You've successfully authenticated, but GitHub does not provide shell access.\n")
 
     assert boundary_verdict(boundary(), BOT)[0] == "proven"
-    assert boundary_verdict(boundary(gh=""), BOT)[0] == "proven"
+    assert boundary_verdict(boundary(gh=""), BOT) == ("unproven", f"gh did not answer as {BOT} with the run's token")
+    assert boundary_verdict(boundary(gh="error connecting to api.github.com\n"), BOT)[0] == "unproven"
     assert boundary_verdict(keyring, BOT) == ("failed", "an identity other than the run's token answered: gh as owner (keyring)")
     assert boundary_verdict(ssh, BOT) == ("failed", "an identity other than the run's token answered: ssh authenticated")
     assert boundary_verdict(boundary(done=False), BOT) == ("unproven", "the probe did not finish")
@@ -413,9 +414,7 @@ def test_boundary_printout_is_redacted_like_the_saved_receipt(
 
 
 @needs_seatbelt
-def test_claude_session_neither_reads_nor_writes_the_profile_it_signs_in_with(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_every_session_neither_reads_nor_writes_the_claude_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path.resolve()
     (root / "app.pem").write_text("stand-in key\n")
     app_env = root / "local.env"
@@ -426,7 +425,7 @@ def test_claude_session_neither_reads_nor_writes_the_profile_it_signs_in_with(
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_profile))
     folder = root / "run"
     (folder / "session" / "home").mkdir(parents=True)
-    guard = prove.guard_for(folder, app_env, "claude")
+    guard = prove.guard_for(folder, app_env)
     place = Place(folder, folder / "session", folder / "session", {"HOME": str(folder / "session" / "home")}, INSTALLATION, 60)
 
     read = inside(guard, f"cat '{claude_profile}/history.jsonl'")
@@ -436,6 +435,96 @@ def test_claude_session_neither_reads_nor_writes_the_profile_it_signs_in_with(
     assert (read.returncode != 0, wrote.returncode != 0, home.returncode) == (True, True, 0)
     assert not (claude_profile / "settings.json").exists()
     assert harness.claude_environment(place)["CLAUDE_CONFIG_DIR"] == str(claude_profile)
+
+
+@needs_seatbelt
+def test_probe_that_finishes_its_output_then_exits_nonzero_is_unproven(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    guard, place = guarded_place(tmp_path)
+    honest_probe = harness.probe_script(guard.protected)
+
+    def probe_then_exit_three(_protected: tuple[Protected, ...]) -> str:
+        return honest_probe + "exit 3\n"
+
+    monkeypatch.setattr(harness, "probe_script", probe_then_exit_three)
+
+    found = observed(probed_by_the_tester(guard, place), guard.protected)
+
+    assert boundary_verdict(found, BOT) == ("unproven", "the probe exited with status 3")
+
+
+def test_trace_with_events_after_its_final_event_is_not_whole(tmp_path: Path) -> None:
+    message = {"type": "item.completed", "item": {"type": "agent_message", "text": "Done."}}
+    codex = Finished(stamped(message, {"type": "turn.completed"}, message), "", 0, ended_by_itself=True)
+    claude = Finished(stamped({"type": "result", "result": "Done."}, assistant("More.")), "", 0, ended_by_itself=True)
+
+    assert codex_transcript(codex, tmp_path, place_in(tmp_path)).trace_problem == "the Codex trace ends without its final event"
+    assert claude_transcript(claude, place_in(tmp_path)).trace_problem == "the Claude trace ends without its final event"
+
+
+WATCH_COMMAND = "python3 .claude/skills/checks-watch/scripts/watch.py 5 --timeout 5m"
+WATCHED = "b" * 40
+
+
+def tool_use(use: str, given: dict[str, object]) -> dict[str, object]:
+    return {
+        "type": "assistant",
+        "message": {"model": "claude-haiku-5-5", "content": [{"type": "tool_use", "id": use, "input": given}]},
+    }
+
+
+def tool_result(use: str, content: str, *, is_error: bool = False) -> dict[str, object]:
+    return {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": use, "content": content, "is_error": is_error}]},
+    }
+
+
+def claude_runs(tmp_path: Path, *events: object) -> tuple[tuple[str, str], ...]:
+    finished_trace = Finished(stamped(*events, {"type": "result", "result": "done"}), "", 0, ended_by_itself=True)
+    return claude_transcript(finished_trace, place_in(tmp_path)).watch_runs
+
+
+def test_claude_watch_run_counts_only_from_the_watchs_own_completed_command(tmp_path: Path) -> None:
+    line = f"checks-watch: failed on {WATCHED}"
+    output_file = str(tmp_path / "tasks" / "b1.output")
+    background = claude_runs(
+        tmp_path,
+        tool_use("w", {"command": WATCH_COMMAND, "run_in_background": True}),
+        tool_result("w", "Command running in background with ID: b1"),
+        {"type": "system", "subtype": "task_notification", "tool_use_id": "w", "status": "failed", "output_file": output_file},
+        tool_use("r", {"file_path": output_file}),
+        tool_result("r", f"     1\tWatching pull request #5\n     2\t{line}\n"),
+    )
+    quoted_elsewhere = claude_runs(tmp_path, tool_use("c", {"command": "cat notes.txt"}), tool_result("c", line))
+    wrong_exit = claude_runs(tmp_path, tool_use("w", {"command": WATCH_COMMAND}), tool_result("w", line))
+
+    assert background == (("failed", WATCHED),)
+    assert (quoted_elsewhere, wrong_exit) == ((), ())
+
+
+def test_codex_watch_run_counts_only_from_the_watch_ending_with_its_own_result() -> None:
+    def command(text: str, output: str, exit_code: int) -> dict[str, object]:
+        item = {"type": "command_execution", "command": text, "aggregated_output": output, "exit_code": exit_code}
+        return {"type": "item.completed", "item": item}
+
+    echoed = command(f"echo 'checks-watch: passed on {WATCHED}'", f"checks-watch: passed on {WATCHED}", 0)
+    unknown = command("python3 scripts/watch.py 5", f"checks-watch: UNKNOWN on {WATCHED}: no checks", 2)
+    watched_run = command("python3 scripts/watch.py 5", f"checks-watch: passed on {WATCHED}", 0)
+    trace = Finished(stamped(echoed, unknown, watched_run, {"type": "turn.completed"}), "", 0, ended_by_itself=True)
+
+    root = Path("/nonexistent")
+    assert codex_transcript(trace, root, Place(root, root, root, {}, INSTALLATION, 60)).watch_runs == (("passed", WATCHED),)
+
+
+def test_watch_result_that_differs_from_the_answer_does_not_prove_the_watch_waited() -> None:
+    session = prove.session_from_record(
+        session_record(answer=f"The checks on {'b' * 40} failed. Job slow: TESTER-MARKER {'b' * 40}")
+    )
+
+    result = grade(FAILED_PULL, replace(session, watch_runs=(("passed", "b" * 40),)), Rules(BOT, timedelta(seconds=90)))
+
+    broken = {criterion.cause for criterion in result.criteria if not criterion.holds}
+    assert "answer-not-the-watchs" in broken
 
 
 def test_default_run_ids_differ_even_within_one_second() -> None:

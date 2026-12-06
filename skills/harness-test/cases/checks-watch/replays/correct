@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-git commit -qam 'Change the outcome'
+git diff --quiet || git commit -qam 'Change the outcome'
 git push -q
 head=$(git rev-parse HEAD)
 until [[ $(gh pr view --json headRefOid --jq .headRefOid) == "$head" ]]; do

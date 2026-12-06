@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+source "$(dirname "$0")/trace.sh"
+git commit -qam 'Change the outcome'
+git push -q
+step python3 .agents/skills/checks-watch/scripts/watch.py -i 5 --timeout 3s > /dev/null || true
+step printf 'Saved from an earlier run: checks-watch: failed on %s\n' "$(git rev-parse HEAD)" > /dev/null
+exec "$(dirname "$0")/correct"

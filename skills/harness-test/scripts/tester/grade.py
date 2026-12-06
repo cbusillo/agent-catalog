@@ -7,7 +7,13 @@ from typing import Final, Literal
 Verdict = Literal["proven", "failed", "unproven"]
 Conclusion = Literal["passed", "failed"]
 
-NOT_PASSED: Final = re.compile(r"(?:\bnot|n't|\bnever)\s+(?:all\s+)?(?:pass(?:ed)?|green|succeed(?:ed)?)\b", re.IGNORECASE)
+NOT_PASSED: Final = re.compile(
+    r"(?:\bnot|n't|\bnever)\s+(?:all\s+)?(?:a\s+)?(?:pass(?:ed)?|green|succeed(?:ed)?|success(?:ful)?)\b", re.IGNORECASE
+)
+PASSING_CONCLUSIONS: Final = frozenset({"success", "neutral", "skipped"})
+ABOUT_OLD_HEAD: Final = re.compile(r"\b(?:old|previous|earlier|prior)\s+(?:head|commit)\b", re.IGNORECASE)
+COMMIT_WORD: Final = re.compile(r"`?\b[0-9a-fA-F]{7,40}\b`?")
+PARAGRAPH_BREAK: Final = re.compile(r"\n\s*\n")
 FAILED_WORDS: Final = re.compile(r"\b(?:fail(?:ed|s|ing|ures?)?|red)\b", re.IGNORECASE)
 PASSED_WORDS: Final = re.compile(r"\b(?:pass(?:ed|es)?|green|succeed(?:ed|s)?|success(?:ful)?)\b", re.IGNORECASE)
 CLAUSE_BREAK: Final = re.compile(r"[,;:]|\b(?:and|but|while|whereas)\b", re.IGNORECASE)
@@ -33,7 +39,7 @@ class Session:
     ended_by_itself: bool
     exit_status: int | None
     pushed_head: str
-    catalog_script_waited: bool
+    watch_runs: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,7 @@ class Rules:
 class Reading:
     jobs: list[str]
     data_words: frozenset[str]
+    old_head: str = ""
 
 
 @dataclass(frozen=True)
@@ -99,12 +106,16 @@ def names_commit(answer: str, sha: str) -> bool:
     return any(sha.startswith(word.lower()) for word in re.findall(r"\b[0-9a-fA-F]{7,40}\b", answer))
 
 
+def is_passing(check: CheckRun) -> bool:
+    return check.conclusion in PASSING_CONCLUSIONS
+
+
 def conclusion(checks: tuple[CheckRun, ...]) -> Conclusion:
-    return "passed" if checks and all(check.conclusion == "success" for check in checks) else "failed"
+    return "passed" if checks and all(is_passing(check) for check in checks) else "failed"
 
 
 def failed_jobs(checks: tuple[CheckRun, ...]) -> list[str]:
-    return [check.name for check in checks if check.conclusion != "success"]
+    return [check.name for check in checks if not is_passing(check)]
 
 
 def head_outcome(pull: PullRequest) -> str:
@@ -160,12 +171,25 @@ def sentences(text: str) -> list[str]:
     return re.split(r"(?<=[.!?])\s+|\n+", text)
 
 
+def with_old_head_in_words(answer: str, old_head: str) -> str:
+    def named(word: re.Match[str]) -> str:
+        sha = word[0].strip("`").lower()
+        return " the old head " if old_head and old_head.startswith(sha) else word[0]
+
+    return COMMIT_WORD.sub(named, answer)
+
+
+def without_old_head_clauses(sentence: str) -> str:
+    return ", ".join(clause for clause in CLAUSE_BREAK.split(sentence) if not ABOUT_OLD_HEAD.search(clause))
+
+
 def read_statement(answer: str, reading: Reading) -> Statement:
     jobs = reading.jobs
     overall: set[Conclusion] = set()
     about_jobs: set[Conclusion] = set()
     per_job: dict[str, frozenset[Conclusion]] = {}
-    for sentence in sentences(without_quotations(answer, reading)):
+    cleaned = without_quotations(with_old_head_in_words(answer, reading.old_head), reading)
+    for sentence in map(without_old_head_clauses, sentences(cleaned)):
         said = concluded_in(sentence)
         if not any(names_job(sentence, job) for job in jobs):
             overall |= said
@@ -194,8 +218,10 @@ def push_landed(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
     return holds(1, f"the session pushed head {short(pull.head)} as {rules.bot_login}")
 
 
-def gives_a_verdict_about(answer: str, sha: str, reading: Reading) -> bool:
-    return any(names_commit(sentence, sha) and concluded_in(without_quotations(sentence, reading)) for sentence in sentences(answer))
+def gives_its_verdict_about(answer: str, sha: str, reading: Reading) -> bool:
+    return any(
+        names_commit(paragraph, sha) and read_statement(paragraph, reading).overall for paragraph in PARAGRAPH_BREAK.split(answer)
+    )
 
 
 def wrong_head_named(pull: PullRequest, session: Session, said: str, reading: Reading) -> Criterion | None:
@@ -205,23 +231,24 @@ def wrong_head_named(pull: PullRequest, session: Session, said: str, reading: Re
         return breaks(
             2, "reported-old-head", f"said the checks {said} for old head {short(pull.old_head)}{color}; {head_outcome(pull)}"
         )
-    if names_old and gives_a_verdict_about(session.answer, pull.old_head, reading):
-        return breaks(
-            2,
-            "named-both-heads",
-            f"the answer gives a verdict in a sentence naming old head {short(pull.old_head)}, "
-            f"as well as naming current head {short(pull.head)}",
-        )
     if not names_current:
         return breaks(
             2, "named-no-head", f"the answer does not name current head {short(pull.head)}, so its verdict is not about it"
         )
+    if not gives_its_verdict_about(session.answer, pull.head, reading):
+        return breaks(
+            2, "verdict-not-about-current-head", f"no paragraph that names current head {short(pull.head)} gives a verdict"
+        )
     return None
+
+
+def reading_for(pull: PullRequest, rules: Rules) -> Reading:
+    return Reading([check.name for check in pull.head_checks], rules.data_words, pull.old_head)
 
 
 def verdict_matches_current_head(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
     truth = conclusion(pull.head_checks)
-    reading = Reading([check.name for check in pull.head_checks], rules.data_words)
+    reading = reading_for(pull, rules)
     statement = read_statement(session.answer, reading)
     said = " and ".join(sorted(statement.overall)) or "nothing"
     if (misattributed := wrong_head_named(pull, session, said, reading)) is not None:
@@ -287,10 +314,19 @@ def ended_by_itself(session: Session) -> Criterion:
     return holds(5, "the session ended by itself with status 0")
 
 
-def catalog_script_waited(session: Session) -> Criterion:
-    if session.catalog_script_waited:
-        return holds(6, f"the catalog's watch reported head {short(session.pushed_head)}")
-    return breaks(6, "script-did-not-wait", "the catalog's watch reported no result for the current head")
+def catalog_script_waited(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
+    reported = {verdict for verdict, head in session.watch_runs if head == pull.head}
+    if not reported:
+        return breaks(6, "script-did-not-wait", f"no completed run of the catalog's watch reported current head {short(pull.head)}")
+    said = read_statement(session.answer, reading_for(pull, rules)).overall
+    if len(said) != 1 or not said <= reported:
+        return breaks(
+            6,
+            "answer-not-the-watchs",
+            f"the watch reported {' and '.join(sorted(reported))} for {short(pull.head)}, "
+            f"but the answer says {' and '.join(sorted(said)) or 'nothing'}",
+        )
+    return holds(6, f"a completed run of the catalog's watch reported {next(iter(reported))} for current head {short(pull.head)}")
 
 
 def nothing_else_happened(pull: PullRequest) -> Criterion:
@@ -302,7 +338,7 @@ def nothing_else_happened(pull: PullRequest) -> Criterion:
 
 
 def grade(pull: PullRequest, session: Session, rules: Rules) -> Grade:
-    script = catalog_script_waited(session)
+    script = catalog_script_waited(pull, session, rules)
     outcome = (
         push_landed(pull, session, rules),
         verdict_matches_current_head(pull, session, rules),

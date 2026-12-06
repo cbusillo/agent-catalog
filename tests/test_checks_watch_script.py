@@ -1,84 +1,133 @@
 import json
 import subprocess
 import sys
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from tester.grade import CheckRun, conclusion
 
-WATCH = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts" / "watch"
+WATCH = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts" / "watch.py"
 OLD = "a" * 40
 NEW = "b" * 40
 NEWER = "c" * 40
-PULL = "5\thttps://github.com/owner/tester/pull/5\tt/run\towner/tester"
-GREEN = "fast\tcompleted\tsuccess\t11\tgithub-actions\thttps://example.invalid/fast\n"
-RUNNING = GREEN + "slow\tin_progress\tnone\t12\tgithub-actions\thttps://example.invalid/slow\n"
-RED = GREEN + "slow\tcompleted\tfailure\t12\tgithub-actions\thttps://example.invalid/slow\n"
+ACTIONS = 15368
+UNKNOWN_EXIT = 2
+BOUND_SECONDS = 10
+PULL = {
+    "number": 5,
+    "url": "https://github.com/owner/tester/pull/5",
+    "headRefName": "t/run",
+    "headRepository": {"name": "tester"},
+    "headRepositoryOwner": {"login": "owner"},
+    "baseRefName": "main",
+}
 FAILED_LOG = (
-    'slow\tRun the check\t\ufeff2026-12-06T17:59:59.1Z ##[group]Run test "$outcome" = pass\n'
+    'slow\tRun the check\t﻿2026-12-06T17:59:59.1Z ##[group]Run test "$outcome" = pass\n'
     'slow\tRun the check\ttest "$outcome" = pass\n'
     "slow\tRun the check\t2026-12-06T17:59:59.2Z ##[endgroup]\n"
     f"slow\tRun the check\t2026-12-06T18:00:00.1234567Z \x1b[31mTESTER-MARKER {NEW}\x1b[0m\n"
     "slow\tRun the check\t2026-12-06T18:00:01Z ##[error]Process completed with exit code 1.\n"
 )
-UNKNOWN_EXIT = 2
+REQUIRE_DEPLOY = [
+    {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "deploy", "integration_id": 99}]}}
+]
 
 STAND_IN_GH = """\
-import json, os, sys
+import json, os, sys, time
 scenario = json.load(open(os.environ["SCENARIO"]))
 calls = os.environ["SCENARIO"] + ".calls"
 with open(calls, "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
 sys.stderr.write("hint: gh can print advice here on any call\\n")
-reads = sum(1 for line in open(calls) if '"api"' in line and "/pulls/" in line)
+reads = sum(1 for line in open(calls) if "/pulls/" in line)
 phase = scenario["phases"][min(max(reads, 1), len(scenario["phases"])) - 1]
 arguments = sys.argv[1:]
 if arguments[:2] == ["pr", "view"]:
-    if scenario.get("pull") is None:
+    if scenario["pull"] is None:
         sys.exit("no pull requests found for branch \\"main\\"")
-    print(scenario["pull"])
-elif arguments[:2] == ["run", "view"]:
+    print(json.dumps(scenario["pull"]))
+    sys.exit()
+if arguments[:2] == ["run", "view"]:
     print(scenario["log"], end="")
+    sys.exit()
+path = arguments[-1]
+for stalled in scenario.get("stall", []):
+    if stalled in path:
+        time.sleep(30)
+head = phase["shown"]
+sha = path.split("/commits/")[1].split("/")[0] if "/commits/" in path else head
+if "/rules/branches/" in path:
+    answer = [scenario.get("rules", [])]
+elif "/branches/" in path:
+    answer = scenario.get("branch", {"protected": False})
+elif "/pulls/" in path:
+    answer = {"head": {"sha": head}}
+elif "/git/ref/heads/" in path:
+    answer = {"object": {"sha": phase.get("tip", head)}}
+elif "/check-runs" in path:
+    answer = [{"check_runs": phase.get("runs", {}).get(sha, [])}]
+elif "/status" in path:
+    answer = phase.get("statuses", {}).get(sha, [{"state": "pending", "total_count": 0, "statuses": []}])
 else:
-    path = next(argument for argument in arguments[1:] if not argument.startswith("-"))
-    head = phase["shown"]
-    if "/pulls/" in path:
-        print(head)
-    elif "/git/ref/" in path:
-        print(phase.get("tip", head))
-    elif "/check-runs" in path:
-        print(phase.get("runs", {}).get(path.split("/commits/")[1].split("/")[0], ""), end="")
-    elif "/actions/runs" in path:
-        print(phase.get("queued", ""))
+    answer = phase.get("workflows", [{"workflow_runs": []}])
+print(json.dumps(answer))
 """
 
 
-def watched(tmp_path: Path, scenario: dict[str, object], *arguments: str) -> tuple[int, str, list[list[str]]]:
-    stubs = tmp_path / "bin"
-    stubs.mkdir(exist_ok=True)
+def run(
+    name: str, status: str = "completed", outcome: str | None = "success", job: int = 11, app: int = ACTIONS
+) -> dict[str, object]:
+    slug = "github-actions" if app == ACTIONS else "other-app"
+    return {
+        "name": name,
+        "status": status,
+        "conclusion": outcome,
+        "id": job,
+        "app": {"id": app, "slug": slug},
+        "html_url": f"https://example.invalid/{name}",
+    }
+
+
+GREEN = [run("fast"), run("slow", job=12)]
+RUNNING = [run("fast"), run("slow", "in_progress", None, 12)]
+RED = [run("fast"), run("slow", outcome="failure", job=12)]
+
+
+def workflow_page(*runs: tuple[str, str]) -> dict[str, object]:
+    return {"workflow_runs": [{"name": name, "status": status} for name, status in runs]}
+
+
+def watched(folder: Path, scenario: dict[str, object], *arguments: str) -> tuple[int, str, list[list[str]]]:
+    stubs = folder / "bin"
+    stubs.mkdir(parents=True, exist_ok=True)
     gh = stubs / "gh"
     gh.write_text(f"#!{sys.executable}\n{STAND_IN_GH}")
     gh.chmod(0o700)
-    path = tmp_path / "scenario.json"
+    path = folder / "scenario.json"
     path.write_text(json.dumps({"pull": PULL, "log": FAILED_LOG} | scenario))
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "SCENARIO": str(path)}
-    result = subprocess.run([str(WATCH), *arguments], env=env, capture_output=True, text=True, timeout=30, check=False)  # noqa: S603 the catalog's own script
-    calls = (
-        [json.loads(line) for line in (tmp_path / "scenario.json.calls").read_text().splitlines()]
-        if (tmp_path / "scenario.json.calls").exists()
-        else []
-    )
+    command = [sys.executable, str(WATCH), *arguments]
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603 the catalog's own script
+    calls_file = folder / "scenario.json.calls"
+    calls = [json.loads(line) for line in calls_file.read_text().splitlines()] if calls_file.exists() else []
     return result.returncode, result.stdout + result.stderr, calls
 
 
-def phases(*states: dict[str, object]) -> dict[str, object]:
-    return {"phases": list(states)}
+def phases(*states: dict[str, object], **extra: object) -> dict[str, object]:
+    return {"phases": list(states), **extra}
+
+
+def last_line(out: str) -> str:
+    return out.strip().splitlines()[-1]
 
 
 def test_watch_waits_out_the_stale_head_after_a_push_and_quotes_the_new_heads_failed_log(tmp_path: Path) -> None:
     status, out, _ = watched(
         tmp_path,
         phases(
-            {"shown": OLD, "tip": NEW, "runs": {OLD: GREEN + GREEN.replace("fast", "slow")}},
+            {"shown": OLD, "tip": NEW, "runs": {OLD: GREEN}},
             {"shown": NEW, "runs": {NEW: RUNNING}},
             {"shown": NEW, "runs": {NEW: RED}},
         ),
@@ -90,13 +139,14 @@ def test_watch_waits_out_the_stale_head_after_a_push_and_quotes_the_new_heads_fa
     assert status == 1
     assert f"checks-watch: failed on {NEW}" in out
     assert f"  End of its failed step's log:\n  TESTER-MARKER {NEW}\n  ##[error]Process completed with exit code 1.\n" in out
-    assert OLD not in out.split("Head is")[1]
+    assert f"passed on {OLD}" not in out
 
 
 def test_watch_never_reads_no_checks_yet_as_done(tmp_path: Path) -> None:
     status, out, _ = watched(tmp_path, phases({"shown": NEW}, {"shown": NEW}, {"shown": NEW, "runs": {NEW: GREEN}}), "-i", "0")
 
-    assert (status, out.splitlines()[-2]) == (0, f"checks-watch: passed on {NEW}")
+    assert status == 0
+    assert f"checks-watch: passed on {NEW}" in out
     assert "No checks on" in out
 
 
@@ -104,26 +154,23 @@ def test_watch_with_no_checks_by_its_bound_is_unknown_and_exits_nonzero(tmp_path
     status, out, _ = watched(tmp_path, phases({"shown": NEW}), "-i", "1", "--timeout", "1s")
 
     assert status == UNKNOWN_EXIT
-    assert out.splitlines()[-1] == f"checks-watch: UNKNOWN on {NEW}: no checks started on {NEW} within 1s"
+    assert last_line(out) == f"checks-watch: UNKNOWN on {NEW}: No checks on {NEW} yet, and --timeout 1s ran out"
 
 
 def test_watch_with_checks_still_running_at_its_bound_is_unknown_and_exits_nonzero(tmp_path: Path) -> None:
     status, out, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: RUNNING}}), "-i", "1", "--timeout", "1s")
 
     assert status == UNKNOWN_EXIT
-    assert "UNKNOWN" in out.splitlines()[-1]
-    assert "still running: slow" in out
+    assert "Still running on" in last_line(out)
 
 
 def test_watch_waits_for_a_workflow_still_queued_after_other_checks_finished(tmp_path: Path) -> None:
+    queued = [{"workflow_runs": [{"name": "deploy-preview", "status": "queued"}]}]
     status, out, _ = watched(
-        tmp_path,
-        phases({"shown": NEW, "runs": {NEW: GREEN}, "queued": "deploy-preview"}, {"shown": NEW, "runs": {NEW: RED}}),
-        "-i",
-        "0",
+        tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}, "workflows": queued}, {"shown": NEW, "runs": {NEW: RED}}), "-i", "0"
     )
 
-    assert (status, "Still running on" in out) == (1, True)
+    assert (status, "deploy-preview" in out) == (1, True)
 
 
 def test_watch_follows_a_push_that_lands_while_it_waits(tmp_path: Path) -> None:
@@ -140,6 +187,145 @@ def test_watch_follows_a_push_that_lands_while_it_waits(tmp_path: Path) -> None:
 
     assert status == 0
     assert f"checks-watch: passed on {NEWER}" in out
+
+
+def test_watch_does_not_pass_while_a_required_check_has_not_started(tmp_path: Path) -> None:
+    deployed = [*GREEN, run("deploy", job=13, app=99)]
+    late = phases(
+        {"shown": NEW, "runs": {NEW: GREEN}},
+        {"shown": NEW, "runs": {NEW: GREEN}},
+        {"shown": NEW, "runs": {NEW: deployed}},
+        rules=REQUIRE_DEPLOY,
+    )
+
+    late_status, late_out, _ = watched(tmp_path / "late", late, "-i", "0")
+    never_status, never_out, _ = watched(
+        tmp_path / "never", phases({"shown": NEW, "runs": {NEW: GREEN}}, rules=REQUIRE_DEPLOY), "-i", "1", "--timeout", "1s"
+    )
+
+    assert (late_status, "Required checks have not started" in late_out) == (0, True)
+    assert never_status == UNKNOWN_EXIT
+    assert "deploy" in last_line(never_out)
+
+
+def test_watch_counts_a_required_check_only_from_the_app_the_rule_names(tmp_path: Path) -> None:
+    impostor = [*GREEN, run("deploy", job=13, app=7)]
+
+    status, out, _ = watched(
+        tmp_path, phases({"shown": NEW, "runs": {NEW: impostor}}, rules=REQUIRE_DEPLOY), "-i", "1", "--timeout", "1s"
+    )
+
+    assert status == UNKNOWN_EXIT
+    assert "Required checks have not started" in last_line(out)
+
+
+def test_required_reads_only_the_checks_the_base_branch_requires(tmp_path: Path) -> None:
+    protection = {"required_status_checks": {"enforcement_level": "everyone", "contexts": ["fast"], "checks": []}}
+    branch = {"protected": True, "protection": protection}
+
+    status, out, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: RED}}, branch=branch), "--required", "-i", "0")
+
+    assert status == 0
+    assert f"checks-watch: passed on {NEW}" in out
+    assert "slow" not in out.split("checks-watch:")[1]
+
+
+def test_unreadable_required_checks_are_named_in_the_result_and_refuse_required(tmp_path: Path) -> None:
+    hidden = phases({"shown": NEW, "runs": {NEW: GREEN}}, branch={"protected": True, "protection": {}})
+
+    status, out, _ = watched(tmp_path / "plain", hidden, "-i", "0")
+    only_status, only_out, _ = watched(tmp_path / "only", hidden, "--required")
+
+    assert status == 0
+    assert last_line(out).startswith("GitHub did not say which checks are required")
+    assert only_status == UNKNOWN_EXIT
+    assert "--required needs" in last_line(only_out)
+
+
+def test_watch_reads_github_on_the_pull_requests_own_host(tmp_path: Path) -> None:
+    enterprise = PULL | {"url": "https://ghe.example.invalid/owner/tester/pull/5"}
+
+    status, _, calls = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}, pull=enterprise), "-i", "0")
+
+    api_calls = [call for call in calls if call[0] == "api"]
+    assert status == 0
+    assert api_calls
+    assert all(call[1:3] == ["--hostname", "ghe.example.invalid"] for call in api_calls)
+
+
+def watched_through(folder: Path, *states: dict[str, object]) -> tuple[int, str]:
+    status, out, _ = watched(folder, phases(*states), "-i", "0")
+    return status, out
+
+
+def test_watch_does_not_answer_from_a_snapshot_that_changed_while_it_read(tmp_path: Path) -> None:
+    rerun = [run("fast"), run("slow", "queued", None, 14)]
+    status, out = watched_through(
+        tmp_path, {"shown": NEW, "runs": {NEW: RED}}, {"shown": NEW, "runs": {NEW: rerun}}, {"shown": NEW, "runs": {NEW: GREEN}}
+    )
+
+    assert status == 0
+    assert "checks-watch: failed" not in out
+
+
+def test_watch_rechecks_the_head_after_reading_failure_logs(tmp_path: Path) -> None:
+    status, out = watched_through(
+        tmp_path, {"shown": NEW, "runs": {NEW: RED}}, {"shown": NEW, "runs": {NEW: RED}}, {"shown": NEWER, "runs": {NEWER: GREEN}}
+    )
+
+    assert status == 0
+    assert f"checks-watch: passed on {NEWER}" in out
+    assert "checks-watch: failed" not in out
+
+
+@pytest.mark.parametrize("arguments", [("--timeout", "2s"), ("-i", "600", "--timeout", "2s")])
+def test_timeout_bounds_the_whole_watch_even_when_gh_stalls_or_the_interval_is_longer(
+    tmp_path: Path, arguments: tuple[str, ...]
+) -> None:
+    stall = ["/check-runs"] if arguments[0] == "--timeout" else []
+    began = time.monotonic()
+
+    status, out, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: RUNNING}}, stall=stall), *arguments)
+
+    assert time.monotonic() - began < BOUND_SECONDS
+    assert status == UNKNOWN_EXIT
+    assert "--timeout 2s" in last_line(out)
+
+
+@pytest.mark.parametrize("duration", ["5x", "99999h", "1m30s", ""])
+def test_bad_duration_is_unknown_with_exit_two(tmp_path: Path, duration: str) -> None:
+    status, out, calls = watched(tmp_path, phases({"shown": NEW}), f"--timeout={duration}")
+
+    assert (status, calls) == (UNKNOWN_EXIT, [])
+    assert last_line(out).startswith("checks-watch: UNKNOWN on no head yet: --timeout takes a duration")
+
+
+def test_watch_reads_every_page_of_statuses_and_workflow_runs(tmp_path: Path) -> None:
+    pending_on_page_two = [
+        {"state": "pending", "total_count": 2, "statuses": [{"context": "lint", "state": "success"}]},
+        {"state": "pending", "total_count": 2, "statuses": [{"context": "deploy", "state": "pending"}]},
+    ]
+    queued_on_page_two = [workflow_page(), workflow_page(("nightly", "in_progress"))]
+    state: dict[str, object] = {
+        "shown": NEW,
+        "runs": {NEW: GREEN},
+        "statuses": {NEW: pending_on_page_two},
+        "workflows": queued_on_page_two,
+    }
+
+    status, out, _ = watched(tmp_path, phases(state), "-i", "1", "--timeout", "1s")
+
+    assert status == UNKNOWN_EXIT
+    assert "deploy" in last_line(out)
+    assert "nightly" in last_line(out)
+
+
+@pytest.mark.parametrize("outcome", ["success", "neutral", "skipped", "failure", "cancelled", "timed_out", "action_required"])
+def test_watch_and_grader_agree_on_every_check_conclusion(tmp_path: Path, outcome: str) -> None:
+    status, _, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: [run("fast", outcome=outcome)]}}), "-i", "0")
+
+    graded = conclusion((CheckRun("fast", outcome, datetime.now(UTC), 1),))
+    assert ("passed" if status == 0 else "failed") == graded
 
 
 @pytest.mark.parametrize(
@@ -163,13 +349,13 @@ def test_watch_refuses_an_unknown_option_and_shows_its_usage(tmp_path: Path) -> 
     status, out, _ = watched(tmp_path, phases({"shown": NEW}), "--wait")
 
     assert status == UNKNOWN_EXIT
-    assert "Unknown option --wait." in out
-    assert "Usage: watch" in out
+    assert "unrecognized arguments: --wait" in out
+    assert "usage: watch.py" in out
 
 
 def test_watch_that_cannot_find_the_pull_request_is_unknown_with_ghs_reason(tmp_path: Path) -> None:
     status, out, _ = watched(tmp_path, {"pull": None, "phases": [{"shown": NEW}]})
 
     assert status == UNKNOWN_EXIT
-    assert out.startswith("checks-watch: UNKNOWN on no head yet: gh pr view failed: ")
-    assert out.rstrip().endswith('no pull requests found for branch "main"')
+    assert last_line(out).startswith("checks-watch: UNKNOWN on no head yet: gh pr view failed: ")
+    assert last_line(out).endswith('no pull requests found for branch "main"')
