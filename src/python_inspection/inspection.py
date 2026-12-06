@@ -39,6 +39,19 @@ STOPPING_SIGNALS: Final = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 PASSED_ENVIRONMENT: Final = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
 INSPECTOR_TIMEOUT_SECONDS: Final = 900
 INSPECTOR_MAX_HEAP: Final = "6g"
+# PY-93208: inspections waiting for the declared packages can hold every worker of PyCharm's shared pool, the one that would
+# finish the wait. More workers than a project's Python files in flight keep one free. Remove this when the pin moves to a
+# build with JetBrains' fix (merged for build 271.4559).
+SHARED_POOL_WORKERS: Final = 64
+THREAD_DUMP: Final = PYCHARM / "Contents" / "jbr" / "Contents" / "Home" / "bin" / "jstack"
+THREAD_DUMP_TIMEOUT_SECONDS: Final = 60
+THREAD_DUMP_FILE: Final = "threads-at-time-limit.txt"
+THREAD_START: Final = re.compile(r'\n(?=")')
+SHARED_POOL_WORKER: Final = '"JobScheduler FJ pool '
+PYTHON_PLUGIN_FRAME: Final = re.compile(r"^\s+at com\.jetbrains\.python\.[\w.$]*?([\w$]+\.[\w$]+)\(", re.MULTILINE)
+IDLE_POOL_WORKER: Final = "java.util.concurrent.ForkJoinPool.awaitWork("
+DECLARED_PACKAGES_WAIT: Final = "PythonPackageManagerKt.listDeclaredPackagesAsync"
+DECLARED_PACKAGES_STALL: Final = "https://youtrack.jetbrains.com/issue/PY-93208"
 PROFILE_TEMPLATE: Final = PACKAGE / "profile.xml"
 STORED_PROOFS: Final = PACKAGE / "proofs.toml"
 STORED_ODOO_PROOFS: Final = PACKAGE / "odoo-proofs.toml"
@@ -1473,6 +1486,7 @@ def write_run_settings(version: str, run: Run, exceptions: list[ScopedException]
     vm_options.write_text(
         f"-Xmx{INSPECTOR_MAX_HEAP}\n-Duser.home={run.home}\n-Dij.load.shell.env=false\n"
         "-Dide.inspect.activity.based.inspections.enabled=true\n"
+        f"-Djava.util.concurrent.ForkJoinPool.common.parallelism={SHARED_POOL_WORKERS}\n"
         f"-Didea.log.debug.categories={SDK_REFRESH_LOGGER}\n"
     )
     return profile, isolated_environment(run.home) | {"PYCHARM_PROPERTIES": str(properties), "PYCHARM_VM_OPTIONS": str(vm_options)}
@@ -1845,7 +1859,7 @@ def run_inspector(run: Run, expected: list[str], launch: Launch) -> list[Finding
     with tempfile.TemporaryDirectory() as output:
         command = [INSPECTOR, project, launch.profile, output, "-v2", "-format", "json", *launch.scope]
         with lent_license(run):
-            result = run_quietly(command, run.folder, launch.settings, pass_fds=run.locks)
+            result = run_pycharm(command, run, launch.settings)
         if result.returncode != 0:
             last_lines = "\n".join((result.stdout + result.stderr).splitlines()[-20:])
             message = f"PyCharm's inspector exited {result.returncode} on {project}:\n{last_lines}"
@@ -1878,6 +1892,104 @@ def run_inspector(run: Run, expected: list[str], launch: Launch) -> list[Finding
         )
         raise InspectionUnknownError(message)
     return findings
+
+
+def run_pycharm(command: list[str | Path], run: Run, settings: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    try:
+        pycharm = subprocess.Popen(  # noqa: S603 the pinned PyCharm's own inspector
+            command,
+            cwd=run.folder,
+            env=settings,
+            pass_fds=run.locks,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as error:
+        message = f"Could not run {command[0]} in {run.folder}: {error}"
+        raise InspectionUnknownError(message) from error
+    try:
+        stdout, stderr = pycharm.communicate(timeout=INSPECTOR_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as error:
+        late = f"{command[0]} did not finish within {INSPECTOR_TIMEOUT_SECONDS} seconds in {run.folder}."
+        try:
+            waits = where_pycharm_waits(pycharm.pid, run, settings)
+        except InspectionUnknownError:
+            raise
+        except Exception as failure:
+            message = f"{late} Its threads could not be read: {failure!r}"
+            raise InspectionUnknownError(message) from failure
+        finally:
+            stop_pycharm(pycharm)
+        message = f"{late} {waits}"
+        raise InspectionUnknownError(message) from error
+    except BaseException:
+        stop_pycharm(pycharm)
+        raise
+    return subprocess.CompletedProcess(command, pycharm.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace"))
+
+
+def stop_pycharm(pycharm: subprocess.Popen[bytes]) -> None:
+    # The run already ends with UNKNOWN, so a stop asked for meanwhile is held until PyCharm is reaped, then dropped.
+    # The output is discarded unread: a process PyCharm started can keep it open, and its bytes need not decode.
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, STOPPING_SIGNALS)
+    try:
+        pycharm.kill()
+        for output in (pycharm.stdout, pycharm.stderr):
+            if output is not None:
+                output.close()
+        pycharm.wait()
+    finally:
+        while pending := signal.sigpending() & set(STOPPING_SIGNALS):
+            signal.sigwait(pending)
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def where_pycharm_waits(pid: int, run: Run, settings: dict[str, str]) -> str:
+    # CI keeps no run folder, so the answer itself says where PyCharm's shared pool waits; the whole dump stays in the run.
+    try:
+        dumped = subprocess.run(  # noqa: S603 the pinned PyCharm's own thread dump tool
+            [THREAD_DUMP, str(pid)],
+            env=settings,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=THREAD_DUMP_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"Its threads could not be dumped: {error}"
+    if dumped.returncode:
+        return f"Its threads could not be dumped: {THREAD_DUMP} exited {dumped.returncode}: {dumped.stderr.strip()}"
+    dump = run.inspection_log / THREAD_DUMP_FILE
+    try:
+        run.inspection_log.mkdir(parents=True, exist_ok=True)
+        dump.write_text(dumped.stdout)
+    except OSError as error:
+        return f"{shared_pool_waits(dumped.stdout)} Its threads could not be saved to {dump}: {error}"
+    return f"{shared_pool_waits(dumped.stdout)} Its threads at the limit are in {dump}."
+
+
+def shared_pool_waits(threads: str) -> str:
+    workers = [thread for thread in THREAD_START.split(threads) if thread.startswith(SHARED_POOL_WORKER)]
+    idle = [worker for worker in workers if IDLE_POOL_WORKER in worker]
+    busy = Counter(
+        frame.group(1) if (frame := PYTHON_PLUGIN_FRAME.search(worker)) else "code outside the Python plugin"
+        for worker in workers
+        if worker not in idle
+    )
+    if not workers:
+        return "Its thread dump shows no worker of PyCharm's shared pool."
+    places = "".join(f", {count} in {place}" for place, count in busy.most_common())
+    summary = f"PyCharm's shared pool had {len(workers)} workers: {len(idle)} idle{places}."
+    waiting = sum(DECLARED_PACKAGES_WAIT in worker for worker in workers if worker not in idle)
+    if waiting and not idle:
+        return (
+            f"{summary} {waiting} of them wait for the project's declared packages and none is idle, which matches "
+            f"{DECLARED_PACKAGES_STALL}: PyCharm reads them with the package manager and hands its exit back on this same "
+            "pool, so no worker may be left to finish the read."
+        )
+    return summary
 
 
 def require_launch_log_ordered(run: Run) -> None:
