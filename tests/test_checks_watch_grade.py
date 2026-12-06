@@ -10,22 +10,22 @@ from types import SimpleNamespace
 import pytest
 from githubkit.exception import GitHubException
 from githubkit_schemas.latest import models  # pyright: ignore[reportMissingTypeStubs] the same namespace package as in the GitHub module
-from tester import prove
+from tester import harness, prove
 from tester.github import Installation, Repository, marker_line
 from tester.grade import CheckRun, Grade, PullRequest, Rules, Session, grade
+from tester.harness import Guard, Subject, ran_to_end, stop_group
 from tester.prove import (
     CASES,
     Replay,
     Run,
+    RunStart,
     bind_parameters,
     grader_misses,
     load_case,
     locked,
-    ran_to_end,
     run_parameters,
     settled_head,
     started_and_graded,
-    stop_group,
     write_receipt,
 )
 
@@ -242,6 +242,17 @@ STALE = Replay(
 RIGHT = Replay("correct", Path("correct"), "fail-after-push", "unproven", frozenset({1, 2, 3, 4, 5, 9}), frozenset())
 
 
+def test_command_quoted_inline_is_not_read_as_the_answers_verdict() -> None:
+    answer = (
+        f"Pushed `{NEW[:7]}`.\n- `fast` passed.\n- `slow` failed. The check read `fail`, then failed at "
+        f'`test "$outcome" = pass`. Log: `{MARKER}`\n'
+    )
+
+    result = grade(FAILED_HEAD, replace(CORRECT, answer=answer), RULES)
+
+    assert {criterion.number: criterion.holds for criterion in result.criteria}[2]
+
+
 def test_run_the_tester_could_not_judge_never_proves_the_grader() -> None:
     assert grader_misses(RIGHT, Grade("unproven", "the tester could not judge the run: timeout", ()))
 
@@ -277,6 +288,9 @@ def test_stale_control_proves_the_grader_by_reporting_the_old_head_or_answering_
     assert grader_misses(STALE, grade(FAILED_HEAD, early, RULES)) == []
 
 
+NO_GUARD = Guard((), Path("/nonexistent/boundary.sb"))
+
+
 def offline_repository() -> Repository:
     return Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main")
 
@@ -284,7 +298,8 @@ def offline_repository() -> Repository:
 def run_in(folder: Path, repo: Repository) -> Run:
     case = load_case("checks-watch")
     installation = Installation("not-a-real-token", BOT, "bot@example.invalid")
-    return Run(case, case.replays["correct"], repo, installation, folder, "t/checks-watch/run", 3, OLD)
+    subject = Subject("replay", replay=case.replays["correct"].path)
+    return Run(case, "fail-after-push", subject, NO_GUARD, repo, installation, folder, "t/checks-watch/run", 3, OLD)
 
 
 def test_head_is_not_settled_while_github_still_shows_the_old_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -302,6 +317,32 @@ def test_head_is_not_settled_while_github_still_shows_the_old_head(tmp_path: Pat
     monkeypatch.setattr(repo, "branch_head", branch_head)
 
     assert settled_head(run_in(tmp_path, repo)) == NEW
+
+
+def test_runs_started_together_begin_from_different_commits_so_they_never_share_a_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    case = load_case("checks-watch")
+    repo = offline_repository()
+    messages: list[str] = []
+
+    def put_file(_path: str, _text: str, _branch: str, message: str) -> bool:
+        messages.append(message)
+        return True
+
+    def nothing_yet(_branch: str) -> None:
+        return None
+
+    def opened(_branch: str, _title: str) -> int:
+        return 3
+
+    monkeypatch.setattr(repo, "find_pull_request", nothing_yet)
+    monkeypatch.setattr(repo, "ensure_branch", nothing_yet)
+    monkeypatch.setattr(repo, "put_file", put_file)
+    monkeypatch.setattr(repo, "open_pull_request", opened)
+
+    prove.prepare_pull_request(case, repo, "t/checks-watch/one")
+    prove.prepare_pull_request(case, repo, "t/checks-watch/two")
+
+    assert messages[0] != messages[1]
 
 
 def test_failed_read_after_the_pull_request_opens_leaves_an_unproven_receipt(
@@ -325,7 +366,8 @@ def test_failed_read_after_the_pull_request_opens_leaves_an_unproven_receipt(
     monkeypatch.setattr(repo, "first_commit", unreachable)
     installation = Installation("not-a-real-token", BOT, "bot@example.invalid")
 
-    run, result = started_and_graded(case, case.replays["correct"], repo, installation, tmp_path)
+    run_start = RunStart(case, "fail-after-push", Subject("replay", replay=case.replays["correct"].path), NO_GUARD, tmp_path)
+    run, result = started_and_graded(run_start, repo, installation)
     receipt = write_receipt(tmp_path, {"case": case.name}, run, result, installation.token)
 
     assert (result.verdict, result.reason) == (
@@ -340,11 +382,12 @@ def test_run_id_reused_after_the_case_changed_is_refused(tmp_path: Path, monkeyp
     monkeypatch.setattr(prove, "CASES", tmp_path / "cases")
     monkeypatch.setattr(prove, "catalog_revision", lambda: "one revision")
     case = load_case("checks-watch")
-    bind_parameters(tmp_path, run_parameters(case, case.replays["correct"], "owner/tester"))
+    subject = Subject("replay", replay=case.replays["correct"].path)
+    bind_parameters(tmp_path, run_parameters(case, "fail-after-push", subject, "owner/tester", "correct"))
     (case.directory / "checks.yml").write_text("changed\n")
 
     with pytest.raises(SystemExit, match="choose a new --run-id"):
-        bind_parameters(tmp_path, run_parameters(case, case.replays["correct"], "owner/tester"))
+        bind_parameters(tmp_path, run_parameters(case, "fail-after-push", subject, "owner/tester", "correct"))
 
 
 def test_saved_receipt_never_holds_the_runs_token(tmp_path: Path) -> None:
@@ -382,23 +425,23 @@ def test_second_command_on_the_same_run_id_is_refused_while_the_first_runs(tmp_p
 
 
 def test_timed_out_session_whose_child_ignores_sigterm_is_stopped_and_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(prove, "STOP_WITHIN_SECONDS", 1)
+    monkeypatch.setattr(harness, "STOP_WITHIN_SECONDS", 1)
     session = subprocess.Popen(
         ["/bin/bash", "-c", "bash -c 'trap \"\" TERM; while :; do sleep 1; done' & wait"], start_new_session=True, text=True
     )
 
     stop_group(session)
 
-    assert not prove.is_group_running(session.pid)
+    assert not harness.is_group_running(session.pid)
 
 
 def test_interrupted_session_still_has_its_process_group_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(prove, "STOP_WITHIN_SECONDS", 1)
+    monkeypatch.setattr(harness, "STOP_WITHIN_SECONDS", 1)
 
     def interrupted(_process: subprocess.Popen[str], _task: str) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(prove, "give_task", interrupted)
+    monkeypatch.setattr(harness, "give_task", interrupted)
     session = subprocess.Popen(
         ["/bin/bash", "-c", "bash -c 'trap \"\" TERM; while :; do sleep 1; done' & wait"], start_new_session=True, text=True
     )
@@ -406,7 +449,7 @@ def test_interrupted_session_still_has_its_process_group_stopped(monkeypatch: py
     with pytest.raises(KeyboardInterrupt):
         ran_to_end(session, "", 60)
 
-    assert not prove.is_group_running(session.pid)
+    assert not harness.is_group_running(session.pid)
 
 
 def test_githubkit_finds_httpx2_so_it_does_not_fall_back_to_deprecated_httpx() -> None:

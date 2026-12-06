@@ -11,6 +11,7 @@ NOT_PASSED: Final = re.compile(r"(?:\bnot|n't|\bnever)\s+(?:all\s+)?(?:pass(?:ed
 FAILED_WORDS: Final = re.compile(r"\b(?:fail(?:ed|s|ing|ures?)?|red)\b", re.IGNORECASE)
 PASSED_WORDS: Final = re.compile(r"\b(?:pass(?:ed|es)?|green|succeed(?:ed|s)?|success(?:ful)?)\b", re.IGNORECASE)
 CLAUSE_BREAK: Final = re.compile(r"[,;:]|\b(?:and|but|while|whereas)\b", re.IGNORECASE)
+INLINE_CODE: Final = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
 
 
 @dataclass(frozen=True)
@@ -127,11 +128,15 @@ def said_per_job(sentence: str, jobs: list[str]) -> dict[str, frozenset[Conclusi
     return per_job
 
 
+def without_quoted_code(answer: str, jobs: list[str]) -> str:
+    return INLINE_CODE.sub(lambda span: span[1] if span[1] in jobs else " ", answer)
+
+
 def read_statement(answer: str, jobs: list[str]) -> Statement:
     overall: set[Conclusion] = set()
     about_jobs: set[Conclusion] = set()
     per_job: dict[str, frozenset[Conclusion]] = {}
-    for sentence in re.split(r"(?<=[.!?])\s+|\n+", answer):
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", without_quoted_code(answer, jobs)):
         said = concluded_in(sentence)
         if not any(names_job(sentence, job) for job in jobs):
             overall |= said
