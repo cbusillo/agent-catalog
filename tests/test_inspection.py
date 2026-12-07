@@ -13,7 +13,7 @@ import time
 import tomllib
 import venv
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -2548,14 +2548,43 @@ def working_until_stopped(pid_file: Path) -> str:
     return f"mkdir -p $XDG_CACHE_HOME; sleep 60 & echo $! > {part} && mv {part} {shlex.quote(str(pid_file))}; wait"
 
 
-def wait_for(path: Path) -> None:
+def wait_for(path: Path, within_seconds: float = 60) -> None:
+    deadline = time.monotonic() + within_seconds
     while not path.exists():
+        if time.monotonic() > deadline:
+            pytest.fail(f"the preparation never wrote {path}, so the test could not start its timer")
         time.sleep(0.05)
 
 
 def signalled_once_written(path: Path) -> None:
-    wait_for(path)
-    os.kill(os.getpid(), signal.SIGTERM)
+    with suppress(pytest.fail.Exception):
+        wait_for(path)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+def test_the_readiness_wait_fails_the_test_rather_than_hang_when_the_preparation_never_starts(tmp_path: Path) -> None:
+    with pytest.raises(pytest.fail.Exception, match="never wrote"):
+        wait_for(tmp_path / "never-written", within_seconds=0)
+
+
+def test_stopping_pycharm_gives_up_waiting_for_a_process_that_survives_sigkill(monkeypatch: pytest.MonkeyPatch) -> None:
+    surviving = subprocess.Popen(["/bin/sleep", "60"])
+
+    def never_exits(timeout: float | None = None) -> int:
+        if timeout is None:
+            message = "stop_pycharm waited for PyCharm without a bound"
+            raise AssertionError(message)
+        command = "pycharm"
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(surviving, "kill", lambda: None)
+    monkeypatch.setattr(surviving, "wait", never_exits)
+    try:
+        inspection.stop_pycharm(surviving)
+    finally:
+        monkeypatch.undo()
+        surviving.kill()
+        surviving.wait()
 
 
 def git(repository: Path, *arguments: str) -> str:

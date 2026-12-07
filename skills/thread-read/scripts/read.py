@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 RECORD = "THREAD_READ_RECORD"
 ADDRESS_PARTS = 4
+NO_SUCH_PULL_REQUEST = "Could not resolve to a PullRequest"
 REVIEW_COMMENT_INDENT = "    "
 REVIEW_STATES = {
     "APPROVED": "approved",
@@ -79,8 +80,8 @@ def located(options: argparse.Namespace) -> Thread:
     repo = ["--repo", options.repo] if options.repo else []
     try:
         found = gh("pr", "view", *selector, *repo, "--json", "url")
-    except ReadError:
-        if not (options.thread or "").isdigit():
+    except ReadError as error:
+        if not (options.thread or "").isdigit() or NO_SUCH_PULL_REQUEST not in str(error):
             raise
         found = gh("issue", "view", options.thread, *repo, "--json", "url")
     thread = from_url(json.loads(found)["url"])
@@ -91,7 +92,7 @@ def located(options: argparse.Namespace) -> Thread:
 
 
 def every_page(thread: Thread, path: str) -> list[dict[str, Any]]:
-    pages = json.loads(gh("api", "--hostname", thread.host, "--paginate", "--slurp", f"repos/{thread.repo}/{path}?per_page=100"))
+    pages = json.loads(gh("api", "--hostname", thread.host, "--paginate", "--slurp", f"repos/{thread.repo}/{path}"))
     return [item for page in pages for item in page]
 
 
@@ -103,7 +104,7 @@ def login(item: dict[str, Any]) -> str:
 def review_comment_entry(comment: dict[str, Any]) -> Entry:
     line = comment.get("line") or comment.get("original_line")
     where = f"{comment['path']} line {line}" if line else comment["path"]
-    outdated = "" if comment.get("line") else ", outdated"
+    outdated = "" if comment.get("line") or comment.get("subject_type") == "file" else ", outdated"
     heading = f"review comment by {login(comment)} on {where}{outdated}"
     entry = Entry("review comment", comment["created_at"], heading, comment["html_url"], comment["body"])
     return entry if comment.get("pull_request_review_id") is None else replace(entry, indent=REVIEW_COMMENT_INDENT)

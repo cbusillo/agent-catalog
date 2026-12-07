@@ -1960,7 +1960,11 @@ def stop_pycharm(pycharm: subprocess.Popen[bytes]) -> None:
         for output in (pycharm.stdout, pycharm.stderr):
             if output is not None:
                 output.close()
-        pycharm.wait()
+        try:
+            pycharm.wait(timeout=PROCESS_GROUP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            seconds = PROCESS_GROUP_GRACE_SECONDS
+            say(f"PyCharm (process {pycharm.pid}) had not exited {seconds} seconds after SIGKILL; stop it by hand.")
 
 
 def where_pycharm_waits(pid: int, run: Run, settings: dict[str, str]) -> str:

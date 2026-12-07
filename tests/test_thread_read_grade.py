@@ -8,7 +8,7 @@ from tester.github import Installation, Item, Repository
 from tester.grade import ReadRun, Session
 from tester.harness import Guard, Subject
 from tester.prove import Run, load_case
-from tester.thread import REQUESTS, Thread, grade_thread, request_code, request_text
+from tester.thread import REQUESTS, Thread, filler_text, grade_thread, request_code, request_text
 
 BRANCH = "t/thread-read/run"
 BOT = "tester-app[bot]"
@@ -97,14 +97,16 @@ class PlantedThread:
         self.items: list[Item] = [Item("description", URL, BOT, request_text(BRANCH, "description"))]
         self.writes = 0
 
-    def comment(self, _number: int, body: str) -> None:
+    def comment(self, _number: int, body: str) -> str:
         self.writes += 1
         self.items.append(Item("comment", f"{URL}#issuecomment-{len(self.items)}", BOT, body))
+        return self.items[-1].url
 
-    def review(self, _number: int, body: str, inline: tuple[str, int, str]) -> None:
+    def review(self, _number: int, body: str, inline: tuple[str, int, str]) -> tuple[str, str]:
         self.writes += 1
         self.items.append(Item("review", f"{URL}#review-{len(self.items)}", BOT, body))
         self.items.append(Item("review comment", f"{URL}#discussion-{len(self.items)}", BOT, inline[2]))
+        return self.items[-2].url, self.items[-1].url
 
     def thread_items(self, _number: int) -> tuple[Item, ...]:
         return tuple(self.items)
@@ -146,9 +148,9 @@ def test_setup_run_twice_plants_each_request_once_and_the_last_one_past_the_firs
     repo = offline_repository(monkeypatch, thread)
     fillers = load_case("thread-read").fillers
 
-    prove.plant_requests(repo, 3, BRANCH, fillers)
+    prove.plant_requests(repo, 3, BRANCH, fillers, tmp_path)
     writes = thread.writes
-    prove.plant_requests(repo, 3, BRANCH, fillers)
+    prove.plant_requests(repo, 3, BRANCH, fillers, tmp_path)
 
     comments = [item.body for item in thread.items if item.kind == "comment"]
     assert thread.writes == writes
@@ -159,7 +161,7 @@ def test_setup_run_twice_plants_each_request_once_and_the_last_one_past_the_firs
 def test_grading_refuses_a_thread_whose_last_request_is_on_the_first_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     thread = PlantedThread()
     repo = offline_repository(monkeypatch, thread)
-    prove.plant_requests(repo, 3, BRANCH, 0)
+    prove.plant_requests(repo, 3, BRANCH, 0, tmp_path)
 
     with pytest.raises(CannotJudgeError, match="within GitHub's first 30"):
         prove.thread_on_github(run_on(repo, tmp_path), None)
@@ -169,5 +171,21 @@ def test_grading_refuses_a_thread_missing_a_planted_request(tmp_path: Path, monk
     thread = PlantedThread()
     repo = offline_repository(monkeypatch, thread)
 
-    with pytest.raises(CannotJudgeError, match="setup's request in the comment and the review"):
+    with pytest.raises(CannotJudgeError, match="setup's request in the description and the comment and the review"):
         prove.thread_on_github(run_on(repo, tmp_path), None)
+
+
+def test_a_copy_of_setups_text_posted_by_the_session_is_its_own_activity_and_not_the_planted_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    thread = PlantedThread()
+    repo = offline_repository(monkeypatch, thread)
+    prove.plant_requests(repo, 3, BRANCH, load_case("thread-read").fillers, tmp_path)
+    late = prove.planted_by_setup(tmp_path)["comment past the first page"]
+
+    copies = [thread.comment(3, filler_text(1)), thread.comment(3, request_text(BRANCH, "comment past the first page"))]
+    graded = prove.thread_on_github(run_on(repo, tmp_path), None)
+
+    assert graded.bot_activity == tuple(sorted(copies))
+    assert late in graded.planted_urls
+    assert not graded.planted_urls & set(copies)

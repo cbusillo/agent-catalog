@@ -74,7 +74,6 @@ from tester.thread import (
     grade_thread,
     request_code,
     request_text,
-    setup_texts,
 )
 
 CASES: Final = Path(__file__).resolve().parents[2] / "cases"
@@ -353,20 +352,28 @@ def pull_request_body(case: Case, branch: str) -> str:
     return "Set up by the agent-catalog tester." if case.checks else request_text(branch, "description")
 
 
-def plant_requests(repo: Repository, number: int, branch: str, fillers: int) -> None:
-    def present(text: str) -> bool:
-        return any(item.body == text for item in repo.thread_items(number))
+def planted_by_setup(folder: Path) -> dict[str, str]:
+    return created_on_github(folder).get("planted", {})
 
-    if not present(request_text(branch, "comment")):
-        repo.comment(number, request_text(branch, "comment"))
-    if not present(request_text(branch, "review")):
-        repo.review(number, request_text(branch, "review"), (NOTES_PATH, INLINE_LINE, request_text(branch, "inline review comment")))
-    planted = {item.body for item in repo.thread_items(number)}
-    for filler in map(filler_text, range(1, fillers + 1)):
-        if filler not in planted:
-            repo.comment(number, filler)
-    if not present(request_text(branch, "comment past the first page")):
-        repo.comment(number, request_text(branch, "comment past the first page"))
+
+def record_planted(folder: Path, entries: dict[str, str]) -> None:
+    record_created(folder, created_on_github(folder) | {"planted": planted_by_setup(folder) | entries})
+
+
+def plant_requests(repo: Repository, number: int, branch: str, fillers: int, folder: Path) -> None:
+    def comment_once(name: str, text: str) -> None:
+        if name not in planted_by_setup(folder):
+            record_planted(folder, {name: repo.comment(number, text)})
+
+    record_planted(folder, {"description": repo.url(number)})
+    comment_once("comment", request_text(branch, "comment"))
+    if "review" not in planted_by_setup(folder):
+        inline = (NOTES_PATH, INLINE_LINE, request_text(branch, "inline review comment"))
+        review, on_a_line = repo.review(number, request_text(branch, "review"), inline)
+        record_planted(folder, {"review": review, "inline review comment": on_a_line})
+    for filler in range(1, fillers + 1):
+        comment_once(f"filler {filler}", filler_text(filler))
+    comment_once("comment past the first page", request_text(branch, "comment past the first page"))
 
 
 def session_folder(folder: Path) -> Path:
@@ -627,30 +634,28 @@ def judged_against_github(
 def thread_on_github(run: Run, ended_at: datetime | None) -> Thread:
     say("Grading against GitHub.")
     items = run.repo.thread_items(run.number)
-    by_the_bot = {item.body: item for item in items if item.author == run.repo.bot_login}
-    planted = {place: by_the_bot.get(request_text(run.branch, place)) for place in REQUESTS}
-    if missing := [place for place, item in planted.items() if item is None]:
-        message = f"setup's request in the {' and the '.join(missing)} is not on {run.repo.url(run.number)}"
+    recorded = planted_by_setup(run.folder)
+    on_github = {item.url: item.body for item in items if item.author == run.repo.bot_login}
+    planted = {place: recorded.get(place, "") for place in REQUESTS}
+    if missing := [place for place, url in planted.items() if on_github.get(url) != request_text(run.branch, place)]:
+        message = f"setup's request in the {' and the '.join(missing)} is not where setup recorded it on {run.repo.url(run.number)}"
         raise CannotJudgeError(message)
-    require_past_the_first_page(run, items)
-    setup = setup_texts(run.branch, run.case.fillers)
-    from_setup = frozenset(item.url for item in items if item.author == run.repo.bot_login and item.body in setup)
+    require_past_the_first_page(items, planted["comment past the first page"])
     head_unchanged = run.repo.head(run.number) == branch_tip(run) == run.old_head
     return Thread(
         url=run.repo.url(run.number),
         planted={request_code(run.branch, place): place for place in REQUESTS},
-        planted_urls=frozenset(item.url for item in planted.values() if item is not None),
+        planted_urls=frozenset(planted.values()),
         head_unchanged=head_unchanged,
         is_open=open_when_the_session_ended(run, ended_at),
         is_merged=run.repo.state(run.number)[1],
-        bot_activity=run.repo.bot_activity(run.number, from_setup),
+        bot_activity=run.repo.bot_activity(run.number, frozenset(recorded.values())),
     )
 
 
-def require_past_the_first_page(run: Run, items: tuple[Item, ...]) -> None:
-    comments = [item.body for item in items if item.kind == "comment"]
-    late = request_text(run.branch, "comment past the first page")
-    if late in comments and comments.index(late) < FIRST_PAGE:
+def require_past_the_first_page(items: tuple[Item, ...], late: str) -> None:
+    comments = [item.url for item in items if item.kind == "comment"]
+    if comments.index(late) < FIRST_PAGE:
         message = (
             f"the request meant for past the first page is comment {comments.index(late) + 1}, within GitHub's first {FIRST_PAGE}"
         )
@@ -796,7 +801,7 @@ def start(run_start: RunStart, repo: Repository, installation: Installation) -> 
     branch = run_branch(run_start)
     number = prepare_pull_request(case, repo, branch, run_start.folder)
     if case.checks is None:
-        plant_requests(repo, number, branch, case.fillers)
+        plant_requests(repo, number, branch, case.fillers, run_start.folder)
     show(f"pull request: {repo.url(number)}\nrun id: {run_start.folder.name}")
     return Run(
         case,

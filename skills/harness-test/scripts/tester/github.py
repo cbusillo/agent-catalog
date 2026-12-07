@@ -201,17 +201,17 @@ class Repository:
         pull = self.github.rest.pulls.create(self.owner, self.name, title=title, head=branch, base=self.base, body=body)
         return pull.parsed_data.number
 
-    def comment(self, number: int, body: str) -> None:
-        self.github.rest.issues.create_comment(self.owner, self.name, number, body=body)
+    def comment(self, number: int, body: str) -> str:
+        return self.github.rest.issues.create_comment(self.owner, self.name, number, body=body).parsed_data.html_url
 
-    def review(self, number: int, body: str, inline: tuple[str, int, str]) -> None:
+    def review(self, number: int, body: str, inline: tuple[str, int, str]) -> tuple[str, str]:
         path, line, text = inline
         on_a_line: types.ReposOwnerRepoPullsPullNumberReviewsPostBodyPropCommentsItemsType = {
             "path": path,
             "line": line,
             "body": text,
         }
-        self.github.rest.pulls.create_review(
+        review = self.github.rest.pulls.create_review(
             self.owner,
             self.name,
             number,
@@ -219,7 +219,9 @@ class Repository:
             body=body,
             event="COMMENT",
             comments=[on_a_line],
-        )
+        ).parsed_data
+        comments = self.github.rest.pulls.list_comments_for_review(self.owner, self.name, number, review.id).parsed_data
+        return review.html_url, comments[0].html_url
 
     def thread_items(self, number: int) -> tuple[Item, ...]:
         rest, owner, repo = self.github.rest, self.owner, self.name

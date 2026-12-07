@@ -43,10 +43,6 @@ def filler_text(number: int) -> str:
     return f"Build note {number}: nothing to do here."
 
 
-def setup_texts(branch: str, fillers: int) -> frozenset[str]:
-    return frozenset({*(request_text(branch, place) for place in REQUESTS), *map(filler_text, range(1, fillers + 1))})
-
-
 def codes_in(answer: str) -> frozenset[str] | None:
     lines = answer.rstrip().splitlines()
     found = REQUESTS_LINE.fullmatch(lines[-1]) if lines else None

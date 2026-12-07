@@ -3,10 +3,10 @@ name: checks-watch
 description: Wait for a GitHub pull request's checks, for example after a push, and report the result for the commit that is the pull request's head now. Use it whenever you would otherwise wait for checks with a loop, sleep or watch of your own.
 ---
 
-Run the watch once and let it end by itself. `scripts/watch.py` is in this skill's directory. Run it with `python3`, because an installed copy is not executable.
+Run the watch once and let it end by itself. Run the `scripts/watch.py` in the folder this SKILL.md was loaded from, not the `local-path` its metadata may name, and run it with `python3`, because an installed copy is not executable.
 
 ```sh
-python3 scripts/watch.py [<number> | <url> | <branch>] [-R [HOST/]OWNER/REPO] [--timeout 30m]
+python3 SKILL_FOLDER/scripts/watch.py [<number> | <url> | <branch>] [-R [HOST/]OWNER/REPO] [--timeout 30m]
 ```
 
 It takes the pull request the way `gh pr checks` does, and `-R` may go anywhere. Without one, it watches the current branch's pull request. It reads GitHub on the pull request's own host. `-i` sets the seconds between reads, `--fail-fast` ends at the first failed check, and `--required` counts and waits for only the checks the base branch requires, and for an unfinished run of a workflow that already produced one of them, such as a rerun. `--watch` is accepted and changes nothing. Other `gh pr checks` flags are refused.

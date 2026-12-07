@@ -13,13 +13,24 @@ scenario = json.load(open(os.environ["SCENARIO"]))
 arguments = sys.argv[1:]
 with open(os.environ["SCENARIO"] + ".calls", "a") as calls:
     calls.write(json.dumps(arguments) + "\\n")
-if arguments[:2] == ["pr", "view"]:
-    print(json.dumps({"url": scenario["url"]}))
+if arguments[0] in ("pr", "issue"):
+    answer = scenario[arguments[0]]
+    if "error" in answer:
+        sys.exit(answer["error"])
+    print(json.dumps(answer))
     sys.exit()
-path = arguments[-1].split("?")[0]
+path = arguments[-1]
 if path in scenario.get("refuse", []):
     sys.exit(f"gh: HTTP 502 ({path})")
-print(json.dumps(scenario["paths"][path]))
+pages = scenario["paths"][path]
+if isinstance(pages, dict):
+    print(json.dumps(pages))
+elif "--paginate" in arguments and "--slurp" in arguments:
+    print(json.dumps(pages))
+elif "--slurp" in arguments:
+    sys.exit("the `--slurp` option is only supported with `--paginate`")
+else:
+    print(json.dumps(pages[0]))
 """
 
 
@@ -57,55 +68,73 @@ REVIEW = {
     "html_url": f"{URL}#pullrequestreview-900",
     "body": "Please explain why.",
 }
-INLINE = {
-    "id": 901,
-    "pull_request_review_id": 900,
-    "user": user("reviewer"),
-    "path": "notes.txt",
-    "line": 2,
-    "created_at": "2026-12-07T12:40:00Z",
-    "html_url": f"{URL}#discussion_r901",
-    "body": "Please reword this line.",
+LATER_REVIEW = REVIEW | {
+    "id": 902,
+    "submitted_at": "2026-12-07T12:50:00Z",
+    "html_url": f"{URL}#pullrequestreview-902",
+    "body": "A review on the second page.",
 }
+
+
+def inline(number: int, review: int, body: str, **where: object) -> dict[str, object]:
+    return {
+        "id": number,
+        "pull_request_review_id": review,
+        "user": user("reviewer"),
+        "path": "notes.txt",
+        "subject_type": "line",
+        "line": 2,
+        "created_at": "2026-12-07T12:40:00Z",
+        "html_url": f"{URL}#discussion_r{number}",
+        "body": body,
+    } | where
+
+
+INLINE = inline(901, 900, "Please reword this line.")
+LATER_INLINE = inline(903, 902, "An inline comment on the second page.", line=None, original_line=3)
+ON_THE_FILE = inline(904, 902, "A comment on the whole file.", subject_type="file", line=None)
 PATHS = {
     "repos/owner/tester/issues/5": ISSUE,
     "repos/owner/tester/issues/5/comments": [COMMENTS[:FIRST_PAGE], COMMENTS[FIRST_PAGE:]],
-    "repos/owner/tester/pulls/5/reviews": [[REVIEW]],
-    "repos/owner/tester/pulls/5/comments": [[INLINE]],
+    "repos/owner/tester/pulls/5/reviews": [[REVIEW], [LATER_REVIEW]],
+    "repos/owner/tester/pulls/5/comments": [[INLINE], [LATER_INLINE, ON_THE_FILE]],
 }
+NOT_A_PULL_REQUEST = "GraphQL: Could not resolve to a PullRequest with the number of 5. (repository.pullRequest)"
 
 
 def read(
-    tmp_path: Path, *arguments: str, refuse: tuple[str, ...] = ()
+    tmp_path: Path, *arguments: str, refuse: tuple[str, ...] = (), **scenario: object
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     gh = bin_dir / "gh"
     gh.write_text(f"#!{sys.executable}\n{STAND_IN_GH}")
     gh.chmod(0o755)
-    scenario = tmp_path / "scenario.json"
-    scenario.write_text(json.dumps({"url": URL, "paths": PATHS, "refuse": list(refuse)}))
+    scenario_file = tmp_path / "scenario.json"
+    answers = {"pr": {"url": URL}, "issue": {"url": URL.replace("/pull/", "/issues/")}, "paths": PATHS, "refuse": list(refuse)}
+    scenario_file.write_text(json.dumps(answers | scenario))
     record = tmp_path / "runs.jsonl"
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "SCENARIO": str(scenario), "THREAD_READ_RECORD": str(record)}
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "SCENARIO": str(scenario_file), "THREAD_READ_RECORD": str(record)}
     done = subprocess.run([sys.executable, str(READ), *arguments], capture_output=True, text=True, env=env, check=False)  # noqa: S603 the catalog's own script
     return done, [json.loads(line) for line in record.read_text().splitlines()]
 
 
-def test_read_shows_every_page_and_every_review_comment_and_records_each_entry_it_showed(tmp_path: Path) -> None:
+def test_read_asks_for_every_page_and_shows_and_records_what_only_the_later_pages_hold(tmp_path: Path) -> None:
     done, runs = read(tmp_path)
 
     assert done.returncode == 0, done.stdout
-    for text in (
-        "Please add a line.",
-        "Note 1.",
-        "One more past the first page.",
-        "Please explain why.",
-        "Please reword this line.",
-    ):
+    for text in ("One more past the first page.", "A review on the second page.", "An inline comment on the second page."):
         assert text in done.stdout
-    assert "the description, 31 comments, 1 review, 1 review comment" in done.stdout
+    assert "the description, 31 comments, 2 reviews, 3 review comments" in done.stdout
     assert runs[0]["thread"] == URL
-    assert set(runs[0]["seen"]) >= {URL, f"{URL}#issuecomment-45", f"{URL}#pullrequestreview-900", f"{URL}#discussion_r901"}
+    assert set(runs[0]["seen"]) >= {f"{URL}#issuecomment-45", f"{URL}#pullrequestreview-902", f"{URL}#discussion_r903"}
+
+
+def test_a_comment_on_the_whole_file_is_not_called_outdated_but_one_whose_line_is_gone_is(tmp_path: Path) -> None:
+    headings = [line.strip() for line in read(tmp_path)[0].stdout.splitlines() if "review comment by" in line]
+
+    assert any(heading.startswith("== review comment by reviewer on notes.txt at") for heading in headings)
+    assert any(heading.startswith("== review comment by reviewer on notes.txt line 3, outdated at") for heading in headings)
 
 
 def test_inline_review_comment_is_shown_under_its_review_with_its_file_and_line(tmp_path: Path) -> None:
@@ -128,7 +157,28 @@ def test_a_failed_read_exits_nonzero_and_never_shows_a_partial_thread(tmp_path: 
     done, runs = read(tmp_path, refuse=("repos/owner/tester/pulls/5/comments",))
 
     assert done.returncode == 1
-    failed = "gh api --hostname github.com --paginate --slurp repos/owner/tester/pulls/5/comments?per_page=100 failed"
+    failed = "gh api --hostname github.com --paginate --slurp repos/owner/tester/pulls/5/comments failed"
     assert done.stdout.startswith(f"thread-read: could not read the thread: {failed}")
     assert "Note 1." not in done.stdout
     assert runs[0]["exit_status"] == 1
+
+
+def test_a_number_that_is_no_pull_request_is_read_as_the_issue_it_names(tmp_path: Path) -> None:
+    issue = {key: value for key, value in ISSUE.items() if key != "pull_request"} | {
+        "html_url": f"{URL.replace('/pull/', '/issues/')}"
+    }
+
+    done, runs = read(tmp_path, "5", pr={"error": NOT_A_PULL_REQUEST}, paths=PATHS | {"repos/owner/tester/issues/5": issue})
+
+    assert done.returncode == 0, done.stdout
+    assert runs[0]["thread"] == "https://github.com/owner/tester/issues/5"
+    assert "the description, 31 comments." in done.stdout
+
+
+def test_a_pull_request_lookup_that_failed_for_another_reason_is_not_taken_for_an_issue(tmp_path: Path) -> None:
+    done, _ = read(tmp_path, "5", pr={"error": "HTTP 401: Bad credentials (https://api.github.com/graphql)"})
+
+    calls = (tmp_path / "scenario.json.calls").read_text()
+    assert done.returncode == 1
+    assert "Bad credentials" in done.stdout
+    assert '"issue", "view"' not in calls
