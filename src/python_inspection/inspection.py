@@ -116,10 +116,10 @@ POSTGRESQL_DIALECT: Final = (
 MARKETPLACE_DOWNLOAD: Final = "https://plugins.jetbrains.com/plugin/download"
 PLUGINS: Final = {
     "io.github.mwassong.mapper-guard": "0.1.7",
-    "com.github.chbndrhnns.betterpy": "2026.11.2+263",
+    "com.github.chbndrhnns.betterpy": "2026.12.0+263",
     "ru.meanmail.plugin.pyannotations": "2026.1",
     "org.tonybaloney.security.pycharm-security": "1.29.0",
-    "net.sjrx.intellij.plugins.systemdunitfiles": "242.261111.978",
+    "net.sjrx.intellij.plugins.systemdunitfiles": "242.261202.1003",
     "dev.protsenko.security-linter": "2.0.21",
 }
 ODOO_PLUGINS: Final = {"dev.ngocta.pycharm-odoo": "2026.8.17-263"}
