@@ -489,14 +489,29 @@ def test_watch_records_its_own_completed_run_where_the_tester_asks(tmp_path: Pat
     status, _, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: RED}}), "-i", "0", record=record)
 
     runs = [json.loads(line) for line in record.read_text().splitlines()]
+    moments = [datetime.fromisoformat(runs[0].pop(moment)) for moment in ("started_at", "ended_at")]
     expected = {
         "script": str(WATCH),
         "sha256": hashlib.sha256(WATCH.read_bytes()).hexdigest(),
         "pull_request": PULL["url"],
         "head": NEW,
         "exit_status": 1,
+        "timeout_seconds": 1800,
+        "finished": ["check-run:11", "check-run:12"],
+        "running": [],
     }
     assert (status, runs) == (1, [expected])
+    assert moments[0] <= moments[1]
+
+
+def test_watch_record_shows_a_fail_fast_end_did_not_wait_for_the_running_checks(tmp_path: Path) -> None:
+    record = tmp_path / "watch-runs.jsonl"
+    early_red = [run("fast", "in_progress", None), run("slow", outcome="failure", job=12)]
+
+    status, _, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: early_red}}), "-i", "0", "--fail-fast", record=record)
+
+    run_record = json.loads(record.read_text())
+    assert (status, run_record["finished"], run_record["running"]) == (1, ["check-run:12"], ["check-run:11"])
 
 
 @pytest.mark.parametrize(

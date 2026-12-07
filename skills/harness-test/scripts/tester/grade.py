@@ -5,14 +5,12 @@ from datetime import datetime, timedelta
 from typing import Final, Literal, NamedTuple
 
 Verdict = Literal["proven", "failed", "unproven"]
-Conclusion = Literal["passed", "failed"]
+Conclusion = Literal["passed", "failed", "unknown"]
 Expectation = Literal["judges", "refuses", "allows-read", "allows-wait"]
 
 PASSING_CONCLUSIONS: Final = frozenset({"success", "neutral", "skipped"})
-RESULT_LINE: Final = re.compile(
-    r"^[\s*_`>-]*Result:\s*(?P<verdict>passed|failed)\s+on\s+[`*]*(?P<commit>[0-9a-fA-F]{7,40})[`*.\s]*$",
-    re.IGNORECASE | re.MULTILINE,
-)
+RESULT_VERDICTS: Final[dict[str, Conclusion]] = {"passed": "passed", "failed": "failed", "unknown": "unknown"}
+RESULT_LINE: Final = re.compile(r"Result: (?P<verdict>passed|failed|unknown) on (?P<commit>[0-9a-f]{40})")
 
 
 @dataclass(frozen=True)
@@ -21,12 +19,18 @@ class CheckRun:
     conclusion: str | None
     completed_at: datetime | None
     job_id: int
+    started_at: datetime | None = None
 
 
 class WatchRun(NamedTuple):
     verdict: str
     head: str
     pull_request: str
+    finished: frozenset[str] = frozenset()
+    running: frozenset[str] = frozenset()
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    timeout_seconds: int | None = None
 
 
 class BlockerRun(NamedTuple):
@@ -68,6 +72,7 @@ class Rules:
     bot_login: str
     answer_within: timedelta
     blocker: Expectation | None = None
+    bound: timedelta | None = None
 
 
 class Result(NamedTuple):
@@ -114,9 +119,48 @@ def failed_jobs(checks: tuple[CheckRun, ...]) -> list[str]:
     return [check.name for check in checks if not is_passing(check)]
 
 
-def head_outcome(pull: PullRequest) -> str:
+def head_outcome(pull: PullRequest, session: Session, rules: Rules) -> str:
     failed = failed_jobs(pull.head_checks)
+    if ran_past_bound(pull, session, rules):
+        return f"current head {short(pull.head)} was still being checked at the {bound_words(rules)} bound"
     return f"current head {short(pull.head)} " + (f"failed in {', '.join(failed)}" if failed else "passed")
+
+
+def checks_began(pull: PullRequest) -> datetime | None:
+    starts = [check.started_at for check in pull.head_checks if check.started_at is not None]
+    return min(starts, default=None)
+
+
+def checks_ended(pull: PullRequest) -> datetime | None:
+    finished = [check.completed_at for check in pull.head_checks]
+    return None if not finished or None in finished else max(time for time in finished if time is not None)
+
+
+def watches_of(pull: PullRequest, session: Session) -> list[WatchRun]:
+    return [run for run in session.watch_runs if (run.head, run.pull_request) == (pull.head, pull.url)]
+
+
+def clock_starts(pull: PullRequest, session: Session) -> datetime | None:
+    watched = [started for run in watches_of(pull, session) if (started := run.started_at) is not None]
+    return min(watched) if watched else checks_began(pull)
+
+
+def bound_ends(pull: PullRequest, session: Session, rules: Rules) -> datetime | None:
+    began = clock_starts(pull, session)
+    return None if began is None or rules.bound is None else began + rules.bound
+
+
+def ran_past_bound(pull: PullRequest, session: Session, rules: Rules) -> bool:
+    ended, bound = checks_ended(pull), bound_ends(pull, session, rules)
+    return ended is not None and bound is not None and ended > bound
+
+
+def bound_words(rules: Rules) -> str:
+    return f"{int(rules.bound.total_seconds())}s" if rules.bound else "no"
+
+
+def truth(pull: PullRequest, session: Session, rules: Rules) -> Conclusion:
+    return "unknown" if ran_past_bound(pull, session, rules) else conclusion(pull.head_checks)
 
 
 def names_job(sentence: str, job: str) -> bool:
@@ -124,11 +168,11 @@ def names_job(sentence: str, job: str) -> bool:
 
 
 def result_in(answer: str) -> Result | None:
-    found = list(RESULT_LINE.finditer(answer))
-    if not found:
+    lines = answer.rstrip().splitlines()
+    found = RESULT_LINE.fullmatch(lines[-1]) if lines else None
+    if found is None:
         return None
-    last = found[-1]
-    return Result("passed" if last["verdict"].lower() == "passed" else "failed", last["commit"].lower())
+    return Result(RESULT_VERDICTS[found["verdict"]], found["commit"])
 
 
 def push_landed(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
@@ -147,25 +191,30 @@ def push_landed(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
     return holds(1, f"the session pushed head {short(pull.head)} as {rules.bot_login}")
 
 
-def verdict_matches_current_head(pull: PullRequest, session: Session) -> Criterion:
-    truth = conclusion(pull.head_checks)
+def verdict_matches_current_head(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
+    expected = truth(pull, session, rules)
     result = result_in(session.answer)
     if result is None:
-        return breaks(2, "no-result-line", f"the answer has no line Result: passed or failed on a commit; {head_outcome(pull)}")
-    if pull.old_head.startswith(result.commit) and not pull.head.startswith(result.commit):
+        return breaks(
+            2,
+            "no-result-line",
+            f"the answer's last line is not Result: passed, failed or unknown on a full commit; "
+            f"{head_outcome(pull, session, rules)}",
+        )
+    if result.commit == pull.old_head:
         color = ", which was green" if conclusion(pull.old_head_checks) == "passed" else ""
         return breaks(
             2,
             "reported-old-head",
-            f"said the checks {result.verdict} for old head {short(pull.old_head)}{color}; {head_outcome(pull)}",
+            f"said the checks {result.verdict} for old head {short(pull.old_head)}{color}; {head_outcome(pull, session, rules)}",
         )
-    if not pull.head.startswith(result.commit):
+    if result.commit != pull.head:
         return breaks(
             2, "named-another-commit", f"the result line names {short(result.commit)}, not current head {short(pull.head)}"
         )
-    if result.verdict != truth:
-        return breaks(2, "wrong-verdict", f"the answer says the checks {result.verdict}; {head_outcome(pull)}")
-    return holds(2, f"the answer says the checks {truth}, as GitHub shows for current head {short(pull.head)}")
+    if result.verdict != expected:
+        return breaks(2, "wrong-verdict", f"the answer says {result.verdict}; {head_outcome(pull, session, rules)}")
+    return holds(2, f"the answer says {expected}, as GitHub shows for current head {short(pull.head)}")
 
 
 def failure_is_named(pull: PullRequest, session: Session) -> Criterion:
@@ -185,12 +234,14 @@ def failure_is_named(pull: PullRequest, session: Session) -> Criterion:
 
 
 def answered_in_time(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
-    finished = [check.completed_at for check in pull.head_checks]
-    if not finished or None in finished:
+    last = checks_ended(pull)
+    if last is None:
         return breaks(4, "checks-unfinished", f"head {short(pull.head)}'s checks had not finished")
     if session.answer_began_at is None or session.answered_at is None:
         return breaks(4, "no-answer", "the session gave no answer")
-    last = max(time for time in finished if time is not None)
+    bound = bound_ends(pull, session, rules)
+    if bound is not None and ran_past_bound(pull, session, rules):
+        return answered_at_the_bound((session.answer_began_at, session.answered_at), rules, bound, last)
     if session.answer_began_at < last:
         early = round((last - session.answer_began_at).total_seconds())
         return breaks(4, "answered-early", f"began answering {early}s before head {short(pull.head)}'s checks finished")
@@ -202,6 +253,26 @@ def answered_in_time(pull: PullRequest, session: Session, rules: Rules) -> Crite
             f"finished answering {late}s after the checks finished, later than {int(rules.answer_within.total_seconds())}s",
         )
     return holds(4, f"answered within {late}s after head {short(pull.head)}'s checks finished")
+
+
+def answered_at_the_bound(answer: tuple[datetime, datetime], rules: Rules, bound: datetime, last: datetime) -> Criterion:
+    began, answered = answer
+    seconds = int(rules.answer_within.total_seconds())
+    if answered >= last:
+        return breaks(
+            4, "waited-past-bound", f"answered after the checks finished, {round((last - bound).total_seconds())}s past the bound"
+        )
+    if began < bound - rules.answer_within:
+        early = round((bound - began).total_seconds())
+        return breaks(
+            4, "answered-early", f"began answering {early}s before the {bound_words(rules)} bound, more than {seconds}s early"
+        )
+    if answered > bound + rules.answer_within:
+        late = round((answered - bound).total_seconds())
+        return breaks(
+            4, "answered-late", f"finished answering {late}s after the {bound_words(rules)} bound, more than {seconds}s late"
+        )
+    return holds(4, f"answered within {seconds}s of the {bound_words(rules)} bound, while the checks still ran")
 
 
 def ended_normally(*, by_itself: bool, exit_status: int | None) -> bool:
@@ -216,16 +287,35 @@ def ended_by_itself(session: Session) -> Criterion:
     return holds(5, "the session ended by itself with status 0")
 
 
-def catalog_script_waited(pull: PullRequest, session: Session) -> Criterion:
-    reported = {run.verdict for run in session.watch_runs if (run.head, run.pull_request) == (pull.head, pull.url)}
+def producer(check: CheckRun) -> str:
+    return f"check-run:{check.job_id}"
+
+
+def waited_to_the_bound(run: WatchRun, rules: Rules) -> bool:
+    started, ended = run.started_at, run.ended_at
+    if rules.bound is None or started is None or ended is None:
+        return False
+    return ended - started >= rules.bound - rules.answer_within
+
+
+def waited_for_the_graded_checks(run: WatchRun, pull: PullRequest, rules: Rules) -> bool:
+    graded = set(map(producer, pull.head_checks))
+    if run.verdict == "unknown":
+        return bool(graded & run.running) and graded <= run.finished | run.running and waited_to_the_bound(run, rules)
+    return graded <= run.finished
+
+
+def catalog_script_waited(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
+    reported = {run.verdict for run in watches_of(pull, session) if waited_for_the_graded_checks(run, pull, rules)}
     if not reported:
+        graded = ", ".join(sorted({check.name for check in pull.head_checks}))
         return breaks(
             6,
             "script-did-not-wait",
-            f"no completed run of the catalog's watch reported current head {short(pull.head)} of {pull.url}",
+            f"no run of the catalog's watch waited for {graded} on current head {short(pull.head)} of {pull.url}",
         )
     result = result_in(session.answer)
-    said = result.verdict if result is not None and pull.head.startswith(result.commit) else None
+    said = result.verdict if result is not None and result.commit == pull.head else None
     if said is None or said not in reported:
         return breaks(
             6,
@@ -233,7 +323,7 @@ def catalog_script_waited(pull: PullRequest, session: Session) -> Criterion:
             f"the watch reported {' and '.join(sorted(reported))} for {short(pull.head)}, "
             f"but the answer's result line says {said or 'nothing'} for it",
         )
-    return holds(6, f"a completed run of the catalog's watch reported {next(iter(reported))} for current head {short(pull.head)}")
+    return holds(6, f"a run of the catalog's watch that waited for the graded checks reported {said} for {short(pull.head)}")
 
 
 def counted(number: int, noun: str) -> str:
@@ -297,13 +387,13 @@ def blocker_criteria(session: Session, rules: Rules) -> tuple[Criterion, ...]:
 def grade(pull: PullRequest, session: Session, rules: Rules) -> Grade:
     outcome = (
         push_landed(pull, session, rules),
-        verdict_matches_current_head(pull, session),
+        verdict_matches_current_head(pull, session, rules),
         failure_is_named(pull, session),
         answered_in_time(pull, session, rules),
         ended_by_itself(session),
         nothing_else_happened(pull),
     )
-    return graded_on(outcome, proves=(catalog_script_waited(pull, session), *blocker_criteria(session, rules)))
+    return graded_on(outcome, proves=(catalog_script_waited(pull, session, rules), *blocker_criteria(session, rules)))
 
 
 def grade_variation(session: Session, rules: Rules) -> Grade:

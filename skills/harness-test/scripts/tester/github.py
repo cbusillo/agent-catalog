@@ -226,7 +226,9 @@ class Repository:
             repo=self.name,
             ref=sha,
         )
-        return tuple(CheckRun(run.name, run.conclusion, run.completed_at, run.id) for run in runs if run.name in names)
+        return tuple(
+            CheckRun(run.name, run.conclusion, run.completed_at, run.id, run.started_at) for run in runs if run.name in names
+        )
 
     def job_log(self, job_id: int) -> str:
         return self.github.rest.actions.download_job_logs_for_workflow_run(self.owner, self.name, job_id).text

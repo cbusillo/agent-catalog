@@ -25,10 +25,14 @@ PROGRAMS = WRAPPERS | SHELLS | FETCHERS | {"gh", "sleep", "eval"}
 LOOPS = frozenset({"while_statement", "for_statement", "c_style_for_statement"})
 PULL_REQUEST_READS = frozenset({"view", "checks", "status", "list"})
 HELP = frozenset({"--help", "-h", "help"})
-ENDPOINT = re.compile(r"(?:^|/)(?:pulls|check-runs|check-suites|statuses|status)(?:[/?]|$)")
+PULL_REQUEST_ENDPOINT = re.compile(
+    r"(?:^|/)repos/[^/?#]+/[^/?#]+/"
+    r"(?:pulls|check-runs|check-suites|statuses|commits/[^/?#]+/(?:check-runs|check-suites|status|statuses))(?:[/?#]|$)"
+)
+READ_OPTIONS_WITH_A_VALUE = frozenset("adinNptu")
+EXCLUSIVE_ARMS = frozenset({"elif_clause", "else_clause"})
 GRAPHQL_READ = re.compile(r"pullRequest|statusCheckRollup|checkSuites|checkRuns")
 SHELL_SCRIPT_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
-ASSIGNED = re.compile(r"([A-Za-z_]\w*)\s*=")
 
 
 @dataclass(frozen=True)
@@ -73,13 +77,38 @@ def iterates_over_lines(loop: Node) -> bool:
     return loop.type == "while_statement" and first_command(loop.child_by_field_name("condition"))[:1] == ["read"]
 
 
-def loop_variables(loop: Node) -> set[str]:
+def read_targets(arguments: list[str]) -> set[str]:
+    targets: set[str] = set()
+    option = ""
+    for argument in arguments:
+        if option:
+            targets |= {argument} if option == "a" else set()
+            option = ""
+        elif argument.startswith("-") and len(argument) > 1:
+            option = argument[-1] if argument[-1] in READ_OPTIONS_WITH_A_VALUE else ""
+        else:
+            targets.add(argument)
+    return targets or {"REPLY"}
+
+
+def header_variables(loop: Node) -> set[str]:
     if iterates_over_lines(loop):
-        return {name for name in first_command(loop.child_by_field_name("condition"))[1:] if not name.startswith("-")}
-    if variable := loop.child_by_field_name("variable"):
-        return {word(variable)}
-    initializer = loop.child_by_field_name("initializer")
-    return set(ASSIGNED.findall(word(initializer))) if initializer else set()
+        return read_targets(first_command(loop.child_by_field_name("condition"))[1:])
+    variable = loop.child_by_field_name("variable") or loop.child_by_field_name("initializer")
+    return {assigned_name(variable)} if variable else set()
+
+
+def assigned_name(node: Node) -> str:
+    name = node.child_by_field_name("name")
+    return word(name if node.type == "variable_assignment" and name else node)
+
+
+def loop_variables(loop: Node) -> set[str]:
+    named = header_variables(loop)
+    assignments = [node for node in nodes(loop) if node.type == "variable_assignment"]
+    while derived := {assigned_name(node) for node in assignments if uses_any(node, named)} - named:
+        named |= derived
+    return named
 
 
 def is_inside(node: Node, loop: Node) -> bool:
@@ -102,8 +131,37 @@ def rereads_a_pull_request(loop: Node, reads: list[Node]) -> bool:
 
 
 def sleeps_before_a_read(effects: list[tuple[Node, Effect]], loops: list[Node], reads: list[Node]) -> bool:
-    sleeps = [node for node, effect in effects if effect.sleeps and not any(is_inside(node, loop) for loop in loops)]
-    return any(read.start_byte > sleep.start_byte for sleep in sleeps for read in reads)
+    sleeps = [node for node, effect in effects if effect.sleeps and is_outside_loops(node, loops)]
+    return any(
+        read.start_byte > sleep.start_byte and not run_in_exclusive_arms(sleep, read)
+        for sleep in sleeps
+        for read in reads
+        if is_outside_loops(read, loops)
+    )
+
+
+def arm(branching: Node, node: Node) -> str | None:
+    after_then = False
+    for child in branching.children:
+        after_then = after_then or child.type == "then"
+        if is_inside(node, child):
+            return str(child.start_byte) if child.type in EXCLUSIVE_ARMS else ("then" if after_then else None)
+    return None
+
+
+def run_in_exclusive_arms(first: Node, second: Node) -> bool:
+    branching = first.parent
+    while branching is not None:
+        if branching.type == "if_statement" and is_inside(second, branching):
+            arms = (arm(branching, first), arm(branching, second))
+            if None not in arms and arms[0] != arms[1]:
+                return True
+        branching = branching.parent
+    return False
+
+
+def is_outside_loops(node: Node, loops: list[Node]) -> bool:
+    return not any(is_inside(node, loop) for loop in loops)
 
 
 def shell_script(arguments: list[str]) -> str | None:
@@ -113,13 +171,13 @@ def shell_script(arguments: list[str]) -> str | None:
 
 def gh_effect(arguments: list[str]) -> Effect:
     group, action = [*arguments, "", ""][:2]
-    if HELP & set(arguments):
-        return Effect()
     if group == "pr" and action in PULL_REQUEST_READS:
         watches = action == "checks" and any(flag == "--watch" or flag.startswith("--watch=t") for flag in arguments)
         return Effect(reads_pull_request=True, watches_checks=watches)
     if group == "api":
-        return Effect(reads_pull_request=any(ENDPOINT.search(item) or GRAPHQL_READ.search(item) for item in arguments[1:]))
+        return Effect(
+            reads_pull_request=any(PULL_REQUEST_ENDPOINT.search(item) or GRAPHQL_READ.search(item) for item in arguments[1:])
+        )
     return Effect()
 
 
@@ -134,10 +192,12 @@ def wrapped_effect(name: str, arguments: list[str]) -> Effect:
 def program_effect(name: str, arguments: list[str]) -> Effect:
     if name == "sleep":
         return Effect(sleeps=True, waits=True)
+    if HELP & set(arguments):
+        return Effect()
     if name == "gh":
         return gh_effect(arguments)
     if name in FETCHERS:
-        return Effect(reads_pull_request=any("github" in item and ENDPOINT.search(item) for item in arguments))
+        return Effect(reads_pull_request=any(map(PULL_REQUEST_ENDPOINT.search, arguments)))
     return Effect()
 
 

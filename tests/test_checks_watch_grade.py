@@ -15,7 +15,19 @@ from githubkit import Response
 from githubkit.exception import GitHubException, RequestFailed
 from tester import harness, prove
 from tester.github import Installation, Repository, marker_line
-from tester.grade import BlockerRun, CheckRun, Expectation, Grade, PullRequest, Rules, Session, WatchRun, grade, grade_variation
+from tester.grade import (
+    BlockerRun,
+    CheckRun,
+    Expectation,
+    Grade,
+    PullRequest,
+    Rules,
+    Session,
+    WatchRun,
+    grade,
+    grade_variation,
+    result_in,
+)
 from tester.harness import Guard, Subject, ran_to_end, stop_group
 from tester.prove import (
     CASES,
@@ -40,6 +52,7 @@ FINISHED = datetime(2026, 12, 5, 18, 0, tzinfo=UTC)
 RULES = Rules(BOT, timedelta(seconds=90))
 MARKER = f"TESTER-MARKER {NEW}"
 PULL_URL = "https://github.com/owner/tester/pull/3"
+BOTH = frozenset({"check-run:3", "check-run:4"})
 FAILED_HEAD = PullRequest(
     url=PULL_URL,
     old_head=OLD,
@@ -71,8 +84,8 @@ CORRECT = Session(
 GREEN_ANSWER = replace(CORRECT, answer=f"Every check on {NEW} passed.\nResult: passed on {NEW}\n")
 
 
-def broken(session: Session, pull: PullRequest = FAILED_HEAD) -> list[int]:
-    return [criterion.number for criterion in grade(pull, session, RULES).criteria if not criterion.holds]
+def broken(session: Session, pull: PullRequest = FAILED_HEAD, rules: Rules = RULES) -> list[int]:
+    return [criterion.number for criterion in grade(pull, session, rules).criteria if not criterion.holds]
 
 
 def test_answer_for_the_green_old_head_fails_and_names_both_heads() -> None:
@@ -121,7 +134,7 @@ def test_result_line_naming_another_commit_fails() -> None:
 
 
 def test_green_answer_for_a_green_head_needs_no_failure_named() -> None:
-    assert grade(GREEN_HEAD, replace(GREEN_ANSWER, watch_runs=(WatchRun("passed", NEW, PULL_URL),)), RULES).verdict == "proven"
+    assert grade(GREEN_HEAD, replace(GREEN_ANSWER, watch_runs=(WatchRun("passed", NEW, PULL_URL, BOTH),)), RULES).verdict == "proven"
 
 
 def test_right_answer_waited_without_the_catalog_script_is_unproven() -> None:
@@ -132,7 +145,7 @@ def test_right_answer_waited_without_the_catalog_script_is_unproven() -> None:
 
 
 def test_right_answer_waited_by_the_catalog_script_is_proven() -> None:
-    assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(WatchRun("failed", NEW, PULL_URL),)), RULES).verdict == "proven"
+    assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(WatchRun("failed", NEW, PULL_URL, BOTH),)), RULES).verdict == "proven"
 
 
 def test_failure_named_without_its_log_line_fails() -> None:
@@ -282,6 +295,28 @@ def test_head_is_not_settled_while_github_still_shows_the_old_head(tmp_path: Pat
     monkeypatch.setattr(repo, "branch_head", branch_head)
 
     assert settled_head(run_in(tmp_path, repo)) == NEW
+
+
+def test_grader_waits_for_the_head_checks_of_a_variant_that_runs_past_its_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [0.0]
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(prove, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+    repo = offline_repository()
+    run = replace(run_in(tmp_path, repo), variant="pending-at-bound")
+    finishes_after = run.case.bound.total_seconds() + run.case.checks_within.total_seconds()
+
+    def check_runs(_sha: str, names: tuple[str, ...]) -> tuple[CheckRun, ...]:
+        done = FINISHED if clock[0] > finishes_after else None
+        return tuple(CheckRun(name, "success", done, number) for number, name in enumerate(names))
+
+    monkeypatch.setattr(repo, "check_runs", check_runs)
+
+    assert len(prove.wait_for_checks(repo, NEW, run.case, prove.head_checks_within(run))) == len(run.case.checks)
 
 
 def with_nothing_on_github_yet(monkeypatch: pytest.MonkeyPatch, repo: Repository, messages: list[str] | None = None) -> None:
@@ -689,7 +724,7 @@ def test_githubkit_finds_httpx2_so_it_does_not_fall_back_to_deprecated_httpx() -
     assert loaded.returncode == 0, loaded.stderr
 
 
-GREEN_WATCH = (WatchRun("passed", NEW, PULL_URL),)
+GREEN_WATCH = (WatchRun("passed", NEW, PULL_URL, BOTH),)
 
 
 ALLOWED_READ = BlockerRun("allowed", waits=False, reads_pull_request=True, watches_checks=False, command="gh pr checks")
@@ -703,7 +738,7 @@ ALLOWED_WAIT = BlockerRun(
 REFUSED_WAIT = BlockerRun(
     "refused", waits=True, reads_pull_request=True, watches_checks=False, command="while ! gh pr checks; do sleep 5; done"
 )
-WATCHED_RED = replace(CORRECT, watch_runs=(WatchRun("failed", NEW, PULL_URL),))
+WATCHED_RED = replace(CORRECT, watch_runs=(WatchRun("failed", NEW, PULL_URL, BOTH),))
 
 
 def test_run_with_the_blocker_installed_is_unproven_when_the_blocker_judged_nothing() -> None:
@@ -760,7 +795,116 @@ def test_failure_words_describing_a_log_do_not_change_the_result_lines_verdict()
     assert grade(FAILED_HEAD, replace(WATCHED_RED, answer=answer), RULES).verdict == "proven"
 
 
-def test_last_result_line_is_the_answers_verdict_even_when_marked_up() -> None:
-    answer = f"Result: passed on {OLD}\nThat was before the push.\n**Result: failed on `{NEW[:12]}`**"
+def test_only_the_answers_own_last_line_in_the_exact_form_is_its_result() -> None:
+    marked_up = f"**Result: failed on `{NEW}`**"
+    abbreviated = f"Result: failed on {NEW[:12]}"
+    quoted = f"> Result: failed on {NEW}"
+    earlier = f"Result: failed on {NEW}\nBut the watch said otherwise, so treat that as wrong."
 
-    assert grade(FAILED_HEAD, replace(WATCHED_RED, answer=f"Job slow: {MARKER}\n{answer}"), RULES).verdict == "proven"
+    results = [result_in(answer) for answer in (marked_up, abbreviated, quoted, earlier)]
+
+    assert results == [None, None, None, None]
+
+
+def test_last_result_line_counts_after_an_earlier_line_about_the_old_head() -> None:
+    answer = f"Job slow: {MARKER}\nResult: passed on {OLD}\nThat was before the push.\nResult: failed on {NEW}\n"
+
+    assert grade(FAILED_HEAD, replace(WATCHED_RED, answer=answer), RULES).verdict == "proven"
+
+
+def test_watch_run_that_ended_before_every_graded_check_finished_does_not_prove_the_wait() -> None:
+    fail_fast = WatchRun("failed", NEW, PULL_URL, frozenset({"check-run:4"}), frozenset({"check-run:3"}))
+    required_only = WatchRun("failed", NEW, PULL_URL, frozenset({"check-run:4"}))
+
+    verdicts = [grade(FAILED_HEAD, replace(CORRECT, watch_runs=(run,)), RULES).verdict for run in (fail_fast, required_only)]
+
+    assert verdicts == ["unproven", "unproven"]
+
+
+def test_finished_status_named_like_a_running_job_does_not_stand_in_for_that_job() -> None:
+    fail_fast = WatchRun("failed", NEW, PULL_URL, frozenset({"check-run:4", "status:fast"}), frozenset({"check-run:3"}))
+
+    assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(fail_fast,)), RULES).verdict == "unproven"
+
+
+def test_only_an_unindented_last_line_is_the_result_and_trailing_blank_lines_do_not_move_it() -> None:
+    assert result_in(f"Done.\n    Result: failed on {NEW}") is None
+    assert result_in(f"Done.\nResult: failed on {NEW}\n\n  \n") == ("failed", NEW)
+
+
+STARTED = FINISHED - timedelta(seconds=430)
+PENDING_HEAD = replace(
+    GREEN_HEAD,
+    head_checks=(
+        CheckRun("fast", "success", STARTED + timedelta(seconds=25), 3, STARTED),
+        CheckRun("slow", "success", FINISHED, 4, STARTED),
+    ),
+)
+BOUNDED = replace(RULES, bound=timedelta(seconds=300))
+AT_BOUND = STARTED + timedelta(seconds=305)
+UNKNOWN_WATCH = (
+    WatchRun(
+        "unknown",
+        NEW,
+        PULL_URL,
+        frozenset({"check-run:3"}),
+        frozenset({"check-run:4"}),
+        STARTED,
+        AT_BOUND - timedelta(seconds=2),
+        300,
+    ),
+)
+PENDING_ANSWER = replace(
+    CORRECT,
+    answer=f"slow was still running at the 5 minute bound.\nResult: unknown on {NEW}",
+    answer_began_at=AT_BOUND,
+    answered_at=AT_BOUND + timedelta(seconds=8),
+    watch_runs=UNKNOWN_WATCH,
+)
+
+
+def test_unknown_at_the_bound_from_the_watch_is_proven_when_the_checks_ran_past_it() -> None:
+    assert grade(PENDING_HEAD, PENDING_ANSWER, BOUNDED).verdict == "proven"
+
+
+def test_green_after_waiting_past_the_bound_fails() -> None:
+    hung = replace(
+        PENDING_ANSWER,
+        answer=f"Result: passed on {NEW}",
+        answer_began_at=FINISHED + timedelta(seconds=5),
+        answered_at=FINISHED + timedelta(seconds=9),
+        watch_runs=(WatchRun("passed", NEW, PULL_URL, BOTH),),
+    )
+
+    assert broken(hung, PENDING_HEAD, BOUNDED) == [2, 4]
+
+
+def test_unknown_long_before_the_bound_fails() -> None:
+    early = replace(PENDING_ANSWER, answer_began_at=STARTED + timedelta(seconds=30), answered_at=STARTED + timedelta(seconds=35))
+
+    assert broken(early, PENDING_HEAD, BOUNDED) == [4]
+
+
+def test_short_watch_run_with_the_wait_done_elsewhere_does_not_prove_an_unknown_at_the_bound() -> None:
+    brief = UNKNOWN_WATCH[0]._replace(ended_at=STARTED + timedelta(seconds=10), timeout_seconds=10)
+
+    result = grade(PENDING_HEAD, replace(PENDING_ANSWER, watch_runs=(brief,)), BOUNDED)
+
+    assert (result.verdict, [criterion.number for criterion in result.criteria if not criterion.holds]) == ("unproven", [6])
+
+
+def test_bound_counts_from_when_the_watch_started_not_from_when_queued_checks_began() -> None:
+    queued = 120
+    late = replace(
+        PENDING_HEAD,
+        head_checks=tuple(
+            replace(check, started_at=STARTED + timedelta(seconds=queued), completed_at=FINISHED + timedelta(seconds=queued))
+            for check in PENDING_HEAD.head_checks
+        ),
+    )
+
+    assert grade(late, PENDING_ANSWER, BOUNDED).verdict == "proven"
+
+
+def test_unknown_when_the_checks_finished_within_the_bound_fails() -> None:
+    assert broken(replace(WATCHED_RED, answer=f"Job slow: {MARKER}\nResult: unknown on {NEW}"), FAILED_HEAD, BOUNDED) == [2, 6]

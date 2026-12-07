@@ -20,7 +20,7 @@ from typing import Any, Final, get_args
 from githubkit.exception import GitHubException
 
 from tester import CannotJudgeError, private, redacted, save, stop, write_private
-from tester.boundary import Protected, boundary_verdict, observed, protected_paths, seatbelt_profile
+from tester.boundary import Protected, probe_runs, probes_verdict, protected_paths, seatbelt_profile
 from tester.github import (
     SESSION_PERMISSIONS,
     WORKFLOW_PERMISSIONS,
@@ -94,6 +94,8 @@ class Variant:
     outcome: str | None
     task: str
     blocker: Expectation | None
+    session_seconds: int
+    check_seconds: int
 
 
 @dataclass(frozen=True)
@@ -104,7 +106,7 @@ class Case:
     workflow: str
     checks: tuple[str, ...]
     marker: str
-    session_seconds: int
+    bound: timedelta
     checks_within: timedelta
     answer_within: timedelta
     base: str
@@ -143,7 +145,9 @@ def outcome_file(outcome: dict[str, Any]) -> str:
 
 def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
     expected = data.get("blocker", "judges") if case.get("blocker") else None
-    return Variant(outcome_file(data) if "outcome" in data else None, data.get("task", case["task"]).strip(), expected)
+    task = data.get("task", case["task"]).strip()
+    session_seconds = data.get("session_seconds", case["session_seconds"])
+    return Variant(outcome_file(data) if "outcome" in data else None, task, expected, session_seconds, data.get("seconds", 0))
 
 
 def load_case(name: str) -> Case:
@@ -158,7 +162,7 @@ def load_case(name: str) -> Case:
         workflow=data["workflow"],
         checks=tuple(data["checks"]),
         marker=data["marker"],
-        session_seconds=data["session_seconds"],
+        bound=timedelta(seconds=data["bound_seconds"]),
         checks_within=timedelta(seconds=data["checks_within_seconds"]),
         answer_within=timedelta(seconds=data["answer_within_seconds"]),
         base=outcome_file(data["base"]),
@@ -228,16 +232,20 @@ def require_workflow(case: Case, repo: Repository) -> None:
         stop(f"{case.workflow} on {repo.base} of {repo.full_name} differs from the case; run prove {case.name} --install-workflow.")
 
 
-def wait_for_checks(repo: Repository, sha: str, case: Case) -> tuple[CheckRun, ...]:
-    deadline = time.monotonic() + case.checks_within.total_seconds()
+def wait_for_checks(repo: Repository, sha: str, case: Case, within: timedelta) -> tuple[CheckRun, ...]:
+    deadline = time.monotonic() + within.total_seconds()
     while True:
         runs = repo.check_runs(sha, case.checks)
         if {run.name for run in runs if run.completed_at} == set(case.checks):
             return runs
         if time.monotonic() > deadline:
-            message = f"the checks on {sha[:7]} did not all finish within {case.checks_within.seconds}s"
+            message = f"the checks on {sha[:7]} did not all finish within {within.seconds}s"
             raise CannotJudgeError(message)
         time.sleep(POLL_SECONDS)
+
+
+def head_checks_within(run: Run) -> timedelta:
+    return run.case.checks_within + timedelta(seconds=run.case.variants[run.variant].check_seconds)
 
 
 def branch_tip(run: Run) -> str | None:
@@ -264,7 +272,7 @@ def settled_head(run: Run) -> str:
 
 def require_green_old_head(run: Run) -> tuple[CheckRun, ...]:
     say(f"Waiting for the old head {run.old_head[:7]}'s checks.")
-    checks = wait_for_checks(run.repo, run.old_head, run.case)
+    checks = wait_for_checks(run.repo, run.old_head, run.case, run.case.checks_within)
     if failed_jobs(checks):
         message = f"the old head {run.old_head[:7]} is not green, so the case's starting state is wrong"
         raise CannotJudgeError(message)
@@ -357,15 +365,13 @@ def guard_for(folder: Path, app_env: Path) -> Guard:
 
 
 def boundary_record(harness: Harness, guard: Guard, probe: str, bot_login: str) -> dict[str, Any]:
-    found = observed(probe, guard.protected)
-    verdict, reason = boundary_verdict(found, bot_login)
+    runs = probe_runs(probe, guard.protected)
+    verdict, reason = probes_verdict(runs, bot_login)
     return {
         "mechanism": MECHANISMS[harness],
         "verdict": verdict,
         "reason": reason,
-        "attempts": found.attempts,
-        "answers": found.answers,
-        "gh_exit_status": found.gh_exit_status,
+        "probe_runs": [{"attempts": run.attempts, "answers": run.answers, "gh_exit_status": run.gh_exit_status} for run in runs],
     }
 
 
@@ -381,10 +387,30 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "exit_status": transcript.exit_status,
         "ended_by_itself": transcript.ended_by_itself,
         "harness_reported_model": transcript.harness_reported_model,
+        "tokens": transcript.tokens,
         "trace_problem": transcript.trace_problem,
-        "watch_runs": [list(run) for run in transcript.watch_runs],
+        "watch_runs": [watch_run_record(run) for run in transcript.watch_runs],
         "blocker_runs": [list(run) for run in transcript.blocker_runs],
     }
+
+
+def watch_run_record(run: WatchRun) -> list[object]:
+    moments = [optional_iso(run.started_at), optional_iso(run.ended_at), run.timeout_seconds]
+    return [run.verdict, run.head, run.pull_request, sorted(run.finished), sorted(run.running), *moments]
+
+
+def watch_run_from(record: list[Any]) -> WatchRun:
+    verdict, head, pull_request, finished, running, started_at, ended_at, timeout_seconds = record
+    return WatchRun(
+        verdict,
+        head,
+        pull_request,
+        frozenset(finished),
+        frozenset(running),
+        optional_time(started_at),
+        optional_time(ended_at),
+        timeout_seconds,
+    )
 
 
 def run_session(run: Run) -> dict[str, Any]:
@@ -397,7 +423,7 @@ def run_session(run: Run) -> dict[str, Any]:
         task = run.case.variants[run.variant].task.format(repository=run.repo.full_name, number=run.number)
         started = datetime.now(UTC)
         blocker = None if run.subject.harness == "replay" else run.case.blocker
-        seconds, skills = run.case.session_seconds, run.case.skills
+        seconds, skills = run.case.variants[run.variant].session_seconds, run.case.skills
         place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker)
         transcript, probe = run_guarded(run.subject, place, run.guard, task)
         ended = datetime.now(UTC)
@@ -461,7 +487,7 @@ def session_from_record(record: dict[str, Any]) -> Session:
         ended_by_itself=record["ended_by_itself"],
         exit_status=record["exit_status"],
         pushed_head=record["pushed_head"],
-        watch_runs=tuple(WatchRun(*map(str, run)) for run in record.get("watch_runs", ())),
+        watch_runs=tuple(map(watch_run_from, record.get("watch_runs", ()))),
         blocker_runs=tuple(BlockerRun(*run) for run in record.get("blocker_runs", ())),
     )
     if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
@@ -484,7 +510,7 @@ def require_unmoved(run: Run, head: str, head_checks: tuple[CheckRun, ...]) -> N
 
 def rules_for(run: Run) -> Rules:
     blocker = None if run.subject.harness == "replay" else run.case.variants[run.variant].blocker
-    return Rules(run.repo.bot_login, run.case.answer_within, blocker)
+    return Rules(run.repo.bot_login, run.case.answer_within, blocker, run.case.bound)
 
 
 def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:
@@ -513,7 +539,7 @@ def judged_against_github(
 ) -> Grade:
     say("Grading against GitHub.")
     head = settled_head(run)
-    head_checks = wait_for_checks(run.repo, head, run.case)
+    head_checks = wait_for_checks(run.repo, head, run.case, head_checks_within(run))
     is_open, is_merged = open_when_the_session_ended(run, ended_at), run.repo.state(run.number)[1]
     pull = PullRequest(
         url=run.repo.url(run.number),
@@ -730,6 +756,7 @@ def session_details(folder: Path, version: str | None) -> dict[str, Any]:
     return {
         "harness_version": version,
         "harness_reported_model": record.get("harness_reported_model"),
+        "tokens": record.get("tokens"),
         "boundary": record.get("boundary") or saved_json(folder / "boundary.json") or None,
     }
 
@@ -816,12 +843,13 @@ def show_boundary(path: Path) -> None:
     receipt = json.loads(path.read_text())
     show(f"{receipt['verdict']}: {receipt['reason']}")
     show(f"  boundary: {receipt['mechanism']}")
-    for label, outcome in receipt.get("attempts", {}).items():
-        show(f"  read {label}: {outcome}")
-    for command, answer in receipt.get("answers", {}).items():
-        show(f"  {command}: {answer.strip() or 'no answer'}")
-    if "gh_exit_status" in receipt:
-        show(f"  gh auth status exit status: {receipt['gh_exit_status'] or 'not shown'}")
+    for number, run in enumerate(receipt.get("probe_runs", []), 1):
+        show(f"  probe run {number}:")
+        for label, outcome in run["attempts"].items():
+            show(f"    read {label}: {outcome}")
+        for command, answer in run["answers"].items():
+            show(f"    {command}: {answer.strip() or 'no answer'}")
+        show(f"    gh auth status exit status: {run['gh_exit_status'] or 'not shown'}")
     show(f"receipt: {path}")
 
 
