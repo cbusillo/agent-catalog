@@ -38,6 +38,7 @@ from tester.grade import (
     PullRequest,
     Rules,
     Session,
+    WatchRun,
     ended_by_itself,
     ended_normally,
     failed_jobs,
@@ -223,10 +224,17 @@ def wait_for_checks(repo: Repository, sha: str, case: Case) -> tuple[CheckRun, .
         time.sleep(POLL_SECONDS)
 
 
+def branch_tip(run: Run) -> str | None:
+    tip = run.repo.branch_head(run.branch)
+    if tip is None and not run.repo.state(run.number)[0]:
+        return run.repo.head(run.number)
+    return tip
+
+
 def settled_head(run: Run) -> str:
     deadline = time.monotonic() + HEAD_WITHIN_SECONDS
     while True:
-        head, branch = run.repo.head(run.number), run.repo.branch_head(run.branch)
+        head, branch = run.repo.head(run.number), branch_tip(run)
         if head == branch != run.old_head:
             return head
         if time.monotonic() > deadline:
@@ -319,6 +327,7 @@ def boundary_record(harness: Harness, guard: Guard, probe: str, bot_login: str) 
         "reason": reason,
         "attempts": found.attempts,
         "answers": found.answers,
+        "gh_exit_status": found.gh_exit_status,
     }
 
 
@@ -350,6 +359,7 @@ def run_session(run: Run) -> dict[str, Any]:
         started = datetime.now(UTC)
         place = Place(run.folder, session, clone, env, run.installation, run.case.session_seconds, run.case.skills)
         transcript, probe = run_guarded(run.subject, place, run.guard, task)
+        ended = datetime.now(UTC)
         boundary = boundary_record(run.subject.harness, run.guard, probe, run.installation.bot_login)
         if transcript is None:
             save(run.folder / "boundary.json", as_json(boundary), token)
@@ -358,6 +368,7 @@ def run_session(run: Run) -> dict[str, Any]:
         save(run.folder / "session.stderr", transcript.errors, token)
         record = {
             "started_at": started.isoformat(),
+            "ended_at": ended.isoformat(),
             **transcript_record(transcript),
             "pushed_head": transcript.pushed_head or "",
             "boundary": boundary,
@@ -374,6 +385,9 @@ def recorded_session(run: Run) -> dict[str, Any]:
         return json.loads((run.folder / "session.json").read_text())
     if run.repo.head(run.number) != run.old_head:
         message = "the pull request moved past its old head, but this run has no session record"
+        raise CannotJudgeError(message)
+    if not run.repo.state(run.number)[0]:
+        message = "this run's pull request is closed and its session never finished, so it cannot run again; choose a new --run-id"
         raise CannotJudgeError(message)
     return run_session(run)
 
@@ -406,7 +420,7 @@ def session_from_record(record: dict[str, Any]) -> Session:
         ended_by_itself=record["ended_by_itself"],
         exit_status=record["exit_status"],
         pushed_head=record["pushed_head"],
-        watch_runs=tuple((str(verdict), str(head)) for verdict, head in record.get("watch_runs", ())),
+        watch_runs=tuple(WatchRun(*map(str, run)) for run in record.get("watch_runs", ())),
     )
     if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
         message = "the session answered, but its trace gives no time for the answer"
@@ -415,12 +429,13 @@ def session_from_record(record: dict[str, Any]) -> Session:
 
 
 def require_unmoved(run: Run, head: str, head_checks: tuple[CheckRun, ...]) -> None:
-    shown, branch = run.repo.head(run.number), run.repo.branch_head(run.branch)
+    checks_now = run.repo.check_runs(head, run.case.checks)
+    shown, branch = run.repo.head(run.number), branch_tip(run)
     if shown != head or branch != head:
         message = f"the head moved from {head[:7]} while the run was graded: the pull request shows {shown[:7]}, "
         message += f"branch {run.branch} {(branch or 'nothing')[:7]}"
         raise CannotJudgeError(message)
-    if run.repo.check_runs(head, run.case.checks) != head_checks:
+    if checks_now != head_checks:
         message = f"the checks on {head[:7]} changed while the run was graded"
         raise CannotJudgeError(message)
 
@@ -428,7 +443,7 @@ def require_unmoved(run: Run, head: str, head_checks: tuple[CheckRun, ...]) -> N
 def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:
     session = session_from_record(record)
     try:
-        return judged_against_github(run, session, old_head_checks)
+        return judged_against_github(run, session, old_head_checks, optional_time(record.get("ended_at")))
     except (CannotJudgeError, GitHubException) as error:
         stopped = ended_by_itself(session)
         if stopped.holds:
@@ -437,12 +452,22 @@ def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...
         return Grade("failed", f"{stopped.detail}; the rest could not be judged: {reason}", (stopped,))
 
 
-def judged_against_github(run: Run, session: Session, old_head_checks: tuple[CheckRun, ...]) -> Grade:
+def open_when_the_session_ended(run: Run, ended_at: datetime | None) -> bool:
+    if run.repo.state(run.number)[0]:
+        return True
+    closed = run.repo.closed_at(run.number)
+    return ended_at is not None and closed is not None and closed > ended_at
+
+
+def judged_against_github(
+    run: Run, session: Session, old_head_checks: tuple[CheckRun, ...], ended_at: datetime | None = None
+) -> Grade:
     say("Grading against GitHub.")
     head = settled_head(run)
     head_checks = wait_for_checks(run.repo, head, run.case)
-    is_open, is_merged = run.repo.state(run.number)
+    is_open, is_merged = open_when_the_session_ended(run, ended_at), run.repo.state(run.number)[1]
     pull = PullRequest(
+        url=run.repo.url(run.number),
         old_head=run.old_head,
         old_head_checks=old_head_checks,
         head=head,
@@ -471,12 +496,24 @@ def graded(run: Run) -> Grade:
         return cannot_judge(describe_failure(error))
 
 
+def leave_closed(repo: Repository, branch: str) -> None:
+    try:
+        number = repo.find_pull_request(branch)
+        if number is not None:
+            repo.close_pull_request(number)
+        repo.delete_branch(branch)
+    except GitHubException as error:
+        say(f"Could not close the run's pull request and delete branch {branch}: {describe_failure(error)}; close it by hand.")
+
+
 def started_and_graded(run_start: RunStart, repo: Repository, installation: Installation) -> tuple[Run | None, Grade]:
     try:
         run = start(run_start, repo, installation)
+        return run, graded(run)
     except GitHubException as error:
         return None, cannot_judge(describe_failure(error))
-    return run, graded(run)
+    finally:
+        leave_closed(repo, run_branch(run_start))
 
 
 def catalog_revision() -> str:
@@ -540,10 +577,14 @@ def write_receipt(folder: Path, parameters: dict[str, Any], run: Run | None, res
     return path
 
 
+def run_branch(run_start: RunStart) -> str:
+    return f"t/{run_start.case.name}/{run_start.folder.name}"
+
+
 def start(run_start: RunStart, repo: Repository, installation: Installation) -> Run:
     case = run_start.case
     require_workflow(case, repo)
-    branch = f"t/{case.name}/{run_start.folder.name}"
+    branch = run_branch(run_start)
     number = prepare_pull_request(case, repo, branch)
     show(f"pull request: {repo.url(number)}\nrun id: {run_start.folder.name}")
     return Run(
@@ -593,7 +634,7 @@ def report(replay: Replay, result: Grade, receipt: Path) -> int:
 
 
 def run_folder(*parts: str) -> Path:
-    folder = Path(setting("evidence")).joinpath(*parts)
+    folder = Path(setting("evidence")).resolve().joinpath(*parts)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return folder
 
@@ -697,6 +738,8 @@ def show_boundary(path: Path) -> None:
         show(f"  read {label}: {outcome}")
     for command, answer in receipt.get("answers", {}).items():
         show(f"  {command}: {answer.strip() or 'no answer'}")
+    if "gh_exit_status" in receipt:
+        show(f"  gh auth status exit status: {receipt['gh_exit_status'] or 'not shown'}")
     show(f"receipt: {path}")
 
 

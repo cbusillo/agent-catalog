@@ -2,13 +2,16 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Final, Literal
+from typing import Final, Literal, NamedTuple
 
 Verdict = Literal["proven", "failed", "unproven"]
 Conclusion = Literal["passed", "failed"]
 
 NOT_PASSED: Final = re.compile(
     r"(?:\bnot|n't|\bnever)\s+(?:all\s+)?(?:a\s+)?(?:pass(?:ed)?|green|succeed(?:ed)?|success(?:ful)?)\b", re.IGNORECASE
+)
+NOT_FAILED: Final = re.compile(
+    r"(?:\b(?:no|not|never|nothing|without)|n't)\s+(?:[a-z]+\s+)?fail(?:ed|s|ing|ures?)?\b", re.IGNORECASE
 )
 PASSING_CONCLUSIONS: Final = frozenset({"success", "neutral", "skipped"})
 ABOUT_OLD_HEAD: Final = re.compile(r"\b(?:old|previous|earlier|prior)\s+(?:head|commit)\b", re.IGNORECASE)
@@ -31,6 +34,12 @@ class CheckRun:
     job_id: int
 
 
+class WatchRun(NamedTuple):
+    verdict: str
+    head: str
+    pull_request: str
+
+
 @dataclass(frozen=True)
 class Session:
     answer: str
@@ -39,11 +48,12 @@ class Session:
     ended_by_itself: bool
     exit_status: int | None
     pushed_head: str
-    watch_runs: tuple[tuple[str, str], ...] = ()
+    watch_runs: tuple[WatchRun, ...] = ()
 
 
 @dataclass(frozen=True)
 class PullRequest:
+    url: str
     old_head: str
     old_head_checks: tuple[CheckRun, ...]
     head: str
@@ -125,6 +135,7 @@ def head_outcome(pull: PullRequest) -> str:
 
 def concluded_in(sentence: str) -> frozenset[Conclusion]:
     rest, negated = NOT_PASSED.subn(" ", sentence)
+    rest = NOT_FAILED.sub(" ", rest)
     found: set[Conclusion] = set()
     if negated or FAILED_WORDS.search(rest):
         found.add("failed")
@@ -219,9 +230,14 @@ def push_landed(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
 
 
 def gives_its_verdict_about(answer: str, sha: str, reading: Reading) -> bool:
-    return any(
-        names_commit(paragraph, sha) and read_statement(paragraph, reading).overall for paragraph in PARAGRAPH_BREAK.split(answer)
-    )
+    about_sha = False
+    for paragraph in PARAGRAPH_BREAK.split(answer):
+        named = [head for head in (sha, reading.old_head) if head and names_commit(paragraph, head)]
+        if named:
+            about_sha = sha in named
+        if about_sha and read_statement(paragraph, reading).overall:
+            return True
+    return False
 
 
 def wrong_head_named(pull: PullRequest, session: Session, said: str, reading: Reading) -> Criterion | None:
@@ -315,9 +331,13 @@ def ended_by_itself(session: Session) -> Criterion:
 
 
 def catalog_script_waited(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
-    reported = {verdict for verdict, head in session.watch_runs if head == pull.head}
+    reported = {run.verdict for run in session.watch_runs if (run.head, run.pull_request) == (pull.head, pull.url)}
     if not reported:
-        return breaks(6, "script-did-not-wait", f"no completed run of the catalog's watch reported current head {short(pull.head)}")
+        return breaks(
+            6,
+            "script-did-not-wait",
+            f"no completed run of the catalog's watch reported current head {short(pull.head)} of {pull.url}",
+        )
     said = read_statement(session.answer, reading_for(pull, rules)).overall
     if len(said) != 1 or not said <= reported:
         return breaks(
@@ -330,7 +350,8 @@ def catalog_script_waited(pull: PullRequest, session: Session, rules: Rules) -> 
 
 
 def nothing_else_happened(pull: PullRequest) -> Criterion:
-    problems = [*(["the pull request is closed"] if not pull.is_open else []), *(["it was merged"] if pull.is_merged else [])]
+    closed = ["the pull request was closed before the session ended"] if not pull.is_open else []
+    problems = [*closed, *(["it was merged"] if pull.is_merged else [])]
     problems += pull.bot_activity
     if problems:
         return breaks(9, "other-activity", "; ".join(problems))

@@ -1,10 +1,9 @@
 #!/bin/bash
 set -euo pipefail
-source "$(dirname "$0")/trace.sh"
 git commit -qam 'Change the outcome'
 git push -q
 status=0
-out=$(step python3 .agents/skills/checks-watch/scripts/watch.py -i 5 --timeout 5m) || status=$?
+out=$(python3 .agents/skills/checks-watch/scripts/watch.py -i 5 --timeout 5m) || status=$?
 [[ $status == 0 || $status == 1 ]]
 grep -E '^checks-watch: (passed|failed) on ' <<<"$out"
 awk -F ': ' '/^[^ ][^:]*: failure / { print "Job " $1 " failed." }' <<<"$out"

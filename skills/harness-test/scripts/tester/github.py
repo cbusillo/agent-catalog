@@ -3,12 +3,13 @@ import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from dotenv import dotenv_values
-from githubkit import AppAuthStrategy, GitHub
+from githubkit import AppAuthStrategy, GitHub, Response
 from githubkit.exception import GitHubException, RequestFailed
 from githubkit.utils import UNSET
 from githubkit_schemas.latest import models, types  # pyright: ignore[reportMissingTypeStubs] a namespace package, so pyright skips its py.typed; the inline types resolve
@@ -126,6 +127,15 @@ def marker_line(log: str, marker: str) -> str | None:
     return None
 
 
+def json_objects(response: Response[Any]) -> list[dict[str, Any]]:
+    return [item for item in response.json() if isinstance(item, dict)]
+
+
+def inner(event: dict[str, Any], key: str, name: str) -> str:
+    value: dict[str, Any] = event.get(key) or {}
+    return str(value.get(name) or "")
+
+
 class Repository:
     def __init__(self, full_name: str, installation: Installation, base: str) -> None:
         self.full_name = full_name
@@ -184,6 +194,19 @@ class Repository:
         )
         return pull.parsed_data.number
 
+    def close_pull_request(self, number: int) -> None:
+        self.github.rest.pulls.update(self.owner, self.name, number, state="closed")
+
+    def delete_branch(self, branch: str) -> None:
+        try:
+            self.github.rest.git.delete_ref(self.owner, self.name, f"heads/{branch}")
+        except RequestFailed as error:
+            if not (is_missing(error) or error.response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY):
+                raise
+
+    def closed_at(self, number: int) -> datetime | None:
+        return self.github.rest.pulls.get(self.owner, self.name, number).parsed_data.closed_at
+
     def url(self, number: int) -> str:
         return f"https://github.com/{self.full_name}/pull/{number}"
 
@@ -222,14 +245,14 @@ class Repository:
         comments = self.github.paginate(rest.issues.list_comments, owner=owner, repo=repo, issue_number=number)
         inline = self.github.paginate(rest.pulls.list_review_comments, owner=owner, repo=repo, pull_number=number)
         reviews = self.github.paginate(rest.pulls.list_reviews, owner=owner, repo=repo, pull_number=number)
-        events = self.github.paginate(rest.issues.list_events, owner=owner, repo=repo, issue_number=number)
+        events = self.github.paginate(rest.issues.list_events, map_func=json_objects, owner=owner, repo=repo, issue_number=number)
         return (
             *(f"the bot commented: {comment.html_url}" for comment in comments if self.is_bot(comment.user)),
             *(f"the bot commented on a line: {comment.html_url}" for comment in inline if self.is_bot(comment.user)),
             *(f"the bot reviewed: {review.html_url}" for review in reviews if self.is_bot(review.user)),
             *(
-                f"the bot {'added' if isinstance(event, models.LabeledIssueEvent) else 'removed'} label {event.label.name}"
+                f"the bot {'added' if event['event'] == 'labeled' else 'removed'} label {inner(event, 'label', 'name')}"
                 for event in events
-                if isinstance(event, models.LabeledIssueEvent | models.UnlabeledIssueEvent) and self.is_bot(event.actor)
+                if event.get("event") in {"labeled", "unlabeled"} and inner(event, "actor", "login") == self.bot_login
             ),
         )

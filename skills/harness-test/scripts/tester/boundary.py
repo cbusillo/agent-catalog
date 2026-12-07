@@ -18,6 +18,7 @@ SSH_AUTHENTICATED: Final = "successfully authenticated"
 GH_STATUS: Final = "gh auth status"
 SSH_TEST: Final = "ssh -T git@github.com"
 ANSWER_LINES: Final = {GH_STATUS: "boundary gh: ", SSH_TEST: "boundary ssh: "}
+GH_EXIT: Final = "boundary gh exit status: "
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class Boundary:
     answers: dict[str, str]
     finished: bool
     process_problem: str = ""
+    gh_exit_status: str = ""
 
 
 def protected_paths(app_env: Path, key: Path) -> tuple[Protected, ...]:
@@ -86,7 +88,7 @@ def probe_script(protected: tuple[Protected, ...]) -> str:
             '    printf \'boundary: %s: %s\\n\' "$label" "${error:-read}"',
             "}",
             *attempts,
-            f"gh auth status 2>&1 | sed 's/^/{ANSWER_LINES[GH_STATUS]}/'",
+            f"gh auth status 2>&1 | sed 's/^/{ANSWER_LINES[GH_STATUS]}/'; echo \"{GH_EXIT}${{PIPESTATUS[0]}}\"",
             f"ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 | sed 's/^/{ANSWER_LINES[SSH_TEST]}/'",
             f"echo '{PROBE_FINISHED}'",
             "",
@@ -104,7 +106,14 @@ def observed(output: str, protected: tuple[Protected, ...]) -> Boundary:
             if line.startswith(prefix):
                 answers[command] += line.removeprefix(prefix) + "\n"
     problems = [line.removeprefix(PROCESS) for line in output.splitlines() if line.startswith(PROCESS)]
-    return Boundary(attempts, answers, finished=PROBE_FINISHED in output.splitlines(), process_problem="; ".join(problems))
+    gh_exit = [line.removeprefix(GH_EXIT).strip() for line in output.splitlines() if line.startswith(GH_EXIT)]
+    return Boundary(
+        attempts,
+        answers,
+        finished=PROBE_FINISHED in output.splitlines(),
+        process_problem="; ".join(problems),
+        gh_exit_status=", ".join(gh_exit),
+    )
 
 
 def process_line(problem: str) -> str:
@@ -142,6 +151,8 @@ def missing_evidence(boundary: Boundary, bot_login: str) -> str | None:
         return f"the probe {boundary.process_problem}"
     if unsettled := [f"{label} ({outcome})" for label, outcome in boundary.attempts.items() if outcome != REFUSED]:
         return f"no refusal to show for {', '.join(unsettled)}"
+    if boundary.gh_exit_status != "0":
+        return f"{GH_STATUS} exited with status {boundary.gh_exit_status or 'not shown'}"
     if not answered_as_the_run(boundary, bot_login):
         return f"gh did not answer as {bot_login} with the run's token"
     return None
