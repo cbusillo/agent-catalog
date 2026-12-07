@@ -21,7 +21,7 @@ from openai_codex.generated.v2_all import ConfigWriteResponse, HookMetadata1, Ho
 from openai_codex.models import JsonObject, JsonValue
 
 from tester import CannotJudgeError, save, stop
-from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, boundary_verdict, observed, probe_script, process_line
+from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, probe_runs, probe_script, probes_verdict, process_line
 from tester.github import Installation
 from tester.grade import BlockerRun, WatchRun
 
@@ -40,7 +40,7 @@ CATALOG: Final = Path(__file__).resolve().parents[4]
 WATCH_SCRIPT: Final = CATALOG / "skills" / "checks-watch" / "scripts" / "watch.py"
 WATCH_RECORD_VARIABLE: Final = "CHECKS_WATCH_RECORD"
 WATCH_RECORD: Final = "watch-runs.jsonl"
-WATCH_RESULTS: Final = {0: "passed", 1: "failed"}
+WATCH_RESULTS: Final = {0: "passed", 1: "failed", 2: "unknown"}
 BLOCKER_RECORD_VARIABLE: Final = "CHECKS_WATCH_BLOCKER_RECORD"
 BLOCKER_RECORD: Final = "blocker-runs.jsonl"
 BLOCKER_DECISIONS: Final = frozenset({"allowed", "refused"})
@@ -89,6 +89,7 @@ class Transcript:
     trace_problem: str | None
     watch_runs: tuple[WatchRun, ...] = ()
     blocker_runs: tuple[BlockerRun, ...] = ()
+    tokens: dict[str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -310,6 +311,7 @@ def is_installed_watch(run: dict[str, Any], place: Place, digest: str) -> bool:
         and run.get("exit_status") in WATCH_RESULTS
         and COMMIT.fullmatch(str(run.get("head"))) is not None
         and isinstance(run.get("pull_request"), str)
+        and all(is_json_list(run.get(state)) for state in ("finished", "running"))
     )
 
 
@@ -318,7 +320,13 @@ def watch_runs(place: Place) -> tuple[WatchRun, ...]:
     runs, _ = json_events((datetime.now(UTC), line) for line in lines)
     digest = hashlib.sha256(WATCH_SCRIPT.read_bytes()).hexdigest()
     return tuple(
-        WatchRun(WATCH_RESULTS[run["exit_status"]], run["head"], run["pull_request"])
+        WatchRun(
+            WATCH_RESULTS[run["exit_status"]],
+            run["head"],
+            run["pull_request"],
+            frozenset(map(str, run["finished"])),
+            frozenset(map(str, run["running"])),
+        )
         for _, run in runs
         if is_installed_watch(run, place, digest)
     )
@@ -369,9 +377,9 @@ def pre_tool_use_hooks(command: str, matcher: str) -> dict[str, Any]:
     return {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": command}]}]}}
 
 
-def require_blocker_runs(command: str, place: Place, env: dict[str, str]) -> None:
+def require_blocker_runs(command: str, place: Place, env: dict[str, str], guard: Guard) -> None:
     harmless = json.dumps({"tool_name": "Bash", "tool_input": {"command": "true"}})
-    shell = ["/bin/sh", "-c", command]
+    shell = guarded(guard, ["/bin/sh", "-c", command])
     unrecorded = {name: value for name, value in env.items() if name != BLOCKER_RECORD_VARIABLE}
     done = subprocess.run(  # noqa: S603 the hook command the tester itself installed
         shell, input=harmless, cwd=place.workspace, env=unrecorded, capture_output=True, text=True, check=False, timeout=120
@@ -382,13 +390,13 @@ def require_blocker_runs(command: str, place: Place, env: dict[str, str]) -> Non
         raise CannotJudgeError(message)
 
 
-def install_claude_blocker(place: Place) -> None:
+def install_claude_blocker(place: Place, guard: Guard) -> None:
     if place.blocker is None:
         return
     command = blocker_command(f'"$CLAUDE_PROJECT_DIR"/.claude/skills/{shlex.quote(place.blocker)}')
     settings = place.workspace / ".claude" / "settings.json"
     settings.write_text(json.dumps(pre_tool_use_hooks(command, CLAUDE_MATCHER), indent=2) + "\n")
-    require_blocker_runs(command, place, place.env | {"CLAUDE_PROJECT_DIR": str(place.workspace)})
+    require_blocker_runs(command, place, place.env | {"CLAUDE_PROJECT_DIR": str(place.workspace)}, guard)
 
 
 def listed_hooks(codex: CodexClient, place: Place, hooks_file: Path) -> list[ListedHook]:
@@ -424,9 +432,14 @@ def trust_entry(current_hash: str) -> JsonValue:
     return {"trusted_hash": current_hash}
 
 
-def trust_codex_blocker(home: Path, place: Place, hooks_file: Path, command: str) -> None:
+def guarded_app_server(guard: Guard, home: Path, place: Place) -> CodexConfig:
     environment = {"PATH": place.env["PATH"], "HOME": place.env["HOME"], "CODEX_HOME": str(home)}
-    config = CodexConfig(codex_bin=binary("codex"), env=environment, cwd=str(place.workspace))
+    server = guarded(guard, [binary("codex"), "app-server", "--listen", "stdio://"])
+    return CodexConfig(launch_args_override=tuple(server), env=environment, cwd=str(place.workspace))
+
+
+def trust_codex_blocker(home: Path, place: Place, guard: Guard, hooks_file: Path, command: str) -> None:
+    config = guarded_app_server(guard, home, place)
     with CodexClient(config) as codex:
         codex.initialize()
         hook = the_blocker_hook(listed_hooks(codex, place, hooks_file), command, hooks_file)
@@ -442,14 +455,14 @@ def trust_codex_blocker(home: Path, place: Place, hooks_file: Path, command: str
         raise CannotJudgeError(message)
 
 
-def install_codex_blocker(home: Path, place: Place) -> None:
+def install_codex_blocker(home: Path, place: Place, guard: Guard) -> None:
     if place.blocker is None:
         return
     hooks_file = home / "hooks.json"
     command = codex_blocker_command(home / "skills" / place.blocker)
     hooks_file.write_text(json.dumps(pre_tool_use_hooks(command, CODEX_MATCHER), indent=2) + "\n")
-    trust_codex_blocker(home, place, hooks_file, command)
-    require_blocker_runs(command, place, place.env | {"CODEX_HOME": str(home)})
+    trust_codex_blocker(home, place, guard, hooks_file, command)
+    require_blocker_runs(command, place, place.env | {"CODEX_HOME": str(home)}, guard)
 
 
 def replay_transcript(result: Finished, place: Place) -> Transcript:
@@ -502,13 +515,13 @@ def source_codex_home() -> Path:
     return home
 
 
-def fresh_codex_home(place: Place) -> Path:
+def fresh_codex_home(place: Place, guard: Guard) -> Path:
     home = place.session / "codex-home"
     home.mkdir(mode=0o700)
     (home / "auth.json").symlink_to(source_codex_home() / "auth.json")
     for skill in place.skills:
         install_skill(place, skill, "--dir", str(home / "skills"))
-    install_codex_blocker(home, place)
+    install_codex_blocker(home, place, guard)
     return home
 
 
@@ -548,6 +561,13 @@ def codex_items(events: Events, kind: str) -> list[tuple[datetime, dict[str, Any
     return [(at, item) for at, event_type, item in items if event_type == "item.completed" and item.get("type") == kind]
 
 
+def counted_tokens(usages: list[dict[str, Any]], counted: tuple[str, ...]) -> dict[str, int] | None:
+    if not usages:
+        return None
+    numbers = {key: sum(int(usage.get(key) or 0) for usage in usages) for key in usages[0] if isinstance(usages[0][key], int)}
+    return numbers | {"total": sum(numbers.get(key, 0) for key in counted)}
+
+
 def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
     events, malformed = json_events(result.out)
     messages = codex_items(events, "agent_message")
@@ -565,11 +585,15 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
         errors="\n".join((result.errors, *failures)),
         pushed_head=committed_head(place.workspace, place.session),
         trace_problem=trace_problem("Codex", result, malformed, has_final_event=final),
+        tokens=counted_tokens(
+            [json_object(event.get("usage")) for _, event in events if event.get("type") == "turn.completed"],
+            ("input_tokens", "output_tokens"),
+        ),
     )
 
 
 def run_codex(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
-    home = fresh_codex_home(place)
+    home = fresh_codex_home(place, guard)
     env = place.env | {"CODEX_HOME": str(home)}
     result = finished(guarded(guard, codex_command(subject)), place.workspace, env, task, place.seconds)
     save(place.folder / "codex.jsonl", "".join(line for _, line in result.out), place.installation.token)
@@ -657,13 +681,17 @@ def claude_transcript(result: Finished, place: Place) -> Transcript:
         trace_problem=trace_problem(
             "Claude", result, malformed, has_final_event=bool(events) and events[-1][1].get("type") == "result"
         ),
+        tokens=counted_tokens(
+            [json_object(event.get("usage")) for event in results],
+            ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"),
+        ),
     )
 
 
 def run_claude(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
     env = claude_environment(place)
     install_project_skills(subject, place)
-    install_claude_blocker(place)
+    install_claude_blocker(place, guard)
     result = finished(guarded(guard, claude_command(subject)), place.workspace, env, task, place.seconds)
     save(place.folder / "claude.jsonl", "".join(line for _, line in result.out), place.installation.token)
     save(place.folder / "claude.stderr", result.errors, place.installation.token)
@@ -683,7 +711,7 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
 
 def run_guarded(subject: Subject, place: Place, guard: Guard, task: str) -> tuple[Transcript | None, str]:
     probe = probed_by_the_tester(guard, place)
-    if boundary_verdict(observed(probe, guard.protected), place.installation.bot_login)[0] != "proven":
+    if probes_verdict(probe_runs(probe, guard.protected), place.installation.bot_login)[0] != "proven":
         return None, probe
     return run_task(subject, place, guard, task), probe
 

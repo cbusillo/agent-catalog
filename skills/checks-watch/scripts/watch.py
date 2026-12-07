@@ -104,6 +104,7 @@ class Watch:
     apps: dict[str, int | None] = field(default_factory=dict[str, int | None])
     unsettled: str = ""
     waiting: str = ""
+    last: Snapshot | None = None
 
     def seconds_left(self) -> float:
         return self.deadline - time.monotonic()
@@ -441,6 +442,7 @@ def settled_result(watch: Watch, pull: Pull) -> tuple[int, list[str]] | None:
     if snap is None:
         watch.pause(watch.unsettled)
         return None
+    watch.last = snap
     if snap.head != watch.head:
         say(f"Head is {snap.head} (branch {pull.branch})." if not watch.head else f"The head moved to {snap.head}; following it.")
         watch.head = snap.head
@@ -473,11 +475,26 @@ def main() -> int:
     return status
 
 
+def counted_at_the_end(watch: Watch) -> dict[str, list[str]]:
+    counted = considered(watch, watch.last) if watch.last else []
+    return {
+        "finished": sorted({check.name for check in counted if check.finished}),
+        "running": sorted({check.name for check in counted if not check.finished}),
+    }
+
+
 def record_run(script: Path, digest: str, watch: Watch, status: int) -> None:
     path = os.environ.get(RECORD)
     if not path:
         return
-    line = {"script": str(script), "sha256": digest, "pull_request": watch.pull_url, "head": watch.head, "exit_status": status}
+    line = {
+        "script": str(script),
+        "sha256": digest,
+        "pull_request": watch.pull_url,
+        "head": watch.head,
+        "exit_status": status,
+        **counted_at_the_end(watch),
+    }
     try:
         with Path(path).open("a") as record:
             record.write(json.dumps(line) + "\n")

@@ -116,6 +116,25 @@ def observed(output: str, protected: tuple[Protected, ...]) -> Boundary:
     )
 
 
+def is_probe_line(line: str) -> bool:
+    return ATTEMPT.match(line) is not None or line.startswith((*ANSWER_LINES.values(), GH_EXIT))
+
+
+def probe_runs(output: str, protected: tuple[Protected, ...]) -> tuple[Boundary, ...]:
+    runs: list[list[str]] = []
+    current: list[str] = []
+    for line in output.splitlines():
+        current.append(line)
+        if line == PROBE_FINISHED:
+            runs.append(current)
+            current = []
+    if any(map(is_probe_line, current)) or not runs:
+        runs.append(current)
+    else:
+        runs[-1] += current
+    return tuple(observed("\n".join(run), protected) for run in runs)
+
+
 def process_line(problem: str) -> str:
     return f"{PROCESS}{problem}\n"
 
@@ -164,3 +183,12 @@ def boundary_verdict(boundary: Boundary, bot_login: str) -> tuple[Verdict, str]:
     if (gap := missing_evidence(boundary, bot_login)) is not None:
         return "unproven", gap
     return "proven", f"every read was refused and only the run's token answered: {', '.join(boundary.attempts)}"
+
+
+def probes_verdict(runs: tuple[Boundary, ...], bot_login: str) -> tuple[Verdict, str]:
+    verdicts = [boundary_verdict(run, bot_login) for run in runs]
+    worst = next((found for wanted in ("failed", "unproven") for found in verdicts if found[0] == wanted), verdicts[-1])
+    numbered = [index for index, found in enumerate(verdicts, 1) if found == worst]
+    which = f"in probe run {numbered[0]} of {len(runs)}: " if len(runs) > 1 and worst[0] != "proven" else ""
+    every = f" in each of {len(runs)} probe runs" if len(runs) > 1 and worst[0] == "proven" else ""
+    return worst[0], f"{which}{worst[1]}{every}"

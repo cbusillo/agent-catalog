@@ -28,7 +28,7 @@ HELP = frozenset({"--help", "-h", "help"})
 ENDPOINT = re.compile(r"(?:^|/)(?:pulls|check-runs|check-suites|statuses|status)(?:[/?]|$)")
 GRAPHQL_READ = re.compile(r"pullRequest|statusCheckRollup|checkSuites|checkRuns")
 SHELL_SCRIPT_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
-ASSIGNED = re.compile(r"([A-Za-z_]\w*)\s*=")
+REST_PATH = re.compile(r"/repos/[^/]+/[^/]+/")
 
 
 @dataclass(frozen=True)
@@ -73,13 +73,25 @@ def iterates_over_lines(loop: Node) -> bool:
     return loop.type == "while_statement" and first_command(loop.child_by_field_name("condition"))[:1] == ["read"]
 
 
-def loop_variables(loop: Node) -> set[str]:
+def header_variables(loop: Node) -> set[str]:
     if iterates_over_lines(loop):
-        return {name for name in first_command(loop.child_by_field_name("condition"))[1:] if not name.startswith("-")}
-    if variable := loop.child_by_field_name("variable"):
-        return {word(variable)}
-    initializer = loop.child_by_field_name("initializer")
-    return set(ASSIGNED.findall(word(initializer))) if initializer else set()
+        named = {name for name in first_command(loop.child_by_field_name("condition"))[1:] if not name.startswith("-")}
+        return named or {"REPLY"}
+    variable = loop.child_by_field_name("variable") or loop.child_by_field_name("initializer")
+    return {assigned_name(variable)} if variable else set()
+
+
+def assigned_name(node: Node) -> str:
+    name = node.child_by_field_name("name")
+    return word(name if node.type == "variable_assignment" and name else node)
+
+
+def loop_variables(loop: Node) -> set[str]:
+    named = header_variables(loop)
+    assignments = [node for node in nodes(loop) if node.type == "variable_assignment"]
+    while derived := {assigned_name(node) for node in assignments if uses_any(node, named)} - named:
+        named |= derived
+    return named
 
 
 def is_inside(node: Node, loop: Node) -> bool:
@@ -102,8 +114,12 @@ def rereads_a_pull_request(loop: Node, reads: list[Node]) -> bool:
 
 
 def sleeps_before_a_read(effects: list[tuple[Node, Effect]], loops: list[Node], reads: list[Node]) -> bool:
-    sleeps = [node for node, effect in effects if effect.sleeps and not any(is_inside(node, loop) for loop in loops)]
-    return any(read.start_byte > sleep.start_byte for sleep in sleeps for read in reads)
+    sleeps = [node for node, effect in effects if effect.sleeps and is_outside_loops(node, loops)]
+    return any(read.start_byte > sleep.start_byte for sleep in sleeps for read in reads if is_outside_loops(read, loops))
+
+
+def is_outside_loops(node: Node, loops: list[Node]) -> bool:
+    return not any(is_inside(node, loop) for loop in loops)
 
 
 def shell_script(arguments: list[str]) -> str | None:
@@ -113,8 +129,6 @@ def shell_script(arguments: list[str]) -> str | None:
 
 def gh_effect(arguments: list[str]) -> Effect:
     group, action = [*arguments, "", ""][:2]
-    if HELP & set(arguments):
-        return Effect()
     if group == "pr" and action in PULL_REQUEST_READS:
         watches = action == "checks" and any(flag == "--watch" or flag.startswith("--watch=t") for flag in arguments)
         return Effect(reads_pull_request=True, watches_checks=watches)
@@ -134,10 +148,12 @@ def wrapped_effect(name: str, arguments: list[str]) -> Effect:
 def program_effect(name: str, arguments: list[str]) -> Effect:
     if name == "sleep":
         return Effect(sleeps=True, waits=True)
+    if HELP & set(arguments):
+        return Effect()
     if name == "gh":
         return gh_effect(arguments)
     if name in FETCHERS:
-        return Effect(reads_pull_request=any("github" in item and ENDPOINT.search(item) for item in arguments))
+        return Effect(reads_pull_request=any(REST_PATH.search(item) and ENDPOINT.search(item) for item in arguments))
     return Effect()
 
 

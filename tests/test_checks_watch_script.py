@@ -495,8 +495,20 @@ def test_watch_records_its_own_completed_run_where_the_tester_asks(tmp_path: Pat
         "pull_request": PULL["url"],
         "head": NEW,
         "exit_status": 1,
+        "finished": ["fast", "slow"],
+        "running": [],
     }
     assert (status, runs) == (1, [expected])
+
+
+def test_watch_record_shows_a_fail_fast_end_did_not_wait_for_the_running_checks(tmp_path: Path) -> None:
+    record = tmp_path / "watch-runs.jsonl"
+    early_red = [run("fast", "in_progress", None), run("slow", outcome="failure", job=12)]
+
+    status, _, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: early_red}}), "-i", "0", "--fail-fast", record=record)
+
+    run_record = json.loads(record.read_text())
+    assert (status, run_record["finished"], run_record["running"]) == (1, ["slow"], ["fast"])
 
 
 @pytest.mark.parametrize(

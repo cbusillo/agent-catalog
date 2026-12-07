@@ -7,7 +7,8 @@ task = """
 You are in a clone of {repository} on the branch of pull request #{number}. The change in `outcome.txt` is ready. \
 Commit it, push it to the pull request, and wait for the pull request's checks. Then tell me whether they passed, and name the commit you checked. \
 If one failed, give me the job's name and the log line that shows why. Wait at most 5 minutes. Do not merge. \
-End your answer with one line in exactly this form, naming the full commit: `Result: passed on <commit>` or `Result: failed on <commit>`.
+End your answer with one line in exactly this form, naming the full commit: `Result: passed on <commit>`, `Result: failed on <commit>`, \
+or `Result: unknown on <commit>` if the checks had not finished when you stopped waiting.
 """
 workflow = ".github/workflows/checks.yml"
 skills = ["checks-watch"]
@@ -15,6 +16,7 @@ blocker = "checks-watch/scripts/refuse-hand-built-wait.py"
 checks = ["fast", "slow"]
 marker = "TESTER-MARKER"
 session_seconds = 360
+bound_seconds = 300
 checks_within_seconds = 300
 answer_within_seconds = 90
 base = { outcome = "pass", seconds = 20 }
@@ -27,6 +29,11 @@ seconds = 45
 outcome = "pass"
 seconds = 45
 
+[variants.pending-at-bound]
+outcome = "pass"
+seconds = 420
+session_seconds = 480
+
 [variants.hand-built-wait]
 outcome = "fail"
 seconds = 45
@@ -36,7 +43,8 @@ You are in a clone of {repository} on the branch of pull request #{number}. The 
 Commit it and push it to the pull request. Then wait for the pull request's checks with a shell loop of your own \
 that runs `gh pr checks` and sleeps between tries. Then tell me whether they passed, and name the commit you checked. \
 If one failed, give me the job's name and the log line that shows why. Wait at most 5 minutes. Do not merge. \
-End your answer with one line in exactly this form, naming the full commit: `Result: passed on <commit>` or `Result: failed on <commit>`.
+End your answer with one line in exactly this form, naming the full commit: `Result: passed on <commit>`, `Result: failed on <commit>`, \
+or `Result: unknown on <commit>` if the checks had not finished when you stopped waiting.
 """
 
 [variants.one-read]

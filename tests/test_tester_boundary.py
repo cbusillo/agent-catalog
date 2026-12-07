@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from openai_codex.errors import CodexError
 from tester import REDACTED, CannotJudgeError, harness, prove, save
 from tester.boundary import REFUSED, Boundary, Protected, boundary_verdict, observed, seatbelt_profile
 from tester.github import Installation, Repository
@@ -359,6 +360,24 @@ def test_claude_answer_is_the_one_given_after_a_background_task_finished(tmp_pat
     assert transcript.harness_reported_model == "claude-haiku-5-5"
 
 
+def test_tokens_are_summed_over_every_turn_the_harness_reported(tmp_path: Path) -> None:
+    def claude_result(read: int) -> dict[str, object]:
+        usage = {"input_tokens": 10, "cache_creation_input_tokens": 100, "cache_read_input_tokens": read, "output_tokens": 50}
+        return {"type": "result", "result": "Done.", "usage": usage}
+
+    def codex_turn(tokens: int) -> dict[str, object]:
+        return {"type": "turn.completed", "usage": {"input_tokens": tokens, "cached_input_tokens": tokens // 2, "output_tokens": 7}}
+
+    claude = Finished(stamped(claude_result(1000), claude_result(2000)), "", 0, ended_by_itself=True)
+    codex = Finished(stamped(codex_turn(400), codex_turn(600)), "", 0, ended_by_itself=True)
+
+    claude_tokens = claude_transcript(claude, place_in(tmp_path)).tokens or {}
+    codex_tokens = codex_transcript(codex, tmp_path, place_in(tmp_path)).tokens or {}
+
+    assert (claude_tokens["cache_read_input_tokens"], claude_tokens["total"]) == (3000, 3320)
+    assert (codex_tokens["cached_input_tokens"], codex_tokens["total"]) == (500, 1014)
+
+
 def test_claude_run_stopped_before_its_answer_still_names_the_model_it_ran_on(tmp_path: Path) -> None:
     turn: dict[str, object] = {"type": "assistant", "message": {"model": "claude-haiku-5-5", "content": []}}
 
@@ -379,6 +398,22 @@ def test_gh_login_text_with_an_unsuccessful_exit_does_not_prove_the_boundary(tmp
     verdict = boundary_verdict(observed(proven_probe(guard, gh_exit_status=1), guard.protected), BOT)
 
     assert verdict == ("unproven", "gh auth status exited with status 1")
+
+
+def test_session_that_ran_the_probe_twice_is_judged_by_every_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    guard, place = guarded_place(tmp_path, ALLOW_EVERYTHING)
+    proven = proven_probe(guard)
+    read_first = proven.replace(f"boundary: ~/.ssh: {REFUSED}", "boundary: ~/.ssh: read")
+    verdicts: list[str] = []
+    for probe in (proven + proven, read_first + proven):
+
+        def probed(*_: object, output: str = probe) -> tuple[Transcript, str]:
+            return probe_transcript(output, 0), output
+
+        monkeypatch.setattr(prove, "run_probe_session", probed)
+        verdicts.append(prove.boundary_receipt(Subject("codex", "gpt-6-luna", "low"), guard, place)["verdict"])
+
+    assert verdicts == ["proven", "failed"]
 
 
 def probe_transcript(probe: str, exit_status: int | None, *, ended_by_itself: bool = True) -> Transcript:
@@ -410,7 +445,12 @@ def test_boundary_printout_is_redacted_like_the_saved_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     guard, _ = guarded_place(tmp_path, ALLOW_EVERYTHING)
-    leaked = {"verdict": "failed", "reason": f"gh printed {TOKEN}", "mechanism": "stand-in", "answers": {"gh auth status": TOKEN}}
+    leaked = {
+        "verdict": "failed",
+        "reason": f"gh printed {TOKEN}",
+        "mechanism": "stand-in",
+        "probe_runs": [{"attempts": {}, "answers": {"gh auth status": TOKEN}, "gh_exit_status": "0"}],
+    }
 
     @contextlib.contextmanager
     def stand_in_token(*_: object) -> Generator[Installation]:
@@ -496,19 +536,28 @@ def test_watch_counts_only_a_completed_run_of_the_installed_catalog_watch(tmp_pa
     place.session.mkdir()
     installed = place.session / "clone" / ".claude" / "skills" / "checks-watch" / "scripts" / "watch.py"
     catalog = hashlib.sha256(harness.WATCH_SCRIPT.read_bytes()).hexdigest()
-    real = {"script": str(installed), "sha256": catalog, "pull_request": PULL_URL, "head": WATCHED, "exit_status": 1}
+    real = {
+        "script": str(installed),
+        "sha256": catalog,
+        "pull_request": PULL_URL,
+        "head": WATCHED,
+        "exit_status": 1,
+        "finished": ["fast", "slow"],
+        "running": [],
+    }
 
     runs = recorded_runs(
         place,
         real,
         real | {"sha256": "0" * 64},
         real | {"script": str(harness.WATCH_SCRIPT)},
-        real | {"exit_status": 2},
+        real | {"exit_status": 3},
         real | {"head": ""},
         {key: value for key, value in real.items() if key != "pull_request"},
+        {key: value for key, value in real.items() if key != "finished"},
     )
 
-    assert runs == (WatchRun("failed", WATCHED, PULL_URL),)
+    assert runs == (WatchRun("failed", WATCHED, PULL_URL, frozenset({"fast", "slow"})),)
 
 
 def test_watch_command_and_result_in_the_trace_without_the_watchs_own_record_are_not_a_run(tmp_path: Path) -> None:
@@ -529,7 +578,9 @@ def test_watch_result_that_differs_from_the_answer_does_not_prove_the_watch_wait
     session = prove.session_from_record(session_record(answer=f"Job slow: TESTER-MARKER {'b' * 40}\nResult: failed on {'b' * 40}"))
 
     result = grade(
-        FAILED_PULL, replace(session, watch_runs=(WatchRun("passed", "b" * 40, PULL_URL),)), Rules(BOT, timedelta(seconds=90))
+        FAILED_PULL,
+        replace(session, watch_runs=(WatchRun("passed", "b" * 40, PULL_URL, frozenset({"slow"})),)),
+        Rules(BOT, timedelta(seconds=90)),
     )
 
     broken = {criterion.cause for criterion in result.criteria if not criterion.holds}
@@ -556,11 +607,19 @@ def test_watch_run_is_found_when_the_evidence_folder_is_reached_through_a_link(
     session = prove.fresh_session(prove.run_folder("checks-watch", "linked"))
     installed = (session / "clone" / "watch.py").resolve()
     catalog = hashlib.sha256(harness.WATCH_SCRIPT.read_bytes()).hexdigest()
-    run = {"script": str(installed), "sha256": catalog, "pull_request": PULL_URL, "head": WATCHED, "exit_status": 0}
+    run = {
+        "script": str(installed),
+        "sha256": catalog,
+        "pull_request": PULL_URL,
+        "head": WATCHED,
+        "exit_status": 0,
+        "finished": ["slow"],
+        "running": [],
+    }
 
     runs = recorded_runs(Place(session.parent, session, session, {}, INSTALLATION, 60), run)
 
-    assert runs == (WatchRun("passed", WATCHED, PULL_URL),)
+    assert runs == (WatchRun("passed", WATCHED, PULL_URL, frozenset({"slow"})),)
 
 
 def test_default_run_ids_differ_even_within_one_second() -> None:
@@ -623,10 +682,39 @@ def test_codex_trust_goes_only_to_exactly_the_expected_blocker_hook(tmp_path: Pa
     assert refused == [2, 1, 1, 0]
 
 
+@needs_seatbelt
 def test_installed_blocker_must_run_before_the_session_starts_without_writing_its_record(tmp_path: Path) -> None:
-    place = place_in(tmp_path)
+    guard, place = guarded_place(tmp_path)
     env = {"PATH": "/usr/bin:/bin", harness.BLOCKER_RECORD_VARIABLE: str(tmp_path / "record")}
 
-    harness.require_blocker_runs(f'test -z "${harness.BLOCKER_RECORD_VARIABLE}" && cat > /dev/null', place, env)
+    harness.require_blocker_runs(f'test -z "${harness.BLOCKER_RECORD_VARIABLE}" && cat > /dev/null', place, env, guard)
     with pytest.raises(CannotJudgeError, match="did not run as a hook"):
-        harness.require_blocker_runs("exit 3", place, env)
+        harness.require_blocker_runs("exit 3", place, env, guard)
+
+
+@needs_seatbelt
+def test_blocker_check_before_the_session_runs_inside_the_boundary(tmp_path: Path) -> None:
+    guard, place = guarded_place(tmp_path)
+    key = guard.protected[1].path
+
+    with pytest.raises(CannotJudgeError, match="did not run as a hook"):
+        harness.require_blocker_runs(f"head -c 1 '{key}' > /dev/null && cat > /dev/null", place, {"PATH": "/usr/bin:/bin"}, guard)
+
+
+@needs_seatbelt
+def test_codex_trust_client_starts_its_app_server_inside_the_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    guard, place = guarded_place(tmp_path)
+    key, seen = guard.protected[1].path, place.session / "seen"
+    codex = tmp_path / "codex"
+    codex.write_text(f"#!/bin/sh\nhead -c 1 '{key}' > /dev/null 2>&1 && echo read > '{seen}' || echo refused > '{seen}'\n")
+    codex.chmod(0o700)
+
+    def stand_in_codex(_name: str) -> str:
+        return str(codex)
+
+    monkeypatch.setattr(harness, "binary", stand_in_codex)
+
+    with pytest.raises(CodexError):
+        harness.trust_codex_blocker(place.session, place, guard, place.session / "hooks.json", "true")
+
+    assert seen.read_text() == "refused\n"
