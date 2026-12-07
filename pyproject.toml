@@ -18,9 +18,12 @@ dev = [
     "githubkit[auth-app]==0.17.1",
     "hishel[async,httpx2]==1.4.0",
     "httpx2==2.18.0",
+    "openai-codex==0.174.0",
     "pyright",
     "pytest",
     "python-dotenv==1.2.4",
+    "tree-sitter==0.27.0",
+    "tree-sitter-bash==0.25.1",
 ]
 
 # Formatting only: the inspector lints with the catalog's rule set in src/python_inspection/ruff.toml.

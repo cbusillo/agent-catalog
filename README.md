@@ -27,6 +27,7 @@ Every piece follows the same four rules as Launchplane:
 - **[Outside review](skills/outside-review/SKILL.md)**: ask a different provider to read a local change, then check its findings in the requesting session. First used to weigh an independent review of this catalog's Python inspector.
 - Use **[Start work](skills/start-work/SKILL.md)** to prepare or resume a repository change in the working copy provided by the host's approved procedure. A read-only reviewer can use the checkout it receives.
 - **[Harness test](skills/harness-test/SKILL.md)** compares fresh sessions with a control. First used to test the catalog builder’s publishing handoff.
+- **[Checks watch](skills/checks-watch/SKILL.md)** waits for a pull request's checks on its current head. Its blocker, `scripts/refuse-hand-built-wait.py`, refuses `gh pr checks --watch` and a loop or sleep around a read of a pull request, its checks or its runs, and names the watch. First used to replace hand-built waits that reported an old head's checks.
 
 Set `catalog` to this checkout and `skill` to the selected skill directory name.
 
@@ -46,3 +47,5 @@ gh skill install "$catalog" "$skill" --from-local --scope project --agent claude
 `gh skill install` copies a skill's files without their executable bit, so a skill says how to run its scripts, for example with `bash`.
 
 Installing `start-work` makes the guidance available to the agent. Command blocking requires a separately configured harness rule.
+
+A blocker runs as a `PreToolUse` hook on `Bash`, with `uv run --script --quiet` and the installed script's path, because `uv` brings the shell parser it uses. For Claude Code, put the hook in the checkout's `.claude/settings.json` and name the script as `"$CLAUDE_PROJECT_DIR"/.claude/skills/checks-watch/scripts/refuse-hand-built-wait.py`. For Codex, put it in the profile's `hooks.json` with the script's absolute path under the profile's `skills`, then trust it in `/hooks`. Codex runs a hook only after its exact definition is trusted.

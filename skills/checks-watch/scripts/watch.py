@@ -44,6 +44,7 @@ class Check:
     app: int | None = None
     link: str = ""
     job: int | None = None
+    suite: int | None = None
 
     @property
     def passed(self) -> bool:
@@ -254,6 +255,7 @@ def check_runs(watch: Watch, pull: Pull, head: str) -> list[Check]:
             run.get("app", {}).get("id"),
             run.get("html_url") or "",
             run["id"] if run.get("app", {}).get("slug") == "github-actions" else None,
+            run.get("check_suite", {}).get("id"),
         )
         for page in pages
         for run in page["check_runs"]
@@ -291,26 +293,26 @@ def statuses(watch: Watch, pull: Pull, head: str, required: Required) -> tuple[l
     ], pending
 
 
-def unfinished_workflows(watch: Watch, pull: Pull, head: str) -> list[dict[str, Any]]:
+def workflow_runs(watch: Watch, pull: Pull, head: str) -> list[dict[str, Any]]:
     pages = watch.pages(f"repos/{pull.repo}/actions/runs?head_sha={head}&per_page=100", pull)
-    return [run for page in pages for run in page["workflow_runs"] if run["status"] != "completed"]
+    return [run for page in pages for run in page["workflow_runs"]]
 
 
-def job_names(watch: Watch, pull: Pull, workflow: dict[str, Any]) -> set[str]:
-    pages = watch.pages(f"repos/{pull.repo}/actions/runs/{workflow['id']}/jobs?per_page=100", pull)
-    return {job["name"] for page in pages for job in page["jobs"]}
+def workflows_that_produced_required(runs: list[dict[str, Any]], checks: tuple[Check, ...], required: Required) -> set[int]:
+    suites = {check.suite for check in checks if check.suite is not None and is_required(check, required)}
+    return {run["workflow_id"] for run in runs if run.get("check_suite_id") in suites}
 
 
-def may_produce_required(watch: Watch, pull: Pull, workflow: dict[str, Any], required: Required) -> bool:
-    jobs = job_names(watch, pull, workflow)
-    return not jobs or any(name in jobs for name, _ in required.checks)
-
-
-def queued_workflows(watch: Watch, pull: Pull, head: str, required: Required) -> tuple[str, ...]:
-    workflows = unfinished_workflows(watch, pull, head)
+def queued_workflows(watch: Watch, runs: list[dict[str, Any]], checks: tuple[Check, ...], required: Required) -> tuple[str, ...]:
+    unfinished = [run for run in runs if run["status"] != "completed"]
     if watch.options.required:
-        workflows = [workflow for workflow in workflows if may_produce_required(watch, pull, workflow, required)]
-    return tuple(sorted({workflow["name"] for workflow in workflows}))
+        producing = workflows_that_produced_required(runs, checks, required)
+        unfinished = [run for run in unfinished if run["workflow_id"] in producing]
+    return tuple(sorted({run["name"] for run in unfinished}))
+
+
+def requirement_changed(base: str) -> str:
+    return f"The checks that {base} requires changed while the checks were read"
 
 
 def moved(before: Shown, after: Shown) -> str:
@@ -326,7 +328,10 @@ def snapshot(watch: Watch, pull: Pull) -> Snapshot | None:
     required = required_checks(watch, pull, shown.base)
     contexts, pending = statuses(watch, pull, shown.head, required)
     checks = tuple(sorted([*check_runs(watch, pull, shown.head), *contexts], key=lambda check: (check.name, check.link)))
-    queued = queued_workflows(watch, pull, shown.head, required)
+    queued = queued_workflows(watch, workflow_runs(watch, pull, shown.head), checks, required)
+    if required_checks(watch, pull, shown.base) != required:
+        watch.unsettled = requirement_changed(shown.base)
+        return None
     if (now := settled_head(watch, pull)) != shown:
         if now is not None:
             watch.unsettled = moved(shown, now)

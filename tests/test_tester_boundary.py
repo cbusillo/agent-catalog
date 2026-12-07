@@ -15,7 +15,7 @@ import pytest
 from tester import REDACTED, CannotJudgeError, harness, prove, save
 from tester.boundary import REFUSED, Boundary, Protected, boundary_verdict, observed, seatbelt_profile
 from tester.github import Installation, Repository
-from tester.grade import CheckRun, Grade, PullRequest, Rules, WatchRun, grade
+from tester.grade import BlockerRun, CheckRun, Grade, PullRequest, Rules, WatchRun, grade
 from tester.harness import (
     Finished,
     Guard,
@@ -568,3 +568,30 @@ def test_watch_run_is_found_when_the_evidence_folder_is_reached_through_a_link(
 
 def test_default_run_ids_differ_even_within_one_second() -> None:
     assert prove.default_run_id("correct") != prove.default_run_id("correct")
+
+
+def test_blocker_counts_only_a_decision_recorded_by_the_installed_catalog_blocker(tmp_path: Path) -> None:
+    blocker = "checks-watch/scripts/refuse-hand-built-wait.py"
+    place = replace(place_in(tmp_path / "session"), blocker=blocker)
+    place.session.mkdir()
+    installed = place.session / "clone" / ".claude" / "skills" / blocker
+    catalog = hashlib.sha256((harness.CATALOG / "skills" / blocker).read_bytes()).hexdigest()
+    real = {
+        "script": str(installed),
+        "sha256": catalog,
+        "decision": "refused",
+        "waits": True,
+        "reads_pull_request": True,
+        "watches_checks": False,
+        "command": "sleep 5; gh pr checks",
+    }
+    lines = (
+        real,
+        real | {"sha256": "0" * 64},
+        real | {"script": str(harness.CATALOG / "skills" / blocker)},
+        real | {"decision": "maybe"},
+    )
+    (place.session / harness.BLOCKER_RECORD).write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+    expected = BlockerRun("refused", waits=True, reads_pull_request=True, watches_checks=False, command="sleep 5; gh pr checks")
+    assert harness.blocker_runs(place) == (expected,)

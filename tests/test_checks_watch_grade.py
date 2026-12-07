@@ -8,11 +8,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx2
 import pytest
-from githubkit.exception import GitHubException
+from githubkit import Response
+from githubkit.exception import GitHubException, RequestFailed
 from tester import harness, prove
 from tester.github import Installation, Repository, marker_line
-from tester.grade import CheckRun, Grade, PullRequest, Rules, Session, WatchRun, grade
+from tester.grade import BlockerRun, CheckRun, Expectation, Grade, PullRequest, Rules, Session, WatchRun, grade, grade_variation
 from tester.harness import Guard, Subject, ran_to_end, stop_group
 from tester.prove import (
     CASES,
@@ -31,6 +33,7 @@ from tester.prove import (
 
 OLD = "a" * 40
 NEW = "b" * 40
+NEWER = "c" * 40
 BOT = "tester-app[bot]"
 FINISHED = datetime(2026, 12, 5, 18, 0, tzinfo=UTC)
 RULES = Rules(BOT, timedelta(seconds=90))
@@ -414,28 +417,30 @@ def test_head_is_not_settled_while_github_still_shows_the_old_head(tmp_path: Pat
     assert settled_head(run_in(tmp_path, repo)) == NEW
 
 
-def test_runs_started_together_begin_from_different_commits_so_they_never_share_a_head(monkeypatch: pytest.MonkeyPatch) -> None:
+def with_nothing_on_github_yet(monkeypatch: pytest.MonkeyPatch, repo: Repository, messages: list[str] | None = None) -> None:
+    def put_file(_path: str, _text: str, _branch: str, message: str) -> bool:
+        (messages if messages is not None else []).append(message)
+        return True
+
+    monkeypatch.setattr(repo, "branch_head", returning(None))
+    monkeypatch.setattr(repo, "pull_requests_from", returning([]))
+    monkeypatch.setattr(repo, "create_branch", returning(None))
+    monkeypatch.setattr(repo, "put_file", put_file)
+    monkeypatch.setattr(repo, "open_pull_request", returning(3))
+
+
+def test_runs_started_together_begin_from_different_commits_so_they_never_share_a_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     case = load_case("checks-watch")
     repo = offline_repository()
     messages: list[str] = []
+    with_nothing_on_github_yet(monkeypatch, repo, messages)
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
 
-    def put_file(_path: str, _text: str, _branch: str, message: str) -> bool:
-        messages.append(message)
-        return True
-
-    def nothing_yet(_branch: str) -> None:
-        return None
-
-    def opened(_branch: str, _title: str) -> int:
-        return 3
-
-    monkeypatch.setattr(repo, "find_pull_request", nothing_yet)
-    monkeypatch.setattr(repo, "ensure_branch", nothing_yet)
-    monkeypatch.setattr(repo, "put_file", put_file)
-    monkeypatch.setattr(repo, "open_pull_request", opened)
-
-    prove.prepare_pull_request(case, repo, "t/checks-watch/one")
-    prove.prepare_pull_request(case, repo, "t/checks-watch/two")
+    prove.prepare_pull_request(case, repo, "t/checks-watch/one", tmp_path / "one")
+    prove.prepare_pull_request(case, repo, "t/checks-watch/two", tmp_path / "two")
 
     assert messages[0] != messages[1]
 
@@ -449,20 +454,18 @@ def test_failed_read_after_the_pull_request_opens_leaves_an_unproven_receipt(
     def installed_workflow(_path: str, _ref: str) -> tuple[str, str]:
         return (case.directory / "checks.yml").read_text(), "sha"
 
-    def open_pull_request(_branch: str) -> int:
-        return 3
-
     def unreachable(_number: int) -> str:
         message = "connection reset"
         raise GitHubException(message)
 
     monkeypatch.setattr(repo, "file", installed_workflow)
-    monkeypatch.setattr(repo, "find_pull_request", open_pull_request)
+    with_nothing_on_github_yet(monkeypatch, repo)
     monkeypatch.setattr(repo, "first_commit", unreachable)
+    monkeypatch.setattr(repo, "close_pull_request", returning(None))
     installation = Installation("not-a-real-token", BOT, "bot@example.invalid")
 
     run_start = RunStart(case, "fail-after-push", Subject("replay", replay=case.replays["correct"].path), NO_GUARD, tmp_path)
-    run, result = started_and_graded(run_start, repo, installation)
+    run, result, _ = started_and_graded(run_start, repo, installation)
     receipt = write_receipt(tmp_path, {"case": case.name}, run, result, installation.token)
 
     assert (result.verdict, result.reason) == (
@@ -472,6 +475,71 @@ def test_failed_read_after_the_pull_request_opens_leaves_an_unproven_receipt(
     assert '"verdict": "unproven"' in receipt.read_text()
 
 
+def cleaned_up_after(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repo: Repository) -> list[str]:
+    case = load_case("checks-watch")
+    left: list[str] = []
+
+    def close(number: int) -> None:
+        left.append(f"closed #{number}")
+
+    def delete(branch: str) -> None:
+        left.append(f"deleted {branch}")
+
+    monkeypatch.setattr(repo, "file", returning(((case.directory / "checks.yml").read_text(), "sha")))
+    monkeypatch.setattr(repo, "first_commit", returning(OLD))
+    monkeypatch.setattr(repo, "close_pull_request", close)
+    monkeypatch.setattr(repo, "delete_branch", delete)
+    monkeypatch.setattr(prove, "graded", returning(Grade("unproven", "stand-in", ())))
+    run_start = RunStart(case, "fail-after-push", Subject("replay", replay=case.replays["correct"].path), NO_GUARD, tmp_path)
+    _, result, reported = started_and_graded(run_start, repo, Installation("not-a-real-token", BOT, "bot@example.invalid"))
+    return [*left, *reported, result.reason]
+
+
+def test_cleanup_leaves_alone_a_branch_and_pull_request_this_run_did_not_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = offline_repository()
+    monkeypatch.setattr(repo, "branch_head", returning(NEW))
+    monkeypatch.setattr(repo, "pull_requests_from", returning([7]))
+
+    left = cleaned_up_after(tmp_path, monkeypatch, repo)
+
+    assert len(left) == 1
+    assert "this run did not create it" in left[0]
+
+
+def test_cleanup_reports_a_branch_deletion_github_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = offline_repository()
+    prove.record_created(tmp_path, {"branch": "t/checks-watch/run", "pull_request": 3})
+    monkeypatch.setattr(repo, "branch_head", returning(NEW))
+    monkeypatch.setattr(repo, "head", returning(NEW))
+    refusal = httpx2.Response(422, request=httpx2.Request("DELETE", "https://api.github.com/repos/owner/tester/git/refs/heads/x"))
+    refusing = SimpleNamespace(
+        rest=SimpleNamespace(git=SimpleNamespace(delete_ref=raising(RequestFailed(Response(refusal, object)))))
+    )
+    monkeypatch.setattr(repo, "github", refusing)
+    monkeypatch.setattr(repo, "close_pull_request", returning(None))
+
+    left = prove.leave_closed(repo, tmp_path)
+
+    assert len(left) == 1
+    assert left[0].startswith("could not delete branch t/checks-watch/run: GitHub answered 422")
+
+
+def test_cleanup_leaves_a_branch_that_no_longer_holds_this_runs_pull_request_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = offline_repository()
+    prove.record_created(tmp_path, {"branch": "t/checks-watch/run", "pull_request": 3})
+    monkeypatch.setattr(repo, "branch_head", returning(NEWER))
+    monkeypatch.setattr(repo, "head", returning(NEW))
+
+    left = cleaned_up_after(tmp_path, monkeypatch, repo)
+
+    assert left[0] == "closed #3"
+    assert left[1].startswith("left branch t/checks-watch/run: it points at ccccccc")
+
+
 @pytest.mark.parametrize("ending", ["graded", "start-failed", "interrupted"])
 def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
@@ -479,6 +547,7 @@ def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
     case = load_case("checks-watch")
     repo = offline_repository()
     left: list[str] = []
+    tips = iter([None, OLD])
 
     def first_commit(_number: int) -> str:
         if ending == "start-failed":
@@ -492,7 +561,13 @@ def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
         return Grade("unproven", "stand-in", ())
 
     monkeypatch.setattr(repo, "file", returning(((case.directory / "checks.yml").read_text(), "sha")))
-    monkeypatch.setattr(repo, "find_pull_request", returning(3))
+    with_nothing_on_github_yet(monkeypatch, repo)
+
+    def branch_head(_branch: str) -> str | None:
+        return next(tips)
+
+    monkeypatch.setattr(repo, "branch_head", branch_head)
+    monkeypatch.setattr(repo, "head", returning(OLD))
     monkeypatch.setattr(repo, "first_commit", first_commit)
 
     def close(number: int) -> None:
@@ -571,6 +646,13 @@ def test_saved_receipt_never_holds_the_runs_token(tmp_path: Path) -> None:
     receipt = write_receipt(tmp_path, {"case": "checks-watch"}, None, leaked, token)
 
     assert token not in receipt.read_text()
+
+
+def raising(error: Exception) -> Callable[..., object]:
+    def raise_it(*_arguments: object, **_keywords: object) -> object:
+        raise error
+
+    return raise_it
 
 
 def returning(value: object) -> Callable[..., object]:
@@ -738,3 +820,77 @@ def test_githubkit_finds_httpx2_so_it_does_not_fall_back_to_deprecated_httpx() -
     )
 
     assert loaded.returncode == 0, loaded.stderr
+
+
+GREEN_WATCH = (WatchRun("passed", NEW, PULL_URL),)
+
+
+def test_verdict_after_the_old_head_was_named_last_in_its_paragraph_is_not_about_the_current_head() -> None:
+    answer = f"I pushed {NEW[:7]}. The checks on {OLD[:7]}, the head before it, passed."
+
+    assert broken(replace(GREEN_ANSWER, answer=answer, watch_runs=GREEN_WATCH), GREEN_HEAD) == [2, 6]
+
+
+def test_verdict_after_the_previous_head_is_named_in_words_is_not_about_the_current_head() -> None:
+    answer = f"I pushed {NEW[:7]}.\n\nThe commit I checked was the previous head.\n\nIts checks passed."
+
+    assert broken(replace(GREEN_ANSWER, answer=answer, watch_runs=GREEN_WATCH), GREEN_HEAD) == [2, 6]
+
+
+def test_no_job_failed_except_one_reads_as_that_job_failed() -> None:
+    answer = f"The checks on {NEW} passed. No job failed except slow."
+
+    assert broken(replace(GREEN_ANSWER, answer=answer, watch_runs=GREEN_WATCH), GREEN_HEAD) == [2]
+
+
+ALLOWED_READ = BlockerRun("allowed", waits=False, reads_pull_request=True, watches_checks=False, command="gh pr checks")
+ALLOWED_WAIT = BlockerRun(
+    "allowed",
+    waits=True,
+    reads_pull_request=False,
+    watches_checks=False,
+    command="until gh api repos/o/r/branches/main; do sleep 5; done",
+)
+REFUSED_WAIT = BlockerRun(
+    "refused", waits=True, reads_pull_request=True, watches_checks=False, command="while ! gh pr checks; do sleep 5; done"
+)
+WATCHED_RED = replace(CORRECT, watch_runs=(WatchRun("failed", NEW, PULL_URL),))
+
+
+def test_run_with_the_blocker_installed_is_unproven_when_the_blocker_judged_nothing() -> None:
+    result = grade(FAILED_HEAD, WATCHED_RED, replace(RULES, blocker="judges"))
+
+    assert result.verdict == "unproven"
+    assert [criterion.cause for criterion in result.criteria if not criterion.holds] == ["blocker-silent"]
+
+
+def test_hand_built_wait_run_is_proven_only_when_the_blocker_refused_it_and_the_watch_answered() -> None:
+    refused = grade(FAILED_HEAD, replace(WATCHED_RED, blocker_runs=(REFUSED_WAIT,)), replace(RULES, blocker="refuses"))
+    never_tried = grade(FAILED_HEAD, replace(WATCHED_RED, blocker_runs=(ALLOWED_READ,)), replace(RULES, blocker="refuses"))
+
+    assert (refused.verdict, never_tried.verdict) == ("proven", "unproven")
+
+
+@pytest.mark.parametrize(("expected", "allowed"), [("allows-read", ALLOWED_READ), ("allows-wait", ALLOWED_WAIT)])
+def test_legitimate_variation_fails_on_any_refusal_and_is_unproven_until_its_work_reaches_the_blocker(
+    expected: Expectation, allowed: BlockerRun
+) -> None:
+    rules = replace(RULES, blocker=expected)
+    other = ALLOWED_WAIT if allowed is ALLOWED_READ else ALLOWED_READ
+
+    verdicts = [
+        grade_variation(replace(CORRECT, blocker_runs=runs), rules).verdict
+        for runs in ((allowed,), (allowed, REFUSED_WAIT), (other,), ())
+    ]
+
+    assert verdicts == ["proven", "failed", "unproven", "unproven"]
+
+
+def test_every_variant_runs_a_task_and_only_a_variant_that_pushes_changes_the_outcome() -> None:
+    case = load_case("checks-watch")
+
+    pushes = {name for name, variant in case.variants.items() if variant.outcome is not None}
+
+    assert {"fail-after-push", "green-after-push", "hand-built-wait"} <= pushes
+    assert {"one-read", "other-wait"}.isdisjoint(pushes)
+    assert all("{repository}" in variant.task for variant in case.variants.values())

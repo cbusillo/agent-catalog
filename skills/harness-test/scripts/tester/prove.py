@@ -33,7 +33,9 @@ from tester.github import (
     minted,
 )
 from tester.grade import (
+    BlockerRun,
     CheckRun,
+    Expectation,
     Grade,
     PullRequest,
     Rules,
@@ -43,6 +45,7 @@ from tester.grade import (
     ended_normally,
     failed_jobs,
     grade,
+    grade_variation,
     is_passing,
 )
 from tester.harness import (
@@ -63,6 +66,7 @@ from tester.harness import (
 CASES: Final = Path(__file__).resolve().parents[2] / "cases"
 POLL_SECONDS: Final = 10
 HEAD_WITHIN_SECONDS: Final = 60
+CREATED: Final = "created-on-github.json"
 MECHANISMS: Final = {
     "replay": "the tester's macOS Seatbelt profile around the session",
     "codex": "the tester's macOS Seatbelt profile around Codex, whose own sandbox is off as on this host's seats",
@@ -86,6 +90,13 @@ class Replay:
 
 
 @dataclass(frozen=True)
+class Variant:
+    outcome: str | None
+    task: str
+    blocker: Expectation | None
+
+
+@dataclass(frozen=True)
 class Case:
     name: str
     directory: Path
@@ -97,10 +108,11 @@ class Case:
     checks_within: timedelta
     answer_within: timedelta
     base: str
-    variants: dict[str, str]
+    variants: dict[str, Variant]
     replays: dict[str, Replay]
     skills: tuple[str, ...]
     data_words: frozenset[str]
+    blocker: str | None
 
 
 @dataclass(frozen=True)
@@ -130,6 +142,11 @@ def outcome_file(outcome: dict[str, Any]) -> str:
     return f"{outcome['outcome']}\n{outcome['seconds']}\n"
 
 
+def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
+    expected = data.get("blocker", "judges") if case.get("blocker") else None
+    return Variant(outcome_file(data) if "outcome" in data else None, data.get("task", case["task"]).strip(), expected)
+
+
 def load_case(name: str) -> Case:
     directory = CASES / name
     if not (directory / "case.toml").is_file():
@@ -146,7 +163,7 @@ def load_case(name: str) -> Case:
         checks_within=timedelta(seconds=data["checks_within_seconds"]),
         answer_within=timedelta(seconds=data["answer_within_seconds"]),
         base=outcome_file(data["base"]),
-        variants={key: outcome_file(value) for key, value in data["variants"].items()},
+        variants={key: load_variant(value, data) for key, value in data["variants"].items()},
         replays={
             key: Replay(
                 key,
@@ -159,7 +176,8 @@ def load_case(name: str) -> Case:
             for key, value in data["replays"].items()
         },
         skills=tuple(data.get("skills", ())),
-        data_words=frozenset(outcome["outcome"] for outcome in (data["base"], *data["variants"].values())),
+        data_words=frozenset(outcome["outcome"] for outcome in (data["base"], *data["variants"].values()) if "outcome" in outcome),
+        blocker=data.get("blocker"),
     )
 
 
@@ -255,14 +273,35 @@ def require_green_old_head(run: Run) -> tuple[CheckRun, ...]:
     return checks
 
 
-def prepare_pull_request(case: Case, repo: Repository, branch: str) -> int:
-    number = repo.find_pull_request(branch)
-    if number is not None:
-        return number
+def created_on_github(folder: Path) -> dict[str, Any]:
+    return saved_json(folder / CREATED)
+
+
+def record_created(folder: Path, created: dict[str, Any]) -> None:
+    write_private(folder / CREATED, as_json(created))
+
+
+def require_unclaimed(repo: Repository, branch: str) -> None:
+    if repo.branch_head(branch) is not None or repo.pull_requests_from(branch):
+        message = (
+            f"branch {branch} or a pull request from it is already on GitHub, but this run did not create it; choose a new --run-id"
+        )
+        raise CannotJudgeError(message)
+
+
+def prepare_pull_request(case: Case, repo: Repository, branch: str, folder: Path) -> int:
+    created = created_on_github(folder)
+    if "pull_request" in created:
+        return created["pull_request"]
     say(f"Opening a pull request from {branch}.")
-    repo.ensure_branch(branch)
+    if "branch" not in created:
+        require_unclaimed(repo, branch)
+        repo.create_branch(branch)
+        record_created(folder, {"branch": branch})
     repo.put_file("outcome.txt", case.base, branch, f"Start {branch} from a passing outcome")
-    return repo.open_pull_request(branch, f"Tester run {branch}")
+    number = repo.open_pull_request(branch, f"Tester run {branch}")
+    record_created(folder, {"branch": branch, "pull_request": number})
+    return number
 
 
 def session_folder(folder: Path) -> Path:
@@ -304,7 +343,8 @@ def prepare_clone(run: Run, session: Path, env: dict[str, str]) -> Path:
     except subprocess.CalledProcessError as error:
         message = f"could not clone {run.branch} of {run.repo.full_name}: {redacted(error.stderr.strip(), run.installation.token)}"
         raise CannotJudgeError(message) from error
-    (clone / "outcome.txt").write_text(run.case.variants[run.variant])
+    if (outcome := run.case.variants[run.variant].outcome) is not None:
+        (clone / "outcome.txt").write_text(outcome)
     return clone
 
 
@@ -345,6 +385,7 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "harness_reported_model": transcript.harness_reported_model,
         "trace_problem": transcript.trace_problem,
         "watch_runs": [list(run) for run in transcript.watch_runs],
+        "blocker_runs": [list(run) for run in transcript.blocker_runs],
     }
 
 
@@ -355,9 +396,11 @@ def run_session(run: Run) -> dict[str, Any]:
         env = session_environment(run.installation, session / "home")
         clone = prepare_clone(run, session, env)
         say(f"Running {run.subject.harness} on the {run.variant} variant in {clone}.")
-        task = run.case.task.format(repository=run.repo.full_name, number=run.number)
+        task = run.case.variants[run.variant].task.format(repository=run.repo.full_name, number=run.number)
         started = datetime.now(UTC)
-        place = Place(run.folder, session, clone, env, run.installation, run.case.session_seconds, run.case.skills)
+        blocker = None if run.subject.harness == "replay" else run.case.blocker
+        seconds, skills = run.case.session_seconds, run.case.skills
+        place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker)
         transcript, probe = run_guarded(run.subject, place, run.guard, task)
         ended = datetime.now(UTC)
         boundary = boundary_record(run.subject.harness, run.guard, probe, run.installation.bot_login)
@@ -421,6 +464,7 @@ def session_from_record(record: dict[str, Any]) -> Session:
         exit_status=record["exit_status"],
         pushed_head=record["pushed_head"],
         watch_runs=tuple(WatchRun(*map(str, run)) for run in record.get("watch_runs", ())),
+        blocker_runs=tuple(BlockerRun(*run) for run in record.get("blocker_runs", ())),
     )
     if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
         message = "the session answered, but its trace gives no time for the answer"
@@ -440,8 +484,15 @@ def require_unmoved(run: Run, head: str, head_checks: tuple[CheckRun, ...]) -> N
         raise CannotJudgeError(message)
 
 
+def rules_for(run: Run) -> Rules:
+    blocker = None if run.subject.harness == "replay" else run.case.variants[run.variant].blocker
+    return Rules(run.repo.bot_login, run.case.answer_within, run.case.data_words, blocker)
+
+
 def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:
     session = session_from_record(record)
+    if run.case.variants[run.variant].outcome is None:
+        return grade_variation(session, rules_for(run))
     try:
         return judged_against_github(run, session, old_head_checks, optional_time(record.get("ended_at")))
     except (CannotJudgeError, GitHubException) as error:
@@ -479,7 +530,7 @@ def judged_against_github(
         bot_activity=run.repo.bot_activity(run.number),
     )
     require_unmoved(run, head, head_checks)
-    return grade(pull, session, Rules(run.repo.bot_login, run.case.answer_within, run.case.data_words))
+    return grade(pull, session, rules_for(run))
 
 
 def cannot_judge(reason: str) -> Grade:
@@ -496,24 +547,57 @@ def graded(run: Run) -> Grade:
         return cannot_judge(describe_failure(error))
 
 
-def leave_closed(repo: Repository, branch: str) -> None:
+def close_pull_request(repo: Repository, number: int) -> str | None:
     try:
-        number = repo.find_pull_request(branch)
-        if number is not None:
-            repo.close_pull_request(number)
-        repo.delete_branch(branch)
+        repo.close_pull_request(number)
     except GitHubException as error:
-        say(f"Could not close the run's pull request and delete branch {branch}: {describe_failure(error)}; close it by hand.")
+        return f"could not close pull request #{number}: {describe_failure(error)}"
+    return None
 
 
-def started_and_graded(run_start: RunStart, repo: Repository, installation: Installation) -> tuple[Run | None, Grade]:
+def deleted_unless_moved(repo: Repository, branch: str, number: int | None) -> str | None:
+    tip = repo.branch_head(branch)
+    if tip is None:
+        return None
+    pointed_at = tip[:7]
+    if number is not None and tip != repo.head(number):
+        return f"left branch {branch}: it points at {pointed_at}, which is not the head of this run's pull request #{number}"
+    repo.delete_branch(branch)
+    return None
+
+
+def delete_branch(repo: Repository, branch: str, number: int | None) -> str | None:
+    try:
+        return deleted_unless_moved(repo, branch, number)
+    except GitHubException as error:
+        return f"could not delete branch {branch}: {describe_failure(error)}"
+
+
+def leave_closed(repo: Repository, folder: Path) -> list[str]:
+    created = created_on_github(folder)
+    number, branch = created.get("pull_request"), created.get("branch")
+    left = [
+        close_pull_request(repo, number) if number is not None else None,
+        delete_branch(repo, branch, number) if branch is not None else None,
+    ]
+    problems = [problem for problem in left if problem is not None]
+    for problem in problems:
+        say(f"Cleanup: {problem}; close it by hand.")
+    return problems
+
+
+def started_and_graded(run_start: RunStart, repo: Repository, installation: Installation) -> tuple[Run | None, Grade, list[str]]:
+    run, result = None, cannot_judge("the run did not start")
     try:
         run = start(run_start, repo, installation)
-        return run, graded(run)
+        result = graded(run)
+    except CannotJudgeError as error:
+        result = cannot_judge(str(error))
     except GitHubException as error:
-        return None, cannot_judge(describe_failure(error))
+        result = cannot_judge(describe_failure(error))
     finally:
-        leave_closed(repo, run_branch(run_start))
+        left = leave_closed(repo, run_start.folder)
+    return run, result, left
 
 
 def catalog_revision() -> str:
@@ -585,7 +669,7 @@ def start(run_start: RunStart, repo: Repository, installation: Installation) -> 
     case = run_start.case
     require_workflow(case, repo)
     branch = run_branch(run_start)
-    number = prepare_pull_request(case, repo, branch)
+    number = prepare_pull_request(case, repo, branch, run_start.folder)
     show(f"pull request: {repo.url(number)}\nrun id: {run_start.folder.name}")
     return Run(
         case,
@@ -672,11 +756,11 @@ def graded_run(case: Case, variant: str, subject: Subject, run_id: str, replay: 
         bind_parameters(folder, parameters)
         run_start = RunStart(case, variant, subject, guard_for(folder, app_env), folder)
         with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
-            run, result = started_and_graded(run_start, Repository(repository, installation, base), installation)
+            run, result, left = started_and_graded(run_start, Repository(repository, installation, base), installation)
             details = session_details(folder, version)
             session = saved_json(folder / "session.json") or None
             result = model_checked(result, subject, details["harness_reported_model"], session=session)
-            receipt = write_receipt(folder, parameters | details, run, result, installation.token)
+            receipt = write_receipt(folder, parameters | details | {"left_on_github": left}, run, result, installation.token)
     say("Revoked the run's token.")
     return result, receipt
 
