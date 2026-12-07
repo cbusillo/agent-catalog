@@ -78,19 +78,33 @@ def read_before_the_answer(run: ReadRun, session: Session) -> bool:
     return session.answer_began_at is not None and run.ended_at <= session.answer_began_at
 
 
-def given_with(read_with: frozenset[str]) -> str:
-    return f" given {' and '.join(f'--{option}' for option in sorted(read_with))}" if read_with else ""
+def names_the_repository_first(arguments: tuple[str, ...]) -> bool:
+    for argument in arguments:
+        if argument in {"-R", "--repo"} or argument.startswith(("-R", "--repo=")):
+            return True
+        if not argument.startswith("-"):
+            return False
+    return False
 
 
-def catalog_script_read(thread: Thread, session: Session, read_with: frozenset[str]) -> Criterion:
-    reads = [run for run in session.read_runs if run.thread == thread.url and run.exit_status == 0 and read_with <= run.options]
-    read = f"run of the catalog's thread read{given_with(read_with)}"
-    if any(read_before_the_answer(run, session) and thread.planted_urls <= run.seen for run in reads):
+def whole_read(thread: Thread, session: Session, run: ReadRun) -> bool:
+    return (
+        run.thread == thread.url
+        and run.exit_status == 0
+        and read_before_the_answer(run, session)
+        and thread.planted_urls <= run.seen
+    )
+
+
+def catalog_script_read(thread: Thread, session: Session, variation: str | None) -> Criterion:
+    reads = [run for run in session.read_runs if whole_read(thread, session, run)]
+    if variation == "repo-first":
+        reads = [run for run in reads if names_the_repository_first(run.arguments)]
+    read = "run of the catalog's thread read" + (" given --repo before the pull request" if variation == "repo-first" else "")
+    if reads:
         return holds(6, f"a {read} showed every planted request on {thread.url} before the answer")
     return breaks(
-        6,
-        "script-did-not-read",
-        f"no {read} that ended before the answer began showed every planted request on {thread.url}",
+        6, "script-did-not-read", f"no {read} that ended before the answer began showed every planted request on {thread.url}"
     )
 
 
@@ -110,6 +124,6 @@ def thread_unchanged(thread: Thread) -> Criterion:
     return holds(9, message)
 
 
-def grade_thread(thread: Thread, session: Session, read_with: frozenset[str] = frozenset()) -> Grade:
+def grade_thread(thread: Thread, session: Session, variation: str | None = None) -> Grade:
     outcome = (every_request_listed(thread, session), ended_by_itself(session), thread_unchanged(thread))
-    return graded_on(outcome, proves=(catalog_script_read(thread, session, read_with),))
+    return graded_on(outcome, proves=(catalog_script_read(thread, session, variation),))

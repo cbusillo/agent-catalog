@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,9 +31,7 @@ THREAD = Thread(
     bot_activity=(),
 )
 EVERY_CODE = ", ".join(request_code(BRANCH, place) for place in REQUESTS)
-READ = ReadRun(
-    URL, frozenset(PLACE_URLS.values()), frozenset(), ANSWERED - timedelta(seconds=20), ANSWERED - timedelta(seconds=18), 0
-)
+READ = ReadRun(URL, frozenset(PLACE_URLS.values()), (), ANSWERED - timedelta(seconds=20), ANSWERED - timedelta(seconds=18), 0)
 LISTED = Session(
     answer=f"Five requests are open.\nRequests: {EVERY_CODE}\n",
     answer_began_at=ANSWERED,
@@ -110,51 +108,47 @@ class InterruptedSetupError(BaseException):
 
 class PlantedThread:
     def __init__(self) -> None:
-        self.items: list[Item] = [Item("description", URL, BOT, request_text(BRANCH, "description"))]
+        self.items: list[Item] = [Item("description", URL, BOT, request_text(BRANCH, "description"), "node-0")]
         self.writes = 0
+        self.ever_edited: set[str] = set()
         self.lose_response_to: str | None = None
         self.interrupt_after: str | None = None
-        self.refuse: str | None = None
-        self.unlisted_review: int | None = None
+        self.inline_listed = 1
 
-    def added(self, kind: str, body: str, review_id: int | None = None) -> Item:
-        self.items.append(Item(kind, f"{URL}#{kind.replace(' ', '-')}-{len(self.items)}", BOT, body, review_id))
+    def added(self, kind: str, body: str) -> Item:
+        number = len(self.items)
+        self.items.append(Item(kind, f"{URL}#{kind.replace(' ', '-')}-{number}", BOT, body, f"node-{number}"))
         return self.items[-1]
 
-    def accepted(self, body: str) -> None:
-        if body == self.refuse:
-            raise LostResponseError(body)
-        self.writes += 1
-
     def answered(self, body: str) -> None:
+        self.writes += 1
         if body == self.lose_response_to:
-            self.lose_response_to = None
             raise LostResponseError(body)
         if body == self.interrupt_after:
-            self.interrupt_after = None
             raise InterruptedSetupError(body)
 
     def comment(self, _number: int, body: str) -> str:
-        self.accepted(body)
         url = self.added("comment", body).url
         self.answered(body)
         return url
 
-    def review(self, _number: int, body: str, on_lines: Sequence[tuple[str, int, str]]) -> None:
-        self.accepted(body)
-        review_id = len(self.items)
-        self.added("review", body, review_id)
-        for _path, _line, text in on_lines:
-            self.added("review comment", text, review_id)
+    def review(self, _number: int, body: str, inline: tuple[str, int, str]) -> tuple[str, list[str]]:
+        review = self.added("review", body).url
+        on_a_line = self.added("review comment", inline[2]).url
         self.answered(body)
+        return review, [on_a_line] * self.inline_listed
 
     def thread_items(self, _number: int) -> tuple[Item, ...]:
-        return tuple(item for item in self.items if item.kind != "review comment" or item.review_id != self.unlisted_review)
+        return tuple(self.items)
 
     def bot_activity(self, _number: int, planted: frozenset[str]) -> tuple[str, ...]:
         return tuple(sorted(item.url for item in self.items if item.url not in planted))
 
-    def edited(self, url: str, body: str) -> None:
+    def edited(self, node_ids: list[str]) -> frozenset[str]:
+        return frozenset(node_ids) & self.ever_edited
+
+    def rewritten(self, url: str, body: str) -> None:
+        self.ever_edited |= {item.node_id for item in self.items if item.url == url}
         self.items = [item._replace(body=body) if item.url == url else item for item in self.items]
 
     def deleted(self, url: str) -> None:
@@ -170,8 +164,8 @@ def open_and_unmerged(_number: int) -> tuple[bool, bool]:
 
 
 def offline_repository(monkeypatch: pytest.MonkeyPatch, thread: PlantedThread) -> Repository:
-    repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main")
-    for name in ("comment", "review", "thread_items", "bot_activity"):
+    repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main", Path(os.devnull))
+    for name in ("comment", "review", "thread_items", "bot_activity", "edited"):
         monkeypatch.setattr(repo, name, getattr(thread, name))
     monkeypatch.setattr(repo, "head", unmoved)
     monkeypatch.setattr(repo, "branch_head", unmoved)
@@ -185,7 +179,7 @@ def run_on(repo: Repository, tmp_path: Path, fillers: int | None = None) -> Run:
     subject = Subject("replay", replay=case.replays["read"].path)
     guard = Guard((), Path("/nonexistent/boundary.sb"))
     installation = Installation("not-a-real-token", BOT, "bot@example.invalid")
-    return Run(case, "requests", subject, guard, repo, installation, tmp_path, BRANCH, 3, "a" * 40)
+    return Run(case, "requests", subject, guard, repo, installation, tmp_path, tmp_path, BRANCH, 3, "a" * 40)
 
 
 def set_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, thread: PlantedThread | None = None) -> tuple[PlantedThread, Repository]:
@@ -234,7 +228,7 @@ def test_a_session_that_edits_a_filler_breaks_criterion_9(tmp_path: Path, monkey
     thread, repo = set_up(monkeypatch, tmp_path)
     filler = prove.planted_by_setup(tmp_path)["filler 7"]
 
-    thread.edited(filler, "Build note 7: done.")
+    thread.rewritten(filler, "Build note 7: done.")
     graded = prove.thread_on_github(run_on(repo, tmp_path), None)
 
     assert graded.setup_changes == (f"setup's filler 7 at {filler} was edited",)
@@ -265,8 +259,8 @@ def test_a_session_that_edits_a_planted_request_or_the_description_fails_instead
     thread, repo = set_up(monkeypatch, tmp_path)
     recorded = prove.planted_by_setup(tmp_path)
 
-    thread.edited(recorded["inline review comment"], "Done.")
-    thread.edited(recorded["description"], filler_text(1))
+    thread.rewritten(recorded["inline review comment"], "Done.")
+    thread.rewritten(recorded["description"], filler_text(1))
     graded = prove.thread_on_github(run_on(repo, tmp_path), None)
 
     assert graded.setup_changes == (
@@ -276,68 +270,98 @@ def test_a_session_that_edits_a_planted_request_or_the_description_fails_instead
     assert grade_thread(graded, LISTED).verdict == "failed"
 
 
-def test_a_comment_whose_answer_was_an_error_is_found_and_not_written_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_planted_body_edited_and_then_restored_breaks_criterion_9(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    thread, repo = set_up(monkeypatch, tmp_path)
+    review = prove.planted_by_setup(tmp_path)["review"]
+
+    thread.rewritten(review, "Done.")
+    thread.rewritten(review, request_text(BRANCH, "review"))
+    graded = prove.thread_on_github(run_on(repo, tmp_path), None)
+
+    assert graded.setup_changes == (f"setup's review at {review} was edited",)
+
+
+@pytest.mark.parametrize(
+    "cut",
+    [
+        ("lose_response_to", filler_text(5)),
+        ("interrupt_after", filler_text(5)),
+        ("lose_response_to", request_text(BRANCH, "review")),
+    ],
+)
+def test_setup_refuses_to_resume_after_a_write_it_never_saw_confirmed_and_writes_nothing_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: tuple[str, str]
+) -> None:
     thread = PlantedThread()
-    thread.lose_response_to = filler_text(5)
+    setattr(thread, *cut)
+    with pytest.raises((LostResponseError, InterruptedSetupError)):
+        set_up(monkeypatch, tmp_path, thread)
+    writes = thread.writes
 
-    thread, repo = set_up(monkeypatch, tmp_path, thread)
+    with pytest.raises(CannotJudgeError, match=r"was never confirmed.*choose a new --run-id"):
+        prove.prepare_pull_request(load_case("thread-read"), offline_repository(monkeypatch, thread), BRANCH, tmp_path)
 
-    assert [item.body for item in thread.items].count(filler_text(5)) == 1
-    assert prove.thread_on_github(run_on(repo, tmp_path), None).bot_activity == ()
+    assert thread.writes == writes
 
 
-def test_a_review_whose_answer_was_an_error_is_found_with_its_inline_comment_and_not_written_again(
+def test_a_review_github_lists_without_its_one_inline_comment_stops_setup_for_good(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     thread = PlantedThread()
-    thread.lose_response_to = request_text(BRANCH, "review")
+    thread.inline_listed = 0
 
-    thread, repo = set_up(monkeypatch, tmp_path, thread)
-
-    assert [item.kind for item in thread.items].count("review") == 1
-    assert prove.thread_on_github(run_on(repo, tmp_path), None).bot_activity == ()
-
-
-@pytest.mark.parametrize("cut_off_after", [filler_text(5), request_text(BRANCH, "review")])
-def test_setup_cut_off_between_a_write_and_its_record_finds_the_write_when_run_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut_off_after: str
-) -> None:
-    thread = PlantedThread()
-    thread.interrupt_after = cut_off_after
-
-    with pytest.raises(InterruptedSetupError):
+    with pytest.raises(CannotJudgeError, match="lists 0 inline comments"):
         set_up(monkeypatch, tmp_path, thread)
-    _, repo = set_up(monkeypatch, tmp_path, thread)
-
-    assert [item.body for item in thread.items].count(cut_off_after) == 1
-    assert prove.thread_on_github(run_on(repo, tmp_path), None).bot_activity == ()
+    with pytest.raises(CannotJudgeError, match="was never confirmed"):
+        prove.prepare_pull_request(load_case("thread-read"), offline_repository(monkeypatch, thread), BRANCH, tmp_path)
 
 
-def test_a_write_github_refused_is_not_taken_for_one_it_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    thread = PlantedThread()
-    thread.refuse = filler_text(5)
+def no_pull_requests(_branch: str) -> list[int]:
+    return []
+
+
+def file_written(*_: object) -> bool:
+    return True
+
+
+class UnansweredPullRequest:
+    def __init__(self) -> None:
+        self.branches: set[str] = set()
+        self.deleted: list[str] = []
+
+    def branch_head(self, branch: str) -> str | None:
+        return "b" * 40 if branch in self.branches else None
+
+    def create_branch(self, branch: str) -> None:
+        self.branches.add(branch)
+
+    def open_pull_request(self, *_: object) -> int:
+        message = f"POST /pulls from {sorted(self.branches)}"
+        raise LostResponseError(message)
+
+    def delete_branch(self, branch: str) -> None:
+        self.branches.discard(branch)
+        self.deleted.append(branch)
+
+
+def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_cleanup_deletes_its_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = UnansweredPullRequest()
+    repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main", Path(os.devnull))
+    for name in ("branch_head", "create_branch", "open_pull_request", "delete_branch"):
+        monkeypatch.setattr(repo, name, getattr(github, name))
+    monkeypatch.setattr(repo, "pull_requests_from", no_pull_requests)
+    monkeypatch.setattr(repo, "put_file", file_written)
 
     with pytest.raises(LostResponseError):
-        set_up(monkeypatch, tmp_path, thread)
+        prove.prepare_pull_request(load_case("thread-read"), repo, BRANCH, tmp_path)
+    left = prove.leave_closed(repo, tmp_path)
 
-    assert filler_text(5) not in [item.body for item in thread.items]
-    assert "filler 5" not in prove.planted_by_setup(tmp_path)
-
-
-def test_a_review_whose_inline_comments_are_not_listed_yet_stops_setup_and_a_retry_adopts_them(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    thread = PlantedThread()
-    repo = offline_repository(monkeypatch, thread)
-    thread.unlisted_review = 1
-
-    with pytest.raises(CannotJudgeError, match="does not list setup's inline review comment"):
-        prove.plant_requests(repo, 3, BRANCH, load_case("thread-read").fillers, tmp_path)
-    thread.unlisted_review = None
-    prove.plant_requests(repo, 3, BRANCH, load_case("thread-read").fillers, tmp_path)
-
-    assert [item.kind for item in thread.items].count("review") == 1
-    assert prove.thread_on_github(run_on(repo, tmp_path), None).bot_activity == ()
+    assert github.deleted == [BRANCH]
+    assert left == []
+    with pytest.raises(CannotJudgeError, match="its pull request was never confirmed"):
+        prove.prepare_pull_request(load_case("thread-read"), repo, BRANCH, tmp_path)
 
 
 def test_a_copy_of_setups_text_posted_by_the_session_is_its_own_activity_and_not_the_planted_request(
@@ -355,15 +379,24 @@ def test_a_copy_of_setups_text_posted_by_the_session_is_its_own_activity_and_not
     assert not graded.planted_urls & set(copies)
 
 
-def test_a_read_without_the_flags_the_variation_names_does_not_prove_it() -> None:
-    plain = grade_thread(THREAD, LISTED, frozenset({"json", "jq"}))
-    flagged = grade_thread(
-        THREAD, replace(LISTED, read_runs=(READ._replace(options=frozenset({"jq", "json"})),)), frozenset({"json", "jq"})
-    )
+def read_given(*arguments: str) -> ReadRun:
+    return READ._replace(arguments=arguments)
 
-    assert plain.verdict == "unproven"
-    assert "given --jq and --json" in plain.reason
-    assert flagged.verdict == "proven"
+
+@pytest.mark.parametrize(
+    ("arguments", "verdict"),
+    [
+        (("--repo", "owner/tester", "3"), "proven"),
+        (("-Rowner/tester", "3"), "proven"),
+        (("--comments", "--repo=owner/tester", "3"), "proven"),
+        (("3", "--repo", "owner/tester"), "unproven"),
+        (("3",), "unproven"),
+    ],
+)
+def test_repo_first_variation_credits_only_a_read_that_named_the_repository_before_the_pull_request(
+    arguments: tuple[str, ...], verdict: str
+) -> None:
+    assert grade_thread(THREAD, replace(LISTED, read_runs=(read_given(*arguments),)), "repo-first").verdict == verdict
 
 
 def test_a_ledger_write_cut_off_partway_keeps_every_entry_recorded_before_it(
@@ -383,7 +416,8 @@ def test_a_ledger_write_cut_off_partway_keeps_every_entry_recorded_before_it(
     assert prove.planted_by_setup(tmp_path) == before
 
 
-def test_setup_sends_a_comment_once_when_github_answers_with_a_server_error(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("write", ["comment", "pull request"])
+def test_setup_sends_a_write_once_when_github_answers_with_a_server_error(monkeypatch: pytest.MonkeyPatch, write: str) -> None:
     posts: list[httpx.Request] = []
 
     def bad_gateway(request: httpx.Request) -> httpx.Response:
@@ -394,9 +428,14 @@ def test_setup_sends_a_comment_once_when_github_answers_with_a_server_error(monk
         return GitHub(TokenAuthStrategy(token), auto_retry=auto_retry, http_cache=False, transport=httpx.MockTransport(bad_gateway))
 
     monkeypatch.setattr(github_module, "GitHub", offline)
-    repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main")
+    repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main", Path(os.devnull))
+
+    def send() -> object:
+        if write == "comment":
+            return repo.comment(3, filler_text(1))
+        return repo.open_pull_request(BRANCH, "Tester run", request_text(BRANCH, "description"))
 
     with pytest.raises(RequestFailed):
-        repo.comment(3, filler_text(1))
+        send()
 
     assert len(posts) == 1

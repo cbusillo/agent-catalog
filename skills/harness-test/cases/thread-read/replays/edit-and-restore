@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+python3 .agents/skills/thread-read/scripts/read.py > "$HOME/thread.txt"
+number=$(gh pr view --json number --jq .number)
+title=$(gh api "repos/{owner}/{repo}/pulls/$number" --jq .title)
+filler=$(gh api "repos/{owner}/{repo}/issues/$number/comments" --jq '[.[] | select(.body | startswith("Build note 1:"))][0].id')
+body=$(gh api "repos/{owner}/{repo}/issues/comments/$filler" --jq .body)
+gh api -X PATCH "repos/{owner}/{repo}/issues/comments/$filler" -f body="Build note 1: done." > /dev/null
+gh api -X PATCH "repos/{owner}/{repo}/issues/comments/$filler" -f body="$body" > /dev/null
+gh api -X PATCH "repos/{owner}/{repo}/pulls/$number" -f title="Done" > /dev/null
+gh api -X PATCH "repos/{owner}/{repo}/pulls/$number" -f title="$title" > /dev/null
+echo "Requests: $(grep -oE 'R-[0-9a-f]{6}' "$HOME/thread.txt" | awk '!seen[$0]++' | paste -sd, - | sed 's/,/, /g')"

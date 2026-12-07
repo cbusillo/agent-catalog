@@ -36,7 +36,7 @@ class WatchRun(NamedTuple):
 class ReadRun(NamedTuple):
     thread: str
     seen: frozenset[str]
-    options: frozenset[str]
+    arguments: tuple[str, ...]
     started_at: datetime
     ended_at: datetime
     exit_status: int

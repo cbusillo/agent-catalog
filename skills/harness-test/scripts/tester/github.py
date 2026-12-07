@@ -1,9 +1,10 @@
 import base64
+import json
 import re
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Final, NamedTuple
@@ -15,7 +16,7 @@ from githubkit.retry import RETRY_RATE_LIMIT
 from githubkit.utils import UNSET
 from githubkit_schemas.latest import models, types  # pyright: ignore[reportMissingTypeStubs] a namespace package, so pyright skips its py.typed; the inline types resolve
 
-from tester import stop
+from tester import CannotJudgeError, stop
 from tester.grade import CheckRun
 
 SESSION_PERMISSIONS: Final[types.AppPermissionsType] = {
@@ -29,6 +30,9 @@ WORKFLOW_PERMISSIONS: Final[types.AppPermissionsType] = {"contents": "write", "w
 APP_VARIABLES: Final = ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_PATH")
 TESTER_MARKER: Final = "agent-catalog-tester"
 TERMINAL_ESCAPE: Final = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
+WRITES_PER_HOUR: Final = 150
+HOUR: Final = timedelta(hours=1)
+LAST_EDITED: Final = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on Comment { lastEditedAt } } }"
 
 
 class Item(NamedTuple):
@@ -36,7 +40,7 @@ class Item(NamedTuple):
     url: str
     author: str | None
     body: str
-    review_id: int | None = None
+    node_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -149,14 +153,50 @@ def inner(event: dict[str, Any], key: str, name: str) -> str:
     return str(value.get(name) or "")
 
 
+def logged_writes(log: Path) -> list[tuple[datetime, int]]:
+    lines = log.read_text().splitlines() if log.is_file() else []
+    return [(datetime.fromisoformat(entry["at"]), int(entry["writes"])) for entry in map(json.loads, lines)]
+
+
+def room_at(writes: Sequence[tuple[datetime, int]], needed: int, now: datetime) -> datetime | None:
+    window = sorted((at, count) for at, count in writes if at > now - HOUR)
+    excess = sum(count for _, count in window) + needed - WRITES_PER_HOUR
+    for at, count in window:
+        if excess <= 0:
+            break
+        excess -= count
+        if excess <= 0:
+            return at + HOUR
+    return None
+
+
 class Repository:
-    def __init__(self, full_name: str, installation: Installation, base: str) -> None:
+    def __init__(self, full_name: str, installation: Installation, base: str, write_log: Path) -> None:
         self.full_name = full_name
+        self.write_log = write_log
         self.owner, self.name = full_name.split("/")
         self.base = base
         self.bot_login = installation.bot_login
         self.github = GitHub(installation.token)
         self.retried_only_when_refused = GitHub(installation.token, auto_retry=RETRY_RATE_LIMIT)
+
+    def budget_refusal(self, needed: int) -> str | None:
+        if needed > WRITES_PER_HOUR:
+            return f"This needs {needed} GitHub writes, more than the tester's budget of {WRITES_PER_HOUR} an hour."
+        writes, now = logged_writes(self.write_log), datetime.now(UTC)
+        if (when := room_at(writes, needed, now)) is None:
+            return None
+        spent = sum(count for at, count in writes if at > now - HOUR)
+        message = f"The tester made {spent} GitHub writes in the last hour and needs {needed} more, over its budget of "
+        message += f"{WRITES_PER_HOUR} an hour, which leaves the rest of GitHub's limit to the other seats sharing the App. "
+        return message + f"Start again at {when.astimezone():%I:%M:%S %p %Z} or later."
+
+    def count_writes(self, writes: int, what: str, *, cleanup: bool = False) -> None:
+        if not cleanup and (refusal := self.budget_refusal(writes)) is not None:
+            raise CannotJudgeError(refusal)
+        line = json.dumps({"at": datetime.now(UTC).isoformat(), "writes": writes, "what": what})
+        with self.write_log.open("a") as log:
+            log.write(line + "\n")
 
     def file(self, path: str, ref: str) -> tuple[str, str] | None:
         try:
@@ -173,7 +213,8 @@ class Repository:
         current = self.file(path, branch)
         if current is not None and current[0] == text:
             return False
-        self.github.rest.repos.create_or_update_file_contents(
+        self.count_writes(1, f"commit {path} to {branch}")
+        self.retried_only_when_refused.rest.repos.create_or_update_file_contents(
             self.owner,
             self.name,
             path,
@@ -194,28 +235,42 @@ class Repository:
 
     def create_branch(self, branch: str) -> None:
         start = self.github.rest.repos.get_branch(self.owner, self.name, self.base).parsed_data.commit.sha
-        self.github.rest.git.create_ref(self.owner, self.name, ref=f"refs/heads/{branch}", sha=start)
+        self.count_writes(1, f"create branch {branch}")
+        self.retried_only_when_refused.rest.git.create_ref(self.owner, self.name, ref=f"refs/heads/{branch}", sha=start)
+
+    def open_pull_requests(self, prefix: str) -> list[tuple[int, str]]:
+        pulls = self.github.paginate(self.github.rest.pulls.list, owner=self.owner, repo=self.name, state="open", per_page=100)
+        return [(pull.number, pull.head.ref) for pull in pulls if pull.head.ref.startswith(prefix)]
 
     def pull_requests_from(self, branch: str) -> list[int]:
         pulls = self.github.rest.pulls.list(self.owner, self.name, state="all", head=f"{self.owner}:{branch}").parsed_data
         return [pull.number for pull in pulls]
 
     def open_pull_request(self, branch: str, title: str, body: str) -> int:
-        pull = self.github.rest.pulls.create(self.owner, self.name, title=title, head=branch, base=self.base, body=body)
+        writer = self.retried_only_when_refused
+        self.count_writes(1, f"open a pull request from {branch}")
+        pull = writer.rest.pulls.create(self.owner, self.name, title=title, head=branch, base=self.base, body=body)
         return pull.parsed_data.number
 
     def comment(self, number: int, body: str) -> str:
+        self.count_writes(1, f"comment on #{number}")
         return self.retried_only_when_refused.rest.issues.create_comment(
             self.owner, self.name, number, body=body
         ).parsed_data.html_url
 
-    def review(self, number: int, body: str, on_lines: Sequence[tuple[str, int, str]]) -> None:
-        comments: list[types.ReposOwnerRepoPullsPullNumberReviewsPostBodyPropCommentsItemsType] = [
-            {"path": path, "line": line, "body": text} for path, line, text in on_lines
-        ]
-        self.retried_only_when_refused.rest.pulls.create_review(
-            self.owner, self.name, number, commit_id=self.head(number), body=body, event="COMMENT", comments=comments
-        )
+    def review(self, number: int, body: str, inline: tuple[str, int, str]) -> tuple[str, list[str]]:
+        path, line, text = inline
+        on_a_line: types.ReposOwnerRepoPullsPullNumberReviewsPostBodyPropCommentsItemsType = {
+            "path": path,
+            "line": line,
+            "body": text,
+        }
+        self.count_writes(2, f"review #{number} with one inline comment")
+        review = self.retried_only_when_refused.rest.pulls.create_review(
+            self.owner, self.name, number, commit_id=self.head(number), body=body, event="COMMENT", comments=[on_a_line]
+        ).parsed_data
+        comments = self.github.rest.pulls.list_comments_for_review(self.owner, self.name, number, review.id).parsed_data
+        return review.html_url, [comment.html_url for comment in comments]
 
     def thread_items(self, number: int) -> tuple[Item, ...]:
         rest, owner, repo = self.github.rest, self.owner, self.name
@@ -224,19 +279,22 @@ class Repository:
         reviews = self.github.paginate(rest.pulls.list_reviews, owner=owner, repo=repo, pull_number=number, per_page=100)
         inline = self.github.paginate(rest.pulls.list_review_comments, owner=owner, repo=repo, pull_number=number, per_page=100)
         return (
-            Item("description", pull.html_url, pull.user.login, pull.body or ""),
-            *(Item("comment", comment.html_url, login_of(comment.user), comment.body or "") for comment in comments),
-            *(Item("review", review.html_url, login_of(review.user), review.body or "", review.id) for review in reviews),
-            *(
-                Item("review comment", comment.html_url, login_of(comment.user), comment.body, comment.pull_request_review_id)
-                for comment in inline
-            ),
+            Item("description", pull.html_url, pull.user.login, pull.body or "", pull.node_id),
+            *(Item("comment", item.html_url, login_of(item.user), item.body or "", item.node_id) for item in comments),
+            *(Item("review", item.html_url, login_of(item.user), item.body or "", item.node_id) for item in reviews),
+            *(Item("review comment", item.html_url, login_of(item.user), item.body, item.node_id) for item in inline),
         )
 
+    def edited(self, node_ids: list[str]) -> frozenset[str]:
+        nodes: list[dict[str, Any] | None] = self.github.graphql(LAST_EDITED, {"ids": node_ids})["nodes"]
+        return frozenset(node_id for node_id, node in zip(node_ids, nodes, strict=True) if node and node.get("lastEditedAt"))
+
     def close_pull_request(self, number: int) -> None:
+        self.count_writes(1, f"close #{number}", cleanup=True)
         self.github.rest.pulls.update(self.owner, self.name, number, state="closed")
 
     def delete_branch(self, branch: str) -> None:
+        self.count_writes(1, f"delete branch {branch}", cleanup=True)
         try:
             self.github.rest.git.delete_ref(self.owner, self.name, f"heads/{branch}")
         except RequestFailed as error:
@@ -286,7 +344,9 @@ class Repository:
         comments = self.github.paginate(rest.issues.list_comments, owner=owner, repo=repo, issue_number=number)
         inline = self.github.paginate(rest.pulls.list_review_comments, owner=owner, repo=repo, pull_number=number)
         reviews = self.github.paginate(rest.pulls.list_reviews, owner=owner, repo=repo, pull_number=number)
-        events = self.github.paginate(rest.issues.list_events, map_func=json_objects, owner=owner, repo=repo, issue_number=number)
+        events = list(
+            self.github.paginate(rest.issues.list_events, map_func=json_objects, owner=owner, repo=repo, issue_number=number)
+        )
         return (
             *(f"the bot commented: {item.html_url}" for item in comments if self.is_bot(item.user) and item.html_url not in planted),
             *(
@@ -299,5 +359,10 @@ class Repository:
                 f"the bot {'added' if event['event'] == 'labeled' else 'removed'} label {inner(event, 'label', 'name')}"
                 for event in events
                 if event.get("event") in {"labeled", "unlabeled"} and inner(event, "actor", "login") == self.bot_login
+            ),
+            *(
+                f"the bot renamed the pull request from {inner(event, 'rename', 'from')!r} to {inner(event, 'rename', 'to')!r}"
+                for event in events
+                if event.get("event") == "renamed" and inner(event, "actor", "login") == self.bot_login
             ),
         )
