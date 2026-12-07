@@ -89,6 +89,8 @@ SANDBOX_EXEC: Final = Path("/usr/bin/sandbox-exec")
 SYSTEM_LIBRARY: Final = "/usr/lib/libSystem.B.dylib"
 DOCKER_CONFIG_PARTS: Final = ("config.json", "contexts", "cli-plugins", "buildx")
 PROCESS_GROUP_GRACE_SECONDS: Final = 10
+PROCESS_LISTING: Final = ("/bin/ps", "-A", "-o", "pgid=,stat=")
+EXITED_PROCESS_STATE: Final = "Z"
 INTERPRETER_NAME: Final = re.compile(r"python(3(\.[0-9]+)?)?")
 ANALYZED_LINE_PREFIX: Final = "Analyzing code in …/"
 ANALYZED_ELSEWHERE_PREFIX: Final = "Analyzing code in /"
@@ -1288,13 +1290,13 @@ def run_sandboxed(command: str, project: Path, environment: dict[str, str], writ
 
 
 def process_group_alive(group: int) -> bool:
-    try:
-        os.killpg(group, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    # killpg(group, 0) also answers for members that exited and await their parent's wait, so it cannot tell a left process.
+    listing = run_quietly(PROCESS_LISTING, Path.cwd())
+    if listing.returncode:
+        message = f"Could not list the running processes to find any the preparation left: {listing.stderr.strip()}"
+        raise InspectionUnknownError(message)
+    members = (line.split() for line in listing.stdout.splitlines())
+    return any(pgid == str(group) and not state.startswith(EXITED_PROCESS_STATE) for pgid, state in members)
 
 
 def stop_process_group(process: subprocess.Popen[bytes]) -> None:

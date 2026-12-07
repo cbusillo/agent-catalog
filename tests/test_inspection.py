@@ -2242,6 +2242,26 @@ def test_a_preparation_that_leaves_a_process_running_answers_unknown_and_the_pro
         os.kill(int(pid_file.read_text()), 0)
 
 
+def test_a_group_whose_only_member_has_exited_but_is_not_yet_reaped_has_no_process_left_running() -> None:
+    leader = subprocess.Popen(["/usr/bin/true"], start_new_session=True)
+    os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
+
+    try:
+        assert not inspection.process_group_alive(leader.pid)
+    finally:
+        leader.wait()
+
+
+def test_a_group_with_a_member_still_running_has_a_process_left_running() -> None:
+    leader = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+
+    try:
+        assert inspection.process_group_alive(leader.pid)
+    finally:
+        leader.kill()
+        leader.wait()
+
+
 @pytest.mark.usefixtures("unconfined_sandbox")
 def test_a_preparation_that_times_out_is_stopped_with_its_children_and_leaves_no_git_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
