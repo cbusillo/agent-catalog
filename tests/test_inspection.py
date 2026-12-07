@@ -2238,8 +2238,12 @@ def test_a_preparation_that_leaves_a_process_running_answers_unknown_and_the_pro
 
     with pytest.raises(InspectionUnknownError, match=r"left processes running"):
         prepared_copy(tmp_path, leaving)
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid_file.read_text()), 0)
+    assert worker_is_stopped(int(pid_file.read_text()))
+
+
+def worker_is_stopped(pid: int) -> bool:
+    state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False).stdout.strip()  # noqa: S603 fixed probe
+    return state == "" or state.startswith("Z")
 
 
 def test_a_group_whose_only_member_has_exited_but_is_not_yet_reaped_has_no_process_left_running() -> None:
@@ -2263,6 +2267,20 @@ def test_a_group_with_a_member_still_running_has_a_process_left_running() -> Non
 
 
 @pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_preparation_whose_processes_cannot_be_listed_is_still_stopped_when_it_leaves_one_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inspection, "PROCESS_LISTING", (str(tmp_path / "no-such-ps"),))
+    monkeypatch.setattr(inspection, "PROCESS_GROUP_GRACE_SECONDS", 1)
+    pid_file = tmp_path / "inspector-home" / "prepared" / "worker.pid"
+    leaving = preparing(f"(sleep 60 & echo $! > {shlex.quote(str(pid_file))})")
+
+    with pytest.raises(InspectionUnknownError, match=r"left processes running"):
+        prepared_copy(tmp_path, leaving)
+    assert worker_is_stopped(int(pid_file.read_text()))
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
 def test_a_preparation_that_times_out_is_stopped_with_its_children_and_leaves_no_git_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2273,8 +2291,7 @@ def test_a_preparation_that_times_out_is_stopped_with_its_children_and_leaves_no
 
     with pytest.raises(InspectionUnknownError, match=r"did not finish within 2 seconds"):
         inspection.copy_project(repository, listed, run, [])
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid_file.read_text()), 0)
+    assert worker_is_stopped(int(pid_file.read_text()))
     assert not (run.project / ".git").exists()
 
 
@@ -2462,8 +2479,7 @@ def test_a_signal_during_preparation_stops_it_with_its_children_and_leaves_no_gi
         stopping.start()
         with pytest.raises(InspectionUnknownError, match=r"stopped by SIGTERM"):
             inspection.copy_project(repository, listed, run, [])
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid_file.read_text()), 0)
+    assert worker_is_stopped(int(pid_file.read_text()))
     assert not (run.project / ".git").exists()
 
 
