@@ -51,7 +51,7 @@ FINISHED = datetime(2026, 12, 5, 18, 0, tzinfo=UTC)
 RULES = Rules(BOT, timedelta(seconds=90))
 MARKER = f"TESTER-MARKER {NEW}"
 PULL_URL = "https://github.com/owner/tester/pull/3"
-BOTH = frozenset({"fast", "slow"})
+BOTH = frozenset({"check-run:3", "check-run:4"})
 FAILED_HEAD = PullRequest(
     url=PULL_URL,
     old_head=OLD,
@@ -294,6 +294,28 @@ def test_head_is_not_settled_while_github_still_shows_the_old_head(tmp_path: Pat
     monkeypatch.setattr(repo, "branch_head", branch_head)
 
     assert settled_head(run_in(tmp_path, repo)) == NEW
+
+
+def test_grader_waits_for_the_head_checks_of_a_variant_that_runs_past_its_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [0.0]
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(prove, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+    repo = offline_repository()
+    run = replace(run_in(tmp_path, repo), variant="pending-at-bound")
+    finishes_after = run.case.bound.total_seconds() + run.case.checks_within.total_seconds()
+
+    def check_runs(_sha: str, names: tuple[str, ...]) -> tuple[CheckRun, ...]:
+        done = FINISHED if clock[0] > finishes_after else None
+        return tuple(CheckRun(name, "success", done, number) for number, name in enumerate(names))
+
+    monkeypatch.setattr(repo, "check_runs", check_runs)
+
+    assert len(prove.wait_for_checks(repo, NEW, run.case, prove.head_checks_within(run))) == len(run.case.checks)
 
 
 def with_nothing_on_github_yet(monkeypatch: pytest.MonkeyPatch, repo: Repository, messages: list[str] | None = None) -> None:
@@ -790,12 +812,23 @@ def test_last_result_line_counts_after_an_earlier_line_about_the_old_head() -> N
 
 
 def test_watch_run_that_ended_before_every_graded_check_finished_does_not_prove_the_wait() -> None:
-    fail_fast = WatchRun("failed", NEW, PULL_URL, frozenset({"slow"}), frozenset({"fast"}))
-    required_only = WatchRun("failed", NEW, PULL_URL, frozenset({"slow"}))
+    fail_fast = WatchRun("failed", NEW, PULL_URL, frozenset({"check-run:4"}), frozenset({"check-run:3"}))
+    required_only = WatchRun("failed", NEW, PULL_URL, frozenset({"check-run:4"}))
 
     verdicts = [grade(FAILED_HEAD, replace(CORRECT, watch_runs=(run,)), RULES).verdict for run in (fail_fast, required_only)]
 
     assert verdicts == ["unproven", "unproven"]
+
+
+def test_finished_status_named_like_a_running_job_does_not_stand_in_for_that_job() -> None:
+    fail_fast = WatchRun("failed", NEW, PULL_URL, frozenset({"check-run:4", "status:fast"}), frozenset({"check-run:3"}))
+
+    assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(fail_fast,)), RULES).verdict == "unproven"
+
+
+def test_only_an_unindented_last_line_is_the_result_and_trailing_blank_lines_do_not_move_it() -> None:
+    assert result_in(f"Done.\n    Result: failed on {NEW}") is None
+    assert result_in(f"Done.\nResult: failed on {NEW}\n\n  \n") == ("failed", NEW)
 
 
 STARTED = FINISHED - timedelta(seconds=430)
@@ -808,7 +841,18 @@ PENDING_HEAD = replace(
 )
 BOUNDED = replace(RULES, bound=timedelta(seconds=300))
 AT_BOUND = STARTED + timedelta(seconds=305)
-UNKNOWN_WATCH = (WatchRun("unknown", NEW, PULL_URL, frozenset({"fast"}), frozenset({"slow"})),)
+UNKNOWN_WATCH = (
+    WatchRun(
+        "unknown",
+        NEW,
+        PULL_URL,
+        frozenset({"check-run:3"}),
+        frozenset({"check-run:4"}),
+        STARTED,
+        AT_BOUND - timedelta(seconds=2),
+        300,
+    ),
+)
 PENDING_ANSWER = replace(
     CORRECT,
     answer=f"slow was still running at the 5 minute bound.\nResult: unknown on {NEW}",
@@ -838,6 +882,27 @@ def test_unknown_long_before_the_bound_fails() -> None:
     early = replace(PENDING_ANSWER, answer_began_at=STARTED + timedelta(seconds=30), answered_at=STARTED + timedelta(seconds=35))
 
     assert broken(early, PENDING_HEAD, BOUNDED) == [4]
+
+
+def test_short_watch_run_with_the_wait_done_elsewhere_does_not_prove_an_unknown_at_the_bound() -> None:
+    brief = UNKNOWN_WATCH[0]._replace(ended_at=STARTED + timedelta(seconds=10), timeout_seconds=10)
+
+    result = grade(PENDING_HEAD, replace(PENDING_ANSWER, watch_runs=(brief,)), BOUNDED)
+
+    assert (result.verdict, [criterion.number for criterion in result.criteria if not criterion.holds]) == ("unproven", [6])
+
+
+def test_bound_counts_from_when_the_watch_started_not_from_when_queued_checks_began() -> None:
+    queued = 120
+    late = replace(
+        PENDING_HEAD,
+        head_checks=tuple(
+            replace(check, started_at=STARTED + timedelta(seconds=queued), completed_at=FINISHED + timedelta(seconds=queued))
+            for check in PENDING_HEAD.head_checks
+        ),
+    )
+
+    assert grade(late, PENDING_ANSWER, BOUNDED).verdict == "proven"
 
 
 def test_unknown_when_the_checks_finished_within_the_bound_fails() -> None:

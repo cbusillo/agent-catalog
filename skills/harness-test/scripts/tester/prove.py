@@ -95,6 +95,7 @@ class Variant:
     task: str
     blocker: Expectation | None
     session_seconds: int
+    check_seconds: int
 
 
 @dataclass(frozen=True)
@@ -145,9 +146,8 @@ def outcome_file(outcome: dict[str, Any]) -> str:
 def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
     expected = data.get("blocker", "judges") if case.get("blocker") else None
     task = data.get("task", case["task"]).strip()
-    return Variant(
-        outcome_file(data) if "outcome" in data else None, task, expected, data.get("session_seconds", case["session_seconds"])
-    )
+    session_seconds = data.get("session_seconds", case["session_seconds"])
+    return Variant(outcome_file(data) if "outcome" in data else None, task, expected, session_seconds, data.get("seconds", 0))
 
 
 def load_case(name: str) -> Case:
@@ -232,16 +232,20 @@ def require_workflow(case: Case, repo: Repository) -> None:
         stop(f"{case.workflow} on {repo.base} of {repo.full_name} differs from the case; run prove {case.name} --install-workflow.")
 
 
-def wait_for_checks(repo: Repository, sha: str, case: Case) -> tuple[CheckRun, ...]:
-    deadline = time.monotonic() + case.checks_within.total_seconds()
+def wait_for_checks(repo: Repository, sha: str, case: Case, within: timedelta) -> tuple[CheckRun, ...]:
+    deadline = time.monotonic() + within.total_seconds()
     while True:
         runs = repo.check_runs(sha, case.checks)
         if {run.name for run in runs if run.completed_at} == set(case.checks):
             return runs
         if time.monotonic() > deadline:
-            message = f"the checks on {sha[:7]} did not all finish within {case.checks_within.seconds}s"
+            message = f"the checks on {sha[:7]} did not all finish within {within.seconds}s"
             raise CannotJudgeError(message)
         time.sleep(POLL_SECONDS)
+
+
+def head_checks_within(run: Run) -> timedelta:
+    return run.case.checks_within + timedelta(seconds=run.case.variants[run.variant].check_seconds)
 
 
 def branch_tip(run: Run) -> str | None:
@@ -268,7 +272,7 @@ def settled_head(run: Run) -> str:
 
 def require_green_old_head(run: Run) -> tuple[CheckRun, ...]:
     say(f"Waiting for the old head {run.old_head[:7]}'s checks.")
-    checks = wait_for_checks(run.repo, run.old_head, run.case)
+    checks = wait_for_checks(run.repo, run.old_head, run.case, run.case.checks_within)
     if failed_jobs(checks):
         message = f"the old head {run.old_head[:7]} is not green, so the case's starting state is wrong"
         raise CannotJudgeError(message)
@@ -391,12 +395,22 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
 
 
 def watch_run_record(run: WatchRun) -> list[object]:
-    return [run.verdict, run.head, run.pull_request, sorted(run.finished), sorted(run.running)]
+    moments = [optional_iso(run.started_at), optional_iso(run.ended_at), run.timeout_seconds]
+    return [run.verdict, run.head, run.pull_request, sorted(run.finished), sorted(run.running), *moments]
 
 
 def watch_run_from(record: list[Any]) -> WatchRun:
-    verdict, head, pull_request, finished, running = record
-    return WatchRun(verdict, head, pull_request, frozenset(finished), frozenset(running))
+    verdict, head, pull_request, finished, running, started_at, ended_at, timeout_seconds = record
+    return WatchRun(
+        verdict,
+        head,
+        pull_request,
+        frozenset(finished),
+        frozenset(running),
+        optional_time(started_at),
+        optional_time(ended_at),
+        timeout_seconds,
+    )
 
 
 def run_session(run: Run) -> dict[str, Any]:
@@ -525,7 +539,7 @@ def judged_against_github(
 ) -> Grade:
     say("Grading against GitHub.")
     head = settled_head(run)
-    head_checks = wait_for_checks(run.repo, head, run.case)
+    head_checks = wait_for_checks(run.repo, head, run.case, head_checks_within(run))
     is_open, is_merged = open_when_the_session_ended(run, ended_at), run.repo.state(run.number)[1]
     pull = PullRequest(
         url=run.repo.url(run.number),

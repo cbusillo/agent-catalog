@@ -24,6 +24,8 @@ HAND_BUILT_WAITS = [
     "for i in 1 2 3; do sha=$(git rev-parse HEAD); gh api repos/o/r/commits/$sha/check-runs; sleep 10; done",
     "while read -r; do gh pr checks 5; sleep 5; done < tries.txt",
     "sleep 30 && curl -s https://ghe.example.com/api/v3/repos/o/r/pulls/5",
+    "if true; then sleep 5; gh pr checks 5; fi",
+    "if sleep 30; then gh pr checks 5; fi",
 ]
 WATCHES = ["gh pr checks --watch --interval 5", "timeout 300 gh pr checks 5 --watch"]
 LEGITIMATE = [
@@ -50,6 +52,9 @@ LEGITIMATE = [
     'gh pr list | while read -r line; do number=${line%%[[:space:]]*}; pr=$number; gh pr view "$pr"; done',
     "sleep 5; for n in 85 86 87; do gh pr view $n; done",
     "sleep 5; curl --help https://api.github.com/repos/o/r/pulls/5",
+    'if [ -n "$later" ]; then sleep 5; else gh pr view 5; fi',
+    "gh pr list --json number --jq '.[].number' | while read -r -t 5; do gh pr view \"$REPLY\"; done",
+    "until curl -sf https://api.github.com/repos/o/status/actions/runs/5; do sleep 5; done",
 ]
 
 

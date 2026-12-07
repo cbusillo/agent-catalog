@@ -312,7 +312,16 @@ def is_installed_watch(run: dict[str, Any], place: Place, digest: str) -> bool:
         and COMMIT.fullmatch(str(run.get("head"))) is not None
         and isinstance(run.get("pull_request"), str)
         and all(is_json_list(run.get(state)) for state in ("finished", "running"))
+        and all(recorded_time(run.get(moment)) is not None for moment in ("started_at", "ended_at"))
+        and isinstance(run.get("timeout_seconds"), int)
     )
+
+
+def recorded_time(value: object) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
 
 
 def watch_runs(place: Place) -> tuple[WatchRun, ...]:
@@ -326,6 +335,9 @@ def watch_runs(place: Place) -> tuple[WatchRun, ...]:
             run["pull_request"],
             frozenset(map(str, run["finished"])),
             frozenset(map(str, run["running"])),
+            datetime.fromisoformat(run["started_at"]),
+            datetime.fromisoformat(run["ended_at"]),
+            run["timeout_seconds"],
         )
         for _, run in runs
         if is_installed_watch(run, place, digest)
@@ -435,7 +447,11 @@ def trust_entry(current_hash: str) -> JsonValue:
 def guarded_app_server(guard: Guard, home: Path, place: Place) -> CodexConfig:
     environment = {"PATH": place.env["PATH"], "HOME": place.env["HOME"], "CODEX_HOME": str(home)}
     server = guarded(guard, [binary("codex"), "app-server", "--listen", "stdio://"])
-    return CodexConfig(launch_args_override=tuple(server), env=environment, cwd=str(place.workspace))
+    return CodexConfig(launch_args_override=(*only_environment(environment), *server), cwd=str(place.workspace))
+
+
+def only_environment(environment: dict[str, str]) -> list[str]:
+    return ["/usr/bin/env", "-i", *(f"{name}={value}" for name, value in environment.items())]
 
 
 def trust_codex_blocker(home: Path, place: Place, guard: Guard, hooks_file: Path, command: str) -> None:
@@ -562,10 +578,12 @@ def codex_items(events: Events, kind: str) -> list[tuple[datetime, dict[str, Any
 
 
 def counted_tokens(usages: list[dict[str, Any]], counted: tuple[str, ...]) -> dict[str, int] | None:
-    if not usages:
-        return None
-    numbers = {key: sum(int(usage.get(key) or 0) for usage in usages) for key in usages[0] if isinstance(usages[0][key], int)}
-    return numbers | {"total": sum(numbers.get(key, 0) for key in counted)}
+    numbers: dict[str, int] = {}
+    for usage in usages:
+        for key, value in usage.items():
+            if isinstance(value, int):
+                numbers[key] = numbers.get(key, 0) + value
+    return numbers | {"total": sum(numbers.get(key, 0) for key in counted)} if numbers else None
 
 
 def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:

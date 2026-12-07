@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import quote, urlsplit
@@ -45,6 +46,7 @@ class Check:
     link: str = ""
     job: int | None = None
     suite: int | None = None
+    producer: str = ""
 
     @property
     def passed(self) -> bool:
@@ -257,6 +259,7 @@ def check_runs(watch: Watch, pull: Pull, head: str) -> list[Check]:
             run.get("html_url") or "",
             run["id"] if run.get("app", {}).get("slug") == "github-actions" else None,
             run.get("check_suite", {}).get("id"),
+            f"check-run:{run['id']}",
         )
         for page in pages
         for run in page["check_runs"]
@@ -289,6 +292,7 @@ def statuses(watch: Watch, pull: Pull, head: str, required: Required) -> tuple[l
             status["state"],
             status_app(watch, pull, status, required),
             status.get("target_url") or "",
+            producer=f"status:{status['context']}",
         )
         for status in contexts
     ], pending
@@ -462,6 +466,7 @@ def settled_result(watch: Watch, pull: Pull) -> tuple[int, list[str]] | None:
 
 
 def main() -> int:
+    started_at = datetime.now(UTC)
     options = parsed_options()
     script = Path(__file__).resolve()
     digest = hashlib.sha256(script.read_bytes()).hexdigest()
@@ -471,19 +476,19 @@ def main() -> int:
     except UnknownError as error:
         say(f"checks-watch: UNKNOWN on {watch.head or 'no head yet'}: {error}")
         status = 2
-    record_run(script, digest, watch, status)
+    record_run(script, digest, watch, status, started_at)
     return status
 
 
 def counted_at_the_end(watch: Watch) -> dict[str, list[str]]:
     counted = considered(watch, watch.last) if watch.last else []
     return {
-        "finished": sorted({check.name for check in counted if check.finished}),
-        "running": sorted({check.name for check in counted if not check.finished}),
+        "finished": sorted({check.producer for check in counted if check.finished}),
+        "running": sorted({check.producer for check in counted if not check.finished}),
     }
 
 
-def record_run(script: Path, digest: str, watch: Watch, status: int) -> None:
+def record_run(script: Path, digest: str, watch: Watch, status: int, started_at: datetime) -> None:
     path = os.environ.get(RECORD)
     if not path:
         return
@@ -493,6 +498,9 @@ def record_run(script: Path, digest: str, watch: Watch, status: int) -> None:
         "pull_request": watch.pull_url,
         "head": watch.head,
         "exit_status": status,
+        "started_at": started_at.isoformat(),
+        "ended_at": datetime.now(UTC).isoformat(),
+        "timeout_seconds": watch.options.bound,
         **counted_at_the_end(watch),
     }
     try:
