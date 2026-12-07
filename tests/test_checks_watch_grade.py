@@ -1,4 +1,5 @@
 import contextlib
+import os
 import shutil
 import subprocess
 import sys
@@ -647,20 +648,20 @@ def test_timed_out_session_whose_child_ignores_sigterm_is_stopped_and_confirmed(
     assert not harness.is_group_running(session.pid)
 
 
-def test_group_that_exits_between_the_check_and_the_signal_counts_as_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_group_that_is_already_gone_when_signalled_counts_as_stopped() -> None:
     process = subprocess.Popen(["/usr/bin/true"], start_new_session=True, text=True)
     process.wait()
-    checks: list[int] = []
-
-    def running_when_first_checked(group: int) -> bool:
-        checks.append(group)
-        return len(checks) == 1
-
-    monkeypatch.setattr(harness, "is_group_running", running_when_first_checked)
 
     stop_group(process)
 
-    assert len(checks) > 1
+
+def test_group_whose_only_member_has_exited_but_is_not_yet_reaped_counts_as_stopped() -> None:
+    process = subprocess.Popen(["/usr/bin/true"], start_new_session=True, text=True)
+    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+
+    stop_group(process)
+
+    assert not harness.is_group_running(process.pid)
 
 
 def test_interrupted_session_still_has_its_process_group_stopped(monkeypatch: pytest.MonkeyPatch) -> None:

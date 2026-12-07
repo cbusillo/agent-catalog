@@ -170,12 +170,18 @@ def test_nothing_the_run_keeps_holds_the_token_a_session_wrote_down(tmp_path: Pa
 
 def test_output_held_open_by_an_escaped_process_does_not_hang_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(harness, "DRAIN_WITHIN_SECONDS", 1)
-    escape = 'use POSIX; my $pid = fork(); if ($pid == 0) { POSIX::setsid(); sleep 30; exit 0 } print "$pid\\n";'
+    escape = (
+        "use POSIX; pipe(my $escaped, my $tell) or die; my $pid = fork();"
+        ' if ($pid == 0) { POSIX::setsid(); syswrite($tell, "x"); sleep 30; exit 0 }'
+        ' sysread($escaped, my $byte, 1); print "$pid\\n";'
+    )
     began = time.monotonic()
 
     result = finished(["/usr/bin/perl", "-e", escape], tmp_path, {"PATH": "/usr/bin:/bin"}, "", RUN_SECONDS)
 
-    os.kill(int(result.out[0][1]), signal.SIGKILL)
+    escapee = int(result.out[0][1])
+    assert os.getsid(escapee) == escapee
+    os.kill(escapee, signal.SIGKILL)
     assert time.monotonic() - began < RUN_SECONDS
     assert not result.whole
 

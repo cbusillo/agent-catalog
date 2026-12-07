@@ -89,6 +89,9 @@ SANDBOX_EXEC: Final = Path("/usr/bin/sandbox-exec")
 SYSTEM_LIBRARY: Final = "/usr/lib/libSystem.B.dylib"
 DOCKER_CONFIG_PARTS: Final = ("config.json", "contexts", "cli-plugins", "buildx")
 PROCESS_GROUP_GRACE_SECONDS: Final = 10
+PROCESS_LISTING: Final = ("/bin/ps", "-A", "-o", "pgid=,stat=")
+EXITED_PROCESS_STATE: Final = "Z"
+PROCESS_LISTING_SECONDS: Final = 10
 INTERPRETER_NAME: Final = re.compile(r"python(3(\.[0-9]+)?)?")
 ANALYZED_LINE_PREFIX: Final = "Analyzing code in …/"
 ANALYZED_ELSEWHERE_PREFIX: Final = "Analyzing code in /"
@@ -1288,13 +1291,14 @@ def run_sandboxed(command: str, project: Path, environment: dict[str, str], writ
 
 
 def process_group_alive(group: int) -> bool:
+    # killpg(group, 0) also answers for members that exited and await their parent's wait, so it cannot tell a left process.
+    # A listing that fails counts the group as running, so the caller stops it rather than trusts it.
     try:
-        os.killpg(group, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
+        listing = subprocess.run(PROCESS_LISTING, capture_output=True, text=True, check=True, timeout=PROCESS_LISTING_SECONDS)  # noqa: S603 fixed system tool
+    except OSError, subprocess.SubprocessError:
         return True
-    return True
+    members = (line.split() for line in listing.stdout.splitlines())
+    return any(pgid == str(group) and not state.startswith(EXITED_PROCESS_STATE) for pgid, state in members)
 
 
 def stop_process_group(process: subprocess.Popen[bytes]) -> None:

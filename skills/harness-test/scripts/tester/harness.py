@@ -126,19 +126,20 @@ def is_group_running(group: int) -> bool:
         os.killpg(group, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        return True
     return True
 
 
 def signal_group_unless_gone(group: int, sent: signal.Signals) -> None:
-    with contextlib.suppress(ProcessLookupError):
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(group, sent)
 
 
 def stop_group(process: subprocess.Popen[str]) -> None:
     for sent in (signal.SIGTERM, signal.SIGKILL):
         deadline = time.monotonic() + STOP_WITHIN_SECONDS
-        if is_group_running(process.pid):
-            signal_group_unless_gone(process.pid, sent)
+        signal_group_unless_gone(process.pid, sent)
         while process.poll() is None or is_group_running(process.pid):
             if time.monotonic() > deadline:
                 break
