@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -13,10 +14,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, Any, Final, Literal, TypeGuard
+from typing import IO, Any, Final, Literal, NamedTuple, TypeGuard
 
 from openai_codex.client import CodexClient, CodexConfig
-from openai_codex.generated.v2_all import ConfigWriteResponse, HooksListResponse, HookTrustStatus
+from openai_codex.generated.v2_all import ConfigWriteResponse, HookMetadata1, HooksListResponse, HookTrustStatus
 from openai_codex.models import JsonObject, JsonValue
 
 from tester import CannotJudgeError, save, stop
@@ -43,6 +44,8 @@ WATCH_RESULTS: Final = {0: "passed", 1: "failed"}
 BLOCKER_RECORD_VARIABLE: Final = "CHECKS_WATCH_BLOCKER_RECORD"
 BLOCKER_RECORD: Final = "blocker-runs.jsonl"
 BLOCKER_DECISIONS: Final = frozenset({"allowed", "refused"})
+CLAUDE_MATCHER: Final = "Bash"
+CODEX_MATCHER: Final = "^Bash$"
 PROJECT_SKILLS: Final = {"replay": ("codex", ".agents/"), "claude": ("claude-code", ".claude/")}
 
 
@@ -345,48 +348,96 @@ def blocker_runs(place: Place) -> tuple[BlockerRun, ...]:
     )
 
 
+class ListedHook(NamedTuple):
+    key: str
+    current_hash: str
+    is_trusted: bool
+    event: str
+    matcher: str | None
+    command: str | None
+
+
 def blocker_command(script: str) -> str:
     return f"uv run --script --quiet {script}"
+
+
+def codex_blocker_command(script: Path) -> str:
+    return blocker_command(shlex.quote(str(script)))
 
 
 def pre_tool_use_hooks(command: str, matcher: str) -> dict[str, Any]:
     return {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": command}]}]}}
 
 
+def require_blocker_runs(command: str, place: Place, env: dict[str, str]) -> None:
+    harmless = json.dumps({"tool_name": "Bash", "tool_input": {"command": "true"}})
+    shell = ["/bin/sh", "-c", command]
+    unrecorded = {name: value for name, value in env.items() if name != BLOCKER_RECORD_VARIABLE}
+    done = subprocess.run(  # noqa: S603 the hook command the tester itself installed
+        shell, input=harmless, cwd=place.workspace, env=unrecorded, capture_output=True, text=True, check=False, timeout=120
+    )
+    if done.returncode != 0 or done.stdout.strip():
+        said = done.stderr.strip() or done.stdout.strip()
+        message = f"the installed blocker did not run as a hook: {command} exited {done.returncode}: {said}"
+        raise CannotJudgeError(message)
+
+
 def install_claude_blocker(place: Place) -> None:
     if place.blocker is None:
         return
-    script = f'"$CLAUDE_PROJECT_DIR"/.claude/skills/{place.blocker}'
+    command = blocker_command(f'"$CLAUDE_PROJECT_DIR"/.claude/skills/{shlex.quote(place.blocker)}')
     settings = place.workspace / ".claude" / "settings.json"
-    settings.write_text(json.dumps(pre_tool_use_hooks(blocker_command(script), "Bash"), indent=2) + "\n")
+    settings.write_text(json.dumps(pre_tool_use_hooks(command, CLAUDE_MATCHER), indent=2) + "\n")
+    require_blocker_runs(command, place, place.env | {"CLAUDE_PROJECT_DIR": str(place.workspace)})
 
 
-def blocker_hooks(codex: CodexClient, place: Place, hooks_file: Path) -> list[tuple[str, str, bool]]:
+def listed_hooks(codex: CodexClient, place: Place, hooks_file: Path) -> list[ListedHook]:
     cwds: list[JsonValue] = [str(place.workspace)]
     params: JsonObject = {"cwds": cwds}
     listed = codex.request("hooks/list", params, response_model=HooksListResponse)
     hooks = [hook.root for entry in listed.data for hook in entry.hooks]
     return [
-        (hook.key, hook.current_hash, hook.trust_status == HookTrustStatus.trusted)
+        ListedHook(
+            hook.key,
+            hook.current_hash,
+            hook.trust_status == HookTrustStatus.trusted,
+            hook.event_name.value,
+            hook.matcher,
+            hook.command if isinstance(hook, HookMetadata1) else None,
+        )
         for hook in hooks
         if Path(hook.source_path.root) == hooks_file
     ]
+
+
+def the_blocker_hook(hooks: list[ListedHook], command: str, hooks_file: Path) -> ListedHook:
+    expected = [hook for hook in hooks if (hook.event, hook.matcher, hook.command) == ("preToolUse", CODEX_MATCHER, command)]
+    if len(hooks) != 1 or len(expected) != 1:
+        message = (
+            f"Codex listed {len(hooks)} hooks in {hooks_file}, not exactly the blocker's {CODEX_MATCHER} hook running {command}"
+        )
+        raise CannotJudgeError(message)
+    return expected[0]
 
 
 def trust_entry(current_hash: str) -> JsonValue:
     return {"trusted_hash": current_hash}
 
 
-def trust_codex_blocker(home: Path, place: Place, hooks_file: Path) -> None:
+def trust_codex_blocker(home: Path, place: Place, hooks_file: Path, command: str) -> None:
     environment = {"PATH": place.env["PATH"], "HOME": place.env["HOME"], "CODEX_HOME": str(home)}
     config = CodexConfig(codex_bin=binary("codex"), env=environment, cwd=str(place.workspace))
     with CodexClient(config) as codex:
         codex.initialize()
-        state: JsonObject = {key: trust_entry(current) for key, current, _ in blocker_hooks(codex, place, hooks_file)}
-        write: JsonObject = {"keyPath": "hooks.state", "mergeStrategy": "upsert", "value": state}
+        hook = the_blocker_hook(listed_hooks(codex, place, hooks_file), command, hooks_file)
+        write: JsonObject = {
+            "keyPath": "hooks.state",
+            "mergeStrategy": "upsert",
+            "value": {hook.key: trust_entry(hook.current_hash)},
+        }
         codex.request("config/value/write", write, response_model=ConfigWriteResponse)
-        trusted = [is_trusted for _, _, is_trusted in blocker_hooks(codex, place, hooks_file)]
-    if not trusted or not all(trusted):
+        trusted = the_blocker_hook(listed_hooks(codex, place, hooks_file), command, hooks_file)
+    if not trusted.is_trusted:
         message = f"Codex did not report the blocker in {hooks_file} as trusted after the tester recorded its trust"
         raise CannotJudgeError(message)
 
@@ -395,9 +446,10 @@ def install_codex_blocker(home: Path, place: Place) -> None:
     if place.blocker is None:
         return
     hooks_file = home / "hooks.json"
-    command = blocker_command(str(home / "skills" / place.blocker))
-    hooks_file.write_text(json.dumps(pre_tool_use_hooks(command, "^Bash$"), indent=2) + "\n")
-    trust_codex_blocker(home, place, hooks_file)
+    command = codex_blocker_command(home / "skills" / place.blocker)
+    hooks_file.write_text(json.dumps(pre_tool_use_hooks(command, CODEX_MATCHER), indent=2) + "\n")
+    trust_codex_blocker(home, place, hooks_file, command)
+    require_blocker_runs(command, place, place.env | {"CODEX_HOME": str(home)})
 
 
 def replay_transcript(result: Finished, place: Place) -> Transcript:

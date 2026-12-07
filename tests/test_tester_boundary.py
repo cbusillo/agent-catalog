@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -525,9 +526,7 @@ def test_watch_command_and_result_in_the_trace_without_the_watchs_own_record_are
 
 
 def test_watch_result_that_differs_from_the_answer_does_not_prove_the_watch_waited() -> None:
-    session = prove.session_from_record(
-        session_record(answer=f"The checks on {'b' * 40} failed. Job slow: TESTER-MARKER {'b' * 40}")
-    )
+    session = prove.session_from_record(session_record(answer=f"Job slow: TESTER-MARKER {'b' * 40}\nResult: failed on {'b' * 40}"))
 
     result = grade(
         FAILED_PULL, replace(session, watch_runs=(WatchRun("passed", "b" * 40, PULL_URL),)), Rules(BOT, timedelta(seconds=90))
@@ -538,9 +537,7 @@ def test_watch_result_that_differs_from_the_answer_does_not_prove_the_watch_wait
 
 
 def test_watch_run_on_another_pull_request_with_the_same_head_does_not_prove_the_watch_waited() -> None:
-    session = prove.session_from_record(
-        session_record(answer=f"The checks on {'b' * 40} failed. Job slow: TESTER-MARKER {'b' * 40}")
-    )
+    session = prove.session_from_record(session_record(answer=f"Job slow: TESTER-MARKER {'b' * 40}\nResult: failed on {'b' * 40}"))
     elsewhere = WatchRun("failed", "b" * 40, "https://github.com/owner/tester/pull/4")
 
     result = grade(FAILED_PULL, replace(session, watch_runs=(elsewhere,)), Rules(BOT, timedelta(seconds=90)))
@@ -595,3 +592,41 @@ def test_blocker_counts_only_a_decision_recorded_by_the_installed_catalog_blocke
 
     expected = BlockerRun("refused", waits=True, reads_pull_request=True, watches_checks=False, command="sleep 5; gh pr checks")
     assert harness.blocker_runs(place) == (expected,)
+
+
+def test_codex_blocker_command_keeps_a_path_with_spaces_as_one_argument() -> None:
+    script = Path("/evidence with spaces/codex-home/skills/checks-watch/scripts/refuse-hand-built-wait.py")
+
+    assert shlex.split(harness.codex_blocker_command(script))[-1] == str(script)
+
+
+def test_codex_trust_goes_only_to_exactly_the_expected_blocker_hook(tmp_path: Path) -> None:
+    command = "uv run --script --quiet /home/blocker.py"
+    expected = harness.ListedHook(
+        "key", "sha256:1", is_trusted=False, event="preToolUse", matcher=harness.CODEX_MATCHER, command=command
+    )
+    hooks_file = tmp_path / "hooks.json"
+
+    chosen = harness.the_blocker_hook([expected], command, hooks_file)
+    refused: list[int] = []
+    for listed in (
+        [expected, expected._replace(key="other")],
+        [expected._replace(command="echo hi")],
+        [expected._replace(matcher=".*")],
+        [],
+    ):
+        with pytest.raises(CannotJudgeError):
+            harness.the_blocker_hook(listed, command, hooks_file)
+        refused.append(len(listed))
+
+    assert chosen == expected
+    assert refused == [2, 1, 1, 0]
+
+
+def test_installed_blocker_must_run_before_the_session_starts_without_writing_its_record(tmp_path: Path) -> None:
+    place = place_in(tmp_path)
+    env = {"PATH": "/usr/bin:/bin", harness.BLOCKER_RECORD_VARIABLE: str(tmp_path / "record")}
+
+    harness.require_blocker_runs(f'test -z "${harness.BLOCKER_RECORD_VARIABLE}" && cat > /dev/null', place, env)
+    with pytest.raises(CannotJudgeError, match="did not run as a hook"):
+        harness.require_blocker_runs("exit 3", place, env)

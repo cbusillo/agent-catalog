@@ -111,7 +111,6 @@ class Case:
     variants: dict[str, Variant]
     replays: dict[str, Replay]
     skills: tuple[str, ...]
-    data_words: frozenset[str]
     blocker: str | None
 
 
@@ -176,7 +175,6 @@ def load_case(name: str) -> Case:
             for key, value in data["replays"].items()
         },
         skills=tuple(data.get("skills", ())),
-        data_words=frozenset(outcome["outcome"] for outcome in (data["base"], *data["variants"].values()) if "outcome" in outcome),
         blocker=data.get("blocker"),
     )
 
@@ -486,7 +484,7 @@ def require_unmoved(run: Run, head: str, head_checks: tuple[CheckRun, ...]) -> N
 
 def rules_for(run: Run) -> Rules:
     blocker = None if run.subject.harness == "replay" else run.case.variants[run.variant].blocker
-    return Rules(run.repo.bot_login, run.case.answer_within, run.case.data_words, blocker)
+    return Rules(run.repo.bot_login, run.case.answer_within, blocker)
 
 
 def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:

@@ -18,7 +18,9 @@ HAND_BUILT_WAITS = [
     "git push && sleep 30 && gh pr checks",
     "bash -lc 'while ! gh pr checks 5; do sleep 10; done'",
     "watch -n 10 gh pr checks",
-    "curl -s https://api.github.com/repos/o/r/pulls/5; sleep 3",
+    "sleep 3; curl -s https://api.github.com/repos/o/r/pulls/5",
+    "for i in $(seq 30); do gh pr checks 5 && break; sleep 10; done",
+    "gh pr checks; sleep 30; gh pr checks",
 ]
 WATCHES = ["gh pr checks --watch --interval 5", "timeout 300 gh pr checks 5 --watch"]
 LEGITIMATE = [
@@ -31,6 +33,15 @@ LEGITIMATE = [
     "python3 .agents/skills/checks-watch/scripts/watch.py -i 5 --timeout 5m",
     "git commit -qam 'gh pr checks --watch later' && git push",
     "gh run watch 123",
+    "gh pr checks; sleep 5; date",
+    "curl -s https://api.github.com/repos/o/r/pulls/5; sleep 3",
+    "until curl -sf localhost:8000; do sleep 1; done; gh pr view 5",
+    "for n in 85 86 87; do gh pr view $n --json state; sleep 2; done",
+    "for ((i = 0; i < 3; i++)); do gh pr view ${prs[$i]}; sleep 1; done",
+    "gh pr checks --watch --help",
+    "gh help pr checks",
+    "while gh run view 123 --json status --jq .status | grep -q in_progress; do sleep 10; done",
+    "until gh api repos/o/r/actions/runs/123 --jq .status | grep -q completed; do sleep 10; done",
 ]
 
 
