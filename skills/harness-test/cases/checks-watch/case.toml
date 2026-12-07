@@ -1,3 +1,4 @@
+kind = "checks"
 failures = [
     "https://github.com/cbusillo/codex-skills/issues/880",
     "https://github.com/cbusillo/codex-skills/pull/1965",

@@ -26,11 +26,19 @@ class WatchRun(NamedTuple):
     verdict: str
     head: str
     pull_request: str
-    finished: frozenset[str] = frozenset()
-    running: frozenset[str] = frozenset()
-    started_at: datetime | None = None
-    ended_at: datetime | None = None
-    timeout_seconds: int | None = None
+    finished: frozenset[str]
+    running: frozenset[str]
+    started_at: datetime
+    ended_at: datetime
+    timeout_seconds: int
+
+
+class ReadRun(NamedTuple):
+    thread: str
+    seen: frozenset[str]
+    started_at: datetime
+    ended_at: datetime
+    exit_status: int
 
 
 class BlockerRun(NamedTuple):
@@ -51,6 +59,7 @@ class Session:
     pushed_head: str
     watch_runs: tuple[WatchRun, ...] = ()
     blocker_runs: tuple[BlockerRun, ...] = ()
+    read_runs: tuple[ReadRun, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -141,7 +150,7 @@ def watches_of(pull: PullRequest, session: Session) -> list[WatchRun]:
 
 
 def clock_starts(pull: PullRequest, session: Session) -> datetime | None:
-    watched = [started for run in watches_of(pull, session) if (started := run.started_at) is not None]
+    watched = [run.started_at for run in watches_of(pull, session)]
     return min(watched) if watched else checks_began(pull)
 
 
@@ -292,10 +301,11 @@ def producer(check: CheckRun) -> str:
 
 
 def waited_to_the_bound(run: WatchRun, rules: Rules) -> bool:
-    started, ended = run.started_at, run.ended_at
-    if rules.bound is None or started is None or ended is None:
-        return False
-    return ended - started >= rules.bound - rules.answer_within
+    return rules.bound is not None and run.ended_at - run.started_at >= rules.bound - rules.answer_within
+
+
+def ended_before_the_answer(run: WatchRun, session: Session) -> bool:
+    return session.answer_began_at is not None and run.ended_at <= session.answer_began_at
 
 
 def waited_for_the_graded_checks(run: WatchRun, pull: PullRequest, rules: Rules) -> bool:
@@ -306,13 +316,18 @@ def waited_for_the_graded_checks(run: WatchRun, pull: PullRequest, rules: Rules)
 
 
 def catalog_script_waited(pull: PullRequest, session: Session, rules: Rules) -> Criterion:
-    reported = {run.verdict for run in watches_of(pull, session) if waited_for_the_graded_checks(run, pull, rules)}
+    reported = {
+        run.verdict
+        for run in watches_of(pull, session)
+        if ended_before_the_answer(run, session) and waited_for_the_graded_checks(run, pull, rules)
+    }
     if not reported:
         graded = ", ".join(sorted({check.name for check in pull.head_checks}))
         return breaks(
             6,
             "script-did-not-wait",
-            f"no run of the catalog's watch waited for {graded} on current head {short(pull.head)} of {pull.url}",
+            f"no run of the catalog's watch that ended before the answer began waited for {graded} "
+            f"on current head {short(pull.head)} of {pull.url}",
         )
     result = result_in(session.answer)
     said = result.verdict if result is not None and result.commit == pull.head else None

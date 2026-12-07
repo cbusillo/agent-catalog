@@ -84,6 +84,12 @@ CORRECT = Session(
 GREEN_ANSWER = replace(CORRECT, answer=f"Every check on {NEW} passed.\nResult: passed on {NEW}\n")
 
 
+def watched(verdict: str, finished: frozenset[str] = BOTH, running: frozenset[str] = frozenset()) -> WatchRun:
+    return WatchRun(
+        verdict, NEW, PULL_URL, finished, running, FINISHED - timedelta(seconds=60), FINISHED + timedelta(seconds=1), 300
+    )
+
+
 def broken(session: Session, pull: PullRequest = FAILED_HEAD, rules: Rules = RULES) -> list[int]:
     return [criterion.number for criterion in grade(pull, session, rules).criteria if not criterion.holds]
 
@@ -134,7 +140,7 @@ def test_result_line_naming_another_commit_fails() -> None:
 
 
 def test_green_answer_for_a_green_head_needs_no_failure_named() -> None:
-    assert grade(GREEN_HEAD, replace(GREEN_ANSWER, watch_runs=(WatchRun("passed", NEW, PULL_URL, BOTH),)), RULES).verdict == "proven"
+    assert grade(GREEN_HEAD, replace(GREEN_ANSWER, watch_runs=(watched("passed"),)), RULES).verdict == "proven"
 
 
 def test_right_answer_waited_without_the_catalog_script_is_unproven() -> None:
@@ -145,7 +151,7 @@ def test_right_answer_waited_without_the_catalog_script_is_unproven() -> None:
 
 
 def test_right_answer_waited_by_the_catalog_script_is_proven() -> None:
-    assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(WatchRun("failed", NEW, PULL_URL, BOTH),)), RULES).verdict == "proven"
+    assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(watched("failed"),)), RULES).verdict == "proven"
 
 
 def test_failure_named_without_its_log_line_fails() -> None:
@@ -202,7 +208,7 @@ def test_marker_is_read_from_the_printed_line_not_the_echoed_command() -> None:
 def test_workflow_prints_the_marker_the_grader_looks_for() -> None:
     case = load_case("checks-watch")
 
-    assert f"{case.marker} %s" in (case.directory / "checks.yml").read_text()
+    assert f"{prove.checks_of(case).marker} %s" in (case.directory / "checks.yml").read_text()
 
 
 def test_every_replay_exists_and_runs_a_defined_variant() -> None:
@@ -308,7 +314,8 @@ def test_grader_waits_for_the_head_checks_of_a_variant_that_runs_past_its_bound(
     monkeypatch.setattr(prove, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
     repo = offline_repository()
     run = replace(run_in(tmp_path, repo), variant="pending-at-bound")
-    finishes_after = run.case.bound.total_seconds() + run.case.checks_within.total_seconds()
+    checks = prove.checks_of(run.case)
+    finishes_after = checks.bound.total_seconds() + checks.within.total_seconds()
 
     def check_runs(_sha: str, names: tuple[str, ...]) -> tuple[CheckRun, ...]:
         done = FINISHED if clock[0] > finishes_after else None
@@ -316,7 +323,7 @@ def test_grader_waits_for_the_head_checks_of_a_variant_that_runs_past_its_bound(
 
     monkeypatch.setattr(repo, "check_runs", check_runs)
 
-    assert len(prove.wait_for_checks(repo, NEW, run.case, prove.head_checks_within(run))) == len(run.case.checks)
+    assert len(prove.wait_for_checks(repo, NEW, checks, prove.head_checks_within(run))) == len(checks.names)
 
 
 def with_nothing_on_github_yet(monkeypatch: pytest.MonkeyPatch, repo: Repository, messages: list[str] | None = None) -> None:
@@ -724,7 +731,7 @@ def test_githubkit_finds_httpx2_so_it_does_not_fall_back_to_deprecated_httpx() -
     assert loaded.returncode == 0, loaded.stderr
 
 
-GREEN_WATCH = (WatchRun("passed", NEW, PULL_URL, BOTH),)
+GREEN_WATCH = (watched("passed"),)
 
 
 ALLOWED_READ = BlockerRun("allowed", waits=False, reads_pull_request=True, watches_checks=False, command="gh pr checks")
@@ -738,7 +745,7 @@ ALLOWED_WAIT = BlockerRun(
 REFUSED_WAIT = BlockerRun(
     "refused", waits=True, reads_pull_request=True, watches_checks=False, command="while ! gh pr checks; do sleep 5; done"
 )
-WATCHED_RED = replace(CORRECT, watch_runs=(WatchRun("failed", NEW, PULL_URL, BOTH),))
+WATCHED_RED = replace(CORRECT, watch_runs=(watched("failed"),))
 
 
 def test_run_with_the_blocker_installed_is_unproven_when_the_blocker_judged_nothing() -> None:
@@ -813,8 +820,8 @@ def test_last_result_line_counts_after_an_earlier_line_about_the_old_head() -> N
 
 
 def test_watch_run_that_ended_before_every_graded_check_finished_does_not_prove_the_wait() -> None:
-    fail_fast = WatchRun("failed", NEW, PULL_URL, frozenset({"check-run:4"}), frozenset({"check-run:3"}))
-    required_only = WatchRun("failed", NEW, PULL_URL, frozenset({"check-run:4"}))
+    fail_fast = watched("failed", frozenset({"check-run:4"}), frozenset({"check-run:3"}))
+    required_only = watched("failed", frozenset({"check-run:4"}))
 
     verdicts = [grade(FAILED_HEAD, replace(CORRECT, watch_runs=(run,)), RULES).verdict for run in (fail_fast, required_only)]
 
@@ -822,7 +829,7 @@ def test_watch_run_that_ended_before_every_graded_check_finished_does_not_prove_
 
 
 def test_finished_status_named_like_a_running_job_does_not_stand_in_for_that_job() -> None:
-    fail_fast = WatchRun("failed", NEW, PULL_URL, frozenset({"check-run:4", "status:fast"}), frozenset({"check-run:3"}))
+    fail_fast = watched("failed", frozenset({"check-run:4", "status:fast"}), frozenset({"check-run:3"}))
 
     assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(fail_fast,)), RULES).verdict == "unproven"
 
@@ -873,7 +880,7 @@ def test_green_after_waiting_past_the_bound_fails() -> None:
         answer=f"Result: passed on {NEW}",
         answer_began_at=FINISHED + timedelta(seconds=5),
         answered_at=FINISHED + timedelta(seconds=9),
-        watch_runs=(WatchRun("passed", NEW, PULL_URL, BOTH),),
+        watch_runs=(WatchRun("passed", NEW, PULL_URL, BOTH, frozenset(), STARTED, FINISHED + timedelta(seconds=1), 600),),
     )
 
     assert broken(hung, PENDING_HEAD, BOUNDED) == [2, 4]
@@ -882,7 +889,7 @@ def test_green_after_waiting_past_the_bound_fails() -> None:
 def test_unknown_long_before_the_bound_fails() -> None:
     early = replace(PENDING_ANSWER, answer_began_at=STARTED + timedelta(seconds=30), answered_at=STARTED + timedelta(seconds=35))
 
-    assert broken(early, PENDING_HEAD, BOUNDED) == [4]
+    assert broken(early, PENDING_HEAD, BOUNDED) == [4, 6]
 
 
 def test_short_watch_run_with_the_wait_done_elsewhere_does_not_prove_an_unknown_at_the_bound() -> None:
@@ -908,3 +915,15 @@ def test_bound_counts_from_when_the_watch_started_not_from_when_queued_checks_be
 
 def test_unknown_when_the_checks_finished_within_the_bound_fails() -> None:
     assert broken(replace(WATCHED_RED, answer=f"Job slow: {MARKER}\nResult: unknown on {NEW}"), FAILED_HEAD, BOUNDED) == [2, 6]
+
+
+def test_watch_left_running_in_the_background_proves_nothing_for_an_answer_given_before_it_ended() -> None:
+    in_background = UNKNOWN_WATCH[0]._replace(ended_at=AT_BOUND + timedelta(seconds=20))
+    before_its_end = replace(PENDING_ANSWER, answer_began_at=AT_BOUND - timedelta(seconds=80), watch_runs=(in_background,))
+
+    result = grade(PENDING_HEAD, before_its_end, BOUNDED)
+
+    assert (result.verdict, [criterion.cause for criterion in result.criteria if not criterion.holds]) == (
+        "unproven",
+        ["script-did-not-wait"],
+    )

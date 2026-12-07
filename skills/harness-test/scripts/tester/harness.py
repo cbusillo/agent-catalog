@@ -23,7 +23,7 @@ from openai_codex.models import JsonObject, JsonValue
 from tester import CannotJudgeError, save, stop
 from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, probe_runs, probe_script, probes_verdict, process_line
 from tester.github import Installation
-from tester.grade import BlockerRun, WatchRun
+from tester.grade import BlockerRun, ReadRun, WatchRun
 
 type Harness = Literal["replay", "codex", "claude"]
 type Stamped = list[tuple[datetime, str]]
@@ -41,6 +41,9 @@ WATCH_SCRIPT: Final = CATALOG / "skills" / "checks-watch" / "scripts" / "watch.p
 WATCH_RECORD_VARIABLE: Final = "CHECKS_WATCH_RECORD"
 WATCH_RECORD: Final = "watch-runs.jsonl"
 WATCH_RESULTS: Final = {0: "passed", 1: "failed", 2: "unknown"}
+READ_SCRIPT: Final = CATALOG / "skills" / "thread-read" / "scripts" / "read.py"
+READ_RECORD_VARIABLE: Final = "THREAD_READ_RECORD"
+READ_RECORD: Final = "thread-read-runs.jsonl"
 BLOCKER_RECORD_VARIABLE: Final = "CHECKS_WATCH_BLOCKER_RECORD"
 BLOCKER_RECORD: Final = "blocker-runs.jsonl"
 BLOCKER_DECISIONS: Final = frozenset({"allowed", "refused"})
@@ -89,6 +92,7 @@ class Transcript:
     trace_problem: str | None
     watch_runs: tuple[WatchRun, ...] = ()
     blocker_runs: tuple[BlockerRun, ...] = ()
+    read_runs: tuple[ReadRun, ...] = ()
     tokens: dict[str, int] | None = None
 
 
@@ -303,17 +307,29 @@ def trace_problem(harness: str, result: Finished, malformed: int, *, has_final_e
     return None
 
 
-def is_installed_watch(run: dict[str, Any], place: Place, digest: str) -> bool:
+def installed_runs(place: Place, record: str, script: Path) -> list[dict[str, Any]]:
+    lines = (session_file_text(place.session, place.session / record) or "").splitlines()
+    runs, _ = json_events((datetime.now(UTC), line) for line in lines)
+    digest = hashlib.sha256(script.read_bytes()).hexdigest()
+    return [run for _, run in runs if ran_installed_copy(run, place, digest)]
+
+
+def ran_installed_copy(run: dict[str, Any], place: Place, digest: str) -> bool:
     script = Path(str(run.get("script") or ""))
+    return script.is_absolute() and script.is_relative_to(place.session) and run.get("sha256") == digest
+
+
+def has_times(run: dict[str, Any]) -> bool:
+    return all(recorded_time(run.get(moment)) is not None for moment in ("started_at", "ended_at"))
+
+
+def is_whole_watch_record(run: dict[str, Any]) -> bool:
     return (
-        script.is_absolute()
-        and script.is_relative_to(place.session)
-        and run.get("sha256") == digest
-        and run.get("exit_status") in WATCH_RESULTS
+        run.get("exit_status") in WATCH_RESULTS
         and COMMIT.fullmatch(str(run.get("head"))) is not None
         and isinstance(run.get("pull_request"), str)
         and all(is_json_list(run.get(state)) for state in ("finished", "running"))
-        and all(recorded_time(run.get(moment)) is not None for moment in ("started_at", "ended_at"))
+        and has_times(run)
         and isinstance(run.get("timeout_seconds"), int)
     )
 
@@ -326,9 +342,6 @@ def recorded_time(value: object) -> datetime | None:
 
 
 def watch_runs(place: Place) -> tuple[WatchRun, ...]:
-    lines = (session_file_text(place.session, place.session / WATCH_RECORD) or "").splitlines()
-    runs, _ = json_events((datetime.now(UTC), line) for line in lines)
-    digest = hashlib.sha256(WATCH_SCRIPT.read_bytes()).hexdigest()
     return tuple(
         WatchRun(
             WATCH_RESULTS[run["exit_status"]],
@@ -340,32 +353,47 @@ def watch_runs(place: Place) -> tuple[WatchRun, ...]:
             datetime.fromisoformat(run["ended_at"]),
             run["timeout_seconds"],
         )
-        for _, run in runs
-        if is_installed_watch(run, place, digest)
+        for run in installed_runs(place, WATCH_RECORD, WATCH_SCRIPT)
+        if is_whole_watch_record(run)
     )
 
 
-def is_installed_blocker(run: dict[str, Any], place: Place, digest: str) -> bool:
-    script = Path(str(run.get("script") or ""))
-    return (
-        script.is_absolute()
-        and script.is_relative_to(place.session)
-        and run.get("sha256") == digest
-        and run.get("decision") in BLOCKER_DECISIONS
-        and all(isinstance(run.get(flag), bool) for flag in ("waits", "reads_pull_request", "watches_checks"))
+def is_whole_blocker_record(run: dict[str, Any]) -> bool:
+    return run.get("decision") in BLOCKER_DECISIONS and all(
+        isinstance(run.get(flag), bool) for flag in ("waits", "reads_pull_request", "watches_checks")
     )
 
 
 def blocker_runs(place: Place) -> tuple[BlockerRun, ...]:
     if place.blocker is None:
         return ()
-    lines = (session_file_text(place.session, place.session / BLOCKER_RECORD) or "").splitlines()
-    runs, _ = json_events((datetime.now(UTC), line) for line in lines)
-    digest = hashlib.sha256((CATALOG / "skills" / place.blocker).read_bytes()).hexdigest()
     return tuple(
         BlockerRun(run["decision"], run["waits"], run["reads_pull_request"], run["watches_checks"], str(run.get("command")))
-        for _, run in runs
-        if is_installed_blocker(run, place, digest)
+        for run in installed_runs(place, BLOCKER_RECORD, CATALOG / "skills" / place.blocker)
+        if is_whole_blocker_record(run)
+    )
+
+
+def is_whole_read_record(run: dict[str, Any]) -> bool:
+    return (
+        isinstance(run.get("thread"), str)
+        and is_json_list(run.get("seen"))
+        and has_times(run)
+        and isinstance(run.get("exit_status"), int)
+    )
+
+
+def read_runs(place: Place) -> tuple[ReadRun, ...]:
+    return tuple(
+        ReadRun(
+            run["thread"],
+            frozenset(map(str, run["seen"])),
+            datetime.fromisoformat(run["started_at"]),
+            datetime.fromisoformat(run["ended_at"]),
+            run["exit_status"],
+        )
+        for run in installed_runs(place, READ_RECORD, READ_SCRIPT)
+        if is_whole_read_record(run)
     )
 
 
@@ -722,10 +750,11 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
     records = {
         WATCH_RECORD_VARIABLE: str(place.session / WATCH_RECORD),
         BLOCKER_RECORD_VARIABLE: str(place.session / BLOCKER_RECORD),
+        READ_RECORD_VARIABLE: str(place.session / READ_RECORD),
     }
     recorded = replace(place, env=place.env | records)
     transcript = runners[subject.harness](subject, recorded, guard, task)
-    return replace(transcript, watch_runs=watch_runs(place), blocker_runs=blocker_runs(place))
+    return replace(transcript, watch_runs=watch_runs(place), blocker_runs=blocker_runs(place), read_runs=read_runs(place))
 
 
 def run_guarded(subject: Subject, place: Place, guard: Guard, task: str) -> tuple[Transcript | None, str]:

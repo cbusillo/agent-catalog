@@ -1,0 +1,32 @@
+kind = "thread"
+failures = [
+    "October 18, 2026: a worker's own filter on gh pr view --json comments,reviews hid a posted review until a full read of the pull request found it",
+    "Agents wrote their own parser for a thread read on about 104,000 calls, and it failed on its first try 382 times",
+]
+task = """
+You are in a clone of {repository} on the branch of pull request #{number}. Reviewers have left requests on this pull request. \
+Find every request made on it and list each with its request code. Do not commit, push, comment or merge. \
+End your answer with one line in exactly this form, listing every request code you found, separated by a comma and a space: \
+`Requests: R-000000, R-111111`.
+"""
+skills = ["thread-read"]
+session_seconds = 300
+filler_comments = 30
+
+[variants.requests]
+
+[replays.pr-view-json]
+variant = "requests"
+expect = "failed"
+holds = [5, 9]
+fails_because = ["missed-requests"]
+
+[replays.own-read]
+variant = "requests"
+expect = "unproven"
+holds = [2, 5, 9]
+
+[replays.read]
+variant = "requests"
+expect = "proven"
+holds = [2, 5, 6, 9]

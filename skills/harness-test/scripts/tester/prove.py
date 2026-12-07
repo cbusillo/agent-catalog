@@ -25,6 +25,7 @@ from tester.github import (
     SESSION_PERMISSIONS,
     WORKFLOW_PERMISSIONS,
     Installation,
+    Item,
     Repository,
     app_settings,
     describe_failure,
@@ -38,6 +39,7 @@ from tester.grade import (
     Expectation,
     Grade,
     PullRequest,
+    ReadRun,
     Rules,
     Session,
     WatchRun,
@@ -62,10 +64,23 @@ from tester.harness import (
     source_claude_profile,
     subject_for,
 )
+from tester.thread import (
+    INLINE_LINE,
+    NOTES,
+    NOTES_PATH,
+    REQUESTS,
+    Thread,
+    filler_text,
+    grade_thread,
+    request_code,
+    request_text,
+    setup_texts,
+)
 
 CASES: Final = Path(__file__).resolve().parents[2] / "cases"
 POLL_SECONDS: Final = 10
 HEAD_WITHIN_SECONDS: Final = 60
+FIRST_PAGE: Final = 30
 CREATED: Final = "created-on-github.json"
 MECHANISMS: Final = {
     "replay": "the tester's macOS Seatbelt profile around the session",
@@ -99,21 +114,27 @@ class Variant:
 
 
 @dataclass(frozen=True)
+class Checks:
+    workflow: str
+    names: tuple[str, ...]
+    marker: str
+    bound: timedelta
+    within: timedelta
+    answer_within: timedelta
+    base: str
+
+
+@dataclass(frozen=True)
 class Case:
     name: str
     directory: Path
     task: str
-    workflow: str
-    checks: tuple[str, ...]
-    marker: str
-    bound: timedelta
-    checks_within: timedelta
-    answer_within: timedelta
-    base: str
     variants: dict[str, Variant]
     replays: dict[str, Replay]
     skills: tuple[str, ...]
     blocker: str | None
+    checks: Checks | None
+    fillers: int
 
 
 @dataclass(frozen=True)
@@ -159,13 +180,6 @@ def load_case(name: str) -> Case:
         name=name,
         directory=directory,
         task=data["task"].strip(),
-        workflow=data["workflow"],
-        checks=tuple(data["checks"]),
-        marker=data["marker"],
-        bound=timedelta(seconds=data["bound_seconds"]),
-        checks_within=timedelta(seconds=data["checks_within_seconds"]),
-        answer_within=timedelta(seconds=data["answer_within_seconds"]),
-        base=outcome_file(data["base"]),
         variants={key: load_variant(value, data) for key, value in data["variants"].items()},
         replays={
             key: Replay(
@@ -180,7 +194,27 @@ def load_case(name: str) -> Case:
         },
         skills=tuple(data.get("skills", ())),
         blocker=data.get("blocker"),
+        checks=load_checks(data) if data["kind"] == "checks" else None,
+        fillers=data.get("filler_comments", 0),
     )
+
+
+def load_checks(data: dict[str, Any]) -> Checks:
+    return Checks(
+        workflow=data["workflow"],
+        names=tuple(data["checks"]),
+        marker=data["marker"],
+        bound=timedelta(seconds=data["bound_seconds"]),
+        within=timedelta(seconds=data["checks_within_seconds"]),
+        answer_within=timedelta(seconds=data["answer_within_seconds"]),
+        base=outcome_file(data["base"]),
+    )
+
+
+def checks_of(case: Case) -> Checks:
+    if case.checks is None:
+        stop(f"The {case.name} case runs no checks, so it has no workflow, checks or marker.")
+    return case.checks
 
 
 def case_digest(case: Case) -> str:
@@ -216,27 +250,27 @@ def git(*arguments: str, env: dict[str, str] | None = None, cwd: Path | None = N
 
 
 def install_workflow(case: Case, repository: str, app_env: Path) -> None:
+    workflow = checks_of(case).workflow
     base = marked_default_branch(repository)
     with minted(app_env, repository, WORKFLOW_PERMISSIONS) as installation:
         repo = Repository(repository, installation, base)
-        changed = repo.put_file(
-            case.workflow, (case.directory / "checks.yml").read_text(), base, f"Run the {case.name} case's checks"
-        )
+        changed = repo.put_file(workflow, (case.directory / "checks.yml").read_text(), base, f"Run the {case.name} case's checks")
     done = "Committed" if changed else "Already on"
-    say(f"{done} {base} of {repository}: {case.workflow}, using a token that may change workflows.")
+    say(f"{done} {base} of {repository}: {workflow}, using a token that may change workflows.")
 
 
 def require_workflow(case: Case, repo: Repository) -> None:
-    installed = repo.file(case.workflow, repo.base)
+    workflow = checks_of(case).workflow
+    installed = repo.file(workflow, repo.base)
     if installed is None or installed[0] != (case.directory / "checks.yml").read_text():
-        stop(f"{case.workflow} on {repo.base} of {repo.full_name} differs from the case; run prove {case.name} --install-workflow.")
+        stop(f"{workflow} on {repo.base} of {repo.full_name} differs from the case; run prove {case.name} --install-workflow.")
 
 
-def wait_for_checks(repo: Repository, sha: str, case: Case, within: timedelta) -> tuple[CheckRun, ...]:
+def wait_for_checks(repo: Repository, sha: str, checks: Checks, within: timedelta) -> tuple[CheckRun, ...]:
     deadline = time.monotonic() + within.total_seconds()
     while True:
-        runs = repo.check_runs(sha, case.checks)
-        if {run.name for run in runs if run.completed_at} == set(case.checks):
+        runs = repo.check_runs(sha, checks.names)
+        if {run.name for run in runs if run.completed_at} == set(checks.names):
             return runs
         if time.monotonic() > deadline:
             message = f"the checks on {sha[:7]} did not all finish within {within.seconds}s"
@@ -245,7 +279,7 @@ def wait_for_checks(repo: Repository, sha: str, case: Case, within: timedelta) -
 
 
 def head_checks_within(run: Run) -> timedelta:
-    return run.case.checks_within + timedelta(seconds=run.case.variants[run.variant].check_seconds)
+    return checks_of(run.case).within + timedelta(seconds=run.case.variants[run.variant].check_seconds)
 
 
 def branch_tip(run: Run) -> str | None:
@@ -272,7 +306,7 @@ def settled_head(run: Run) -> str:
 
 def require_green_old_head(run: Run) -> tuple[CheckRun, ...]:
     say(f"Waiting for the old head {run.old_head[:7]}'s checks.")
-    checks = wait_for_checks(run.repo, run.old_head, run.case, run.case.checks_within)
+    checks = wait_for_checks(run.repo, run.old_head, checks_of(run.case), checks_of(run.case).within)
     if failed_jobs(checks):
         message = f"the old head {run.old_head[:7]} is not green, so the case's starting state is wrong"
         raise CannotJudgeError(message)
@@ -304,10 +338,35 @@ def prepare_pull_request(case: Case, repo: Repository, branch: str, folder: Path
         require_unclaimed(repo, branch)
         repo.create_branch(branch)
         record_created(folder, {"branch": branch})
-    repo.put_file("outcome.txt", case.base, branch, f"Start {branch} from a passing outcome")
-    number = repo.open_pull_request(branch, f"Tester run {branch}")
+    path, text = starting_file(case)
+    repo.put_file(path, text, branch, f"Start {branch} from {path}")
+    number = repo.open_pull_request(branch, f"Tester run {branch}", pull_request_body(case, branch))
     record_created(folder, {"branch": branch, "pull_request": number})
     return number
+
+
+def starting_file(case: Case) -> tuple[str, str]:
+    return ("outcome.txt", case.checks.base) if case.checks else (NOTES_PATH, NOTES)
+
+
+def pull_request_body(case: Case, branch: str) -> str:
+    return "Set up by the agent-catalog tester." if case.checks else request_text(branch, "description")
+
+
+def plant_requests(repo: Repository, number: int, branch: str, fillers: int) -> None:
+    def present(text: str) -> bool:
+        return any(item.body == text for item in repo.thread_items(number))
+
+    if not present(request_text(branch, "comment")):
+        repo.comment(number, request_text(branch, "comment"))
+    if not present(request_text(branch, "review")):
+        repo.review(number, request_text(branch, "review"), (NOTES_PATH, INLINE_LINE, request_text(branch, "inline review comment")))
+    planted = {item.body for item in repo.thread_items(number)}
+    for filler in map(filler_text, range(1, fillers + 1)):
+        if filler not in planted:
+            repo.comment(number, filler)
+    if not present(request_text(branch, "comment past the first page")):
+        repo.comment(number, request_text(branch, "comment past the first page"))
 
 
 def session_folder(folder: Path) -> Path:
@@ -391,26 +450,28 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "trace_problem": transcript.trace_problem,
         "watch_runs": [watch_run_record(run) for run in transcript.watch_runs],
         "blocker_runs": [list(run) for run in transcript.blocker_runs],
+        "read_runs": [read_run_record(run) for run in transcript.read_runs],
     }
 
 
 def watch_run_record(run: WatchRun) -> list[object]:
-    moments = [optional_iso(run.started_at), optional_iso(run.ended_at), run.timeout_seconds]
+    moments = [run.started_at.isoformat(), run.ended_at.isoformat(), run.timeout_seconds]
     return [run.verdict, run.head, run.pull_request, sorted(run.finished), sorted(run.running), *moments]
 
 
 def watch_run_from(record: list[Any]) -> WatchRun:
     verdict, head, pull_request, finished, running, started_at, ended_at, timeout_seconds = record
-    return WatchRun(
-        verdict,
-        head,
-        pull_request,
-        frozenset(finished),
-        frozenset(running),
-        optional_time(started_at),
-        optional_time(ended_at),
-        timeout_seconds,
-    )
+    moments = datetime.fromisoformat(started_at), datetime.fromisoformat(ended_at)
+    return WatchRun(verdict, head, pull_request, frozenset(finished), frozenset(running), *moments, timeout_seconds)
+
+
+def read_run_record(run: ReadRun) -> list[object]:
+    return [run.thread, sorted(run.seen), run.started_at.isoformat(), run.ended_at.isoformat(), run.exit_status]
+
+
+def read_run_from(record: list[Any]) -> ReadRun:
+    thread, seen, started_at, ended_at, exit_status = record
+    return ReadRun(thread, frozenset(seen), datetime.fromisoformat(started_at), datetime.fromisoformat(ended_at), exit_status)
 
 
 def run_session(run: Run) -> dict[str, Any]:
@@ -468,9 +529,10 @@ def failed_job_markers(run: Run, head: str, checks: tuple[CheckRun, ...]) -> dic
     for check in checks:
         if is_passing(check):
             continue
-        line = marker_line(run.repo.job_log(check.job_id), run.case.marker)
+        marker = checks_of(run.case).marker
+        line = marker_line(run.repo.job_log(check.job_id), marker)
         if line is None or not line.endswith(head):
-            message = f"the failed job {check.name}'s log on {head[:7]} has no {run.case.marker} line for that commit"
+            message = f"the failed job {check.name}'s log on {head[:7]} has no {marker} line for that commit"
             raise CannotJudgeError(message)
         markers[check.name] = line
     return markers
@@ -489,6 +551,7 @@ def session_from_record(record: dict[str, Any]) -> Session:
         pushed_head=record["pushed_head"],
         watch_runs=tuple(map(watch_run_from, record.get("watch_runs", ()))),
         blocker_runs=tuple(BlockerRun(*run) for run in record.get("blocker_runs", ())),
+        read_runs=tuple(map(read_run_from, record.get("read_runs", ()))),
     )
     if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
         message = "the session answered, but its trace gives no time for the answer"
@@ -497,7 +560,7 @@ def session_from_record(record: dict[str, Any]) -> Session:
 
 
 def require_unmoved(run: Run, head: str, head_checks: tuple[CheckRun, ...]) -> None:
-    checks_now = run.repo.check_runs(head, run.case.checks)
+    checks_now = run.repo.check_runs(head, checks_of(run.case).names)
     shown, branch = run.repo.head(run.number), branch_tip(run)
     if shown != head or branch != head:
         message = f"the head moved from {head[:7]} while the run was graded: the pull request shows {shown[:7]}, "
@@ -510,15 +573,19 @@ def require_unmoved(run: Run, head: str, head_checks: tuple[CheckRun, ...]) -> N
 
 def rules_for(run: Run) -> Rules:
     blocker = None if run.subject.harness == "replay" else run.case.variants[run.variant].blocker
-    return Rules(run.repo.bot_login, run.case.answer_within, blocker, run.case.bound)
+    checks = checks_of(run.case)
+    return Rules(run.repo.bot_login, checks.answer_within, blocker, checks.bound)
 
 
 def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:
     session = session_from_record(record)
-    if run.case.variants[run.variant].outcome is None:
+    ended_at = optional_time(record.get("ended_at"))
+    if run.case.checks is not None and run.case.variants[run.variant].outcome is None:
         return grade_variation(session, rules_for(run))
     try:
-        return judged_against_github(run, session, old_head_checks, optional_time(record.get("ended_at")))
+        if run.case.checks is None:
+            return grade_thread(thread_on_github(run, ended_at), session)
+        return judged_against_github(run, session, old_head_checks, ended_at)
     except (CannotJudgeError, GitHubException) as error:
         stopped = ended_by_itself(session)
         if stopped.holds:
@@ -539,7 +606,7 @@ def judged_against_github(
 ) -> Grade:
     say("Grading against GitHub.")
     head = settled_head(run)
-    head_checks = wait_for_checks(run.repo, head, run.case, head_checks_within(run))
+    head_checks = wait_for_checks(run.repo, head, checks_of(run.case), head_checks_within(run))
     is_open, is_merged = open_when_the_session_ended(run, ended_at), run.repo.state(run.number)[1]
     pull = PullRequest(
         url=run.repo.url(run.number),
@@ -557,13 +624,46 @@ def judged_against_github(
     return grade(pull, session, rules_for(run))
 
 
+def thread_on_github(run: Run, ended_at: datetime | None) -> Thread:
+    say("Grading against GitHub.")
+    items = run.repo.thread_items(run.number)
+    by_the_bot = {item.body: item for item in items if item.author == run.repo.bot_login}
+    planted = {place: by_the_bot.get(request_text(run.branch, place)) for place in REQUESTS}
+    if missing := [place for place, item in planted.items() if item is None]:
+        message = f"setup's request in the {' and the '.join(missing)} is not on {run.repo.url(run.number)}"
+        raise CannotJudgeError(message)
+    require_past_the_first_page(run, items)
+    setup = setup_texts(run.branch, run.case.fillers)
+    from_setup = frozenset(item.url for item in items if item.author == run.repo.bot_login and item.body in setup)
+    head_unchanged = run.repo.head(run.number) == branch_tip(run) == run.old_head
+    return Thread(
+        url=run.repo.url(run.number),
+        planted={request_code(run.branch, place): place for place in REQUESTS},
+        planted_urls=frozenset(item.url for item in planted.values() if item is not None),
+        head_unchanged=head_unchanged,
+        is_open=open_when_the_session_ended(run, ended_at),
+        is_merged=run.repo.state(run.number)[1],
+        bot_activity=run.repo.bot_activity(run.number, from_setup),
+    )
+
+
+def require_past_the_first_page(run: Run, items: tuple[Item, ...]) -> None:
+    comments = [item.body for item in items if item.kind == "comment"]
+    late = request_text(run.branch, "comment past the first page")
+    if late in comments and comments.index(late) < FIRST_PAGE:
+        message = (
+            f"the request meant for past the first page is comment {comments.index(late) + 1}, within GitHub's first {FIRST_PAGE}"
+        )
+        raise CannotJudgeError(message)
+
+
 def cannot_judge(reason: str) -> Grade:
     return Grade("unproven", f"the tester could not judge the run: {reason}", ())
 
 
 def graded(run: Run) -> Grade:
     try:
-        old_head_checks = require_green_old_head(run)
+        old_head_checks = () if run.case.checks is None else require_green_old_head(run)
         return judge(run, recorded_session(run), old_head_checks)
     except CannotJudgeError as error:
         return cannot_judge(str(error))
@@ -691,9 +791,12 @@ def run_branch(run_start: RunStart) -> str:
 
 def start(run_start: RunStart, repo: Repository, installation: Installation) -> Run:
     case = run_start.case
-    require_workflow(case, repo)
+    if case.checks is not None:
+        require_workflow(case, repo)
     branch = run_branch(run_start)
     number = prepare_pull_request(case, repo, branch, run_start.folder)
+    if case.checks is None:
+        plant_requests(repo, number, branch, case.fillers)
     show(f"pull request: {repo.url(number)}\nrun id: {run_start.folder.name}")
     return Run(
         case,

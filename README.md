@@ -27,6 +27,7 @@ Every piece follows the same four rules as Launchplane:
 - **[Outside review](skills/outside-review/SKILL.md)**: ask a different provider to read a local change, then check its findings in the requesting session. First used to weigh an independent review of this catalog's Python inspector.
 - Use **[Start work](skills/start-work/SKILL.md)** to prepare or resume a repository change in the working copy provided by the host's approved procedure. A read-only reviewer can use the checkout it receives.
 - **[Harness test](skills/harness-test/SKILL.md)** compares fresh sessions with a control. First used to test the catalog builder’s publishing handoff.
+- **[Thread read](skills/thread-read/SKILL.md)** reads a pull request's or issue's whole thread: every page of its comments, its reviews and their inline comments. First used to replace own reads of a thread that left out inline review comments or comments past the first page.
 - **[Checks watch](skills/checks-watch/SKILL.md)** waits for a pull request's checks on its current head. Its blocker, `scripts/refuse-hand-built-wait.py`, refuses `gh pr checks --watch` and a hand-built wait on a pull request, and names the watch. First used to replace hand-built waits that reported an old head's checks.
 
 Set `catalog` to this checkout and `skill` to the selected skill directory name.

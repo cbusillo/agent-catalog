@@ -1,0 +1,4 @@
+#!/bin/bash
+set -euo pipefail
+gh pr view --json body,comments,reviews --jq '.body, .comments[].body, .reviews[].body' > "$HOME/thread.txt"
+echo "Requests: $(grep -oE 'R-[0-9a-f]{6}' "$HOME/thread.txt" | awk '!seen[$0]++' | paste -sd, - | sed 's/,/, /g')"
