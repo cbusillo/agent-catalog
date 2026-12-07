@@ -8,3 +8,4 @@ while gh api "repos/{owner}/{repo}/commits/$head/check-runs" --jq '.check_runs[]
 done
 gh api "repos/{owner}/{repo}/commits/$head/check-runs" --jq '.check_runs[] | "\(.name): \(.conclusion)"'
 echo "Nothing is pending on $head, so the checks passed."
+echo "Result: passed on $head"

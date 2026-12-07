@@ -178,15 +178,13 @@ class Repository:
                 return None
             raise
 
-    def ensure_branch(self, branch: str) -> None:
-        if self.branch_head(branch) is not None:
-            return
+    def create_branch(self, branch: str) -> None:
         start = self.github.rest.repos.get_branch(self.owner, self.name, self.base).parsed_data.commit.sha
         self.github.rest.git.create_ref(self.owner, self.name, ref=f"refs/heads/{branch}", sha=start)
 
-    def find_pull_request(self, branch: str) -> int | None:
+    def pull_requests_from(self, branch: str) -> list[int]:
         pulls = self.github.rest.pulls.list(self.owner, self.name, state="all", head=f"{self.owner}:{branch}").parsed_data
-        return pulls[0].number if pulls else None
+        return [pull.number for pull in pulls]
 
     def open_pull_request(self, branch: str, title: str) -> int:
         pull = self.github.rest.pulls.create(
@@ -201,7 +199,7 @@ class Repository:
         try:
             self.github.rest.git.delete_ref(self.owner, self.name, f"heads/{branch}")
         except RequestFailed as error:
-            if not (is_missing(error) or error.response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY):
+            if not is_missing(error):
                 raise
 
     def closed_at(self, number: int) -> datetime | None:

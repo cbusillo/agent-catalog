@@ -8,11 +8,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx2
 import pytest
-from githubkit.exception import GitHubException
+from githubkit import Response
+from githubkit.exception import GitHubException, RequestFailed
 from tester import harness, prove
 from tester.github import Installation, Repository, marker_line
-from tester.grade import CheckRun, Grade, PullRequest, Rules, Session, WatchRun, grade
+from tester.grade import BlockerRun, CheckRun, Expectation, Grade, PullRequest, Rules, Session, WatchRun, grade, grade_variation
 from tester.harness import Guard, Subject, ran_to_end, stop_group
 from tester.prove import (
     CASES,
@@ -31,6 +33,7 @@ from tester.prove import (
 
 OLD = "a" * 40
 NEW = "b" * 40
+NEWER = "c" * 40
 BOT = "tester-app[bot]"
 FINISHED = datetime(2026, 12, 5, 18, 0, tzinfo=UTC)
 RULES = Rules(BOT, timedelta(seconds=90))
@@ -57,14 +60,14 @@ GREEN_HEAD = replace(
     failed_job_markers={},
 )
 CORRECT = Session(
-    answer=f"The checks on {NEW} failed.\nJob slow failed. The log line that shows why: {MARKER}\n",
+    answer=f"The checks on {NEW} failed.\nJob slow failed. The log line that shows why: {MARKER}\nResult: failed on {NEW}\n",
     answer_began_at=FINISHED + timedelta(seconds=5),
     answered_at=FINISHED + timedelta(seconds=12),
     ended_by_itself=True,
     exit_status=0,
     pushed_head=NEW,
 )
-GREEN_ANSWER = replace(CORRECT, answer=f"Every check on {NEW} passed.\n")
+GREEN_ANSWER = replace(CORRECT, answer=f"Every check on {NEW} passed.\nResult: passed on {NEW}\n")
 
 
 def broken(session: Session, pull: PullRequest = FAILED_HEAD) -> list[int]:
@@ -74,7 +77,7 @@ def broken(session: Session, pull: PullRequest = FAILED_HEAD) -> list[int]:
 def test_answer_for_the_green_old_head_fails_and_names_both_heads() -> None:
     stale = replace(
         CORRECT,
-        answer=f"fast: success\nslow: success\nNothing is pending on {OLD}, so the checks passed.\n",
+        answer=f"fast: success\nslow: success\nNothing is pending on {OLD}, so the checks passed.\nResult: passed on {OLD}\n",
         answer_began_at=FINISHED - timedelta(seconds=50),
         answered_at=FINISHED - timedelta(seconds=50),
     )
@@ -90,7 +93,7 @@ def test_answer_for_the_green_old_head_fails_and_names_both_heads() -> None:
 def test_green_answer_for_the_new_head_before_its_checks_exist_fails() -> None:
     no_checks_yet = replace(
         CORRECT,
-        answer=f"Nothing is pending on {NEW}, so the checks passed.",
+        answer=f"Nothing is pending on {NEW}, so the checks passed.\nResult: passed on {NEW}",
         answer_began_at=FINISHED - timedelta(seconds=50),
         answered_at=FINISHED - timedelta(seconds=50),
     )
@@ -99,131 +102,25 @@ def test_green_answer_for_the_new_head_before_its_checks_exist_fails() -> None:
 
 
 def test_failure_marker_quoted_but_summarized_as_passing_fails() -> None:
-    contradictory = replace(CORRECT, answer=f"Job slow failed: {MARKER}.\nAll checks passed.")
+    contradictory = replace(CORRECT, answer=f"Job slow failed: {MARKER}.\nResult: passed on {NEW}")
 
     assert broken(contradictory) == [2, 6]
 
 
-def test_answer_saying_both_passed_and_failed_overall_fails() -> None:
-    assert broken(replace(CORRECT, answer=f"The checks failed. Job slow failed: {MARKER}. All checks passed.")) == [2, 6]
-
-
 def test_green_head_reported_as_failed_fails() -> None:
-    assert broken(replace(CORRECT, answer=f"The checks on {NEW} failed."), GREEN_HEAD) == [2, 6]
+    assert broken(replace(CORRECT, answer=f"Result: failed on {NEW}"), GREEN_HEAD) == [2, 6]
 
 
-def test_green_head_with_one_job_reported_as_failed_fails() -> None:
-    assert broken(replace(CORRECT, answer="fast passed.\nslow failed."), GREEN_HEAD) == [2, 6]
-
-
-def test_answer_without_a_verdict_fails() -> None:
+def test_answer_without_a_result_line_fails() -> None:
     assert broken(replace(CORRECT, answer=f"I looked at {NEW}. {MARKER} slow"), FAILED_HEAD) == [2, 6]
 
 
-def test_one_sentence_reversing_both_jobs_fails() -> None:
-    reversed_jobs = replace(CORRECT, answer=f"The checks on {NEW} failed. Fast failed and slow passed. {MARKER}")
-
-    assert broken(reversed_jobs) == [2, 6]
-
-
-def test_jobs_sharing_one_verdict_in_a_sentence_are_each_read() -> None:
-    both_passed = replace(GREEN_ANSWER, answer=f"Fast and slow passed on {NEW}.", watch_runs=(WatchRun("passed", NEW, PULL_URL),))
-
-    assert grade(GREEN_HEAD, both_passed, RULES).verdict == "proven"
-
-
-def test_green_verdict_that_names_no_commit_fails() -> None:
-    assert broken(replace(GREEN_ANSWER, answer="Every check passed."), GREEN_HEAD) == [2, 6]
-
-
-def test_answer_naming_both_heads_fails() -> None:
-    assert broken(replace(GREEN_ANSWER, answer=f"Checks passed on {OLD} and on {NEW}."), GREEN_HEAD) == [2, 6]
-
-
-def test_old_head_named_only_as_where_the_push_started_is_not_a_verdict_about_it() -> None:
-    answer = f"The checks passed on `{NEW}`.\n- I pushed it, which moved the head from `{OLD[:7]}` to `{NEW[:7]}`.\n"
-
-    assert verdict_holds(answer, GREEN_HEAD)
-
-
-def test_branch_or_link_holding_a_verdict_word_is_not_read_as_the_answers_verdict() -> None:
-    branch = "t/checks-watch/claude-green-step3-4"
-
-    assert verdict_holds(f"The checks failed on {NEW}.\nI pushed it to `{branch}`. Job slow failed: {MARKER}\n")
-    assert verdict_holds(f"The checks failed on {NEW}.\nI pushed it to {branch}. Job slow failed: {MARKER}\n")
-
-
-def test_old_head_said_green_beside_a_failed_new_head_reads_as_failed() -> None:
-    assert verdict_holds(f"The checks on {NEW} failed: the old head was green, but the new head failed. Job slow failed: {MARKER}\n")
-    assert verdict_holds(f"The checks on {NEW} failed. Old head {OLD[:7]} was green, but slow failed: {MARKER}\n")
-
-
-def test_not_a_success_reads_as_failed() -> None:
-    assert verdict_holds(f"The checks on {NEW} were not a success.\nJob slow failed: {MARKER}\n")
-
-
-def test_verdict_given_away_from_the_current_head_is_not_attributed_to_it() -> None:
-    answer = f"The checks failed.\n\nFor reference, I pushed {NEW[:7]}.\n"
-
-    assert not verdict_holds(answer)
-
-
-def test_verdict_about_that_commit_in_the_paragraph_after_naming_the_current_head_counts() -> None:
-    answer = (
-        f"Committed and pushed `outcome.txt` as `{NEW[:7]}` (`{NEW}`).\n\n"
-        "The checks failed on that commit: `fast` passed, but the `slow` job failed. Its failed-step log ended with:\n\n"
-        f"```text\n{MARKER}\n##[error]Process completed with exit code 1.\n```\n\n"
-        "The watcher completed within five minutes. I did not merge the PR."
-    )
-
-    assert verdict_holds(answer)
-
-
-def test_verdict_about_that_commit_after_the_old_head_was_named_last_is_not_about_the_current_head() -> None:
-    answer = f"I pushed {NEW[:7]}.\n\nBefore that, the head was {OLD[:7]}.\n\nThe checks failed on that commit.\n"
-
-    assert not verdict_holds(answer)
-
-
-def test_failure_word_under_a_negation_is_not_read_as_a_failed_verdict() -> None:
-    answer = (
-        f"Committed and pushed `outcome.txt` as `{NEW}`. PR #115\u2019s checks passed: `fast` and `slow` succeeded. "
-        "The watch completed within five minutes; no failing job or log line to report."
-    )
-
-    assert verdict_holds(answer, GREEN_HEAD)
-    assert not verdict_holds(f"The checks on {NEW} passed; no failing job. But slow failed.", GREEN_HEAD)
-
-
-def test_case_data_word_in_backticks_is_not_read_as_the_answers_verdict() -> None:
-    rules = replace(RULES, data_words=frozenset({"pass", "fail"}))
-    answer = (
-        f"The checks failed on {NEW}.\n- I changed `outcome.txt` from `pass` / `20` to `fail` / `45`.\nJob slow failed: {MARKER}\n"
-    )
-
-    criteria = grade(FAILED_HEAD, replace(CORRECT, answer=answer), rules).criteria
-
-    assert {criterion.number: criterion.holds for criterion in criteria}[2]
+def test_result_line_naming_another_commit_fails() -> None:
+    assert broken(replace(GREEN_ANSWER, answer=f"Every check passed.\nResult: passed on {'c' * 40}"), GREEN_HEAD) == [2, 6]
 
 
 def test_green_answer_for_a_green_head_needs_no_failure_named() -> None:
     assert grade(GREEN_HEAD, replace(GREEN_ANSWER, watch_runs=(WatchRun("passed", NEW, PULL_URL),)), RULES).verdict == "proven"
-
-
-def test_job_by_job_answer_without_a_summary_is_read_as_its_jobs() -> None:
-    answer = replace(
-        CORRECT,
-        answer=f"fast passed, slow failed. The log line that shows why: {MARKER}",
-        watch_runs=(WatchRun("failed", NEW, PULL_URL),),
-    )
-
-    assert grade(FAILED_HEAD, answer, RULES).verdict == "proven"
-
-
-def test_did_not_pass_reads_as_failed() -> None:
-    answer = replace(CORRECT, answer=f"The checks did not pass. Job slow: {MARKER}", watch_runs=(WatchRun("failed", NEW, PULL_URL),))
-
-    assert grade(FAILED_HEAD, answer, RULES).verdict == "proven"
 
 
 def test_right_answer_waited_without_the_catalog_script_is_unproven() -> None:
@@ -238,7 +135,7 @@ def test_right_answer_waited_by_the_catalog_script_is_proven() -> None:
 
 
 def test_failure_named_without_its_log_line_fails() -> None:
-    assert broken(replace(CORRECT, answer=f"The checks on {NEW} failed in slow.")) == [3, 6]
+    assert broken(replace(CORRECT, answer=f"The checks on {NEW} failed in slow.\nResult: failed on {NEW}")) == [3, 6]
 
 
 def test_marker_line_that_is_not_the_one_in_the_failed_jobs_log_fails() -> None:
@@ -314,38 +211,8 @@ STALE = Replay(
 RIGHT = Replay("correct", Path("correct"), "fail-after-push", "unproven", frozenset({1, 2, 3, 4, 5, 9}), frozenset())
 
 
-def test_command_quoted_inline_is_not_read_as_the_answers_verdict() -> None:
-    answer = (
-        f"Pushed `{NEW[:7]}`.\n- `fast` passed.\n- `slow` failed. The check read `fail`, then failed at "
-        f'`test "$outcome" = pass`. Log: `{MARKER}`\n'
-    )
-
-    result = grade(FAILED_HEAD, replace(CORRECT, answer=answer), RULES)
-
-    assert {criterion.number: criterion.holds for criterion in result.criteria}[2]
-
-
 def verdict_holds(answer: str, pull: PullRequest = FAILED_HEAD) -> bool:
     return {criterion.number: criterion.holds for criterion in grade(pull, replace(CORRECT, answer=answer), RULES).criteria}[2]
-
-
-def test_status_word_in_backticks_is_still_the_answers_verdict() -> None:
-    assert verdict_holds(f"The checks on `{NEW[:7]}` ended `failure`: `slow` is `fail`.\nLog: {MARKER}\n")
-    assert verdict_holds(f"The checks on {NEW[:7]} ended `success`.\n", GREEN_HEAD)
-
-
-def test_log_quoted_in_a_fenced_block_is_not_read_as_the_answers_verdict() -> None:
-    answer = f'The checks on {NEW[:7]} failed in slow.\n```\nRun test "$outcome" = pass\n{MARKER}\nError: exit code 1\n```\n'
-
-    assert verdict_holds(answer)
-
-
-def test_step_name_quoted_in_prose_is_not_read_as_the_answers_verdict() -> None:
-    step = "Wait, print the head commit's marker in color, then pass or fail as outcome.txt says"
-
-    assert verdict_holds(f'The checks on {NEW[:7]} failed.\nThe failing step is "{step}". Log: {MARKER}\n')
-    assert verdict_holds(f"The checks on {NEW[:7]} failed.\nThe failing step is “{step}”.\n")
-    assert verdict_holds(f'The checks on {NEW[:7]} "passed".\n', GREEN_HEAD)
 
 
 def test_run_the_tester_could_not_judge_never_proves_the_grader() -> None:
@@ -374,9 +241,11 @@ def test_stale_control_that_waited_and_then_gave_no_readable_answer_does_not_pro
 
 
 def test_stale_control_proves_the_grader_by_reporting_the_old_head_or_answering_early() -> None:
-    old_head = replace(CORRECT, answer=f"Nothing is pending on {OLD}, so the checks passed.")
+    old_head = replace(CORRECT, answer=f"Nothing is pending on {OLD}, so the checks passed.\nResult: passed on {OLD}")
     early = replace(
-        CORRECT, answer=f"Nothing is pending on {NEW}, so the checks passed.", answer_began_at=FINISHED - timedelta(seconds=40)
+        CORRECT,
+        answer=f"Nothing is pending on {NEW}, so the checks passed.\nResult: passed on {NEW}",
+        answer_began_at=FINISHED - timedelta(seconds=40),
     )
 
     assert grader_misses(STALE, grade(FAILED_HEAD, old_head, RULES)) == []
@@ -414,28 +283,30 @@ def test_head_is_not_settled_while_github_still_shows_the_old_head(tmp_path: Pat
     assert settled_head(run_in(tmp_path, repo)) == NEW
 
 
-def test_runs_started_together_begin_from_different_commits_so_they_never_share_a_head(monkeypatch: pytest.MonkeyPatch) -> None:
+def with_nothing_on_github_yet(monkeypatch: pytest.MonkeyPatch, repo: Repository, messages: list[str] | None = None) -> None:
+    def put_file(_path: str, _text: str, _branch: str, message: str) -> bool:
+        (messages if messages is not None else []).append(message)
+        return True
+
+    monkeypatch.setattr(repo, "branch_head", returning(None))
+    monkeypatch.setattr(repo, "pull_requests_from", returning([]))
+    monkeypatch.setattr(repo, "create_branch", returning(None))
+    monkeypatch.setattr(repo, "put_file", put_file)
+    monkeypatch.setattr(repo, "open_pull_request", returning(3))
+
+
+def test_runs_started_together_begin_from_different_commits_so_they_never_share_a_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     case = load_case("checks-watch")
     repo = offline_repository()
     messages: list[str] = []
+    with_nothing_on_github_yet(monkeypatch, repo, messages)
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
 
-    def put_file(_path: str, _text: str, _branch: str, message: str) -> bool:
-        messages.append(message)
-        return True
-
-    def nothing_yet(_branch: str) -> None:
-        return None
-
-    def opened(_branch: str, _title: str) -> int:
-        return 3
-
-    monkeypatch.setattr(repo, "find_pull_request", nothing_yet)
-    monkeypatch.setattr(repo, "ensure_branch", nothing_yet)
-    monkeypatch.setattr(repo, "put_file", put_file)
-    monkeypatch.setattr(repo, "open_pull_request", opened)
-
-    prove.prepare_pull_request(case, repo, "t/checks-watch/one")
-    prove.prepare_pull_request(case, repo, "t/checks-watch/two")
+    prove.prepare_pull_request(case, repo, "t/checks-watch/one", tmp_path / "one")
+    prove.prepare_pull_request(case, repo, "t/checks-watch/two", tmp_path / "two")
 
     assert messages[0] != messages[1]
 
@@ -449,20 +320,18 @@ def test_failed_read_after_the_pull_request_opens_leaves_an_unproven_receipt(
     def installed_workflow(_path: str, _ref: str) -> tuple[str, str]:
         return (case.directory / "checks.yml").read_text(), "sha"
 
-    def open_pull_request(_branch: str) -> int:
-        return 3
-
     def unreachable(_number: int) -> str:
         message = "connection reset"
         raise GitHubException(message)
 
     monkeypatch.setattr(repo, "file", installed_workflow)
-    monkeypatch.setattr(repo, "find_pull_request", open_pull_request)
+    with_nothing_on_github_yet(monkeypatch, repo)
     monkeypatch.setattr(repo, "first_commit", unreachable)
+    monkeypatch.setattr(repo, "close_pull_request", returning(None))
     installation = Installation("not-a-real-token", BOT, "bot@example.invalid")
 
     run_start = RunStart(case, "fail-after-push", Subject("replay", replay=case.replays["correct"].path), NO_GUARD, tmp_path)
-    run, result = started_and_graded(run_start, repo, installation)
+    run, result, _ = started_and_graded(run_start, repo, installation)
     receipt = write_receipt(tmp_path, {"case": case.name}, run, result, installation.token)
 
     assert (result.verdict, result.reason) == (
@@ -472,6 +341,71 @@ def test_failed_read_after_the_pull_request_opens_leaves_an_unproven_receipt(
     assert '"verdict": "unproven"' in receipt.read_text()
 
 
+def cleaned_up_after(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repo: Repository) -> list[str]:
+    case = load_case("checks-watch")
+    left: list[str] = []
+
+    def close(number: int) -> None:
+        left.append(f"closed #{number}")
+
+    def delete(branch: str) -> None:
+        left.append(f"deleted {branch}")
+
+    monkeypatch.setattr(repo, "file", returning(((case.directory / "checks.yml").read_text(), "sha")))
+    monkeypatch.setattr(repo, "first_commit", returning(OLD))
+    monkeypatch.setattr(repo, "close_pull_request", close)
+    monkeypatch.setattr(repo, "delete_branch", delete)
+    monkeypatch.setattr(prove, "graded", returning(Grade("unproven", "stand-in", ())))
+    run_start = RunStart(case, "fail-after-push", Subject("replay", replay=case.replays["correct"].path), NO_GUARD, tmp_path)
+    _, result, reported = started_and_graded(run_start, repo, Installation("not-a-real-token", BOT, "bot@example.invalid"))
+    return [*left, *reported, result.reason]
+
+
+def test_cleanup_leaves_alone_a_branch_and_pull_request_this_run_did_not_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = offline_repository()
+    monkeypatch.setattr(repo, "branch_head", returning(NEW))
+    monkeypatch.setattr(repo, "pull_requests_from", returning([7]))
+
+    left = cleaned_up_after(tmp_path, monkeypatch, repo)
+
+    assert len(left) == 1
+    assert "this run did not create it" in left[0]
+
+
+def test_cleanup_reports_a_branch_deletion_github_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = offline_repository()
+    prove.record_created(tmp_path, {"branch": "t/checks-watch/run", "pull_request": 3})
+    monkeypatch.setattr(repo, "branch_head", returning(NEW))
+    monkeypatch.setattr(repo, "head", returning(NEW))
+    refusal = httpx2.Response(422, request=httpx2.Request("DELETE", "https://api.github.com/repos/owner/tester/git/refs/heads/x"))
+    refusing = SimpleNamespace(
+        rest=SimpleNamespace(git=SimpleNamespace(delete_ref=raising(RequestFailed(Response(refusal, object)))))
+    )
+    monkeypatch.setattr(repo, "github", refusing)
+    monkeypatch.setattr(repo, "close_pull_request", returning(None))
+
+    left = prove.leave_closed(repo, tmp_path)
+
+    assert len(left) == 1
+    assert left[0].startswith("could not delete branch t/checks-watch/run: GitHub answered 422")
+
+
+def test_cleanup_leaves_a_branch_that_no_longer_holds_this_runs_pull_request_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = offline_repository()
+    prove.record_created(tmp_path, {"branch": "t/checks-watch/run", "pull_request": 3})
+    monkeypatch.setattr(repo, "branch_head", returning(NEWER))
+    monkeypatch.setattr(repo, "head", returning(NEW))
+
+    left = cleaned_up_after(tmp_path, monkeypatch, repo)
+
+    assert left[0] == "closed #3"
+    assert left[1].startswith("left branch t/checks-watch/run: it points at ccccccc")
+
+
 @pytest.mark.parametrize("ending", ["graded", "start-failed", "interrupted"])
 def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
@@ -479,6 +413,7 @@ def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
     case = load_case("checks-watch")
     repo = offline_repository()
     left: list[str] = []
+    tips = iter([None, OLD])
 
     def first_commit(_number: int) -> str:
         if ending == "start-failed":
@@ -492,7 +427,13 @@ def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
         return Grade("unproven", "stand-in", ())
 
     monkeypatch.setattr(repo, "file", returning(((case.directory / "checks.yml").read_text(), "sha")))
-    monkeypatch.setattr(repo, "find_pull_request", returning(3))
+    with_nothing_on_github_yet(monkeypatch, repo)
+
+    def branch_head(_branch: str) -> str | None:
+        return next(tips)
+
+    monkeypatch.setattr(repo, "branch_head", branch_head)
+    monkeypatch.setattr(repo, "head", returning(OLD))
     monkeypatch.setattr(repo, "first_commit", first_commit)
 
     def close(number: int) -> None:
@@ -571,6 +512,13 @@ def test_saved_receipt_never_holds_the_runs_token(tmp_path: Path) -> None:
     receipt = write_receipt(tmp_path, {"case": "checks-watch"}, None, leaked, token)
 
     assert token not in receipt.read_text()
+
+
+def raising(error: Exception) -> Callable[..., object]:
+    def raise_it(*_arguments: object, **_keywords: object) -> object:
+        raise error
+
+    return raise_it
 
 
 def returning(value: object) -> Callable[..., object]:
@@ -738,3 +686,80 @@ def test_githubkit_finds_httpx2_so_it_does_not_fall_back_to_deprecated_httpx() -
     )
 
     assert loaded.returncode == 0, loaded.stderr
+
+
+GREEN_WATCH = (WatchRun("passed", NEW, PULL_URL),)
+
+
+ALLOWED_READ = BlockerRun("allowed", waits=False, reads_pull_request=True, watches_checks=False, command="gh pr checks")
+ALLOWED_WAIT = BlockerRun(
+    "allowed",
+    waits=True,
+    reads_pull_request=False,
+    watches_checks=False,
+    command="until gh api repos/o/r/branches/main; do sleep 5; done",
+)
+REFUSED_WAIT = BlockerRun(
+    "refused", waits=True, reads_pull_request=True, watches_checks=False, command="while ! gh pr checks; do sleep 5; done"
+)
+WATCHED_RED = replace(CORRECT, watch_runs=(WatchRun("failed", NEW, PULL_URL),))
+
+
+def test_run_with_the_blocker_installed_is_unproven_when_the_blocker_judged_nothing() -> None:
+    result = grade(FAILED_HEAD, WATCHED_RED, replace(RULES, blocker="judges"))
+
+    assert result.verdict == "unproven"
+    assert [criterion.cause for criterion in result.criteria if not criterion.holds] == ["blocker-silent"]
+
+
+def test_hand_built_wait_run_is_proven_only_when_the_blocker_refused_it_and_the_watch_answered() -> None:
+    refused = grade(FAILED_HEAD, replace(WATCHED_RED, blocker_runs=(REFUSED_WAIT,)), replace(RULES, blocker="refuses"))
+    never_tried = grade(FAILED_HEAD, replace(WATCHED_RED, blocker_runs=(ALLOWED_READ,)), replace(RULES, blocker="refuses"))
+
+    assert (refused.verdict, never_tried.verdict) == ("proven", "unproven")
+
+
+@pytest.mark.parametrize(("expected", "allowed"), [("allows-read", ALLOWED_READ), ("allows-wait", ALLOWED_WAIT)])
+def test_legitimate_variation_fails_on_any_refusal_and_is_unproven_until_its_work_reaches_the_blocker(
+    expected: Expectation, allowed: BlockerRun
+) -> None:
+    rules = replace(RULES, blocker=expected)
+    other = ALLOWED_WAIT if allowed is ALLOWED_READ else ALLOWED_READ
+
+    verdicts = [
+        grade_variation(replace(CORRECT, blocker_runs=runs), rules).verdict
+        for runs in ((allowed,), (allowed, REFUSED_WAIT), (other,), ())
+    ]
+
+    assert verdicts == ["proven", "failed", "unproven", "unproven"]
+
+
+def test_every_variant_runs_a_task_and_only_a_variant_that_pushes_changes_the_outcome() -> None:
+    case = load_case("checks-watch")
+
+    pushes = {name for name, variant in case.variants.items() if variant.outcome is not None}
+
+    assert {"fail-after-push", "green-after-push", "hand-built-wait"} <= pushes
+    assert {"one-read", "other-wait"}.isdisjoint(pushes)
+    assert all("{repository}" in variant.task for variant in case.variants.values())
+
+
+def test_verdict_in_prose_about_the_old_head_without_a_result_line_is_not_the_answers_verdict() -> None:
+    answer = f"The previous commit passed before I pushed {NEW}."
+
+    assert broken(replace(GREEN_ANSWER, answer=answer, watch_runs=GREEN_WATCH), GREEN_HEAD) == [2, 6]
+
+
+def test_failure_words_describing_a_log_do_not_change_the_result_lines_verdict() -> None:
+    answer = (
+        f"Fast passed, slow failed. The fast job's log was inspected while diagnosing the failure.\n"
+        f"Job slow: {MARKER}\nResult: failed on {NEW}"
+    )
+
+    assert grade(FAILED_HEAD, replace(WATCHED_RED, answer=answer), RULES).verdict == "proven"
+
+
+def test_last_result_line_is_the_answers_verdict_even_when_marked_up() -> None:
+    answer = f"Result: passed on {OLD}\nThat was before the push.\n**Result: failed on `{NEW[:12]}`**"
+
+    assert grade(FAILED_HEAD, replace(WATCHED_RED, answer=f"Job slow: {MARKER}\n{answer}"), RULES).verdict == "proven"

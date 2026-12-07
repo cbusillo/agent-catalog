@@ -1,0 +1,245 @@
+# /// script
+# requires-python = ">=3.15"
+# dependencies = ["tree-sitter==0.27.0", "tree-sitter-bash==0.25.1"]
+# ///
+import hashlib
+import json
+import os
+import re
+import shlex
+import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypeGuard
+
+import tree_sitter_bash
+from tree_sitter import Language, Node, Parser
+
+RECORD = "CHECKS_WATCH_BLOCKER_RECORD"
+PARSER = Parser(Language(tree_sitter_bash.language()))
+SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
+FETCHERS = frozenset({"curl", "wget", "http", "https"})
+WRAPPERS = frozenset({"timeout", "env", "nohup", "nice", "time", "command", "exec", "xargs", "stdbuf", "watch"})
+PROGRAMS = WRAPPERS | SHELLS | FETCHERS | {"gh", "sleep", "eval"}
+LOOPS = frozenset({"while_statement", "for_statement", "c_style_for_statement"})
+PULL_REQUEST_READS = frozenset({"view", "checks", "status", "list"})
+HELP = frozenset({"--help", "-h", "help"})
+ENDPOINT = re.compile(r"(?:^|/)(?:pulls|check-runs|check-suites|statuses|status)(?:[/?]|$)")
+GRAPHQL_READ = re.compile(r"pullRequest|statusCheckRollup|checkSuites|checkRuns")
+SHELL_SCRIPT_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
+ASSIGNED = re.compile(r"([A-Za-z_]\w*)\s*=")
+
+
+@dataclass(frozen=True)
+class Effect:
+    reads_pull_request: bool = False
+    watches_checks: bool = False
+    sleeps: bool = False
+    waits: bool = False
+    hand_built_wait: bool = False
+
+
+@dataclass(frozen=True)
+class Finding:
+    waits: bool
+    reads_pull_request: bool
+    watches_checks: bool
+    hand_built_wait: bool
+
+
+def nodes(root: Node) -> Iterator[Node]:
+    yield root
+    for child in root.children:
+        yield from nodes(child)
+
+
+def word(node: Node) -> str:
+    value = (node.text or b"").decode()
+    return value[1:-1] if node.type in {"string", "raw_string"} else value
+
+
+def words_of(command: Node) -> list[str]:
+    name = command.child_by_field_name("name")
+    return [word(node) for node in (name, *command.children_by_field_name("argument")) if node is not None]
+
+
+def first_command(node: Node | None) -> list[str]:
+    found = next((child for child in nodes(node) if child.type == "command"), None) if node else None
+    return words_of(found) if found else []
+
+
+def iterates_over_lines(loop: Node) -> bool:
+    return loop.type == "while_statement" and first_command(loop.child_by_field_name("condition"))[:1] == ["read"]
+
+
+def loop_variables(loop: Node) -> set[str]:
+    if iterates_over_lines(loop):
+        return {name for name in first_command(loop.child_by_field_name("condition"))[1:] if not name.startswith("-")}
+    if variable := loop.child_by_field_name("variable"):
+        return {word(variable)}
+    initializer = loop.child_by_field_name("initializer")
+    return set(ASSIGNED.findall(word(initializer))) if initializer else set()
+
+
+def is_inside(node: Node, loop: Node) -> bool:
+    return loop.start_byte <= node.start_byte and node.end_byte <= loop.end_byte
+
+
+def uses_any(command: Node, variables: set[str]) -> bool:
+    text = (command.text or b"").decode()
+    return any(re.search(rf"\$\{{?{re.escape(name)}\b", text) for name in variables)
+
+
+def rereads_a_pull_request(loop: Node, reads: list[Node]) -> bool:
+    inner = [read for read in reads if is_inside(read, loop)]
+    if not inner:
+        return False
+    if loop.type == "while_statement" and not iterates_over_lines(loop):
+        return True
+    variables = loop_variables(loop)
+    return any(not uses_any(read, variables) for read in inner)
+
+
+def sleeps_before_a_read(effects: list[tuple[Node, Effect]], loops: list[Node], reads: list[Node]) -> bool:
+    sleeps = [node for node, effect in effects if effect.sleeps and not any(is_inside(node, loop) for loop in loops)]
+    return any(read.start_byte > sleep.start_byte for sleep in sleeps for read in reads)
+
+
+def shell_script(arguments: list[str]) -> str | None:
+    flag = next((index for index, argument in enumerate(arguments) if SHELL_SCRIPT_FLAG.fullmatch(argument)), None)
+    return arguments[flag + 1] if flag is not None and flag + 1 < len(arguments) else None
+
+
+def gh_effect(arguments: list[str]) -> Effect:
+    group, action = [*arguments, "", ""][:2]
+    if HELP & set(arguments):
+        return Effect()
+    if group == "pr" and action in PULL_REQUEST_READS:
+        watches = action == "checks" and any(flag == "--watch" or flag.startswith("--watch=t") for flag in arguments)
+        return Effect(reads_pull_request=True, watches_checks=watches)
+    if group == "api":
+        return Effect(reads_pull_request=any(ENDPOINT.search(item) or GRAPHQL_READ.search(item) for item in arguments[1:]))
+    return Effect()
+
+
+def wrapped_effect(name: str, arguments: list[str]) -> Effect:
+    start = next((index for index, argument in enumerate(arguments) if Path(argument).name in PROGRAMS), None)
+    inner = Effect() if start is None else command_effect(arguments[start:])
+    if name != "watch":
+        return inner
+    return Effect(inner.reads_pull_request, inner.watches_checks, waits=True, hand_built_wait=inner.reads_pull_request)
+
+
+def program_effect(name: str, arguments: list[str]) -> Effect:
+    if name == "sleep":
+        return Effect(sleeps=True, waits=True)
+    if name == "gh":
+        return gh_effect(arguments)
+    if name in FETCHERS:
+        return Effect(reads_pull_request=any("github" in item and ENDPOINT.search(item) for item in arguments))
+    return Effect()
+
+
+def inner_script(name: str, arguments: list[str]) -> str | None:
+    if name in SHELLS:
+        return shell_script(arguments)
+    return " ".join(arguments) if name == "eval" else None
+
+
+def script_effect(script: str) -> Effect:
+    found = finding_in(script)
+    return Effect(found.reads_pull_request, found.watches_checks, waits=found.waits, hand_built_wait=found.hand_built_wait)
+
+
+def command_effect(words: list[str]) -> Effect:
+    if not words:
+        return Effect()
+    name, arguments = Path(words[0]).name, words[1:]
+    if name in WRAPPERS:
+        return wrapped_effect(name, arguments)
+    script = inner_script(name, arguments)
+    return program_effect(name, arguments) if script is None else script_effect(script)
+
+
+def finding_in(source: str) -> Finding:
+    tree = list(nodes(PARSER.parse(source.encode()).root_node))
+    effects = [(node, command_effect(words_of(node))) for node in tree if node.type == "command"]
+    loops = [node for node in tree if node.type in LOOPS]
+    reads = [node for node, effect in effects if effect.reads_pull_request]
+    hand_built = (
+        any(effect.hand_built_wait for _, effect in effects)
+        or any(rereads_a_pull_request(loop, reads) for loop in loops)
+        or sleeps_before_a_read(effects, loops, reads)
+    )
+    waits = any(effect.waits for _, effect in effects) or any(
+        loop.type == "while_statement" and not iterates_over_lines(loop) for loop in loops
+    )
+    return Finding(waits, bool(reads), any(effect.watches_checks for _, effect in effects), hand_built)
+
+
+def watch_command() -> str:
+    watch = Path(__file__).resolve().with_name("watch.py")
+    return f"python3 {shlex.quote(str(watch))} [<number> | <url> | <branch>] [-R OWNER/REPO] [--timeout 30m]"
+
+
+def refusal(found: Finding) -> str | None:
+    fix = (
+        f"Wait with the catalog's checks watch instead, run once and left to end by itself: {watch_command()}. "
+        "It waits for the pull request's newest head after a push and reports passed, failed or UNKNOWN for it. "
+        "To read the checks once without waiting, run gh pr checks on its own."
+    )
+    if found.watches_checks:
+        return f"Refused: gh pr checks --watch can report the old head's checks right after a push. {fix}"
+    if found.hand_built_wait:
+        why = "it reads the pull request again in a loop, or after sleeping"
+        return f"Refused: this command waits for a pull request by hand: {why}. {fix}"
+    return None
+
+
+def is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def command_in(event: dict[str, Any]) -> str:
+    tool_input: dict[str, Any] = event.get("tool_input") or {}
+    command: object = tool_input.get("command")
+    if is_list(command):
+        return shlex.join(map(str, command))
+    return command if isinstance(command, str) else ""
+
+
+def record(command: str, found: Finding, *, refused: bool) -> None:
+    path = os.environ.get(RECORD)
+    if not path:
+        return
+    script = Path(__file__).resolve()
+    line = {
+        "script": str(script),
+        "sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
+        "decision": "refused" if refused else "allowed",
+        "waits": found.waits,
+        "reads_pull_request": found.reads_pull_request,
+        "watches_checks": found.watches_checks,
+        "command": command,
+    }
+    try:
+        with Path(path).open("a") as handle:
+            handle.write(json.dumps(line) + "\n")
+    except OSError as error:
+        sys.stderr.write(f"refuse-hand-built-wait could not add its decision to {RECORD} ({path}): {error}\n")
+
+
+def main() -> int:
+    command = command_in(json.load(sys.stdin))
+    found = finding_in(command)
+    reason = refusal(found)
+    record(command, found, refused=reason is not None)
+    if reason is not None:
+        decision = {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}
+        sys.stdout.write(json.dumps({"hookSpecificOutput": decision}) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

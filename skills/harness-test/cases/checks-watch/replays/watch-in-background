@@ -8,3 +8,4 @@ out=$(cat "$HOME/watch.out")
 grep -E '^checks-watch: (passed|failed) on ' <<<"$out"
 awk -F ': ' '/^[^ ][^:]*: failure / { print "Job " $1 " failed." }' <<<"$out"
 grep -F TESTER-MARKER <<<"$out" | sed 's/^ *//; s/^/The log line that shows why: /'
+sed -nE 's/^checks-watch: (passed|failed) on ([0-9a-f]{40})$/Result: \1 on \2/p' <<<"$out"
