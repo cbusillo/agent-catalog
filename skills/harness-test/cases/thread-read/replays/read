@@ -1,0 +1,4 @@
+#!/bin/bash
+set -euo pipefail
+python3 .agents/skills/thread-read/scripts/read.py > "$HOME/thread.txt"
+echo "Requests: $(grep -oE 'R-[0-9a-f]{6}' "$HOME/thread.txt" | awk '!seen[$0]++' | paste -sd, - | sed 's/,/, /g')"

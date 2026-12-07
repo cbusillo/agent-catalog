@@ -542,6 +542,7 @@ def test_trace_with_events_after_its_final_event_is_not_whole(tmp_path: Path) ->
 
 WATCHED = "b" * 40
 WATCH_TIMING = (datetime(2026, 12, 7, 12, 0, tzinfo=UTC), datetime(2026, 12, 7, 12, 1, tzinfo=UTC), 300)
+BEFORE_THE_ANSWER = (STARTED - timedelta(minutes=2), STARTED - timedelta(seconds=1), 300)
 
 
 def recorded_runs(place: Place, *runs: Mapping[str, object]) -> tuple[WatchRun, ...]:
@@ -601,7 +602,10 @@ def test_watch_result_that_differs_from_the_answer_does_not_prove_the_watch_wait
 
     result = grade(
         FAILED_PULL,
-        replace(session, watch_runs=(WatchRun("passed", "b" * 40, PULL_URL, frozenset({"check-run:2"})),)),
+        replace(
+            session,
+            watch_runs=(WatchRun("passed", "b" * 40, PULL_URL, frozenset({"check-run:2"}), frozenset(), *BEFORE_THE_ANSWER),),
+        ),
         Rules(BOT, timedelta(seconds=90)),
     )
 
@@ -611,7 +615,9 @@ def test_watch_result_that_differs_from_the_answer_does_not_prove_the_watch_wait
 
 def test_watch_run_on_another_pull_request_with_the_same_head_does_not_prove_the_watch_waited() -> None:
     session = prove.session_from_record(session_record(answer=f"Job slow: TESTER-MARKER {'b' * 40}\nResult: failed on {'b' * 40}"))
-    elsewhere = WatchRun("failed", "b" * 40, "https://github.com/owner/tester/pull/4")
+    elsewhere = WatchRun(
+        "failed", "b" * 40, "https://github.com/owner/tester/pull/4", frozenset({"check-run:2"}), frozenset(), *BEFORE_THE_ANSWER
+    )
 
     result = grade(FAILED_PULL, replace(session, watch_runs=(elsewhere,)), Rules(BOT, timedelta(seconds=90)))
 

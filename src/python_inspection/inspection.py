@@ -1273,20 +1273,21 @@ def run_sandboxed(command: str, project: Path, environment: dict[str, str], writ
         raise InspectionUnknownError(message) from error
     try:
         process.wait(timeout=INSPECTOR_TIMEOUT_SECONDS)
+        left_running = process_group_alive(process.pid)
     except subprocess.TimeoutExpired as error:
-        stop_process_group(process)
-        message = f"The repository's preparation did not finish within {INSPECTOR_TIMEOUT_SECONDS} seconds in {project}."
-        raise InspectionUnknownError(message) from error
+        stopped = stop_process_group(process)
+        message = f"The repository's preparation did not finish within {INSPECTOR_TIMEOUT_SECONDS} seconds in {project}. "
+        raise InspectionUnknownError(message + said_stopped(process.pid, stopped=stopped)) from error
     except BaseException:
         stop_process_group(process)
         raise
-    if process_group_alive(process.pid):
-        stop_process_group(process)
+    if left_running:
+        stopped = stop_process_group(process)
         message = (
             f"The repository's preparation exited {process.returncode} but left processes running in {project}, "
-            "which could still change the copy. They were stopped."
+            "which could still change the copy. "
         )
-        raise InspectionUnknownError(message)
+        raise InspectionUnknownError(message + said_stopped(process.pid, stopped=stopped))
     return process.returncode, log.read_text(errors="replace")
 
 
@@ -1301,17 +1302,24 @@ def process_group_alive(group: int) -> bool:
     return any(pgid == str(group) and not state.startswith(EXITED_PROCESS_STATE) for pgid, state in members)
 
 
-def stop_process_group(process: subprocess.Popen[bytes]) -> None:
-    for stopping in (signal.SIGTERM, signal.SIGKILL):
-        with suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, stopping)
-        deadline = time.monotonic() + PROCESS_GROUP_GRACE_SECONDS
-        while time.monotonic() < deadline:
-            with suppress(subprocess.TimeoutExpired):
-                process.wait(timeout=0.1)
-            if process.poll() is not None and not process_group_alive(process.pid):
-                return
-    process.wait()
+def stop_process_group(process: subprocess.Popen[bytes]) -> bool:
+    with stopping_signals_held():
+        for stopping in (signal.SIGTERM, signal.SIGKILL):
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, stopping)
+            deadline = time.monotonic() + PROCESS_GROUP_GRACE_SECONDS
+            while time.monotonic() < deadline:
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=0.1)
+                if process.poll() is not None and not process_group_alive(process.pid):
+                    return True
+    return False
+
+
+def said_stopped(group: int, *, stopped: bool) -> str:
+    if stopped:
+        return "They were stopped."
+    return f"After SIGKILL they still ran or could not be listed, so they may still be running in process group {group}."
 
 
 def require_no_links_out(project: Path) -> None:
@@ -1933,20 +1941,30 @@ def run_pycharm(command: list[str | Path], run: Run, settings: dict[str, str]) -
     return subprocess.CompletedProcess(command, pycharm.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace"))
 
 
-def stop_pycharm(pycharm: subprocess.Popen[bytes]) -> None:
-    # The run already ends with UNKNOWN, so a stop asked for meanwhile is held until PyCharm is reaped, then dropped.
-    # The output is discarded unread: a process PyCharm started can keep it open, and its bytes need not decode.
+@contextmanager
+def stopping_signals_held() -> Generator[None]:
+    # The run already ends with UNKNOWN, so a stop asked for during cleanup is held until the cleanup ends, then dropped.
     held = signal.pthread_sigmask(signal.SIG_BLOCK, STOPPING_SIGNALS)
     try:
-        pycharm.kill()
-        for output in (pycharm.stdout, pycharm.stderr):
-            if output is not None:
-                output.close()
-        pycharm.wait()
+        yield
     finally:
         while pending := signal.sigpending() & set(STOPPING_SIGNALS):
             signal.sigwait(pending)
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def stop_pycharm(pycharm: subprocess.Popen[bytes]) -> None:
+    # The output is discarded unread: a process PyCharm started can keep it open, and its bytes need not decode.
+    with stopping_signals_held():
+        pycharm.kill()
+        for output in (pycharm.stdout, pycharm.stderr):
+            if output is not None:
+                output.close()
+        try:
+            pycharm.wait(timeout=PROCESS_GROUP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            seconds = PROCESS_GROUP_GRACE_SECONDS
+            say(f"PyCharm (process {pycharm.pid}) had not exited {seconds} seconds after SIGKILL; stop it by hand.")
 
 
 def where_pycharm_waits(pid: int, run: Run, settings: dict[str, str]) -> str:

@@ -13,7 +13,7 @@ import time
 import tomllib
 import venv
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -2231,19 +2231,72 @@ def test_a_listed_module_with_an_external_root_and_a_fileurl_only_entry_are_both
     assert inspection.launch_scope(run.project, copied.prepared)[0] == "-d"
 
 
+def worker_file(tmp_path: Path) -> Path:
+    return tmp_path / "inspector-home" / "prepared" / "worker.pid"
+
+
+def leaving_a_worker(pid_file: Path, *, ignoring_sigterm: bool = False) -> str:
+    ignore = "trap '' TERM; " if ignoring_sigterm else ""
+    part = shlex.quote(f"{pid_file}.part")
+    return preparing(f"({ignore}sleep 60 & echo $! > {part} && mv {part} {shlex.quote(str(pid_file))})")
+
+
 @pytest.mark.usefixtures("unconfined_sandbox")
 def test_a_preparation_that_leaves_a_process_running_answers_unknown_and_the_process_is_stopped(tmp_path: Path) -> None:
-    pid_file = tmp_path / "inspector-home" / "prepared" / "worker.pid"
-    leaving = preparing(f"(sleep 60 & echo $! > {shlex.quote(str(pid_file))})")
+    pid_file = worker_file(tmp_path)
 
-    with pytest.raises(InspectionUnknownError, match=r"left processes running"):
-        prepared_copy(tmp_path, leaving)
+    with pytest.raises(InspectionUnknownError, match=r"left processes running.*They were stopped\."):
+        prepared_copy(tmp_path, leaving_a_worker(pid_file))
     assert worker_is_stopped(int(pid_file.read_text()))
 
 
 def worker_is_stopped(pid: int) -> bool:
-    state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False).stdout.strip()  # noqa: S603 fixed probe
-    return state == "" or state.startswith("Z")
+    listing = subprocess.run(["/bin/ps", "-A", "-o", "pid=,stat="], capture_output=True, text=True, check=True).stdout
+    states = dict(line.split() for line in listing.splitlines())
+    return states.get(str(pid), "Z").startswith("Z")
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_stop_signal_during_the_first_listing_still_stops_the_preparations_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = worker_file(tmp_path)
+    listings: list[int] = []
+    list_processes = inspection.process_group_alive
+
+    def stopped_while_listing(group: int) -> bool:
+        listings.append(group)
+        if len(listings) == 1:
+            inspection.stop_the_run(signal.SIGINT, None)
+        return list_processes(group)
+
+    monkeypatch.setattr(inspection, "process_group_alive", stopped_while_listing)
+
+    with pytest.raises(InspectionUnknownError, match=r"stopped by SIGINT"):
+        prepared_copy(tmp_path, leaving_a_worker(pid_file))
+    assert worker_is_stopped(int(pid_file.read_text()))
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_stop_signal_during_cleanup_waits_until_a_process_that_ignores_sigterm_is_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inspection, "PROCESS_GROUP_GRACE_SECONDS", 1)
+    pid_file = worker_file(tmp_path)
+    listings: list[int] = []
+    list_processes = inspection.process_group_alive
+
+    def signalled_on_a_listing_during_cleanup(group: int) -> bool:
+        if listings:
+            os.kill(os.getpid(), signal.SIGTERM)
+        listings.append(group)
+        return list_processes(group)
+
+    monkeypatch.setattr(inspection, "process_group_alive", signalled_on_a_listing_during_cleanup)
+
+    with inspection.signals_stop_the_run(), pytest.raises(InspectionUnknownError, match=r"left processes running"):
+        prepared_copy(tmp_path, leaving_a_worker(pid_file, ignoring_sigterm=True))
+    assert worker_is_stopped(int(pid_file.read_text()))
 
 
 def test_a_group_whose_only_member_has_exited_but_is_not_yet_reaped_has_no_process_left_running() -> None:
@@ -2267,16 +2320,15 @@ def test_a_group_with_a_member_still_running_has_a_process_left_running() -> Non
 
 
 @pytest.mark.usefixtures("unconfined_sandbox")
-def test_a_preparation_whose_processes_cannot_be_listed_is_still_stopped_when_it_leaves_one_running(
+def test_a_preparation_whose_processes_cannot_be_listed_is_killed_without_claiming_its_processes_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(inspection, "PROCESS_LISTING", (str(tmp_path / "no-such-ps"),))
     monkeypatch.setattr(inspection, "PROCESS_GROUP_GRACE_SECONDS", 1)
-    pid_file = tmp_path / "inspector-home" / "prepared" / "worker.pid"
-    leaving = preparing(f"(sleep 60 & echo $! > {shlex.quote(str(pid_file))})")
+    pid_file = worker_file(tmp_path)
 
-    with pytest.raises(InspectionUnknownError, match=r"left processes running"):
-        prepared_copy(tmp_path, leaving)
+    with pytest.raises(InspectionUnknownError, match=r"left processes running.*may still be running in process group"):
+        prepared_copy(tmp_path, leaving_a_worker(pid_file, ignoring_sigterm=True))
     assert worker_is_stopped(int(pid_file.read_text()))
 
 
@@ -2285,9 +2337,17 @@ def test_a_preparation_that_times_out_is_stopped_with_its_children_and_leaves_no
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 2)
-    pid_file = tmp_path / "inspector-home" / "prepared" / "worker.pid"
+    pid_file = worker_file(tmp_path)
     run = run_in(tmp_path / "run")
-    repository, listed = repository_declaring(tmp_path, f"mkdir -p $XDG_CACHE_HOME; sleep 60 & echo $! > {pid_file}; wait")
+    repository, listed = repository_declaring(tmp_path, working_until_stopped(pid_file))
+    wait = subprocess.Popen[bytes].wait
+
+    def timed_once_the_worker_started(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        if timeout == inspection.INSPECTOR_TIMEOUT_SECONDS:
+            wait_for(pid_file)
+        return wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", timed_once_the_worker_started)
 
     with pytest.raises(InspectionUnknownError, match=r"did not finish within 2 seconds"):
         inspection.copy_project(repository, listed, run, [])
@@ -2470,10 +2530,10 @@ def test_a_sandboxed_caller_without_an_environment_hears_why_its_preparation_can
 
 @pytest.mark.usefixtures("unconfined_sandbox")
 def test_a_signal_during_preparation_stops_it_with_its_children_and_leaves_no_git_root(tmp_path: Path) -> None:
-    pid_file = tmp_path / "inspector-home" / "prepared" / "worker.pid"
+    pid_file = worker_file(tmp_path)
     run = run_in(tmp_path / "run")
-    repository, listed = repository_declaring(tmp_path, f"mkdir -p $XDG_CACHE_HOME; sleep 60 & echo $! > {pid_file}; wait")
-    stopping = threading.Timer(2, os.kill, (os.getpid(), signal.SIGTERM))
+    repository, listed = repository_declaring(tmp_path, working_until_stopped(pid_file))
+    stopping = threading.Thread(target=signalled_once_written, args=(pid_file,), daemon=True)
 
     with inspection.signals_stop_the_run():
         stopping.start()
@@ -2481,6 +2541,50 @@ def test_a_signal_during_preparation_stops_it_with_its_children_and_leaves_no_gi
             inspection.copy_project(repository, listed, run, [])
     assert worker_is_stopped(int(pid_file.read_text()))
     assert not (run.project / ".git").exists()
+
+
+def working_until_stopped(pid_file: Path) -> str:
+    part = shlex.quote(f"{pid_file}.part")
+    return f"mkdir -p $XDG_CACHE_HOME; sleep 60 & echo $! > {part} && mv {part} {shlex.quote(str(pid_file))}; wait"
+
+
+def wait_for(path: Path, within_seconds: float = 60) -> None:
+    deadline = time.monotonic() + within_seconds
+    while not path.exists():
+        if time.monotonic() > deadline:
+            pytest.fail(f"the preparation never wrote {path}, so the test could not start its timer")
+        time.sleep(0.05)
+
+
+def signalled_once_written(path: Path) -> None:
+    with suppress(pytest.fail.Exception):
+        wait_for(path)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+def test_the_readiness_wait_fails_the_test_rather_than_hang_when_the_preparation_never_starts(tmp_path: Path) -> None:
+    with pytest.raises(pytest.fail.Exception, match="never wrote"):
+        wait_for(tmp_path / "never-written", within_seconds=0)
+
+
+def test_stopping_pycharm_gives_up_waiting_for_a_process_that_survives_sigkill(monkeypatch: pytest.MonkeyPatch) -> None:
+    surviving = subprocess.Popen(["/bin/sleep", "60"])
+
+    def never_exits(timeout: float | None = None) -> int:
+        if timeout is None:
+            message = "stop_pycharm waited for PyCharm without a bound"
+            raise AssertionError(message)
+        command = "pycharm"
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(surviving, "kill", lambda: None)
+    monkeypatch.setattr(surviving, "wait", never_exits)
+    try:
+        inspection.stop_pycharm(surviving)
+    finally:
+        monkeypatch.undo()
+        surviving.kill()
+        surviving.wait()
 
 
 def git(repository: Path, *arguments: str) -> str:

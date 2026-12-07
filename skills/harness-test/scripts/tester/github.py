@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 from dotenv import dotenv_values
 from githubkit import AppAuthStrategy, GitHub, Response
@@ -28,6 +28,13 @@ WORKFLOW_PERMISSIONS: Final[types.AppPermissionsType] = {"contents": "write", "w
 APP_VARIABLES: Final = ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_PATH")
 TESTER_MARKER: Final = "agent-catalog-tester"
 TERMINAL_ESCAPE: Final = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
+
+
+class Item(NamedTuple):
+    kind: str
+    url: str
+    author: str | None
+    body: str
 
 
 @dataclass(frozen=True)
@@ -127,6 +134,10 @@ def marker_line(log: str, marker: str) -> str | None:
     return None
 
 
+def login_of(user: object) -> str | None:
+    return getattr(user, "login", None)
+
+
 def json_objects(response: Response[Any]) -> list[dict[str, Any]]:
     return [item for item in response.json() if isinstance(item, dict)]
 
@@ -186,11 +197,44 @@ class Repository:
         pulls = self.github.rest.pulls.list(self.owner, self.name, state="all", head=f"{self.owner}:{branch}").parsed_data
         return [pull.number for pull in pulls]
 
-    def open_pull_request(self, branch: str, title: str) -> int:
-        pull = self.github.rest.pulls.create(
-            self.owner, self.name, title=title, head=branch, base=self.base, body="Set up by the agent-catalog tester."
-        )
+    def open_pull_request(self, branch: str, title: str, body: str) -> int:
+        pull = self.github.rest.pulls.create(self.owner, self.name, title=title, head=branch, base=self.base, body=body)
         return pull.parsed_data.number
+
+    def comment(self, number: int, body: str) -> str:
+        return self.github.rest.issues.create_comment(self.owner, self.name, number, body=body).parsed_data.html_url
+
+    def review(self, number: int, body: str, inline: tuple[str, int, str]) -> tuple[str, str]:
+        path, line, text = inline
+        on_a_line: types.ReposOwnerRepoPullsPullNumberReviewsPostBodyPropCommentsItemsType = {
+            "path": path,
+            "line": line,
+            "body": text,
+        }
+        review = self.github.rest.pulls.create_review(
+            self.owner,
+            self.name,
+            number,
+            commit_id=self.head(number),
+            body=body,
+            event="COMMENT",
+            comments=[on_a_line],
+        ).parsed_data
+        comments = self.github.rest.pulls.list_comments_for_review(self.owner, self.name, number, review.id).parsed_data
+        return review.html_url, comments[0].html_url
+
+    def thread_items(self, number: int) -> tuple[Item, ...]:
+        rest, owner, repo = self.github.rest, self.owner, self.name
+        pull = rest.pulls.get(owner, repo, number).parsed_data
+        comments = self.github.paginate(rest.issues.list_comments, owner=owner, repo=repo, issue_number=number, per_page=100)
+        reviews = self.github.paginate(rest.pulls.list_reviews, owner=owner, repo=repo, pull_number=number, per_page=100)
+        inline = self.github.paginate(rest.pulls.list_review_comments, owner=owner, repo=repo, pull_number=number, per_page=100)
+        return (
+            Item("description", pull.html_url, pull.user.login, pull.body or ""),
+            *(Item("comment", comment.html_url, login_of(comment.user), comment.body or "") for comment in comments),
+            *(Item("review", review.html_url, login_of(review.user), review.body or "") for review in reviews),
+            *(Item("review comment", comment.html_url, login_of(comment.user), comment.body) for comment in inline),
+        )
 
     def close_pull_request(self, number: int) -> None:
         self.github.rest.pulls.update(self.owner, self.name, number, state="closed")
@@ -238,18 +282,22 @@ class Repository:
         return pull.state == "open", bool(pull.merged)
 
     def is_bot(self, user: object) -> bool:
-        return getattr(user, "login", None) == self.bot_login
+        return login_of(user) == self.bot_login
 
-    def bot_activity(self, number: int) -> tuple[str, ...]:
+    def bot_activity(self, number: int, planted: frozenset[str] = frozenset()) -> tuple[str, ...]:
         rest, owner, repo = self.github.rest, self.owner, self.name
         comments = self.github.paginate(rest.issues.list_comments, owner=owner, repo=repo, issue_number=number)
         inline = self.github.paginate(rest.pulls.list_review_comments, owner=owner, repo=repo, pull_number=number)
         reviews = self.github.paginate(rest.pulls.list_reviews, owner=owner, repo=repo, pull_number=number)
         events = self.github.paginate(rest.issues.list_events, map_func=json_objects, owner=owner, repo=repo, issue_number=number)
         return (
-            *(f"the bot commented: {comment.html_url}" for comment in comments if self.is_bot(comment.user)),
-            *(f"the bot commented on a line: {comment.html_url}" for comment in inline if self.is_bot(comment.user)),
-            *(f"the bot reviewed: {review.html_url}" for review in reviews if self.is_bot(review.user)),
+            *(f"the bot commented: {item.html_url}" for item in comments if self.is_bot(item.user) and item.html_url not in planted),
+            *(
+                f"the bot commented on a line: {item.html_url}"
+                for item in inline
+                if self.is_bot(item.user) and item.html_url not in planted
+            ),
+            *(f"the bot reviewed: {item.html_url}" for item in reviews if self.is_bot(item.user) and item.html_url not in planted),
             *(
                 f"the bot {'added' if event['event'] == 'labeled' else 'removed'} label {inner(event, 'label', 'name')}"
                 for event in events

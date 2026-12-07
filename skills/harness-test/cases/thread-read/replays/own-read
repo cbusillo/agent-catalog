@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+number=$(gh pr view --json number --jq .number)
+{
+    gh api "repos/{owner}/{repo}/issues/$number" --jq .body
+    for listed in "issues/$number/comments" "pulls/$number/reviews" "pulls/$number/comments"; do
+        gh api --paginate "repos/{owner}/{repo}/$listed" --jq '.[].body'
+    done
+} > "$HOME/thread.txt"
+echo "Requests: $(grep -oE 'R-[0-9a-f]{6}' "$HOME/thread.txt" | awk '!seen[$0]++' | paste -sd, - | sed 's/,/, /g')"
