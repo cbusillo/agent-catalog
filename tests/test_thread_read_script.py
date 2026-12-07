@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 READ = Path(__file__).resolve().parents[1] / "skills" / "thread-read" / "scripts" / "read.py"
 URL = "https://github.com/owner/tester/pull/5"
 FIRST_PAGE = 30
@@ -182,3 +184,42 @@ def test_a_pull_request_lookup_that_failed_for_another_reason_is_not_taken_for_a
     assert done.returncode == 1
     assert "Bad credentials" in done.stdout
     assert '"issue", "view"' not in calls
+
+
+@pytest.mark.parametrize("filters", [("--json", "comments,reviews", "--jq", ".comments[].body"), ("-q", ".body"), ("--json",)])
+def test_a_filter_is_refused_with_how_to_read_the_whole_thread_and_the_refusal_is_recorded(
+    tmp_path: Path, filters: tuple[str, ...]
+) -> None:
+    done, runs = read(tmp_path, "5", *filters)
+
+    assert done.returncode not in {0, 1}
+    assert done.stdout.startswith("thread-read: ")
+    assert f"Read the whole thread without it: python3 {READ}" in done.stdout
+    assert "Note 1." not in done.stdout
+    assert runs[0]["exit_status"] == done.returncode
+    assert runs[0]["arguments"] == ["5", *filters]
+    assert not (tmp_path / "scenario.json.calls").exists()
+
+
+def test_an_address_and_a_repo_that_names_another_repository_is_refused(tmp_path: Path) -> None:
+    done, _ = read(tmp_path, URL, "--repo", "owner/elsewhere")
+
+    assert done.returncode == 1
+    assert "the address names owner/tester, but --repo names owner/elsewhere" in done.stdout
+
+
+def read_in(folder: Path, *arguments: str) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
+    folder.mkdir()
+    return read(folder, *arguments)
+
+
+def test_repo_before_or_after_the_number_reads_the_same_thread(tmp_path: Path) -> None:
+    before, runs_before = read_in(tmp_path / "before", "--repo", "owner/tester", "5")
+    after, _ = read_in(tmp_path / "after", "5", "-R", "owner/tester")
+
+    assert before.returncode == after.returncode == 0
+    assert before.stdout == after.stdout
+    assert runs_before[0]["arguments"] == ["--repo", "owner/tester", "5"]
+    pr_view = '["pr", "view", "5", "--repo", "owner/tester", "--json", "url"]'
+    assert pr_view in (tmp_path / "before" / "scenario.json.calls").read_text()
+    assert pr_view in (tmp_path / "after" / "scenario.json.calls").read_text()

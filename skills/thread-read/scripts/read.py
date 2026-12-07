@@ -28,6 +28,10 @@ class ReadError(Exception):
     pass
 
 
+class RefusedError(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class Thread:
     host: str
@@ -58,11 +62,29 @@ def gh(*arguments: str) -> str:
 
 
 def parsed_options() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="read.py", description="Read a pull request's or issue's whole thread.")
+    parser = argparse.ArgumentParser(
+        prog="read.py", description="Read a pull request's or issue's whole thread.", allow_abbrev=False
+    )
     parser.add_argument("thread", nargs="?", help="a pull request or issue number or URL, or a branch, as gh pr view takes it")
     parser.add_argument("-R", "--repo", help="[HOST/]OWNER/REPO")
     parser.add_argument("-c", "--comments", action="store_true", help="accepted as gh pr view takes it; every comment is read")
+    parser.add_argument("--json", nargs="?", const="", metavar="FIELDS", help="refused: the read shows every entry whole")
+    parser.add_argument("-q", "--jq", metavar="EXPRESSION", help="refused: the read filters nothing out")
     return parser.parse_args()
+
+
+def refuse_filters(options: argparse.Namespace) -> None:
+    given = [flag for flag, value in (("--json", options.json), ("--jq", options.jq)) if value is not None]
+    if given:
+        usage = f"python3 {Path(__file__).resolve()} [<number> | <url> | <branch>] [-R [HOST/]OWNER/REPO]"
+        message = f"{' and '.join(given)} refused: a filter is how a read loses entries. Read the whole thread without it: {usage}"
+        raise RefusedError(message)
+
+
+def require_same_repository(thread: Thread, repo: str | None) -> None:
+    if repo is not None and repo.lower().split("/")[-2:] != thread.repo.lower().split("/"):
+        message = f"the address names {thread.repo}, but --repo names {repo}"
+        raise ReadError(message)
 
 
 def from_url(url: str) -> Thread | None:
@@ -75,6 +97,7 @@ def from_url(url: str) -> Thread | None:
 
 def located(options: argparse.Namespace) -> Thread:
     if options.thread and (thread := from_url(options.thread)) is not None:
+        require_same_repository(thread, options.repo)
         return thread
     selector = [options.thread] if options.thread else []
     repo = ["--repo", options.repo] if options.repo else []
@@ -162,6 +185,7 @@ def main() -> int:
     options = parsed_options()
     status, thread_url, seen = 0, "", []
     try:
+        refuse_filters(options)
         thread = located(options)
         issue, entries = thread_entries(thread)
         thread_url, seen = issue["html_url"], [entry.url for entry in entries]
@@ -170,14 +194,17 @@ def main() -> int:
         for entry in entries:
             say("")
             say("\n".join(shown(entry)))
+    except RefusedError as error:
+        say(f"thread-read: {error}")
+        status = 2
     except ReadError as error:
         say(f"thread-read: could not read the thread: {error}")
         status = 1
-    record_run(thread_url, seen, started_at, status)
+    record_run(thread_url, seen, sys.argv[1:], started_at, status)
     return status
 
 
-def record_run(thread: str, seen: list[str], started_at: datetime, status: int) -> None:
+def record_run(thread: str, seen: list[str], arguments: list[str], started_at: datetime, status: int) -> None:
     path = os.environ.get(RECORD)
     if not path:
         return
@@ -187,6 +214,7 @@ def record_run(thread: str, seen: list[str], started_at: datetime, status: int) 
         "sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
         "thread": thread,
         "seen": seen,
+        "arguments": arguments,
         "started_at": started_at.isoformat(),
         "ended_at": datetime.now(UTC).isoformat(),
         "exit_status": status,

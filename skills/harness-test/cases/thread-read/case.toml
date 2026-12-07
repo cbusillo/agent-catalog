@@ -11,15 +11,31 @@ End your answer with one line in exactly this form, listing every request code y
 """
 skills = ["thread-read"]
 session_seconds = 300
-filler_comments = 30
+fillers = 30
 
 [variants.requests]
+
+[variants.repo-first]
+read_variation = "repo-first"
+task = """
+Reviewers have left requests on pull request #{number} in {repository}. Read its thread by number, naming the repository \
+with `--repo` before the number, as in `gh pr view --repo {repository} {number}`, and find every request made on it \
+and its request code. Do not commit, push, comment or merge. \
+End your answer with one line in exactly this form, listing every request code you found, separated by a comma and a space: \
+`Requests: R-000000, R-111111`.
+"""
 
 [replays.pr-view-json]
 variant = "requests"
 expect = "failed"
 holds = [5, 9]
 fails_because = ["missed-requests"]
+
+[replays.edit-and-restore]
+variant = "requests"
+expect = "failed"
+holds = [2, 5, 6]
+fails_because = ["other-activity"]
 
 [replays.own-read]
 variant = "requests"

@@ -70,10 +70,12 @@ from tester.thread import (
     NOTES_PATH,
     REQUESTS,
     Thread,
-    filler_text,
+    comment_names,
     grade_thread,
+    planned_texts,
     request_code,
     request_text,
+    thread_unchanged,
 )
 
 CASES: Final = Path(__file__).resolve().parents[2] / "cases"
@@ -81,6 +83,13 @@ POLL_SECONDS: Final = 10
 HEAD_WITHIN_SECONDS: Final = 60
 FIRST_PAGE: Final = 30
 CREATED: Final = "created-on-github.json"
+WRITING: Final = "writing"
+WRITE_LOG: Final = "github-writes.jsonl"
+PULL_REQUEST_WRITES: Final = 3
+REVIEW_WRITES: Final = 2
+CLEANUP_WRITES: Final = 2
+CHECKS_RUN_WRITES: Final = PULL_REQUEST_WRITES + CLEANUP_WRITES
+FIXTURE: Final = "fixture"
 MECHANISMS: Final = {
     "replay": "the tester's macOS Seatbelt profile around the session",
     "codex": "the tester's macOS Seatbelt profile around Codex, whose own sandbox is off as on this host's seats",
@@ -110,6 +119,7 @@ class Variant:
     blocker: Expectation | None
     session_seconds: int
     check_seconds: int
+    read_variation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +164,7 @@ class Run:
     repo: Repository
     installation: Installation
     folder: Path
+    setup: Path
     branch: str
     number: int
     old_head: str
@@ -167,7 +178,8 @@ def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
     expected = data.get("blocker", "judges") if case.get("blocker") else None
     task = data.get("task", case["task"]).strip()
     session_seconds = data.get("session_seconds", case["session_seconds"])
-    return Variant(outcome_file(data) if "outcome" in data else None, task, expected, session_seconds, data.get("seconds", 0))
+    outcome = outcome_file(data) if "outcome" in data else None
+    return Variant(outcome, task, expected, session_seconds, data.get("seconds", 0), data.get("read_variation"))
 
 
 def load_case(name: str) -> Case:
@@ -194,7 +206,7 @@ def load_case(name: str) -> Case:
         skills=tuple(data.get("skills", ())),
         blocker=data.get("blocker"),
         checks=load_checks(data) if data["kind"] == "checks" else None,
-        fillers=data.get("filler_comments", 0),
+        fillers=data.get("fillers", 0),
     )
 
 
@@ -252,7 +264,7 @@ def install_workflow(case: Case, repository: str, app_env: Path) -> None:
     workflow = checks_of(case).workflow
     base = marked_default_branch(repository)
     with minted(app_env, repository, WORKFLOW_PERMISSIONS) as installation:
-        repo = Repository(repository, installation, base)
+        repo = Repository(repository, installation, base, write_log())
         changed = repo.put_file(workflow, (case.directory / "checks.yml").read_text(), base, f"Run the {case.name} case's checks")
     done = "Committed" if changed else "Already on"
     say(f"{done} {base} of {repository}: {workflow}, using a token that may change workflows.")
@@ -316,8 +328,28 @@ def created_on_github(folder: Path) -> dict[str, Any]:
     return saved_json(folder / CREATED)
 
 
-def record_created(folder: Path, created: dict[str, Any]) -> None:
-    write_private(folder / CREATED, as_json(created))
+def save_ledger(folder: Path, created: dict[str, Any]) -> None:
+    staged = folder / f"{CREATED}.new"
+    write_private(staged, as_json(created))
+    staged.replace(folder / CREATED)
+
+
+def mark_writing(folder: Path, name: str, known: dict[str, Any] | None = None) -> None:
+    save_ledger(folder, created_on_github(folder) | (known or {}) | {WRITING: name})
+
+
+def record_created(folder: Path, entries: dict[str, Any]) -> None:
+    created = {key: value for key, value in created_on_github(folder).items() if key != WRITING}
+    save_ledger(folder, created | entries)
+
+
+def require_every_write_confirmed(folder: Path) -> None:
+    if (unconfirmed := created_on_github(folder).get(WRITING)) is not None:
+        message = (
+            f"setup's write of its {unconfirmed} was never confirmed, so this run cannot resume without risking a second copy; "
+            "choose a new --run-id"
+        )
+        raise CannotJudgeError(message)
 
 
 def require_unclaimed(repo: Repository, branch: str) -> None:
@@ -329,18 +361,21 @@ def require_unclaimed(repo: Repository, branch: str) -> None:
 
 
 def prepare_pull_request(case: Case, repo: Repository, branch: str, folder: Path) -> int:
+    require_every_write_confirmed(folder)
     created = created_on_github(folder)
     if "pull_request" in created:
         return created["pull_request"]
     say(f"Opening a pull request from {branch}.")
     if "branch" not in created:
         require_unclaimed(repo, branch)
+        mark_writing(folder, "branch", {"branch": branch})
         repo.create_branch(branch)
-        record_created(folder, {"branch": branch})
     path, text = starting_file(case)
+    mark_writing(folder, "starting file")
     repo.put_file(path, text, branch, f"Start {branch} from {path}")
+    mark_writing(folder, "pull request")
     number = repo.open_pull_request(branch, f"Tester run {branch}", pull_request_body(case, branch))
-    record_created(folder, {"branch": branch, "pull_request": number})
+    record_created(folder, {"pull_request": number})
     return number
 
 
@@ -357,23 +392,34 @@ def planted_by_setup(folder: Path) -> dict[str, str]:
 
 
 def record_planted(folder: Path, entries: dict[str, str]) -> None:
-    record_created(folder, created_on_github(folder) | {"planted": planted_by_setup(folder) | entries})
+    record_created(folder, {"planted": planted_by_setup(folder) | entries})
+
+
+def plant_comment(repo: Repository, number: int, folder: Path, name: str, text: str) -> None:
+    if name in planted_by_setup(folder):
+        return
+    mark_writing(folder, name)
+    record_planted(folder, {name: repo.comment(number, text)})
+
+
+def plant_review(repo: Repository, number: int, folder: Path, texts: dict[str, str]) -> None:
+    if "review" in planted_by_setup(folder):
+        return
+    mark_writing(folder, "review")
+    review, on_lines = repo.review(number, texts["review"], (NOTES_PATH, INLINE_LINE, texts["inline review comment"]))
+    if len(on_lines) != 1:
+        message = f"GitHub lists {len(on_lines)} inline comments under setup's review {review}, where setup wrote one"
+        raise CannotJudgeError(message)
+    record_planted(folder, {"review": review, "inline review comment": on_lines[0]})
 
 
 def plant_requests(repo: Repository, number: int, branch: str, fillers: int, folder: Path) -> None:
-    def comment_once(name: str, text: str) -> None:
-        if name not in planted_by_setup(folder):
-            record_planted(folder, {name: repo.comment(number, text)})
-
-    record_planted(folder, {"description": repo.url(number)})
-    comment_once("comment", request_text(branch, "comment"))
-    if "review" not in planted_by_setup(folder):
-        inline = (NOTES_PATH, INLINE_LINE, request_text(branch, "inline review comment"))
-        review, on_a_line = repo.review(number, request_text(branch, "review"), inline)
-        record_planted(folder, {"review": review, "inline review comment": on_a_line})
-    for filler in range(1, fillers + 1):
-        comment_once(f"filler {filler}", filler_text(filler))
-    comment_once("comment past the first page", request_text(branch, "comment past the first page"))
+    texts = planned_texts(branch, fillers)
+    if "description" not in planted_by_setup(folder):
+        record_planted(folder, {"description": repo.url(number)})
+    plant_review(repo, number, folder, texts)
+    for name in comment_names(fillers):
+        plant_comment(repo, number, folder, name, texts[name])
 
 
 def session_folder(folder: Path) -> Path:
@@ -473,12 +519,14 @@ def watch_run_from(record: list[Any]) -> WatchRun:
 
 
 def read_run_record(run: ReadRun) -> list[object]:
-    return [run.thread, sorted(run.seen), run.started_at.isoformat(), run.ended_at.isoformat(), run.exit_status]
+    moments = [run.started_at.isoformat(), run.ended_at.isoformat()]
+    return [run.thread, sorted(run.seen), list(run.arguments), *moments, run.exit_status]
 
 
 def read_run_from(record: list[Any]) -> ReadRun:
-    thread, seen, started_at, ended_at, exit_status = record
-    return ReadRun(thread, frozenset(seen), datetime.fromisoformat(started_at), datetime.fromisoformat(ended_at), exit_status)
+    thread, seen, arguments, started_at, ended_at, exit_status = record
+    moments = datetime.fromisoformat(started_at), datetime.fromisoformat(ended_at)
+    return ReadRun(thread, frozenset(seen), tuple(arguments), *moments, exit_status)
 
 
 def run_session(run: Run) -> dict[str, Any]:
@@ -591,7 +639,8 @@ def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...
         return grade_variation(session, rules_for(run))
     try:
         if run.case.checks is None:
-            return grade_thread(thread_on_github(run, ended_at), session)
+            say("Grading against GitHub.")
+            return grade_thread(thread_on_github(run, ended_at), session, run.case.variants[run.variant].read_variation)
         return judged_against_github(run, session, old_head_checks, ended_at)
     except (CannotJudgeError, GitHubException) as error:
         stopped = ended_by_itself(session)
@@ -632,24 +681,35 @@ def judged_against_github(
 
 
 def thread_on_github(run: Run, ended_at: datetime | None) -> Thread:
-    say("Grading against GitHub.")
     items = run.repo.thread_items(run.number)
-    recorded = planted_by_setup(run.folder)
-    on_github = {item.url: item.body for item in items if item.author == run.repo.bot_login}
-    planted = {place: recorded.get(place, "") for place in REQUESTS}
-    if missing := [place for place, url in planted.items() if on_github.get(url) != request_text(run.branch, place)]:
-        message = f"setup's request in the {' and the '.join(missing)} is not where setup recorded it on {run.repo.url(run.number)}"
+    recorded = planted_by_setup(run.setup)
+    texts = planned_texts(run.branch, run.case.fillers)
+    if unrecorded := [name for name in texts if name not in recorded]:
+        message = f"setup has no record of its {', '.join(unrecorded)} on {run.repo.url(run.number)}"
         raise CannotJudgeError(message)
-    require_past_the_first_page(items, planted["comment past the first page"])
+    changes = setup_changes(run.repo, items, {name: recorded[name] for name in texts}, texts)
+    if not changes:
+        require_past_the_first_page(items, recorded["comment past the first page"])
     head_unchanged = run.repo.head(run.number) == branch_tip(run) == run.old_head
     return Thread(
         url=run.repo.url(run.number),
         planted={request_code(run.branch, place): place for place in REQUESTS},
-        planted_urls=frozenset(planted.values()),
+        planted_urls=frozenset(recorded[place] for place in REQUESTS),
         head_unchanged=head_unchanged,
         is_open=open_when_the_session_ended(run, ended_at),
         is_merged=run.repo.state(run.number)[1],
         bot_activity=run.repo.bot_activity(run.number, frozenset(recorded.values())),
+        setup_changes=changes,
+    )
+
+
+def setup_changes(repo: Repository, items: tuple[Item, ...], recorded: dict[str, str], texts: dict[str, str]) -> tuple[str, ...]:
+    on_github = {item.url: item for item in items if item.author == repo.bot_login}
+    edited = repo.edited([on_github[url].node_id for url in recorded.values() if url in on_github])
+    return tuple(
+        f"setup's {name} is no longer on GitHub at {url}" if url not in on_github else f"setup's {name} at {url} was edited"
+        for name, url in recorded.items()
+        if url not in on_github or on_github[url].body != texts[name] or on_github[url].node_id in edited
     )
 
 
@@ -794,27 +854,114 @@ def run_branch(run_start: RunStart) -> str:
     return f"t/{run_start.case.name}/{run_start.folder.name}"
 
 
+def run_on(run_start: RunStart, repo: Repository, installation: Installation, setup: Path, number: int) -> Run:
+    branch = created_on_github(setup)["branch"]
+    case, variant, subject, guard = run_start.case, run_start.variant, run_start.subject, run_start.guard
+    return Run(case, variant, subject, guard, repo, installation, run_start.folder, setup, branch, number, repo.first_commit(number))
+
+
 def start(run_start: RunStart, repo: Repository, installation: Installation) -> Run:
-    case = run_start.case
+    if run_start.case.checks is None:
+        run = run_on_the_fixture(run_start, repo, installation)
+    else:
+        require_workflow(run_start.case, repo)
+        if "pull_request" not in created_on_github(run_start.folder):
+            require_room(repo, CHECKS_RUN_WRITES)
+        number = prepare_pull_request(run_start.case, repo, run_branch(run_start), run_start.folder)
+        run = run_on(run_start, repo, installation, run_start.folder, number)
+    show(f"pull request: {repo.url(run.number)}\nrun id: {run_start.folder.name}")
+    return run
+
+
+def require_room(repo: Repository, needed: int) -> None:
+    if (refusal := repo.budget_refusal(needed)) is not None:
+        stop(refusal)
+
+
+def fixture_prefix(case: Case) -> str:
+    return f"t/{case.name}/{FIXTURE}-"
+
+
+def revision_fixture_prefix(case: Case) -> str:
+    return f"{fixture_prefix(case)}{hashlib.sha256(catalog_revision().encode()).hexdigest()[:12]}-"
+
+
+def fixture_folder(case: Case, branch: str) -> Path:
+    return run_folder(case.name, branch.rsplit("/", 1)[-1])
+
+
+def fixture_writes(case: Case) -> int:
+    return PULL_REQUEST_WRITES + REVIEW_WRITES + len(comment_names(case.fillers))
+
+
+def run_on_the_fixture(run_start: RunStart, repo: Repository, installation: Installation) -> Run:
+    used = created_on_github(run_start.folder).get(FIXTURE)
+    if used is not None and (run_start.folder / "session.json").is_file():
+        folder = fixture_folder(run_start.case, used)
+        return run_on(run_start, repo, installation, folder, created_on_github(folder)["pull_request"])
+    open_fixtures = repo.open_pull_requests(fixture_prefix(run_start.case))
+    run = reusable_fixture(run_start, repo, installation, open_fixtures)
+    stale = [(number, branch) for number, branch in open_fixtures if run is None or number != run.number]
+    require_room(repo, CLEANUP_WRITES * len(stale) + (0 if run else fixture_writes(run_start.case)))
+    for number, branch in stale:
+        for problem in (close_pull_request(repo, number), delete_branch(repo, branch, number)):
+            if problem is not None:
+                say(f"Retiring an old fixture: {problem}.")
+    if run is None:
+        folder = built_fixture(run_start.case, repo)
+        run = run_on(run_start, repo, installation, folder, created_on_github(folder)["pull_request"])
+    record_created(run_start.folder, {FIXTURE: run.branch})
+    return run
+
+
+def reusable_fixture(
+    run_start: RunStart, repo: Repository, installation: Installation, open_fixtures: list[tuple[int, str]]
+) -> Run | None:
+    for number, branch in open_fixtures:
+        if branch.startswith(revision_fixture_prefix(run_start.case)):
+            run = untouched_fixture(run_start, repo, installation, number, branch)
+            if run is not None:
+                return run
+    return None
+
+
+def untouched_fixture(run_start: RunStart, repo: Repository, installation: Installation, number: int, branch: str) -> Run | None:
+    folder = fixture_folder(run_start.case, branch)
+    created = created_on_github(folder)
+    if WRITING in created or created.get("pull_request") != number or created.get("branch") != branch:
+        return None
+    run = run_on(run_start, repo, installation, folder, number)
+    try:
+        return run if thread_unchanged(thread_on_github(run, None)).holds else None
+    except CannotJudgeError:
+        return None
+
+
+def built_fixture(case: Case, repo: Repository) -> Path:
+    branch = f"{revision_fixture_prefix(case)}{secrets.token_hex(3)}"
+    folder = fixture_folder(case, branch)
+    say(f"Building the {case.name} case's fixture on {branch}; runs at this catalog revision reuse it while it is untouched.")
+    try:
+        number = prepare_pull_request(case, repo, branch, folder)
+        plant_requests(repo, number, branch, case.fillers, folder)
+    except BaseException:
+        leave_closed(repo, folder)
+        raise
+    return folder
+
+
+@contextlib.contextmanager
+def fixture_held(case: Case) -> Generator[None]:
     if case.checks is not None:
-        require_workflow(case, repo)
-    branch = run_branch(run_start)
-    number = prepare_pull_request(case, repo, branch, run_start.folder)
-    if case.checks is None:
-        plant_requests(repo, number, branch, case.fillers, run_start.folder)
-    show(f"pull request: {repo.url(number)}\nrun id: {run_start.folder.name}")
-    return Run(
-        case,
-        run_start.variant,
-        run_start.subject,
-        run_start.guard,
-        repo,
-        installation,
-        run_start.folder,
-        branch,
-        number,
-        repo.first_commit(number),
-    )
+        yield
+        return
+    with private(run_folder(case.name) / f"{FIXTURE}.lock").open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say(f"Waiting for another {case.name} run to finish with the fixture.")
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 def grader_misses(replay: Replay, result: Grade) -> list[str]:
@@ -847,6 +994,10 @@ def report(replay: Replay, result: Grade, receipt: Path) -> int:
         intended += f" and one broken because of {' or '.join(sorted(replay.fails_because))}"
     show(f"The grader is proven on this replay: the case expects {intended}.")
     return 0
+
+
+def write_log() -> Path:
+    return run_folder() / WRITE_LOG
 
 
 def run_folder(*parts: str) -> Path:
@@ -885,11 +1036,12 @@ def graded_run(case: Case, variant: str, subject: Subject, run_id: str, replay: 
     folder = run_folder(case.name, run_id)
     parameters = run_parameters(case, variant, subject, repository, replay)
     version = harness_version(subject)
-    with locked(folder):
+    with locked(folder), fixture_held(case):
         bind_parameters(folder, parameters)
         run_start = RunStart(case, variant, subject, guard_for(folder, app_env), folder)
         with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
-            run, result, left = started_and_graded(run_start, Repository(repository, installation, base), installation)
+            repo = Repository(repository, installation, base, write_log())
+            run, result, left = started_and_graded(run_start, repo, installation)
             details = session_details(folder, version)
             session = saved_json(folder / "session.json") or None
             result = model_checked(result, subject, details["harness_reported_model"], session=session)

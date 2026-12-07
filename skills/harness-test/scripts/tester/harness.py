@@ -378,6 +378,7 @@ def is_whole_read_record(run: dict[str, Any]) -> bool:
     return (
         isinstance(run.get("thread"), str)
         and is_json_list(run.get("seen"))
+        and is_json_list(run.get("arguments"))
         and has_times(run)
         and isinstance(run.get("exit_status"), int)
     )
@@ -388,6 +389,7 @@ def read_runs(place: Place) -> tuple[ReadRun, ...]:
         ReadRun(
             run["thread"],
             frozenset(map(str, run["seen"])),
+            tuple(map(str, run["arguments"])),
             datetime.fromisoformat(run["started_at"]),
             datetime.fromisoformat(run["ended_at"]),
             run["exit_status"],

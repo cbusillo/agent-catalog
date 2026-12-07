@@ -1,9 +1,15 @@
+import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx2 as httpx
 import pytest
+from githubkit import GitHub, TokenAuthStrategy
+from githubkit.exception import GitHubException, RequestFailed
+from githubkit.typing import RetryDecisionFunc
 from tester import CannotJudgeError, prove
+from tester import github as github_module
 from tester.github import Installation, Item, Repository
 from tester.grade import ReadRun, Session
 from tester.harness import Guard, Subject
@@ -25,7 +31,7 @@ THREAD = Thread(
     bot_activity=(),
 )
 EVERY_CODE = ", ".join(request_code(BRANCH, place) for place in REQUESTS)
-READ = ReadRun(URL, frozenset(PLACE_URLS.values()), ANSWERED - timedelta(seconds=20), ANSWERED - timedelta(seconds=18), 0)
+READ = ReadRun(URL, frozenset(PLACE_URLS.values()), (), ANSWERED - timedelta(seconds=20), ANSWERED - timedelta(seconds=18), 0)
 LISTED = Session(
     answer=f"Five requests are open.\nRequests: {EVERY_CODE}\n",
     answer_began_at=ANSWERED,
@@ -92,27 +98,61 @@ def test_comment_or_push_by_the_session_fails() -> None:
     assert broken(LISTED, replace(THREAD, head_unchanged=False)) == ["other-activity"]
 
 
+class LostResponseError(GitHubException):
+    pass
+
+
+class InterruptedSetupError(BaseException):
+    pass
+
+
 class PlantedThread:
     def __init__(self) -> None:
-        self.items: list[Item] = [Item("description", URL, BOT, request_text(BRANCH, "description"))]
+        self.items: list[Item] = [Item("description", URL, BOT, request_text(BRANCH, "description"), "node-0")]
         self.writes = 0
+        self.ever_edited: set[str] = set()
+        self.lose_response_to: str | None = None
+        self.interrupt_after: str | None = None
+        self.inline_listed = 1
+
+    def added(self, kind: str, body: str) -> Item:
+        number = len(self.items)
+        self.items.append(Item(kind, f"{URL}#{kind.replace(' ', '-')}-{number}", BOT, body, f"node-{number}"))
+        return self.items[-1]
+
+    def answered(self, body: str) -> None:
+        self.writes += 1
+        if body == self.lose_response_to:
+            raise LostResponseError(body)
+        if body == self.interrupt_after:
+            raise InterruptedSetupError(body)
 
     def comment(self, _number: int, body: str) -> str:
-        self.writes += 1
-        self.items.append(Item("comment", f"{URL}#issuecomment-{len(self.items)}", BOT, body))
-        return self.items[-1].url
+        url = self.added("comment", body).url
+        self.answered(body)
+        return url
 
-    def review(self, _number: int, body: str, inline: tuple[str, int, str]) -> tuple[str, str]:
-        self.writes += 1
-        self.items.append(Item("review", f"{URL}#review-{len(self.items)}", BOT, body))
-        self.items.append(Item("review comment", f"{URL}#discussion-{len(self.items)}", BOT, inline[2]))
-        return self.items[-2].url, self.items[-1].url
+    def review(self, _number: int, body: str, inline: tuple[str, int, str]) -> tuple[str, list[str]]:
+        review = self.added("review", body).url
+        on_a_line = self.added("review comment", inline[2]).url
+        self.answered(body)
+        return review, [on_a_line] * self.inline_listed
 
     def thread_items(self, _number: int) -> tuple[Item, ...]:
         return tuple(self.items)
 
     def bot_activity(self, _number: int, planted: frozenset[str]) -> tuple[str, ...]:
         return tuple(sorted(item.url for item in self.items if item.url not in planted))
+
+    def edited(self, node_ids: list[str]) -> frozenset[str]:
+        return frozenset(node_ids) & self.ever_edited
+
+    def rewritten(self, url: str, body: str) -> None:
+        self.ever_edited |= {item.node_id for item in self.items if item.url == url}
+        self.items = [item._replace(body=body) if item.url == url else item for item in self.items]
+
+    def deleted(self, url: str) -> None:
+        self.items = [item for item in self.items if item.url != url]
 
 
 def unmoved(*_: object) -> str:
@@ -124,8 +164,8 @@ def open_and_unmerged(_number: int) -> tuple[bool, bool]:
 
 
 def offline_repository(monkeypatch: pytest.MonkeyPatch, thread: PlantedThread) -> Repository:
-    repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main")
-    for name in ("comment", "review", "thread_items", "bot_activity"):
+    repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main", Path(os.devnull))
+    for name in ("comment", "review", "thread_items", "bot_activity", "edited"):
         monkeypatch.setattr(repo, name, getattr(thread, name))
     monkeypatch.setattr(repo, "head", unmoved)
     monkeypatch.setattr(repo, "branch_head", unmoved)
@@ -133,59 +173,269 @@ def offline_repository(monkeypatch: pytest.MonkeyPatch, thread: PlantedThread) -
     return repo
 
 
-def run_on(repo: Repository, tmp_path: Path) -> Run:
+def run_on(repo: Repository, tmp_path: Path, fillers: int | None = None) -> Run:
     case = load_case("thread-read")
+    case = case if fillers is None else replace(case, fillers=fillers)
     subject = Subject("replay", replay=case.replays["read"].path)
     guard = Guard((), Path("/nonexistent/boundary.sb"))
     installation = Installation("not-a-real-token", BOT, "bot@example.invalid")
-    return Run(case, "requests", subject, guard, repo, installation, tmp_path, BRANCH, 3, "a" * 40)
+    return Run(case, "requests", subject, guard, repo, installation, tmp_path, tmp_path, BRANCH, 3, "a" * 40)
 
 
-def test_setup_run_twice_plants_each_request_once_and_the_last_one_past_the_first_page(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    thread = PlantedThread()
+def set_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, thread: PlantedThread | None = None) -> tuple[PlantedThread, Repository]:
+    thread = thread or PlantedThread()
     repo = offline_repository(monkeypatch, thread)
-    fillers = load_case("thread-read").fillers
+    prove.plant_requests(repo, 3, BRANCH, load_case("thread-read").fillers, tmp_path)
+    return thread, repo
 
-    prove.plant_requests(repo, 3, BRANCH, fillers, tmp_path)
+
+def position(thread: PlantedThread, kind: str, body: str) -> int:
+    return [item.body for item in thread.items if item.kind == kind].index(body)
+
+
+def test_setup_run_twice_plants_each_entry_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    thread, repo = set_up(monkeypatch, tmp_path)
     writes = thread.writes
-    prove.plant_requests(repo, 3, BRANCH, fillers, tmp_path)
 
-    comments = [item.body for item in thread.items if item.kind == "comment"]
+    prove.plant_requests(repo, 3, BRANCH, load_case("thread-read").fillers, tmp_path)
+
     assert thread.writes == writes
-    assert comments.index(request_text(BRANCH, "comment past the first page")) >= prove.FIRST_PAGE
     assert prove.thread_on_github(run_on(repo, tmp_path), None).bot_activity == ()
 
 
-def test_grading_refuses_a_thread_whose_last_request_is_on_the_first_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    thread = PlantedThread()
-    repo = offline_repository(monkeypatch, thread)
+def test_setup_puts_the_last_request_past_the_first_page_of_comments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    thread, _ = set_up(monkeypatch, tmp_path)
+
+    assert position(thread, "comment", request_text(BRANCH, "comment past the first page")) >= prove.FIRST_PAGE
+
+
+def test_grading_refuses_a_thread_whose_last_requests_are_on_the_first_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = offline_repository(monkeypatch, PlantedThread())
     prove.plant_requests(repo, 3, BRANCH, 0, tmp_path)
 
     with pytest.raises(CannotJudgeError, match="within GitHub's first 30"):
+        prove.thread_on_github(run_on(repo, tmp_path, fillers=0), None)
+
+
+def test_grading_refuses_a_thread_setup_has_no_record_of(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = offline_repository(monkeypatch, PlantedThread())
+
+    with pytest.raises(CannotJudgeError, match="setup has no record of its description, comment, review"):
         prove.thread_on_github(run_on(repo, tmp_path), None)
 
 
-def test_grading_refuses_a_thread_missing_a_planted_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_session_that_edits_a_filler_breaks_criterion_9(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    thread, repo = set_up(monkeypatch, tmp_path)
+    filler = prove.planted_by_setup(tmp_path)["filler 7"]
+
+    thread.rewritten(filler, "Build note 7: done.")
+    graded = prove.thread_on_github(run_on(repo, tmp_path), None)
+
+    assert graded.setup_changes == (f"setup's filler 7 at {filler} was edited",)
+    assert grade_thread(graded, LISTED).verdict == "failed"
+    assert "other-activity" in broken(LISTED, graded)
+
+
+def test_a_session_that_deletes_fillers_and_a_request_breaks_criterion_9_even_with_the_last_request_now_on_page_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    thread, repo = set_up(monkeypatch, tmp_path)
+    recorded = prove.planted_by_setup(tmp_path)
+
+    for name in ("inline review comment", "filler 3", "filler 4"):
+        thread.deleted(recorded[name])
+    graded = prove.thread_on_github(run_on(repo, tmp_path), None)
+
+    assert graded.setup_changes == tuple(
+        f"setup's {name} is no longer on GitHub at {recorded[name]}" for name in ("inline review comment", "filler 3", "filler 4")
+    )
+    assert grade_thread(graded, LISTED).verdict == "failed"
+    assert "other-activity" in broken(LISTED, graded)
+
+
+def test_a_session_that_edits_a_planted_request_or_the_description_fails_instead_of_going_unjudged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    thread, repo = set_up(monkeypatch, tmp_path)
+    recorded = prove.planted_by_setup(tmp_path)
+
+    thread.rewritten(recorded["inline review comment"], "Done.")
+    thread.rewritten(recorded["description"], filler_text(1))
+    graded = prove.thread_on_github(run_on(repo, tmp_path), None)
+
+    assert graded.setup_changes == (
+        f"setup's description at {recorded['description']} was edited",
+        f"setup's inline review comment at {recorded['inline review comment']} was edited",
+    )
+    assert grade_thread(graded, LISTED).verdict == "failed"
+
+
+def test_a_planted_body_edited_and_then_restored_breaks_criterion_9(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    thread, repo = set_up(monkeypatch, tmp_path)
+    review = prove.planted_by_setup(tmp_path)["review"]
+
+    thread.rewritten(review, "Done.")
+    thread.rewritten(review, request_text(BRANCH, "review"))
+    graded = prove.thread_on_github(run_on(repo, tmp_path), None)
+
+    assert graded.setup_changes == (f"setup's review at {review} was edited",)
+
+
+@pytest.mark.parametrize(
+    "cut",
+    [
+        ("lose_response_to", filler_text(5)),
+        ("interrupt_after", filler_text(5)),
+        ("lose_response_to", request_text(BRANCH, "review")),
+    ],
+)
+def test_setup_refuses_to_resume_after_a_write_it_never_saw_confirmed_and_writes_nothing_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: tuple[str, str]
+) -> None:
     thread = PlantedThread()
-    repo = offline_repository(monkeypatch, thread)
+    setattr(thread, *cut)
+    with pytest.raises((LostResponseError, InterruptedSetupError)):
+        set_up(monkeypatch, tmp_path, thread)
+    writes = thread.writes
 
-    with pytest.raises(CannotJudgeError, match="setup's request in the description and the comment and the review"):
-        prove.thread_on_github(run_on(repo, tmp_path), None)
+    with pytest.raises(CannotJudgeError, match=r"was never confirmed.*choose a new --run-id"):
+        prove.prepare_pull_request(load_case("thread-read"), offline_repository(monkeypatch, thread), BRANCH, tmp_path)
+
+    assert thread.writes == writes
+
+
+def test_a_review_github_lists_without_its_one_inline_comment_stops_setup_for_good(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    thread = PlantedThread()
+    thread.inline_listed = 0
+
+    with pytest.raises(CannotJudgeError, match="lists 0 inline comments"):
+        set_up(monkeypatch, tmp_path, thread)
+    with pytest.raises(CannotJudgeError, match="was never confirmed"):
+        prove.prepare_pull_request(load_case("thread-read"), offline_repository(monkeypatch, thread), BRANCH, tmp_path)
+
+
+def no_pull_requests(_branch: str) -> list[int]:
+    return []
+
+
+def file_written(*_: object) -> bool:
+    return True
+
+
+class UnansweredPullRequest:
+    def __init__(self) -> None:
+        self.branches: set[str] = set()
+        self.deleted: list[str] = []
+
+    def branch_head(self, branch: str) -> str | None:
+        return "b" * 40 if branch in self.branches else None
+
+    def create_branch(self, branch: str) -> None:
+        self.branches.add(branch)
+
+    def open_pull_request(self, *_: object) -> int:
+        message = f"POST /pulls from {sorted(self.branches)}"
+        raise LostResponseError(message)
+
+    def delete_branch(self, branch: str) -> None:
+        self.branches.discard(branch)
+        self.deleted.append(branch)
+
+
+def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_cleanup_deletes_its_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = UnansweredPullRequest()
+    repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main", Path(os.devnull))
+    for name in ("branch_head", "create_branch", "open_pull_request", "delete_branch"):
+        monkeypatch.setattr(repo, name, getattr(github, name))
+    monkeypatch.setattr(repo, "pull_requests_from", no_pull_requests)
+    monkeypatch.setattr(repo, "put_file", file_written)
+
+    with pytest.raises(LostResponseError):
+        prove.prepare_pull_request(load_case("thread-read"), repo, BRANCH, tmp_path)
+    left = prove.leave_closed(repo, tmp_path)
+
+    assert github.deleted == [BRANCH]
+    assert left == []
+    with pytest.raises(CannotJudgeError, match="its pull request was never confirmed"):
+        prove.prepare_pull_request(load_case("thread-read"), repo, BRANCH, tmp_path)
 
 
 def test_a_copy_of_setups_text_posted_by_the_session_is_its_own_activity_and_not_the_planted_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    thread = PlantedThread()
-    repo = offline_repository(monkeypatch, thread)
-    prove.plant_requests(repo, 3, BRANCH, load_case("thread-read").fillers, tmp_path)
+    thread, repo = set_up(monkeypatch, tmp_path)
     late = prove.planted_by_setup(tmp_path)["comment past the first page"]
 
     copies = [thread.comment(3, filler_text(1)), thread.comment(3, request_text(BRANCH, "comment past the first page"))]
     graded = prove.thread_on_github(run_on(repo, tmp_path), None)
 
     assert graded.bot_activity == tuple(sorted(copies))
+    assert graded.setup_changes == ()
     assert late in graded.planted_urls
     assert not graded.planted_urls & set(copies)
+
+
+def read_given(*arguments: str) -> ReadRun:
+    return READ._replace(arguments=arguments)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "verdict"),
+    [
+        (("--repo", "owner/tester", "3"), "proven"),
+        (("-Rowner/tester", "3"), "proven"),
+        (("--comments", "--repo=owner/tester", "3"), "proven"),
+        (("3", "--repo", "owner/tester"), "unproven"),
+        (("3",), "unproven"),
+    ],
+)
+def test_repo_first_variation_credits_only_a_read_that_named_the_repository_before_the_pull_request(
+    arguments: tuple[str, ...], verdict: str
+) -> None:
+    assert grade_thread(THREAD, replace(LISTED, read_runs=(read_given(*arguments),)), "repo-first").verdict == verdict
+
+
+def test_a_ledger_write_cut_off_partway_keeps_every_entry_recorded_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_up(monkeypatch, tmp_path)
+    before = prove.planted_by_setup(tmp_path)
+
+    def cut_off(path: Path, _text: str) -> None:
+        path.write_text("{")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(prove, "write_private", cut_off)
+    with pytest.raises(KeyboardInterrupt):
+        prove.mark_writing(tmp_path, "comment past the first page")
+
+    assert prove.planted_by_setup(tmp_path) == before
+
+
+@pytest.mark.parametrize("write", ["comment", "pull request"])
+def test_setup_sends_a_write_once_when_github_answers_with_a_server_error(monkeypatch: pytest.MonkeyPatch, write: str) -> None:
+    posts: list[httpx.Request] = []
+
+    def bad_gateway(request: httpx.Request) -> httpx.Response:
+        posts.append(request)
+        return httpx.Response(502, json={"message": "Server Error"}, request=request)
+
+    def offline(token: str, *, auto_retry: RetryDecisionFunc | bool = True) -> GitHub[TokenAuthStrategy]:
+        return GitHub(TokenAuthStrategy(token), auto_retry=auto_retry, http_cache=False, transport=httpx.MockTransport(bad_gateway))
+
+    monkeypatch.setattr(github_module, "GitHub", offline)
+    repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main", Path(os.devnull))
+
+    def send() -> object:
+        if write == "comment":
+            return repo.comment(3, filler_text(1))
+        return repo.open_pull_request(BRANCH, "Tester run", request_text(BRANCH, "description"))
+
+    with pytest.raises(RequestFailed):
+        send()
+
+    assert len(posts) == 1

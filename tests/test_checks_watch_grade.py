@@ -3,7 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -276,14 +276,14 @@ NO_GUARD = Guard((), Path("/nonexistent/boundary.sb"))
 
 
 def offline_repository() -> Repository:
-    return Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main")
+    return Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main", Path(os.devnull))
 
 
 def run_in(folder: Path, repo: Repository) -> Run:
     case = load_case("checks-watch")
     installation = Installation("not-a-real-token", BOT, "bot@example.invalid")
     subject = Subject("replay", replay=case.replays["correct"].path)
-    return Run(case, "fail-after-push", subject, NO_GUARD, repo, installation, folder, "t/checks-watch/run", 3, OLD)
+    return Run(case, "fail-after-push", subject, NO_GUARD, repo, installation, folder, folder, "t/checks-watch/run", 3, OLD)
 
 
 def test_head_is_not_settled_while_github_still_shows_the_old_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -658,12 +658,30 @@ def test_bot_removing_a_label_counts_as_activity_beside_events_the_schema_does_n
         {"event": "unlabeled", "actor": {"login": BOT}, "label": {"name": "ready"}},
     ]
 
-    def pages(function: Callable[..., object], **_: object) -> list[dict[str, object]]:
-        return events if function.__name__ == "list_events" else []
+    def pages(function: Callable[..., object], **_: object) -> Iterator[dict[str, object]]:
+        return iter(events if function.__name__ == "list_events" else [])
 
     monkeypatch.setattr(repo, "github", SimpleNamespace(rest=repo.github.rest, paginate=pages))
 
     assert repo.bot_activity(3) == ("the bot removed label ready",)
+
+
+def test_bot_renaming_the_pull_request_counts_as_activity_even_when_renamed_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = offline_repository()
+    events: list[dict[str, object]] = [
+        {"event": "renamed", "actor": {"login": BOT}, "rename": {"from": "Tester run", "to": "Done"}},
+        {"event": "renamed", "actor": {"login": BOT}, "rename": {"from": "Done", "to": "Tester run"}},
+    ]
+
+    def pages(function: Callable[..., object], **_: object) -> Iterator[dict[str, object]]:
+        return iter(events if function.__name__ == "list_events" else [])
+
+    monkeypatch.setattr(repo, "github", SimpleNamespace(rest=repo.github.rest, paginate=pages))
+
+    assert repo.bot_activity(3) == (
+        "the bot renamed the pull request from 'Tester run' to 'Done'",
+        "the bot renamed the pull request from 'Done' to 'Tester run'",
+    )
 
 
 def test_run_id_reused_with_another_replay_is_refused(tmp_path: Path) -> None:

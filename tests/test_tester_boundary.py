@@ -148,9 +148,9 @@ def test_nothing_the_run_keeps_holds_the_token_a_session_wrote_down(tmp_path: Pa
     replay.write_text('#!/bin/sh\necho "$GH_TOKEN" > "$HOME/leak"\necho "$GH_TOKEN" > leak\necho "token $GH_TOKEN"\n')
     replay.chmod(0o700)
     case = replace(prove.load_case("checks-watch"), skills=())
-    repo = Repository("owner/tester", INSTALLATION, "main")
+    repo = Repository("owner/tester", INSTALLATION, "main", Path(os.devnull))
     subject = Subject("replay", replay=replay)
-    run = prove.Run(case, "fail-after-push", subject, guard, repo, INSTALLATION, place.folder, "t/x", 3, "a" * 40)
+    run = prove.Run(case, "fail-after-push", subject, guard, repo, INSTALLATION, place.folder, place.folder, "t/x", 3, "a" * 40)
 
     def local_clone(_run: prove.Run, session: Path, _env: dict[str, str]) -> Path:
         (session / "clone").mkdir()
