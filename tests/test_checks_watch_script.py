@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -16,8 +17,9 @@ NEWER = "c" * 40
 ACTIONS = 15368
 UNKNOWN_EXIT = 2
 BOUND_SECONDS = 10
-SLOW_HOST_SECONDS_PER_CALL = 0.05
-BOUND_AFTER_A_FULL_READ = "6s"
+SCRIPTED_ANSWERS = 80
+BOUND_FAR_ABOVE_ONE_READ = "10s"
+RESULT = re.compile(r"^checks-watch: (?:passed|failed) ", re.MULTILINE)
 PULL = {
     "number": 5,
     "url": "https://github.com/owner/tester/pull/5",
@@ -39,10 +41,11 @@ REQUIRE_DEPLOY = [
 STAND_IN_GH = """\
 import json, os, sys, time
 scenario = json.load(open(os.environ["SCENARIO"]))
-time.sleep(scenario["seconds_per_call"])
 calls = os.environ["SCENARIO"] + ".calls"
 with open(calls, "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
+if scenario.get("answers") is not None and sum(1 for _ in open(calls)) > scenario["answers"]:
+    sys.exit("gh: the test's scripted answers are over")
 sys.stderr.write("hint: gh can print advice here on any call\\n")
 reads = sum(1 for line in open(calls) if "/pulls/" in line)
 phase = scenario["phases"][min(max(reads, 1), len(scenario["phases"])) - 1]
@@ -136,13 +139,22 @@ def watched(
     gh.write_text(f"#!{sys.executable} -IS\n{STAND_IN_GH}")
     gh.chmod(0o700)
     path = folder / "scenario.json"
-    path.write_text(json.dumps({"pull": PULL, "log": FAILED_LOG, "seconds_per_call": SLOW_HOST_SECONDS_PER_CALL} | scenario))
+    path.write_text(json.dumps({"pull": PULL, "log": FAILED_LOG} | scenario))
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "SCENARIO": str(path)} | ({"CHECKS_WATCH_RECORD": str(record)} if record else {})
     command = [sys.executable, str(WATCH), *arguments]
     result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603 the catalog's own script
     calls_file = folder / "scenario.json.calls"
     calls = [json.loads(line) for line in calls_file.read_text().splitlines()] if calls_file.exists() else []
     return result.returncode, result.stdout + result.stderr, calls
+
+
+def watched_until_the_answers_run_out(folder: Path, scenario: dict[str, object], *arguments: str) -> tuple[int, str]:
+    status, out, _ = watched(folder, scenario | {"answers": SCRIPTED_ANSWERS}, "-i", "0", *arguments)
+    return status, out
+
+
+def never_answered(status: int, out: str) -> bool:
+    return status == UNKNOWN_EXIT and RESULT.search(out) is None and "scripted answers are over" in last_line(out)
 
 
 def phases(*states: dict[str, object], **extra: object) -> dict[str, object]:
@@ -180,22 +192,20 @@ def test_watch_never_reads_no_checks_yet_as_done(tmp_path: Path) -> None:
     assert "No checks on" in out
 
 
-def test_watch_with_no_checks_by_its_bound_is_unknown_and_exits_nonzero(tmp_path: Path) -> None:
-    status, out, _ = watched(tmp_path, phases({"shown": NEW}), "-i", "0", "--timeout", BOUND_AFTER_A_FULL_READ)
+def test_watch_unknown_at_its_bound_names_what_it_waited_for(tmp_path: Path) -> None:
+    status, out, _ = watched(tmp_path, phases({"shown": NEW}), "-i", "600", "--timeout", BOUND_FAR_ABOVE_ONE_READ)
 
     assert status == UNKNOWN_EXIT
     assert (
-        last_line(out) == f"checks-watch: UNKNOWN on {NEW}: No checks on {NEW} yet, and --timeout {BOUND_AFTER_A_FULL_READ} ran out"
+        last_line(out) == f"checks-watch: UNKNOWN on {NEW}: No checks on {NEW} yet, and --timeout {BOUND_FAR_ABOVE_ONE_READ} ran out"
     )
 
 
-def test_watch_with_checks_still_running_at_its_bound_is_unknown_and_exits_nonzero(tmp_path: Path) -> None:
-    status, out, _ = watched(
-        tmp_path, phases({"shown": NEW, "runs": {NEW: RUNNING}}), "-i", "0", "--timeout", BOUND_AFTER_A_FULL_READ
-    )
+def test_watch_with_checks_still_running_never_answers(tmp_path: Path) -> None:
+    status, out = watched_until_the_answers_run_out(tmp_path, phases({"shown": NEW, "runs": {NEW: RUNNING}}))
 
-    assert status == UNKNOWN_EXIT
-    assert "Still running on" in last_line(out)
+    assert never_answered(status, out)
+    assert f"Still running on {NEW}: slow." in out
 
 
 def test_watch_waits_for_a_workflow_still_queued_after_other_checks_finished(tmp_path: Path) -> None:
@@ -233,34 +243,20 @@ def test_watch_does_not_pass_while_a_required_check_has_not_started(tmp_path: Pa
     )
 
     late_status, late_out, _ = watched(tmp_path / "late", late, "-i", "0")
-    never_status, never_out, _ = watched(
-        tmp_path / "never",
-        phases({"shown": NEW, "runs": {NEW: GREEN}}, rules=REQUIRE_DEPLOY),
-        "-i",
-        "0",
-        "--timeout",
-        BOUND_AFTER_A_FULL_READ,
-    )
+    never = watched_until_the_answers_run_out(tmp_path / "never", phases({"shown": NEW, "runs": {NEW: GREEN}}, rules=REQUIRE_DEPLOY))
 
     assert (late_status, "Required checks have not started" in late_out) == (0, True)
-    assert never_status == UNKNOWN_EXIT
-    assert "deploy" in last_line(never_out)
+    assert never_answered(*never)
+    assert f"Required checks have not started on {NEW}: deploy." in never[1]
 
 
 def test_watch_counts_a_required_check_only_from_the_app_the_rule_names(tmp_path: Path) -> None:
     impostor = [*GREEN, run("deploy", job=13, app=7)]
 
-    status, out, _ = watched(
-        tmp_path,
-        phases({"shown": NEW, "runs": {NEW: impostor}}, rules=REQUIRE_DEPLOY),
-        "-i",
-        "0",
-        "--timeout",
-        BOUND_AFTER_A_FULL_READ,
-    )
+    status, out = watched_until_the_answers_run_out(tmp_path, phases({"shown": NEW, "runs": {NEW: impostor}}, rules=REQUIRE_DEPLOY))
 
-    assert status == UNKNOWN_EXIT
-    assert "Required checks have not started" in last_line(out)
+    assert never_answered(status, out)
+    assert f"Required checks have not started on {NEW}: deploy." in out
 
 
 def test_required_reads_only_the_checks_the_base_branch_requires(tmp_path: Path) -> None:
@@ -322,14 +318,10 @@ def test_watch_rechecks_the_head_after_reading_failure_logs(tmp_path: Path) -> N
     assert "checks-watch: failed" not in out
 
 
-@pytest.mark.parametrize("arguments", [("--timeout", "2s"), ("-i", "600", "--timeout", "2s")])
-def test_timeout_bounds_the_whole_watch_even_when_gh_stalls_or_the_interval_is_longer(
-    tmp_path: Path, arguments: tuple[str, ...]
-) -> None:
-    stall = ["/check-runs"] if arguments[0] == "--timeout" else []
+def test_timeout_bounds_the_whole_watch_when_gh_never_answers(tmp_path: Path) -> None:
     began = time.monotonic()
 
-    status, out, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: RUNNING}}, stall=stall), *arguments)
+    status, out, _ = watched(tmp_path, phases({"shown": NEW}, stall=["repos/"]), "--timeout", "2s")
 
     assert time.monotonic() - began < BOUND_SECONDS
     assert status == UNKNOWN_EXIT
@@ -357,11 +349,10 @@ def test_watch_reads_every_page_of_statuses_and_workflow_runs(tmp_path: Path) ->
         "workflows": queued_on_page_two,
     }
 
-    status, out, _ = watched(tmp_path, phases(state), "-i", "0", "--timeout", BOUND_AFTER_A_FULL_READ)
+    status, out = watched_until_the_answers_run_out(tmp_path, phases(state))
 
-    assert status == UNKNOWN_EXIT
-    assert "deploy" in last_line(out)
-    assert "nightly" in last_line(out)
+    assert never_answered(status, out)
+    assert f"Still running on {NEW}: deploy, nightly." in out
 
 
 @pytest.mark.parametrize("outcome", ["success", "neutral", "skipped", "failure", "cancelled", "timed_out", "action_required"])
@@ -422,11 +413,10 @@ def test_required_check_from_one_source_is_kept_when_the_other_source_refuses(tm
         {"shown": NEW, "runs": {NEW: GREEN}}, rules=REQUIRE_DEPLOY, branch={"protected": True, "protection": protection}
     )
 
-    status, out, _ = watched(tmp_path, scenario | {"refuse": [refused]}, "-i", "0", "--timeout", BOUND_AFTER_A_FULL_READ)
+    status, out = watched_until_the_answers_run_out(tmp_path, scenario | {"refuse": [refused]})
 
-    assert status == UNKNOWN_EXIT
-    assert "Required checks have not started" in last_line(out)
-    assert "deploy" in last_line(out)
+    assert never_answered(status, out)
+    assert f"Required checks have not started on {NEW}: deploy." in out
 
 
 def test_required_ignores_optional_workflows_and_statuses_still_pending(tmp_path: Path) -> None:
@@ -451,19 +441,19 @@ def status_from(creator: dict[str, str]) -> list[dict[str, object]]:
 
 
 def test_app_bound_requirement_is_met_by_a_status_from_that_apps_bot_only(tmp_path: Path) -> None:
-    def watched_status(folder: Path, creator: dict[str, str], *bound: str) -> tuple[int, str]:
+    def scenario(creator: dict[str, str]) -> dict[str, object]:
         state: dict[str, object] = {"shown": NEW, "runs": {NEW: GREEN}, "statuses": {NEW: status_from(creator)}}
-        status, out, _ = watched(folder, phases(state, rules=REQUIRE_DEPLOY, apps={"deployer": 99, "other": 7}), "-i", "0", *bound)
-        return status, last_line(out)
+        return phases(state, rules=REQUIRE_DEPLOY, apps={"deployer": 99, "other": 7})
 
-    by_app = watched_status(tmp_path / "app", {"login": "deployer[bot]", "type": "Bot"})
-    by_other_app = watched_status(tmp_path / "other", {"login": "other[bot]", "type": "Bot"}, "--timeout", BOUND_AFTER_A_FULL_READ)
-    by_person = watched_status(tmp_path / "person", {"login": "someone", "type": "User"}, "--timeout", BOUND_AFTER_A_FULL_READ)
+    by_app, _, _ = watched(tmp_path / "app", scenario({"login": "deployer[bot]", "type": "Bot"}), "-i", "0")
+    by_other_app = watched_until_the_answers_run_out(tmp_path / "other", scenario({"login": "other[bot]", "type": "Bot"}))
+    by_person = watched_until_the_answers_run_out(tmp_path / "person", scenario({"login": "someone", "type": "User"}))
 
-    assert by_app[0] == 0
-    assert by_other_app[0] == by_person[0] == UNKNOWN_EXIT
-    assert "Required checks have not started" in by_other_app[1]
-    assert "Required checks have not started" in by_person[1]
+    assert by_app == 0
+    assert never_answered(*by_other_app)
+    assert never_answered(*by_person)
+    assert f"Required checks have not started on {NEW}: deploy." in by_other_app[1]
+    assert f"Required checks have not started on {NEW}: deploy." in by_person[1]
 
 
 def test_required_counts_a_protected_check_only_from_its_app_even_when_contexts_also_name_it(tmp_path: Path) -> None:
@@ -522,11 +512,10 @@ def test_base_branch_and_its_requirements_are_read_again_during_the_wait(
 ) -> None:
     scenario = phases({"shown": NEW, "runs": {NEW: GREEN}}, *change, rules_for={"strict": REQUIRE_DEPLOY})
 
-    status, out, _ = watched(tmp_path, scenario, "-i", "0", "--timeout", BOUND_AFTER_A_FULL_READ)
+    status, out = watched_until_the_answers_run_out(tmp_path, scenario)
 
-    assert status == UNKNOWN_EXIT
-    assert "Required checks have not started" in last_line(out)
-    assert "deploy" in last_line(out)
+    assert never_answered(status, out)
+    assert f"Required checks have not started on {NEW}: deploy." in out
 
 
 @pytest.mark.parametrize(
@@ -541,24 +530,18 @@ def test_required_waits_for_a_rerun_of_the_workflow_that_produced_a_required_che
         "jobs": {"checks": jobs},
     }
 
-    status, out, _ = watched(
-        tmp_path,
-        phases(state, branch={"protected": True, "protection": protection}),
-        "--required",
-        "-i",
-        "0",
-        "--timeout",
-        BOUND_AFTER_A_FULL_READ,
+    status, out = watched_until_the_answers_run_out(
+        tmp_path, phases(state, branch={"protected": True, "protection": protection}), "--required"
     )
 
-    assert status == UNKNOWN_EXIT
-    assert "checks" in last_line(out)
+    assert never_answered(status, out)
+    assert f"Still running on {NEW}: checks." in out
 
 
 def test_requirement_added_during_the_final_read_keeps_the_watch_from_passing(tmp_path: Path) -> None:
     scenario = phases({"shown": NEW, "runs": {NEW: GREEN}}, added={"at_rules_read": 6, "rules": REQUIRE_DEPLOY})
 
-    status, out, _ = watched(tmp_path, scenario, "-i", "0", "--timeout", BOUND_AFTER_A_FULL_READ)
+    status, out = watched_until_the_answers_run_out(tmp_path, scenario)
 
-    assert status == UNKNOWN_EXIT
-    assert "deploy" in last_line(out)
+    assert never_answered(status, out)
+    assert f"Required checks have not started on {NEW}: deploy." in out
