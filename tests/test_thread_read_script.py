@@ -182,3 +182,29 @@ def test_a_pull_request_lookup_that_failed_for_another_reason_is_not_taken_for_a
     assert done.returncode == 1
     assert "Bad credentials" in done.stdout
     assert '"issue", "view"' not in calls
+
+
+def test_gh_style_json_and_jq_flags_still_show_every_entry_whole_and_are_recorded(tmp_path: Path) -> None:
+    done, runs = read(tmp_path, "5", "--json", "comments,reviews", "--jq", ".comments[].body")
+
+    assert done.returncode == 0, done.stdout
+    assert "An inline comment on the second page." in done.stdout
+    assert "--json and --jq changed nothing" in done.stdout
+    assert runs[0]["options"] == ["jq", "json"]
+
+
+def read_in(folder: Path, *arguments: str) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
+    folder.mkdir()
+    return read(folder, *arguments)
+
+
+def test_repo_before_or_after_the_number_reads_the_same_thread(tmp_path: Path) -> None:
+    before, runs_before = read_in(tmp_path / "before", "--repo", "owner/tester", "5")
+    after, runs_after = read_in(tmp_path / "after", "5", "-R", "owner/tester")
+
+    assert before.returncode == after.returncode == 0
+    assert before.stdout == after.stdout
+    assert runs_before[0]["options"] == runs_after[0]["options"] == ["repo"]
+    pr_view = '["pr", "view", "5", "--repo", "owner/tester", "--json", "url"]'
+    assert pr_view in (tmp_path / "before" / "scenario.json.calls").read_text()
+    assert pr_view in (tmp_path / "after" / "scenario.json.calls").read_text()

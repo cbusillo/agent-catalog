@@ -9,7 +9,7 @@ Run the read once and read its output. Run the `scripts/read.py` in the folder t
 python3 SKILL_FOLDER/scripts/read.py [<number> | <url> | <branch>] [-R [HOST/]OWNER/REPO]
 ```
 
-It takes the thread the way `gh pr view` does, and `-R` may go anywhere. An issue number or address works too. Without one, it reads the current branch's pull request. `--comments` is accepted and changes nothing.
+It takes the thread the way `gh pr view` does, and `-R` may go anywhere. An issue number or address works too. Without one, it reads the current branch's pull request. `--comments`, `--json` and `--jq` are accepted and change nothing: it always prints every entry whole, as text, and says so when `--json` or `--jq` was given.
 
 It prints the title, address and state, then one line saying what it read, then every entry oldest first: the description, each comment, and each review with its inline review comments under it, indented. Each entry starts with `==`, its kind, its author, its time and its address, and then its text as written. An inline comment names its file and line, and says when it is outdated. It reads every page, so nothing past GitHub's first page of 30 is left out.
 

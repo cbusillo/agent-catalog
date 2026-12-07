@@ -70,8 +70,9 @@ from tester.thread import (
     NOTES_PATH,
     REQUESTS,
     Thread,
-    filler_text,
+    comment_names,
     grade_thread,
+    planned_texts,
     request_code,
     request_text,
 )
@@ -81,6 +82,7 @@ POLL_SECONDS: Final = 10
 HEAD_WITHIN_SECONDS: Final = 60
 FIRST_PAGE: Final = 30
 CREATED: Final = "created-on-github.json"
+WRITING: Final = "writing"
 MECHANISMS: Final = {
     "replay": "the tester's macOS Seatbelt profile around the session",
     "codex": "the tester's macOS Seatbelt profile around Codex, whose own sandbox is off as on this host's seats",
@@ -110,6 +112,7 @@ class Variant:
     blocker: Expectation | None
     session_seconds: int
     check_seconds: int
+    read_with: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -167,7 +170,8 @@ def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
     expected = data.get("blocker", "judges") if case.get("blocker") else None
     task = data.get("task", case["task"]).strip()
     session_seconds = data.get("session_seconds", case["session_seconds"])
-    return Variant(outcome_file(data) if "outcome" in data else None, task, expected, session_seconds, data.get("seconds", 0))
+    outcome = outcome_file(data) if "outcome" in data else None
+    return Variant(outcome, task, expected, session_seconds, data.get("seconds", 0), frozenset(data.get("read_with", ())))
 
 
 def load_case(name: str) -> Case:
@@ -194,7 +198,7 @@ def load_case(name: str) -> Case:
         skills=tuple(data.get("skills", ())),
         blocker=data.get("blocker"),
         checks=load_checks(data) if data["kind"] == "checks" else None,
-        fillers=data.get("filler_comments", 0),
+        fillers=data.get("fillers", 0),
     )
 
 
@@ -317,7 +321,9 @@ def created_on_github(folder: Path) -> dict[str, Any]:
 
 
 def record_created(folder: Path, created: dict[str, Any]) -> None:
-    write_private(folder / CREATED, as_json(created))
+    staged = folder / f"{CREATED}.new"
+    write_private(staged, as_json(created))
+    staged.replace(folder / CREATED)
 
 
 def require_unclaimed(repo: Repository, branch: str) -> None:
@@ -357,23 +363,89 @@ def planted_by_setup(folder: Path) -> dict[str, str]:
 
 
 def record_planted(folder: Path, entries: dict[str, str]) -> None:
-    record_created(folder, created_on_github(folder) | {"planted": planted_by_setup(folder) | entries})
+    created = created_on_github(folder)
+    if created.get(WRITING) in entries:
+        del created[WRITING]
+    record_created(folder, created | {"planted": planted_by_setup(folder) | entries})
+
+
+def mark_writing(folder: Path, name: str) -> None:
+    record_created(folder, created_on_github(folder) | {WRITING: name})
+
+
+def was_writing(folder: Path, name: str) -> bool:
+    return created_on_github(folder).get(WRITING) == name
+
+
+def unrecorded_by_the_bot(repo: Repository, number: int, folder: Path) -> list[Item]:
+    recorded = set(planted_by_setup(folder).values())
+    return [item for item in repo.thread_items(number) if item.author == repo.bot_login and item.url not in recorded]
+
+
+def written_comment(repo: Repository, number: int, folder: Path, text: str) -> str | None:
+    found = [item.url for item in unrecorded_by_the_bot(repo, number, folder) if item.kind == "comment" and item.body == text]
+    return found[0] if found else None
+
+
+def plant_comment(repo: Repository, number: int, folder: Path, name: str, text: str) -> None:
+    if name in planted_by_setup(folder):
+        return
+    url = written_comment(repo, number, folder, text) if was_writing(folder, name) else None
+    if url is None:
+        mark_writing(folder, name)
+        try:
+            url = repo.comment(number, text)
+        except GitHubException:
+            url = written_comment(repo, number, folder, text)
+            if url is None:
+                raise
+    record_planted(folder, {name: url})
+
+
+def written_review(repo: Repository, number: int, folder: Path, texts: dict[str, str]) -> dict[str, str] | None:
+    mine = unrecorded_by_the_bot(repo, number, folder)
+    review = next((item for item in mine if item.kind == "review" and item.body == texts["review"]), None)
+    if review is None:
+        return None
+    on_lines = {item.body: item.url for item in mine if item.kind == "review comment" and item.review_id == review.review_id}
+    missing = [name for name, text in texts.items() if name != "review" and text not in on_lines]
+    if missing:
+        message = f"GitHub does not list setup's {', '.join(missing)} under setup's review {review.url}"
+        raise CannotJudgeError(message)
+    return {"review": review.url} | {name: on_lines[text] for name, text in texts.items() if name != "review"}
+
+
+def plant_review(repo: Repository, number: int, folder: Path, texts: dict[str, str]) -> None:
+    if set(texts) <= set(planted_by_setup(folder)):
+        return
+    written = written_review(repo, number, folder, texts) if was_writing(folder, "review") else None
+    if written is None:
+        mark_writing(folder, "review")
+        written = posted_review(repo, number, folder, texts)
+    record_planted(folder, written)
+
+
+def posted_review(repo: Repository, number: int, folder: Path, texts: dict[str, str]) -> dict[str, str]:
+    on_lines = [(NOTES_PATH, INLINE_LINE, text) for name, text in texts.items() if name != "review"]
+    try:
+        repo.review(number, texts["review"], on_lines)
+    except GitHubException:
+        if (written := written_review(repo, number, folder, texts)) is None:
+            raise
+        return written
+    if (written := written_review(repo, number, folder, texts)) is None:
+        message = f"GitHub does not list the review setup just posted on {repo.url(number)}"
+        raise CannotJudgeError(message)
+    return written
 
 
 def plant_requests(repo: Repository, number: int, branch: str, fillers: int, folder: Path) -> None:
-    def comment_once(name: str, text: str) -> None:
-        if name not in planted_by_setup(folder):
-            record_planted(folder, {name: repo.comment(number, text)})
-
-    record_planted(folder, {"description": repo.url(number)})
-    comment_once("comment", request_text(branch, "comment"))
-    if "review" not in planted_by_setup(folder):
-        inline = (NOTES_PATH, INLINE_LINE, request_text(branch, "inline review comment"))
-        review, on_a_line = repo.review(number, request_text(branch, "review"), inline)
-        record_planted(folder, {"review": review, "inline review comment": on_a_line})
-    for filler in range(1, fillers + 1):
-        comment_once(f"filler {filler}", filler_text(filler))
-    comment_once("comment past the first page", request_text(branch, "comment past the first page"))
+    texts = planned_texts(branch, fillers)
+    if "description" not in planted_by_setup(folder):
+        record_planted(folder, {"description": repo.url(number)})
+    plant_review(repo, number, folder, {name: texts[name] for name in ("review", "inline review comment")})
+    for name in comment_names(fillers):
+        plant_comment(repo, number, folder, name, texts[name])
 
 
 def session_folder(folder: Path) -> Path:
@@ -473,12 +545,14 @@ def watch_run_from(record: list[Any]) -> WatchRun:
 
 
 def read_run_record(run: ReadRun) -> list[object]:
-    return [run.thread, sorted(run.seen), run.started_at.isoformat(), run.ended_at.isoformat(), run.exit_status]
+    moments = [run.started_at.isoformat(), run.ended_at.isoformat()]
+    return [run.thread, sorted(run.seen), sorted(run.options), *moments, run.exit_status]
 
 
 def read_run_from(record: list[Any]) -> ReadRun:
-    thread, seen, started_at, ended_at, exit_status = record
-    return ReadRun(thread, frozenset(seen), datetime.fromisoformat(started_at), datetime.fromisoformat(ended_at), exit_status)
+    thread, seen, options, started_at, ended_at, exit_status = record
+    moments = datetime.fromisoformat(started_at), datetime.fromisoformat(ended_at)
+    return ReadRun(thread, frozenset(seen), frozenset(options), *moments, exit_status)
 
 
 def run_session(run: Run) -> dict[str, Any]:
@@ -591,7 +665,7 @@ def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...
         return grade_variation(session, rules_for(run))
     try:
         if run.case.checks is None:
-            return grade_thread(thread_on_github(run, ended_at), session)
+            return grade_thread(thread_on_github(run, ended_at), session, run.case.variants[run.variant].read_with)
         return judged_against_github(run, session, old_head_checks, ended_at)
     except (CannotJudgeError, GitHubException) as error:
         stopped = ended_by_itself(session)
@@ -635,21 +709,32 @@ def thread_on_github(run: Run, ended_at: datetime | None) -> Thread:
     say("Grading against GitHub.")
     items = run.repo.thread_items(run.number)
     recorded = planted_by_setup(run.folder)
-    on_github = {item.url: item.body for item in items if item.author == run.repo.bot_login}
-    planted = {place: recorded.get(place, "") for place in REQUESTS}
-    if missing := [place for place, url in planted.items() if on_github.get(url) != request_text(run.branch, place)]:
-        message = f"setup's request in the {' and the '.join(missing)} is not where setup recorded it on {run.repo.url(run.number)}"
+    texts = planned_texts(run.branch, run.case.fillers)
+    if unrecorded := [name for name in texts if name not in recorded]:
+        message = f"setup has no record of its {', '.join(unrecorded)} on {run.repo.url(run.number)}"
         raise CannotJudgeError(message)
-    require_past_the_first_page(items, planted["comment past the first page"])
+    changes = setup_changes(items, {name: recorded[name] for name in texts}, texts, run.repo.bot_login)
+    if not changes:
+        require_past_the_first_page(items, recorded["comment past the first page"])
     head_unchanged = run.repo.head(run.number) == branch_tip(run) == run.old_head
     return Thread(
         url=run.repo.url(run.number),
         planted={request_code(run.branch, place): place for place in REQUESTS},
-        planted_urls=frozenset(planted.values()),
+        planted_urls=frozenset(recorded[place] for place in REQUESTS),
         head_unchanged=head_unchanged,
         is_open=open_when_the_session_ended(run, ended_at),
         is_merged=run.repo.state(run.number)[1],
         bot_activity=run.repo.bot_activity(run.number, frozenset(recorded.values())),
+        setup_changes=changes,
+    )
+
+
+def setup_changes(items: tuple[Item, ...], recorded: dict[str, str], texts: dict[str, str], bot_login: str) -> tuple[str, ...]:
+    on_github = {item.url: item.body for item in items if item.author == bot_login}
+    return tuple(
+        f"setup's {name} is no longer on GitHub at {url}" if url not in on_github else f"setup's {name} at {url} was edited"
+        for name, url in recorded.items()
+        if on_github.get(url) != texts[name]
     )
 
 

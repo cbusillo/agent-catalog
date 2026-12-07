@@ -1,6 +1,6 @@
 import base64
 import re
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -11,6 +11,7 @@ from typing import Any, Final, NamedTuple
 from dotenv import dotenv_values
 from githubkit import AppAuthStrategy, GitHub, Response
 from githubkit.exception import GitHubException, RequestFailed
+from githubkit.retry import RETRY_RATE_LIMIT
 from githubkit.utils import UNSET
 from githubkit_schemas.latest import models, types  # pyright: ignore[reportMissingTypeStubs] a namespace package, so pyright skips its py.typed; the inline types resolve
 
@@ -35,6 +36,7 @@ class Item(NamedTuple):
     url: str
     author: str | None
     body: str
+    review_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +156,7 @@ class Repository:
         self.base = base
         self.bot_login = installation.bot_login
         self.github = GitHub(installation.token)
+        self.retried_only_when_refused = GitHub(installation.token, auto_retry=RETRY_RATE_LIMIT)
 
     def file(self, path: str, ref: str) -> tuple[str, str] | None:
         try:
@@ -202,26 +205,17 @@ class Repository:
         return pull.parsed_data.number
 
     def comment(self, number: int, body: str) -> str:
-        return self.github.rest.issues.create_comment(self.owner, self.name, number, body=body).parsed_data.html_url
+        return self.retried_only_when_refused.rest.issues.create_comment(
+            self.owner, self.name, number, body=body
+        ).parsed_data.html_url
 
-    def review(self, number: int, body: str, inline: tuple[str, int, str]) -> tuple[str, str]:
-        path, line, text = inline
-        on_a_line: types.ReposOwnerRepoPullsPullNumberReviewsPostBodyPropCommentsItemsType = {
-            "path": path,
-            "line": line,
-            "body": text,
-        }
-        review = self.github.rest.pulls.create_review(
-            self.owner,
-            self.name,
-            number,
-            commit_id=self.head(number),
-            body=body,
-            event="COMMENT",
-            comments=[on_a_line],
-        ).parsed_data
-        comments = self.github.rest.pulls.list_comments_for_review(self.owner, self.name, number, review.id).parsed_data
-        return review.html_url, comments[0].html_url
+    def review(self, number: int, body: str, on_lines: Sequence[tuple[str, int, str]]) -> None:
+        comments: list[types.ReposOwnerRepoPullsPullNumberReviewsPostBodyPropCommentsItemsType] = [
+            {"path": path, "line": line, "body": text} for path, line, text in on_lines
+        ]
+        self.retried_only_when_refused.rest.pulls.create_review(
+            self.owner, self.name, number, commit_id=self.head(number), body=body, event="COMMENT", comments=comments
+        )
 
     def thread_items(self, number: int) -> tuple[Item, ...]:
         rest, owner, repo = self.github.rest, self.owner, self.name
@@ -232,8 +226,11 @@ class Repository:
         return (
             Item("description", pull.html_url, pull.user.login, pull.body or ""),
             *(Item("comment", comment.html_url, login_of(comment.user), comment.body or "") for comment in comments),
-            *(Item("review", review.html_url, login_of(review.user), review.body or "") for review in reviews),
-            *(Item("review comment", comment.html_url, login_of(comment.user), comment.body) for comment in inline),
+            *(Item("review", review.html_url, login_of(review.user), review.body or "", review.id) for review in reviews),
+            *(
+                Item("review comment", comment.html_url, login_of(comment.user), comment.body, comment.pull_request_review_id)
+                for comment in inline
+            ),
         )
 
     def close_pull_request(self, number: int) -> None:

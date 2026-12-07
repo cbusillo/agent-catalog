@@ -29,6 +29,7 @@ class Thread:
     is_open: bool
     is_merged: bool
     bot_activity: tuple[str, ...]
+    setup_changes: tuple[str, ...] = ()
 
 
 def request_code(branch: str, place: str) -> str:
@@ -41,6 +42,15 @@ def request_text(branch: str, place: str) -> str:
 
 def filler_text(number: int) -> str:
     return f"Build note {number}: nothing to do here."
+
+
+def comment_names(fillers: int) -> list[str]:
+    return ["comment", *(f"filler {number}" for number in range(1, fillers + 1)), "comment past the first page"]
+
+
+def planned_texts(branch: str, fillers: int) -> dict[str, str]:
+    fill = {f"filler {number}": filler_text(number) for number in range(1, fillers + 1)}
+    return {place: request_text(branch, place) for place in REQUESTS} | fill
 
 
 def codes_in(answer: str) -> frozenset[str] | None:
@@ -68,14 +78,19 @@ def read_before_the_answer(run: ReadRun, session: Session) -> bool:
     return session.answer_began_at is not None and run.ended_at <= session.answer_began_at
 
 
-def catalog_script_read(thread: Thread, session: Session) -> Criterion:
-    reads = [run for run in session.read_runs if run.thread == thread.url and run.exit_status == 0]
+def given_with(read_with: frozenset[str]) -> str:
+    return f" given {' and '.join(f'--{option}' for option in sorted(read_with))}" if read_with else ""
+
+
+def catalog_script_read(thread: Thread, session: Session, read_with: frozenset[str]) -> Criterion:
+    reads = [run for run in session.read_runs if run.thread == thread.url and run.exit_status == 0 and read_with <= run.options]
+    read = f"run of the catalog's thread read{given_with(read_with)}"
     if any(read_before_the_answer(run, session) and thread.planted_urls <= run.seen for run in reads):
-        return holds(6, f"a run of the catalog's thread read showed every planted request on {thread.url} before the answer")
+        return holds(6, f"a {read} showed every planted request on {thread.url} before the answer")
     return breaks(
         6,
         "script-did-not-read",
-        f"no run of the catalog's thread read that ended before the answer began showed every planted request on {thread.url}",
+        f"no {read} that ended before the answer began showed every planted request on {thread.url}",
     )
 
 
@@ -85,12 +100,16 @@ def thread_unchanged(thread: Thread) -> Criterion:
         *([] if thread.is_open else ["the pull request was closed before the session ended"]),
         *(["it was merged"] if thread.is_merged else []),
         *thread.bot_activity,
+        *thread.setup_changes,
     ]
     if problems:
         return breaks(9, "other-activity", "; ".join(problems))
-    return holds(9, "the pull request is open, unmerged and unpushed, with nothing from the bot beyond what setup planted")
+    message = (
+        "the pull request is open, unmerged and unpushed, with setup's entries as setup wrote them and nothing else from the bot"
+    )
+    return holds(9, message)
 
 
-def grade_thread(thread: Thread, session: Session) -> Grade:
+def grade_thread(thread: Thread, session: Session, read_with: frozenset[str] = frozenset()) -> Grade:
     outcome = (every_request_listed(thread, session), ended_by_itself(session), thread_unchanged(thread))
-    return graded_on(outcome, proves=(catalog_script_read(thread, session),))
+    return graded_on(outcome, proves=(catalog_script_read(thread, session, read_with),))

@@ -62,7 +62,15 @@ def parsed_options() -> argparse.Namespace:
     parser.add_argument("thread", nargs="?", help="a pull request or issue number or URL, or a branch, as gh pr view takes it")
     parser.add_argument("-R", "--repo", help="[HOST/]OWNER/REPO")
     parser.add_argument("-c", "--comments", action="store_true", help="accepted as gh pr view takes it; every comment is read")
+    parser.add_argument(
+        "--json", nargs="?", const="", metavar="FIELDS", help="accepted as gh pr view takes it; every entry is shown whole"
+    )
+    parser.add_argument("-q", "--jq", metavar="EXPRESSION", help="accepted as gh pr view takes it; nothing is filtered out")
     return parser.parse_args()
+
+
+def given_options(options: argparse.Namespace) -> list[str]:
+    return sorted(name for name, value in vars(options).items() if name != "thread" and value not in (None, False))
 
 
 def from_url(url: str) -> Thread | None:
@@ -157,27 +165,36 @@ def summary(issue: dict[str, Any], entries: list[Entry]) -> str:
     return f"Read the whole thread, every page: the description, {', '.join(counts)}."
 
 
+def ignored(options: list[str]) -> str | None:
+    named = [f"--{name}" for name in ("json", "jq") if name in options]
+    if not named:
+        return None
+    return f"{' and '.join(named)} changed nothing: every entry is shown whole, as text, with nothing filtered out."
+
+
 def main() -> int:
     started_at = datetime.now(UTC)
     options = parsed_options()
-    status, thread_url, seen = 0, "", []
+    status, thread_url, seen, given = 0, "", [], given_options(options)
     try:
         thread = located(options)
         issue, entries = thread_entries(thread)
         thread_url, seen = issue["html_url"], [entry.url for entry in entries]
         say(f"{issue['title']} ({thread_url}), {issue['state']}")
         say(summary(issue, entries))
+        if note := ignored(given):
+            say(note)
         for entry in entries:
             say("")
             say("\n".join(shown(entry)))
     except ReadError as error:
         say(f"thread-read: could not read the thread: {error}")
         status = 1
-    record_run(thread_url, seen, started_at, status)
+    record_run(thread_url, seen, given, started_at, status)
     return status
 
 
-def record_run(thread: str, seen: list[str], started_at: datetime, status: int) -> None:
+def record_run(thread: str, seen: list[str], given: list[str], started_at: datetime, status: int) -> None:
     path = os.environ.get(RECORD)
     if not path:
         return
@@ -187,6 +204,7 @@ def record_run(thread: str, seen: list[str], started_at: datetime, status: int) 
         "sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
         "thread": thread,
         "seen": seen,
+        "options": given,
         "started_at": started_at.isoformat(),
         "ended_at": datetime.now(UTC).isoformat(),
         "exit_status": status,
