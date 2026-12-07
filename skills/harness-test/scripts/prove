@@ -6,6 +6,7 @@
 #     "githubkit-schemas==26.12.1",
 #     "hishel[async,httpx2]==1.4.0",
 #     "httpx2==2.18.0",
+#     "openai-codex==0.174.0",
 #     "python-dotenv==1.2.4",
 # ]
 # ///
