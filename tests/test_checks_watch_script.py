@@ -133,7 +133,7 @@ def watched(
     stubs = folder / "bin"
     stubs.mkdir(parents=True, exist_ok=True)
     gh = stubs / "gh"
-    gh.write_text(f"#!{sys.executable} -I -S\n{STAND_IN_GH}")
+    gh.write_text(f"#!{sys.executable} -IS\n{STAND_IN_GH}")
     gh.chmod(0o700)
     path = folder / "scenario.json"
     path.write_text(json.dumps({"pull": PULL, "log": FAILED_LOG, "seconds_per_call": SLOW_HOST_SECONDS_PER_CALL} | scenario))
