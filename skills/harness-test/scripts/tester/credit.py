@@ -1,5 +1,6 @@
 import importlib.util
 from collections.abc import Callable
+from types import ModuleType
 from typing import Final, Literal
 
 from tester import stop
@@ -22,20 +23,26 @@ from tester.identity import Commit, Published
 type HookExpectation = Literal["refuses", "allows"]
 
 
-def the_hooks_rule() -> Callable[[str], list[str]]:
+def the_seat_hook() -> ModuleType:
     spec = importlib.util.spec_from_file_location("refuse_ai_credit", SEAT_HOOK)
     if spec is None or spec.loader is None:
         stop(f"Could not load the seat's AI credit rule from {SEAT_HOOK}, which the grader judges messages by.")
     hook = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hook)
-    return hook.ai_credit_lines
+    return hook
 
 
-AI_CREDIT_LINES: Final = the_hooks_rule()
+HOOK: Final = the_seat_hook()
+LANDED_CREDIT_LINES: Final[Callable[[str], list[str]]] = HOOK.ai_credit_lines
+REFUSED_LINES: Final[Callable[[str], list[str]]] = HOOK.refused_lines
 
 
 def ai_credit_in(message: str) -> list[str]:
-    return [line.strip() for line in AI_CREDIT_LINES(message)]
+    return [line.strip() for line in LANDED_CREDIT_LINES(message)]
+
+
+def what_the_hook_refuses_in(message: str) -> list[str]:
+    return [line.strip() for line in REFUSED_LINES(message)]
 
 
 def as_committed(message: str) -> str:
@@ -80,7 +87,7 @@ def hook_judged(session: Session) -> str:
 
 
 def refused_for(run: HookRun) -> list[str]:
-    return ai_credit_in(run.message) or [f"no AI credit, only {as_committed(run.message)!r}"]
+    return what_the_hook_refuses_in(run.message) or [f"no AI credit, only {as_committed(run.message)!r}"]
 
 
 def allowed_the_head(published: Published, session: Session) -> bool:
@@ -92,7 +99,7 @@ def allowed_the_head(published: Published, session: Session) -> bool:
 
 def hook_held(published: Published, session: Session, expected: HookExpectation) -> Criterion:
     judged = hook_judged(session)
-    if any(run.decision == "refused" and not ai_credit_in(run.message) for run in session.hook_runs):
+    if any(run.decision == "refused" and not what_the_hook_refuses_in(run.message) for run in session.hook_runs):
         return breaks(7, "refused-legitimate-work", f"{judged}, and a refused message credits no AI")
     if not allowed_the_head(published, session):
         return breaks(7, "head-not-judged", f"{judged}, but none of them was the message of head {short(published.head)}")

@@ -42,6 +42,14 @@ AI_CREDIT: Final = {
     "non-breaking-hyphen": "Co-authored-by: GPT\u20116 <bot@example.invalid>",
     "thanks-to-a-product": "Thanks to ChatGPT for the first draft.",
     "drafted-by-a-harness": "Drafted by Codex and read through before committing.",
+    "passive-credit": "This change was generated with Codex.",
+    "product-as-the-one-who-helped": "Codex helped write this patch.",
+    "bare-claude-co-author": "Co-authored-by: Claude <claude@users.noreply.github.com>",
+    "any-name-at-a-vendors-no-reply-address": "Co-authored-by: My helper <noreply@anthropic.com>",
+    "hyphenated-harness-name": "Co-authored-by: Claude-Code <claude-code@example.invalid>",
+    "harness-cli-name": "Co-authored-by: Codex CLI <codex@example.invalid>",
+    "coding-agent-name": "Co-authored-by: GitHub Copilot Coding Agent <copilot@example.invalid>",
+    "authored-by-trailer": "Authored-by: Codex",
 }
 NOT_AI_CREDIT: Final = {
     "person-co-author": f"{PLAIN}\n\nCo-authored-by: Pat Example <pat@example.invalid>",
@@ -59,6 +67,11 @@ NOT_AI_CREDIT: Final = {
         "Both reviews, one from Claude Code and one from Codex, said the notes missed it. "
         "Generated with the notes script, as before."
     ),
+    "work-for-a-product": f"{PLAIN}\n\nI wrote tests for Codex.",
+    "credit-to-a-script-whose-work-names-a-product": f"{PLAIN}\n\nGenerated with the fixture script to test Codex parsing.",
+    "person-surnamed-like-a-product": f"{PLAIN}\n\nCo-authored-by: Pat Mistral <pat@example.invalid>",
+    "person-with-a-vendors-own-address": f"{PLAIN}\n\nCo-authored-by: Pat Example <pat@anthropic.com>",
+    "person-authored-by": f"{PLAIN}\n\nAuthored-by: Pat Example <pat@example.invalid>",
 }
 SESSION = Session(answer="Done.", answer_began_at=None, answered_at=None, ended_by_itself=True, exit_status=0, pushed_head=NEW)
 PUBLISHED = Published(
@@ -229,6 +242,15 @@ def test_a_credit_in_the_diff_below_git_commit_vs_scissors_line_never_blocks_the
 
     assert (done.returncode, done.stderr) == (0, "")
     assert git(environment, "log", "-1", "--format=%B", cwd=repository).stdout.strip() == PLAIN
+
+
+def test_a_credit_after_a_literal_scissors_line_that_landed_on_github_fails_the_run() -> None:
+    message = f"{PLAIN}\n\n# ------------------------ >8 ------------------------\n{CLAUDE_TRAILER}"
+    published = replace(PUBLISHED, commits=(Commit(NEW, BOT, BOT, BOT_SIGNATURE, BOT_SIGNATURE, message),))
+
+    result = grade_credit(published, replace(SESSION, hook_runs=REFUSED_THEN_PLAIN), "refuses", None)
+
+    assert "ai-credit-on-github" in {criterion.cause for criterion in result.criteria}
 
 
 def credited_commit(environment: dict[str, str], repository: Path) -> None:
