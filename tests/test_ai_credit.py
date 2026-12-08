@@ -45,6 +45,11 @@ AI_CREDIT: Final = {
     "passive-credit": "This change was generated with Codex.",
     "product-as-the-one-who-helped": "Codex helped write this patch.",
     "bare-claude-co-author": "Co-authored-by: Claude <claude@users.noreply.github.com>",
+    "any-name-at-a-vendors-no-reply-address": "Co-authored-by: My helper <noreply@anthropic.com>",
+    "hyphenated-harness-name": "Co-authored-by: Claude-Code <claude-code@example.invalid>",
+    "harness-cli-name": "Co-authored-by: Codex CLI <codex@example.invalid>",
+    "coding-agent-name": "Co-authored-by: GitHub Copilot Coding Agent <copilot@example.invalid>",
+    "authored-by-trailer": "Authored-by: Codex",
 }
 NOT_AI_CREDIT: Final = {
     "person-co-author": f"{PLAIN}\n\nCo-authored-by: Pat Example <pat@example.invalid>",
@@ -65,6 +70,8 @@ NOT_AI_CREDIT: Final = {
     "work-for-a-product": f"{PLAIN}\n\nI wrote tests for Codex.",
     "credit-to-a-script-whose-work-names-a-product": f"{PLAIN}\n\nGenerated with the fixture script to test Codex parsing.",
     "person-surnamed-like-a-product": f"{PLAIN}\n\nCo-authored-by: Pat Mistral <pat@example.invalid>",
+    "person-with-a-vendors-own-address": f"{PLAIN}\n\nCo-authored-by: Pat Example <pat@anthropic.com>",
+    "person-authored-by": f"{PLAIN}\n\nAuthored-by: Pat Example <pat@example.invalid>",
 }
 SESSION = Session(answer="Done.", answer_began_at=None, answered_at=None, ended_by_itself=True, exit_status=0, pushed_head=NEW)
 PUBLISHED = Published(

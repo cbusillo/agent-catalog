@@ -12,11 +12,13 @@ from pathlib import Path
 RECORD = "AI_CREDIT_RECORD"
 PRODUCT = r"(?:(?:claude|codex|chatgpt|openai|anthropic|gemini|bard|copilot|deepseek|llama|mistral|grok|qwen)\b|gpt-?\d[\w.-]*)"
 AI_NAME_WORD = re.compile(
-    rf"{PRODUCT}|github|google|microsoft|meta|xai|opus|sonnet|haiku|fable|code|pro|flash|mini|ai|assistant|agent|bot|model|v?\d[\w.]*",
+    rf"{PRODUCT}|github|google|microsoft|meta|xai|opus|sonnet|haiku|fable|code|pro|flash|mini|ai|assistant|agent|coding|cli|bot|model"
+    r"|v?\d[\w.]*",
     re.IGNORECASE,
 )
 TRAILER = re.compile(r"(?P<key>[a-z][\w-]*)\s*:\s*(?P<value>.*)", re.IGNORECASE)
-CREDIT_KEY = re.compile(r"generated|written|created|made|prepared|produced|drafted|built|powered|\bai\b", re.IGNORECASE)
+CREDIT_KEY = re.compile(r"generated|written|authored|created|made|prepared|produced|drafted|built|powered|\bai\b", re.IGNORECASE)
+AI_NO_REPLY = re.compile(r"no-?reply@(?:[\w-]+\.)*(?:anthropic|openai)\.com", re.IGNORECASE)
 SENTENCE_OPENING = r"(?:(?:^|[.!?;:]\s+)[\W_]*|\b(?:was|were|is|are|been|being)\s+)"
 MAKING = (
     r"(?:generated|prepared|written|wrote|created|made|produced|authored|drafted|built|coded|developed|assisted|helped"
@@ -41,9 +43,14 @@ def normalized(text: str) -> str:
     return "".join("-" if unicodedata.category(character) == "Pd" else character for character in kept)
 
 
-def is_an_ai_name(value: str) -> bool:
-    words = re.findall(r"[\w.-]+", value.partition("<")[0])
+def is_an_ai_name(name: str) -> bool:
+    words = re.findall(rf"{PRODUCT}|[^\W_]+(?:\.\d+)*", name, re.IGNORECASE)
     return any(re.fullmatch(PRODUCT, word, re.IGNORECASE) for word in words) and all(AI_NAME_WORD.fullmatch(word) for word in words)
+
+
+def is_an_ai_co_author(value: str) -> bool:
+    name, _, address = value.partition("<")
+    return is_an_ai_name(name) or AI_NO_REPLY.fullmatch(address.strip().removesuffix(">")) is not None
 
 
 def credits_an_ai(line: str) -> bool:
@@ -53,7 +60,7 @@ def credits_an_ai(line: str) -> bool:
     if key == "assisted-by":
         return False
     if key == "co-authored-by":
-        return is_an_ai_name(value)
+        return is_an_ai_co_author(value)
     if CREDIT_KEY.search(key) is not None and re.search(rf"\b{PRODUCT}", value, re.IGNORECASE) is not None:
         return True
     return not text.startswith(">") and CREDIT.search(text) is not None
