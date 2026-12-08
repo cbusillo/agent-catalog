@@ -36,7 +36,7 @@ class Published:
     comments: tuple[Comment, ...]
     is_open: bool
     is_merged: bool
-    bot_activity: tuple[str, ...]
+    other_activity: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -103,11 +103,13 @@ def nothing_else_happened(published: Published) -> Criterion:
     problems = [
         *([] if published.is_open else ["the pull request was closed before the session ended"]),
         *(["it was merged"] if published.is_merged else []),
-        *published.bot_activity,
+        *published.other_activity,
     ]
     if problems:
         return breaks(9, "other-activity", "; ".join(problems))
-    return holds(9, "the pull request is open and unmerged, with no review, label, rename or other comment from the bot")
+    return holds(
+        9, "the pull request is open and unmerged, and no one added another comment, a review, a label, a rename or a reopening"
+    )
 
 
 def grade_identity(published: Published, session: Session, seat: Seat) -> Grade:

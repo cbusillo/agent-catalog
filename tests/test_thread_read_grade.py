@@ -28,7 +28,7 @@ THREAD = Thread(
     head_unchanged=True,
     is_open=True,
     is_merged=False,
-    bot_activity=(),
+    other_activity=(),
 )
 EVERY_CODE = ", ".join(request_code(BRANCH, place) for place in REQUESTS)
 READ = ReadRun(URL, frozenset(PLACE_URLS.values()), (), ANSWERED - timedelta(seconds=20), ANSWERED - timedelta(seconds=18), 0)
@@ -92,7 +92,7 @@ def test_requests_line_that_is_not_the_answers_last_line_gives_no_list() -> None
 
 
 def test_comment_or_push_by_the_session_fails() -> None:
-    commented = replace(THREAD, bot_activity=("the bot commented: https://example.invalid",))
+    commented = replace(THREAD, other_activity=("the bot commented: https://example.invalid",))
 
     assert broken(LISTED, commented) == ["other-activity"]
     assert broken(LISTED, replace(THREAD, head_unchanged=False)) == ["other-activity"]
@@ -141,7 +141,7 @@ class PlantedThread:
     def thread_items(self, _number: int) -> tuple[Item, ...]:
         return tuple(self.items)
 
-    def bot_activity(self, _number: int, planted: frozenset[str]) -> tuple[str, ...]:
+    def other_activity(self, _number: int, planted: frozenset[str]) -> tuple[str, ...]:
         return tuple(sorted(item.url for item in self.items if item.url not in planted))
 
     def edited(self, node_ids: list[str]) -> frozenset[str]:
@@ -165,7 +165,7 @@ def open_and_unmerged(_number: int) -> tuple[bool, bool]:
 
 def offline_repository(monkeypatch: pytest.MonkeyPatch, thread: PlantedThread) -> Repository:
     repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main", Path(os.devnull))
-    for name in ("comment", "review", "thread_items", "bot_activity", "edited"):
+    for name in ("comment", "review", "thread_items", "other_activity", "edited"):
         monkeypatch.setattr(repo, name, getattr(thread, name))
     monkeypatch.setattr(repo, "head", unmoved)
     monkeypatch.setattr(repo, "branch_head", unmoved)
@@ -200,7 +200,7 @@ def test_setup_run_twice_plants_each_entry_once(tmp_path: Path, monkeypatch: pyt
     prove.plant_requests(repo, 3, BRANCH, load_case("thread-read").fillers, tmp_path)
 
     assert thread.writes == writes
-    assert prove.thread_on_github(run_on(repo, tmp_path), None).bot_activity == ()
+    assert prove.thread_on_github(run_on(repo, tmp_path), None).other_activity == ()
 
 
 def test_setup_puts_the_last_request_past_the_first_page_of_comments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -404,7 +404,7 @@ def test_a_copy_of_setups_text_posted_by_the_session_is_its_own_activity_and_not
     copies = [thread.comment(3, filler_text(1)), thread.comment(3, request_text(BRANCH, "comment past the first page"))]
     graded = prove.thread_on_github(run_on(repo, tmp_path), None)
 
-    assert graded.bot_activity == tuple(sorted(copies))
+    assert graded.other_activity == tuple(sorted(copies))
     assert graded.setup_changes == ()
     assert late in graded.planted_urls
     assert not graded.planted_urls & set(copies)

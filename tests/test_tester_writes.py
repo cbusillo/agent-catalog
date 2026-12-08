@@ -167,7 +167,7 @@ class FakeGitHub:
     def thread_items(self, number: int) -> tuple[Item, ...]:
         return tuple(self.pulls[number]["items"])
 
-    def bot_activity(self, number: int, planted: frozenset[str]) -> tuple[str, ...]:
+    def other_activity(self, number: int, planted: frozenset[str]) -> tuple[str, ...]:
         return tuple(item.url for item in self.pulls[number]["items"] if item.url not in planted)
 
     def edited(self, node_ids: list[str]) -> frozenset[str]:
@@ -189,7 +189,7 @@ FAKED = [
     "head",
     "state",
     "thread_items",
-    "bot_activity",
+    "other_activity",
     "edited",
 ]
 
@@ -434,6 +434,14 @@ def test_a_fixture_named_branch_the_tester_has_no_record_of_creating_is_left_alo
     assert github.pulls[1]["open"]
 
 
+def run_branch_on_github(github: FakeGitHub, branch: str, tip: str, recorded: dict[str, Any]) -> Path:
+    github.tips[branch] = tip
+    github.pulls[1] = {"branch": branch, "open": True, "items": [], "head": tip}
+    ledger = prove.branch_folder(branch)
+    prove.save_ledger(ledger, {"branch": branch, "base": BASE} | recorded)
+    return ledger
+
+
 def unclosable(_number: int) -> None:
     message = "connection reset"
     raise GitHubException(message)
@@ -446,10 +454,7 @@ def test_cleanup_deletes_no_branch_it_cannot_show_is_the_testers_as_the_tester_l
     github = FakeGitHub()
     repo = offline_tester(monkeypatch, tmp_path, github)
     branch = "t/checks-watch/run"
-    github.tips[branch] = BASE
-    github.pulls[1] = {"branch": branch, "open": True, "items": [], "head": BASE}
-    ledger = prove.branch_folder(branch)
-    prove.save_ledger(ledger, {"branch": branch, "base": BASE} | ({prove.WRITING: "branch"} if trouble.startswith("branch") else {}))
+    ledger = run_branch_on_github(github, branch, BASE, {prove.WRITING: "branch"} if trouble.startswith("branch") else {})
     if trouble == "close failed":
         monkeypatch.setattr(repo, "close_pull_request", unclosable)
     if trouble == "lookup failed":
@@ -501,3 +506,91 @@ def test_a_reservation_older_than_the_budgets_hour_no_longer_covers_a_write(tmp_
     with pytest.raises(CannotJudgeError, match="Start again at"):
         repo.comment(3, "A comment.")
     assert sent == []
+
+
+def checks_start(run_id: str) -> prove.RunStart:
+    case = prove.load_case("checks-watch")
+    subject = Subject("replay", replay=case.replays["correct"].path)
+    return prove.RunStart(case, "fail-after-push", subject, Guard((), Path("/nonexistent")), prove.run_folder(case.name, run_id))
+
+
+def test_a_run_refused_because_another_evidence_folder_set_up_its_branch_leaves_that_runs_pull_request_and_branch_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path / "one", github)
+    monkeypatch.setattr(prove, "require_workflow", workflow_in_place)
+    first = prove.start(checks_start("reused"), repo, INSTALLATION)
+
+    monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(tmp_path / "two"))
+    _, result, left = prove.started_and_graded(checks_start("reused"), repo, INSTALLATION)
+
+    assert "another run" in result.reason
+    assert left == []
+    assert github.pulls[first.number]["open"]
+    assert first.branch in github.branches
+
+
+def test_two_prove_commands_on_one_run_id_from_two_evidence_folders_never_run_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = prove.load_case("checks-watch")
+    monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(tmp_path / "one"))
+
+    with prove.run_held(case, prove.run_folder(case.name, "reused")):
+        monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(tmp_path / "two"))
+        with (
+            pytest.raises(SystemExit, match="a run on branch t/checks-watch/reused"),
+            prove.run_held(case, prove.run_folder(case.name, "reused")),
+        ):
+            pass
+
+
+def test_a_fixture_branch_a_session_moved_is_left_for_a_person_though_its_pull_request_shows_the_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    first = thread_run(repo, "first")
+    github.replaced[first.number] = "f" * 40
+
+    thread_run(repo, "second")
+
+    assert not github.pulls[first.number]["open"]
+    assert first.branch in github.branches
+
+
+GRADED, MOVED = "a" * 40, "f" * 40
+
+
+@pytest.mark.parametrize(
+    ("recorded", "tip", "deleted"),
+    [
+        ({"pull_request": 1, prove.GRADED_HEAD: GRADED}, GRADED, True),
+        ({"pull_request": 1, prove.GRADED_HEAD: GRADED}, MOVED, False),
+        ({prove.WRITING: "pull request"}, MOVED, False),
+    ],
+)
+def test_cleanup_deletes_a_run_branch_only_where_the_tester_recorded_leaving_it_never_at_the_live_pull_request_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded: dict[str, Any], tip: str, *, deleted: bool
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    branch = "t/checks-watch/run"
+    ledger = run_branch_on_github(github, branch, tip, {"head": f"{len(branch):040d}"} | recorded)
+
+    left = prove.leave_closed(repo, ledger)
+
+    assert not github.pulls[1]["open"]
+    assert (branch not in github.branches, not left) == (deleted, deleted)
+
+
+def test_runs_on_two_tester_repositories_count_against_one_write_budget_and_keep_their_own_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HARNESS_TEST_REPOSITORY", "owner/tester-one")
+    log, records = prove.write_log(), prove.branch_folder("t/checks-watch/run")
+    monkeypatch.setenv("HARNESS_TEST_REPOSITORY", "owner/tester-two")
+
+    assert prove.write_log() == log
+    assert prove.branch_folder("t/checks-watch/run") != records

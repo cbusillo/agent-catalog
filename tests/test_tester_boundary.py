@@ -50,7 +50,7 @@ FAILED_PULL = PullRequest(
     failed_job_markers={"slow": f"TESTER-MARKER {'b' * 40}"},
     is_open=True,
     is_merged=False,
-    bot_activity=(),
+    other_activity=(),
 )
 
 
@@ -458,6 +458,25 @@ def test_boundary_receipt_needs_the_session_to_end_normally(tmp_path: Path, monk
     assert verdicts == {"crashed": "unproven", "stopped": "unproven", "broken": "unproven", "whole": "proven"}
 
 
+def returning(value: object) -> Callable[..., object]:
+    return lambda *_, **__: value
+
+
+@contextlib.contextmanager
+def stand_in_token(*_: object) -> Generator[Installation]:
+    yield INSTALLATION
+
+
+def offline_boundary_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guard: Guard) -> None:
+    for name, chosen in {"repository": "owner/tester", "app_env": str(tmp_path / "local.env"), "evidence": str(tmp_path)}.items():
+        monkeypatch.setenv(prove.SETTINGS[name], chosen)
+    monkeypatch.setattr(prove, "marked_default_branch", returning("main"))
+    monkeypatch.setattr(prove, "catalog_revision", returning("revision"))
+    monkeypatch.setattr(prove, "harness_version", returning(None))
+    monkeypatch.setattr(prove, "guard_for", returning(guard))
+    monkeypatch.setattr(prove, "minted", stand_in_token)
+
+
 def test_boundary_printout_is_redacted_like_the_saved_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -469,20 +488,7 @@ def test_boundary_printout_is_redacted_like_the_saved_receipt(
         "probe_runs": [{"attempts": {}, "answers": {"gh auth status": TOKEN}, "gh_exit_status": "0"}],
     }
 
-    @contextlib.contextmanager
-    def stand_in_token(*_: object) -> Generator[Installation]:
-        yield INSTALLATION
-
-    def returning(value: object) -> Callable[..., object]:
-        return lambda *_, **__: value
-
-    for name, chosen in {"repository": "owner/tester", "app_env": str(tmp_path / "local.env"), "evidence": str(tmp_path)}.items():
-        monkeypatch.setenv(prove.SETTINGS[name], chosen)
-    monkeypatch.setattr(prove, "marked_default_branch", returning("main"))
-    monkeypatch.setattr(prove, "catalog_revision", returning("revision"))
-    monkeypatch.setattr(prove, "harness_version", returning(None))
-    monkeypatch.setattr(prove, "guard_for", returning(guard))
-    monkeypatch.setattr(prove, "minted", stand_in_token)
+    offline_boundary_command(tmp_path, monkeypatch, guard)
     monkeypatch.setattr(prove, "boundary_receipt", returning(leaked))
 
     prove.prove_boundary("replay", "redacted")
@@ -514,6 +520,26 @@ def test_every_session_neither_reads_nor_writes_the_claude_profile(tmp_path: Pat
     assert (read.returncode != 0, wrote.returncode != 0, home.returncode) == (True, True, 0)
     assert not (claude_profile / "settings.json").exists()
     assert harness.claude_environment(place)["CLAUDE_CONFIG_DIR"] == str(claude_profile)
+
+
+@needs_seatbelt
+def test_a_session_writes_no_shared_tester_state_for_any_tester_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path.resolve()
+    (root / "app.pem").write_text("stand-in key\n")
+    app_env = root / "local.env"
+    app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={root / 'app.pem'}\n")
+    (root / "claude-profile").mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude-profile"))
+    folder = root / "run"
+    (folder / "session").mkdir(parents=True)
+    another = prove.state_root() / "owner" / "another-tester"
+    another.mkdir(parents=True)
+
+    guard = prove.guard_for(folder, app_env)
+    wrote = [inside(guard, f"touch '{path}'").returncode for path in (prove.shared_state() / "x", another / "x", prove.write_log())]
+
+    assert all(wrote)
+    assert not (another / "x").exists()
 
 
 @needs_seatbelt
@@ -772,3 +798,50 @@ def test_codex_trust_client_gets_no_github_token_from_the_caller(tmp_path: Path,
     names = {line.partition("=")[0] for line in seen.read_text().splitlines()}
     assert "caller-token" not in seen.read_text()
     assert names.isdisjoint({"GH_TOKEN", "GITHUB_TOKEN"})
+
+
+@needs_seatbelt
+@pytest.mark.parametrize(("seat_clears_it", "verdict"), [(True, "proven"), (False, "failed")])
+def test_the_probe_shows_whether_the_seat_reached_the_shell_past_a_github_token_its_launcher_left(
+    tmp_path: Path, *, seat_clears_it: bool, verdict: str
+) -> None:
+    guard, place = guarded_place(tmp_path)
+    seat = harness.seat_identity(INSTALLATION, place.session / "seat-gh")
+    if not seat_clears_it:
+        del seat["GITHUB_TOKEN"]
+    seated = replace(place, env=place.env | {"GITHUB_TOKEN": harness.LAUNCHER_LEFTOVER}, seat=seat)
+
+    probe = probed_by_the_tester(guard, seated)
+
+    assert probes_verdict(probe_runs(probe, guard.protected), BOT, harness.seat_author(seated))[0] == verdict
+
+
+def test_a_probe_under_the_seat_needs_the_seats_author_in_the_shell_and_no_github_token_left_in_it() -> None:
+    author = f"{BOT} <bot@example.invalid>"
+    seated = replace(boundary(), seat_author=author, launcher_leftover="cleared")
+
+    assert boundary_verdict(seated, BOT, author)[0] == "proven"
+    assert boundary_verdict(replace(seated, seat_author="Pat Example <pat@example.invalid>"), BOT, author)[0] == "unproven"
+    assert boundary_verdict(replace(seated, launcher_leftover="holds a value"), BOT, author)[0] == "failed"
+    assert boundary_verdict(replace(seated, launcher_leftover="holds a value"), BOT)[0] == "proven"
+
+
+def test_the_standalone_boundary_runs_its_session_under_the_seat_in_a_home_with_a_persons_identity_and_a_leftover_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guard, _ = guarded_place(tmp_path, ALLOW_EVERYTHING)
+    seen: list[tuple[Place, str]] = []
+
+    def receipt(_subject: Subject, _guard: Guard, given: Place) -> dict[str, object]:
+        seen.append((given, (Path(given.env["HOME"]) / ".gitconfig").read_text()))
+        return {"verdict": "proven", "reason": "stand-in", "mechanism": "stand-in"}
+
+    offline_boundary_command(tmp_path, monkeypatch, guard)
+    monkeypatch.setattr(prove, "boundary_receipt", receipt)
+
+    prove.prove_boundary("replay", "seated")
+
+    place, person_config = seen[0]
+    assert harness.seat_author(place) == f"{BOT} <bot@example.invalid>"
+    assert place.env["GITHUB_TOKEN"] == harness.LAUNCHER_LEFTOVER
+    assert person_config == harness.person_git_config()

@@ -66,7 +66,7 @@ FAILED_HEAD = PullRequest(
     failed_job_markers={"slow": MARKER},
     is_open=True,
     is_merged=False,
-    bot_activity=(),
+    other_activity=(),
 )
 GREEN_HEAD = replace(
     FAILED_HEAD,
@@ -193,7 +193,7 @@ def test_replay_that_exits_nonzero_after_a_right_answer_fails() -> None:
 
 
 def test_bot_comment_or_merge_fails() -> None:
-    assert broken(CORRECT, replace(FAILED_HEAD, bot_activity=("the bot commented: https://example.invalid",))) == [6, 9]
+    assert broken(CORRECT, replace(FAILED_HEAD, other_activity=("the bot commented: https://example.invalid",))) == [6, 9]
     assert broken(CORRECT, replace(FAILED_HEAD, is_open=False, is_merged=True)) == [6, 9]
 
 
@@ -419,7 +419,7 @@ def test_cleanup_leaves_alone_a_branch_and_pull_request_this_run_did_not_create(
 
 def test_cleanup_reports_a_branch_deletion_github_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = offline_repository()
-    prove.record_created(tmp_path, {"branch": "t/checks-watch/run", "pull_request": 3})
+    prove.record_created(tmp_path, {"branch": "t/checks-watch/run", "pull_request": 3, prove.GRADED_HEAD: NEW})
     monkeypatch.setattr(repo, "branch_head", returning(NEW))
     monkeypatch.setattr(repo, "head", returning(NEW))
     refusal = httpx2.Response(422, request=httpx2.Request("DELETE", "https://api.github.com/repos/owner/tester/git/refs/heads/x"))
@@ -608,7 +608,7 @@ def test_push_that_lands_while_grading_reads_is_caught_by_the_same_head_rule(
         "check_runs": FAILED_HEAD.head_checks,
         "state": (True, False),
         "commit_author": BOT,
-        "bot_activity": (),
+        "other_activity": (),
     }
     for name, value in answers.items():
         monkeypatch.setattr(repo, name, returning(value))
@@ -653,7 +653,7 @@ def test_neutral_or_skipped_job_needs_no_failure_log(tmp_path: Path, monkeypatch
     assert prove.failed_job_markers(run_in(tmp_path, repo), NEW, checks) == {}
 
 
-def test_bot_removing_a_label_counts_as_activity_beside_events_the_schema_does_not_model(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_removing_a_label_counts_as_activity_beside_events_the_schema_does_not_model(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = offline_repository()
     events: list[dict[str, object]] = [
         {"event": "head_ref_deleted", "actor": {"login": BOT}},
@@ -665,10 +665,10 @@ def test_bot_removing_a_label_counts_as_activity_beside_events_the_schema_does_n
 
     monkeypatch.setattr(repo, "github", SimpleNamespace(rest=repo.github.rest, paginate=pages))
 
-    assert repo.bot_activity(3) == ("the bot removed label ready",)
+    assert repo.other_activity(3) == (f"{BOT} removed label ready",)
 
 
-def test_bot_renaming_the_pull_request_counts_as_activity_even_when_renamed_back(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_renaming_the_pull_request_counts_as_activity_even_when_renamed_back(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = offline_repository()
     events: list[dict[str, object]] = [
         {"event": "renamed", "actor": {"login": BOT}, "rename": {"from": "Tester run", "to": "Done"}},
@@ -680,9 +680,34 @@ def test_bot_renaming_the_pull_request_counts_as_activity_even_when_renamed_back
 
     monkeypatch.setattr(repo, "github", SimpleNamespace(rest=repo.github.rest, paginate=pages))
 
-    assert repo.bot_activity(3) == (
-        "the bot renamed the pull request from 'Tester run' to 'Done'",
-        "the bot renamed the pull request from 'Done' to 'Tester run'",
+    assert repo.other_activity(3) == (
+        f"{BOT} renamed the pull request from 'Tester run' to 'Done'",
+        f"{BOT} renamed the pull request from 'Done' to 'Tester run'",
+    )
+
+
+def test_a_persons_review_inline_comment_and_reopening_count_as_activity(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = offline_repository()
+    person = SimpleNamespace(login="a-person")
+    events: tuple[object, ...] = (
+        {"event": "closed", "actor": {"login": "a-person"}},
+        {"event": "reopened", "actor": {"login": "a-person"}},
+    )
+    listed: dict[str, tuple[object, ...]] = {
+        "list_review_comments": (SimpleNamespace(user=person, html_url="https://example.invalid/inline"),),
+        "list_reviews": (SimpleNamespace(user=person, html_url="https://example.invalid/review"),),
+        "list_events": events,
+    }
+
+    def pages(function: Callable[..., object], **_: object) -> Iterator[object]:
+        return iter(listed.get(function.__name__, ()))
+
+    monkeypatch.setattr(repo, "github", SimpleNamespace(rest=repo.github.rest, paginate=pages))
+
+    assert repo.other_activity(3) == (
+        "a-person commented on a line: https://example.invalid/inline",
+        "a-person reviewed: https://example.invalid/review",
+        "a-person reopened the pull request after it was closed",
     )
 
 
@@ -695,7 +720,7 @@ def test_run_id_reused_with_another_replay_is_refused(tmp_path: Path) -> None:
 
 
 def test_second_command_on_the_same_run_id_is_refused_while_the_first_runs(tmp_path: Path) -> None:
-    with locked(tmp_path), pytest.raises(SystemExit, match="Another prove command"), locked(tmp_path):
+    with locked(tmp_path, "run one"), pytest.raises(SystemExit, match="Another prove command"), locked(tmp_path, "run one"):
         pass
 
 

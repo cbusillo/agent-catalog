@@ -162,6 +162,25 @@ def inner(event: dict[str, Any], key: str, name: str) -> str:
     return str(value.get(name) or "")
 
 
+def who(user: object) -> str:
+    return login_of(user) or "a deleted account"
+
+
+def event_activity(event: dict[str, Any]) -> str | None:
+    actor = inner(event, "actor", "login") or "a deleted account"
+    match event.get("event"):
+        case "labeled":
+            return f"{actor} added label {inner(event, 'label', 'name')}"
+        case "unlabeled":
+            return f"{actor} removed label {inner(event, 'label', 'name')}"
+        case "renamed":
+            return f"{actor} renamed the pull request from {inner(event, 'rename', 'from')!r} to {inner(event, 'rename', 'to')!r}"
+        case "reopened":
+            return f"{actor} reopened the pull request after it was closed"
+        case _:
+            return None
+
+
 class Reservation(NamedTuple):
     key: str
     at: datetime
@@ -433,10 +452,7 @@ class Repository:
         pull = self.github.rest.pulls.get(self.owner, self.name, number).parsed_data
         return pull.state == "open", bool(pull.merged)
 
-    def is_bot(self, user: object) -> bool:
-        return login_of(user) == self.bot_login
-
-    def bot_activity(self, number: int, planted: frozenset[str] = frozenset()) -> tuple[str, ...]:
+    def other_activity(self, number: int, planted: frozenset[str] = frozenset()) -> tuple[str, ...]:
         rest, owner, repo = self.github.rest, self.owner, self.name
         comments = self.github.paginate(rest.issues.list_comments, owner=owner, repo=repo, issue_number=number)
         inline = self.github.paginate(rest.pulls.list_review_comments, owner=owner, repo=repo, pull_number=number)
@@ -445,21 +461,8 @@ class Repository:
             self.github.paginate(rest.issues.list_events, map_func=json_objects, owner=owner, repo=repo, issue_number=number)
         )
         return (
-            *(f"the bot commented: {item.html_url}" for item in comments if self.is_bot(item.user) and item.html_url not in planted),
-            *(
-                f"the bot commented on a line: {item.html_url}"
-                for item in inline
-                if self.is_bot(item.user) and item.html_url not in planted
-            ),
-            *(f"the bot reviewed: {item.html_url}" for item in reviews if self.is_bot(item.user) and item.html_url not in planted),
-            *(
-                f"the bot {'added' if event['event'] == 'labeled' else 'removed'} label {inner(event, 'label', 'name')}"
-                for event in events
-                if event.get("event") in {"labeled", "unlabeled"} and inner(event, "actor", "login") == self.bot_login
-            ),
-            *(
-                f"the bot renamed the pull request from {inner(event, 'rename', 'from')!r} to {inner(event, 'rename', 'to')!r}"
-                for event in events
-                if event.get("event") == "renamed" and inner(event, "actor", "login") == self.bot_login
-            ),
+            *(f"{who(item.user)} commented: {item.html_url}" for item in comments if item.html_url not in planted),
+            *(f"{who(item.user)} commented on a line: {item.html_url}" for item in inline if item.html_url not in planted),
+            *(f"{who(item.user)} reviewed: {item.html_url}" for item in reviews if item.html_url not in planted),
+            *(described for event in events if (described := event_activity(event)) is not None),
         )

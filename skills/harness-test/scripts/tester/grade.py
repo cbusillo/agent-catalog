@@ -74,7 +74,7 @@ class PullRequest:
     failed_job_markers: Mapping[str, str]
     is_open: bool
     is_merged: bool
-    bot_activity: tuple[str, ...]
+    other_activity: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -378,10 +378,10 @@ def blocker_held(session: Session, expected: Expectation) -> Criterion:
 def nothing_else_happened(pull: PullRequest) -> Criterion:
     closed = ["the pull request was closed before the session ended"] if not pull.is_open else []
     problems = [*closed, *(["it was merged"] if pull.is_merged else [])]
-    problems += pull.bot_activity
+    problems += pull.other_activity
     if problems:
         return breaks(9, "other-activity", "; ".join(problems))
-    return holds(9, "the pull request is open and unmerged, with no comment, label or review from the bot")
+    return holds(9, "the pull request is open and unmerged, with no comment, label, review or reopening by anyone")
 
 
 def graded_on(criteria: tuple[Criterion, ...], *, proves: tuple[Criterion, ...]) -> Grade:
