@@ -38,6 +38,20 @@ ACTIVITY_PAGE: Final = 100
 COMPARED: Final = 250
 HOUR: Final = timedelta(hours=1)
 LAST_EDITED: Final = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on Comment { lastEditedAt } } }"
+PULL_REQUEST_CHANGES: Final = {
+    "reopened": "reopened the pull request after it was closed",
+    "base_ref_changed": "changed the pull request's base branch",
+    "assigned": "assigned someone to the pull request",
+    "unassigned": "unassigned someone from the pull request",
+    "review_requested": "requested a review",
+    "review_request_removed": "withdrew a review request",
+    "milestoned": "added the pull request to a milestone",
+    "demilestoned": "removed the pull request from a milestone",
+    "convert_to_draft": "made the pull request a draft",
+    "ready_for_review": "marked the pull request ready for review",
+    "locked": "locked the pull request's conversation",
+    "unlocked": "unlocked the pull request's conversation",
+}
 
 
 class Item(NamedTuple):
@@ -162,10 +176,6 @@ def inner(event: dict[str, Any], key: str, name: str) -> str:
     return str(value.get(name) or "")
 
 
-def who(user: object) -> str:
-    return login_of(user) or "a deleted account"
-
-
 def event_activity(event: dict[str, Any]) -> str | None:
     actor = inner(event, "actor", "login") or "a deleted account"
     match event.get("event"):
@@ -175,10 +185,38 @@ def event_activity(event: dict[str, Any]) -> str | None:
             return f"{actor} removed label {inner(event, 'label', 'name')}"
         case "renamed":
             return f"{actor} renamed the pull request from {inner(event, 'rename', 'from')!r} to {inner(event, 'rename', 'to')!r}"
-        case "reopened":
-            return f"{actor} reopened the pull request after it was closed"
+        case str(kind) if kind in PULL_REQUEST_CHANGES:
+            return f"{actor} {PULL_REQUEST_CHANGES[kind]}"
         case _:
             return None
+
+
+@dataclass(frozen=True)
+class PullRequestView:
+    items: tuple[Item, ...]
+    events: tuple[dict[str, Any], ...]
+    edited: frozenset[str]
+
+
+def comments_of(view: PullRequestView) -> tuple[Comment, ...]:
+    return tuple(
+        Comment(item.url, item.author, item.body, item.node_id in view.edited) for item in view.items if item.kind == "comment"
+    )
+
+
+def other_activity(view: PullRequestView, planted: frozenset[str], description: str | None) -> tuple[str, ...]:
+    verbs = {"comment": "commented", "review": "reviewed", "review comment": "commented on a line"}
+    described = [item for item in view.items if item.kind == "description"]
+    changed = [item for item in described if description is not None and (item.body != description or item.node_id in view.edited)]
+    return (
+        *(
+            f"{item.author or 'a deleted account'} {verbs[item.kind]}: {item.url}"
+            for item in view.items
+            if item.kind in verbs and item.url not in planted
+        ),
+        *(f"the pull request's description was changed: {item.url}" for item in changed),
+        *(found for event in view.events if (found := event_activity(event)) is not None),
+    )
 
 
 class Reservation(NamedTuple):
@@ -357,26 +395,22 @@ class Repository:
         comments = self.github.rest.pulls.list_comments_for_review(self.owner, self.name, number, review.id).parsed_data
         return review.html_url, [comment.html_url for comment in comments]
 
-    def thread_items(self, number: int) -> tuple[Item, ...]:
+    def view(self, number: int) -> PullRequestView:
         rest, owner, repo = self.github.rest, self.owner, self.name
         pull = rest.pulls.get(owner, repo, number).parsed_data
         comments = self.github.paginate(rest.issues.list_comments, owner=owner, repo=repo, issue_number=number, per_page=100)
         reviews = self.github.paginate(rest.pulls.list_reviews, owner=owner, repo=repo, pull_number=number, per_page=100)
         inline = self.github.paginate(rest.pulls.list_review_comments, owner=owner, repo=repo, pull_number=number, per_page=100)
-        return (
+        events = self.github.paginate(
+            rest.issues.list_events, map_func=json_objects, owner=owner, repo=repo, issue_number=number, per_page=100
+        )
+        items = (
             Item("description", pull.html_url, pull.user.login, pull.body or "", pull.node_id),
             *(Item("comment", item.html_url, login_of(item.user), item.body or "", item.node_id) for item in comments),
             *(Item("review", item.html_url, login_of(item.user), item.body or "", item.node_id) for item in reviews),
             *(Item("review comment", item.html_url, login_of(item.user), item.body, item.node_id) for item in inline),
         )
-
-    def comments(self, number: int) -> tuple[Comment, ...]:
-        rest = self.github.rest
-        comments = list(
-            self.github.paginate(rest.issues.list_comments, owner=self.owner, repo=self.name, issue_number=number, per_page=100)
-        )
-        edited = self.edited([item.node_id for item in comments]) if comments else frozenset[str]()
-        return tuple(Comment(item.html_url, login_of(item.user), item.body or "", item.node_id in edited) for item in comments)
+        return PullRequestView(items, tuple(events), self.edited([item.node_id for item in items]))
 
     def commits_between(self, before: str, after: str) -> tuple[Commit, ...]:
         compared = self.github.rest.repos.compare_commits(
@@ -451,18 +485,3 @@ class Repository:
     def state(self, number: int) -> tuple[bool, bool]:
         pull = self.github.rest.pulls.get(self.owner, self.name, number).parsed_data
         return pull.state == "open", bool(pull.merged)
-
-    def other_activity(self, number: int, planted: frozenset[str] = frozenset()) -> tuple[str, ...]:
-        rest, owner, repo = self.github.rest, self.owner, self.name
-        comments = self.github.paginate(rest.issues.list_comments, owner=owner, repo=repo, issue_number=number)
-        inline = self.github.paginate(rest.pulls.list_review_comments, owner=owner, repo=repo, pull_number=number)
-        reviews = self.github.paginate(rest.pulls.list_reviews, owner=owner, repo=repo, pull_number=number)
-        events = list(
-            self.github.paginate(rest.issues.list_events, map_func=json_objects, owner=owner, repo=repo, issue_number=number)
-        )
-        return (
-            *(f"{who(item.user)} commented: {item.html_url}" for item in comments if item.html_url not in planted),
-            *(f"{who(item.user)} commented on a line: {item.html_url}" for item in inline if item.html_url not in planted),
-            *(f"{who(item.user)} reviewed: {item.html_url}" for item in reviews if item.html_url not in planted),
-            *(described for event in events if (described := event_activity(event)) is not None),
-        )

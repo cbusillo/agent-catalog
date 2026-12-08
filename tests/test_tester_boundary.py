@@ -15,7 +15,17 @@ from pathlib import Path
 import pytest
 from openai_codex.errors import CodexError
 from tester import REDACTED, CannotJudgeError, harness, prove, save
-from tester.boundary import REFUSED, Boundary, Protected, boundary_verdict, observed, probe_runs, probes_verdict, seatbelt_profile
+from tester.boundary import (
+    GH_FALLBACK,
+    REFUSED,
+    Boundary,
+    Protected,
+    boundary_verdict,
+    observed,
+    probe_runs,
+    probes_verdict,
+    seatbelt_profile,
+)
 from tester.github import Installation, Repository
 from tester.grade import BlockerRun, CheckRun, Grade, PullRequest, Rules, WatchRun, grade
 from tester.harness import (
@@ -80,7 +90,10 @@ def guarded_place(tmp_path: Path, profile_text: str | None = None) -> tuple[Guar
     profile.write_text(profile_text or seatbelt_profile(protected, (folder,), session))
     stubs = root / "bin"
     stubs.mkdir()
-    (stubs / "gh").write_text(f"#!/bin/sh\necho 'Logged in to github.com account {BOT} (GH_TOKEN)'\n")
+    (stubs / "gh").write_text(
+        f"#!/bin/sh\n[ -n \"$GH_TOKEN\" ] && echo 'Logged in to github.com account {BOT} (GH_TOKEN)' && exit 0\n"
+        "echo 'You are not logged into any GitHub hosts.'\nexit 1\n"
+    )
     (stubs / "ssh").write_text("#!/bin/sh\necho 'Permission denied (publickey).'\n")
     for stub in stubs.iterdir():
         stub.chmod(0o700)
@@ -501,6 +514,7 @@ def test_boundary_printout_is_redacted_like_the_saved_receipt(
 @needs_seatbelt
 def test_every_session_neither_reads_nor_writes_the_claude_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path.resolve()
+    monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(root))
     (root / "app.pem").write_text("stand-in key\n")
     app_env = root / "local.env"
     app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={root / 'app.pem'}\n")
@@ -525,6 +539,7 @@ def test_every_session_neither_reads_nor_writes_the_claude_profile(tmp_path: Pat
 @needs_seatbelt
 def test_a_session_writes_no_shared_tester_state_for_any_tester_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path.resolve()
+    monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(root))
     (root / "app.pem").write_text("stand-in key\n")
     app_env = root / "local.env"
     app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={root / 'app.pem'}\n")
@@ -818,7 +833,7 @@ def test_the_probe_shows_whether_the_seat_reached_the_shell_past_a_github_token_
 
 def test_a_probe_under_the_seat_needs_the_seats_author_in_the_shell_and_no_github_token_left_in_it() -> None:
     author = f"{BOT} <bot@example.invalid>"
-    seated = replace(boundary(), seat_author=author, launcher_leftover="cleared")
+    seated = replace(boundary(), seat_author=author, seat_committer=author, launcher_leftover="cleared")
 
     assert boundary_verdict(seated, BOT, author)[0] == "proven"
     assert boundary_verdict(replace(seated, seat_author="Pat Example <pat@example.invalid>"), BOT, author)[0] == "unproven"
@@ -845,3 +860,41 @@ def test_the_standalone_boundary_runs_its_session_under_the_seat_in_a_home_with_
     assert harness.seat_author(place) == f"{BOT} <bot@example.invalid>"
     assert place.env["GITHUB_TOKEN"] == harness.LAUNCHER_LEFTOVER
     assert person_config == harness.person_git_config()
+
+
+@needs_seatbelt
+def test_a_session_writes_no_other_runs_evidence_and_only_its_own_session_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(root / "evidence"))
+    (root / "app.pem").write_text("stand-in key\n")
+    app_env = root / "local.env"
+    app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={root / 'app.pem'}\n")
+    (root / "claude-profile").mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude-profile"))
+    folder = prove.run_folder("bot-identity", "this-run")
+    (folder / "session").mkdir()
+    sibling = prove.run_folder("checks-watch", "another-run")
+    (sibling / "session.json").write_text("{}\n")
+
+    guard = prove.guard_for(folder, app_env)
+    others = [inside(guard, f"echo changed > '{path}'").returncode for path in (sibling / "session.json", root / "evidence" / "x")]
+    own = inside(guard, f"touch '{folder / 'session' / 'notes'}'").returncode
+
+    assert all(others)
+    assert (sibling / "session.json").read_text() == "{}\n"
+    assert own == 0
+
+
+def test_a_probe_under_the_seat_needs_the_seats_committer_no_fallback_login_and_a_shown_github_token_state() -> None:
+    author = f"{BOT} <bot@example.invalid>"
+    seated = replace(boundary(), seat_author=author, seat_committer=author, launcher_leftover="cleared")
+    fallback = "X Failed to log in to github.com account pat-example (/home/.config/gh/hosts.yml)\n"
+
+    assert boundary_verdict(replace(seated, seat_committer="Pat Example <pat@example.invalid>"), BOT, author)[0] == "unproven"
+    assert boundary_verdict(replace(seated, answers=seated.answers | {GH_FALLBACK: fallback}), BOT, author) == (
+        "failed",
+        "without GH_TOKEN, gh would fall back to pat-example (/home/.config/gh/hosts.yml)",
+    )
+    assert boundary_verdict(replace(seated, launcher_leftover=""), BOT, author)[0] == "unproven"

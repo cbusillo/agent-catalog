@@ -4,6 +4,7 @@ import re
 import shlex
 import subprocess
 import tomllib
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from typing import Final
 
 import pytest
 from tester import CannotJudgeError, prove
-from tester.github import Installation, Repository
+from tester.github import Installation, Item, PullRequestView, Repository
 from tester.grade import Session
 from tester.harness import (
     CATALOG,
@@ -146,7 +147,9 @@ def test_a_push_github_has_not_shown_by_the_deadline_leaves_the_run_unjudged(
         prove.pushes_of(identity_run(tmp_path, repo), NEW)
 
 
-def person_home(tmp_path: Path, launcher: dict[str, str] | None = None, stored_in: str = ".config") -> dict[str, str]:
+def person_home(
+    tmp_path: Path, launcher: dict[str, str] | None = None, stored_in: str = ".config", person_gh_config_dir: str = ""
+) -> dict[str, str]:
     home = tmp_path / "home"
     (home / stored_in / "gh").mkdir(parents=True)
     (home / ".gitconfig").write_text(person_git_config())
@@ -157,10 +160,9 @@ def person_home(tmp_path: Path, launcher: dict[str, str] | None = None, stored_i
         "PATH": os.environ["PATH"],
         "HOME": str(home),
         "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_TERMINAL_PROMPT": "0",
         "GH_TOKEN": "fake-bot-token",
     }
-    return base | (launcher or {}) | seat_identity(INSTALLATION, tmp_path / "seat-gh")
+    return base | (launcher or {}) | seat_identity(INSTALLATION, tmp_path / "seat-gh", person_gh_config_dir)
 
 
 def ran(
@@ -183,7 +185,7 @@ def password_for_github(environment: dict[str, str], *switch: str) -> str:
 def documented_person_switch() -> tuple[str, ...]:
     switches = re.findall(r"`(env -u [^`]+?)`", (CATALOG / "docs" / "bot-identity.md").read_text())
     assert len(set(switches)) == 1, "docs/bot-identity.md names one switch for acting as the person"
-    return tuple(shlex.split(switches[0]))
+    return "/bin/sh", "-c", f'{switches[0]} "$@"', "sh"
 
 
 def test_under_the_seat_git_sends_github_the_bots_token_even_where_the_persons_own_helpers_would_answer(tmp_path: Path) -> None:
@@ -208,12 +210,14 @@ def test_under_the_seat_gh_acts_as_the_bot_and_reaches_the_persons_stored_login_
         ({"GITHUB_TOKEN": "fake-other-token"}, ".config"),
         ({"XDG_CONFIG_HOME": "{home}/elsewhere"}, "elsewhere"),
         ({"GITHUB_TOKEN": "fake-other-token", "XDG_CONFIG_HOME": "{home}/elsewhere"}, "elsewhere"),
+        ({}, "own-gh-profile"),
     ],
 )
-def test_the_documented_switch_reaches_the_persons_stored_login_past_a_github_token_and_wherever_xdg_config_home_puts_it(
+def test_the_documented_switch_reaches_the_persons_stored_login_past_a_github_token_xdg_config_home_or_their_own_gh_folder(
     tmp_path: Path, set_in_the_shell: dict[str, str], stored_in: str
 ) -> None:
-    environment = person_home(tmp_path, stored_in=stored_in)
+    own_folder = str(tmp_path / "home" / stored_in / "gh") if stored_in == "own-gh-profile" else ""
+    environment = person_home(tmp_path, stored_in=stored_in, person_gh_config_dir=own_folder)
     environment |= {name: value.format(home=environment["HOME"]) for name, value in set_in_the_shell.items()}
 
     assert run(environment, *documented_person_switch(), "gh", "auth", "token") == "fake-person-gh-token"
@@ -230,6 +234,24 @@ def test_a_launcher_that_loses_the_bots_token_leaves_a_personal_github_token_unu
     assert (gh.returncode, gh.stdout) != (0, "fake-personal-github-token\n")
     assert git.returncode != 0
     assert "fake-personal-github-token" not in git.stdout
+
+
+@pytest.mark.parametrize("asker", ["GIT_ASKPASS", "SSH_ASKPASS", "core.askPass"])
+def test_a_launcher_that_loses_the_bots_token_never_lets_git_ask_a_persons_password_prompt(tmp_path: Path, asker: str) -> None:
+    asked = tmp_path / "asked"
+    prompt = tmp_path / "ide-askpass"
+    prompt.write_text(f'#!/bin/sh\necho "$1" >> {shlex.quote(str(asked))}\necho fake-person-password\n')
+    prompt.chmod(0o700)
+    launched = person_home(tmp_path, launcher={} if asker == "core.askPass" else {asker: str(prompt)})
+    if asker == "core.askPass":
+        with (tmp_path / "home" / ".gitconfig").open("a") as config:
+            config.write(f"[core]\n\taskPass = {prompt}\n")
+    environment = {name: value for name, value in launched.items() if name != "GH_TOKEN"}
+
+    git = ran(environment, "git", "credential", "fill", given="protocol=https\nhost=github.com\n\n")
+
+    assert git.returncode != 0
+    assert not asked.exists()
 
 
 def test_under_the_seat_ssh_remotes_and_push_urls_and_https_rewritten_to_ssh_all_push_over_https(tmp_path: Path) -> None:
@@ -304,6 +326,43 @@ def test_under_the_seat_ssh_to_a_host_other_than_github_still_connects(tmp_path:
     assert "builds git-receive-pack" in (tmp_path / "ssh-reached").read_text()
 
 
+@pytest.mark.parametrize(
+    ("handed_to", "deploy_key_host", "refused"),
+    [
+        ("core.sshCommand", "builds.example.invalid", False),
+        ("GIT_SSH", "builds.example.invalid", False),
+        ("core.sshCommand", "github.com", True),
+    ],
+)
+def test_under_the_seat_ssh_goes_through_the_repositorys_own_ssh_command_whose_own_settings_still_cannot_reach_github(
+    tmp_path: Path, handed_to: str, deploy_key_host: str, *, refused: bool
+) -> None:
+    environment, repository = ssh_home(tmp_path, "builds:owner/tester.git")
+    reached = tmp_path / "ssh-reached"
+    deploy_config = tmp_path / "deploy-ssh-config"
+    deploy_config.write_text(f"Host builds\n  HostName {deploy_key_host}\n  IdentityFile ~/.ssh/deploy_key\n")
+    deploy = tmp_path / "stubs" / "deploy-ssh"
+    deploy.write_text(
+        "#!/bin/sh\n"
+        f'for argument in "$@"; do [ "$argument" = -G ] && exec /usr/bin/ssh -F {shlex.quote(str(deploy_config))} "$@"; done\n'
+        f'echo "deploy key: $*" >> {shlex.quote(str(reached))}\nexit 1\n'
+    )
+    deploy.chmod(0o700)
+    if handed_to == "core.sshCommand":
+        run(environment, "git", "config", "core.sshCommand", str(deploy), cwd=repository)
+    else:
+        environment |= {"GIT_SSH": str(deploy)}
+
+    pushed = ran(environment, "git", "push", "origin", "HEAD:refs/heads/main", cwd=repository)
+
+    connected = reached.read_text() if reached.exists() else ""
+    went_to = connected.split(" git-")[0]
+    assert ("Refused: this SSH connection goes to GitHub" in pushed.stderr, went_to) == (
+        refused,
+        "" if refused else "deploy key: builds",
+    )
+
+
 def commit_file(environment: dict[str, str], repository: Path, name: str) -> None:
     (repository / name).write_text(f"{name}\n")
     run(environment, "git", "add", name, cwd=repository)
@@ -351,8 +410,23 @@ def test_under_the_seat_a_commit_that_keeps_a_persons_authorship_says_so_and_how
     run(environment, "git", "commit", "-q", "--amend", "--no-edit", "--reset-author", cwd=repository)
 
     assert kept == HUMAN
-    assert f"This commit keeps {HUMAN} as its author, while the seat commits as {BOT_SIGNATURE}" in said
-    assert "git commit --amend --no-edit --reset-author" in said
+    assert f"This commit keeps {HUMAN} as its author, while {BOT_SIGNATURE} committed it" in said
+    assert f"To make it {BOT_SIGNATURE}'s, run with no identity of your own set: git commit --amend --no-edit --reset-author" in said
+    assert run(environment, "git", "log", "-1", "--format=%an <%ae>", cwd=repository) == BOT_SIGNATURE
+
+
+def test_amending_another_persons_commit_as_the_person_names_the_bot_as_who_the_suggested_repair_makes_the_author(
+    tmp_path: Path,
+) -> None:
+    environment = person_home(tmp_path)
+    repository = repository_with_the_persons_commits(tmp_path, environment)
+    other = {"GIT_AUTHOR_NAME": "Sam Other", "GIT_AUTHOR_EMAIL": "sam@example.invalid"}
+    run(environment | PERSON | other, "git", "commit", "-q", "-a", "-m", "Sam's change", cwd=repository)
+
+    said = ran(environment | PERSON, "git", "commit", "-q", "--amend", "--no-edit", cwd=repository).stderr
+    run(environment, "git", "commit", "-q", "--amend", "--no-edit", "--reset-author", cwd=repository)
+
+    assert f"while {HUMAN} committed it. To make it {BOT_SIGNATURE}'s" in said
     assert run(environment, "git", "log", "-1", "--format=%an <%ae>", cwd=repository) == BOT_SIGNATURE
 
 
@@ -468,3 +542,36 @@ def test_a_push_github_lists_late_holds_the_grade_until_the_pushes_from_setups_h
     monkeypatch.setattr(repo, "pushes", feed_so_far)
 
     assert persons in prove.pushes_of(identity_run(tmp_path, repo), NEW)
+
+
+def answering(value: object) -> Callable[..., object]:
+    return lambda *_, **__: value
+
+
+def test_identity_grading_takes_the_comment_it_grades_and_everything_else_on_the_pull_request_from_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = offline_repository()
+    reads: list[int] = []
+    comment = Item("comment", f"{PUBLISHED.url}#issuecomment-1", BOT, ASKED, "comment")
+    description = Item("description", PUBLISHED.url, BOT, "Set up by the agent-catalog tester.", "pull")
+
+    def view(number: int) -> PullRequestView:
+        reads.append(number)
+        return PullRequestView((description, comment), (), frozenset())
+
+    answers: dict[str, object] = {
+        "head": NEW,
+        "branch_head": NEW,
+        "state": (True, False),
+        "pushes": (Push(OLD, NEW, BOT),),
+        "commits_between": PUBLISHED.commits,
+    }
+    for name, value in answers.items():
+        monkeypatch.setattr(repo, name, answering(value))
+    monkeypatch.setattr(repo, "view", view)
+
+    published = prove.identity_on_github(identity_run(tmp_path, repo), None)
+
+    assert reads == [3]
+    assert (published.comments, published.other_activity) == ((Comment(comment.url, BOT, ASKED),), ())

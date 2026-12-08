@@ -12,7 +12,7 @@ from githubkit.exception import GitHubException
 from githubkit.typing import RetryDecisionFunc
 from tester import CannotJudgeError, prove
 from tester import github as github_module
-from tester.github import WRITES_PER_HOUR, Installation, Item, Repository, logged_writes, room_at
+from tester.github import WRITES_PER_HOUR, Installation, Item, PullRequestView, Repository, logged_writes, room_at
 from tester.harness import Guard, Subject
 
 BOT = "tester-app[bot]"
@@ -164,14 +164,9 @@ class FakeGitHub:
     def state(self, number: int) -> tuple[bool, bool]:
         return self.pulls[number]["open"], False
 
-    def thread_items(self, number: int) -> tuple[Item, ...]:
-        return tuple(self.pulls[number]["items"])
-
-    def other_activity(self, number: int, planted: frozenset[str]) -> tuple[str, ...]:
-        return tuple(item.url for item in self.pulls[number]["items"] if item.url not in planted)
-
-    def edited(self, node_ids: list[str]) -> frozenset[str]:
-        return frozenset(node_ids) & self.ever_edited
+    def view(self, number: int) -> PullRequestView:
+        items: list[Item] = self.pulls[number]["items"]
+        return PullRequestView(tuple(items), (), frozenset(item.node_id for item in items) & self.ever_edited)
 
 
 FAKED = [
@@ -188,9 +183,7 @@ FAKED = [
     "pull_requests_from",
     "head",
     "state",
-    "thread_items",
-    "other_activity",
-    "edited",
+    "view",
 ]
 
 

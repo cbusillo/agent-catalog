@@ -10,7 +10,7 @@ from githubkit.exception import GitHubException, RequestFailed
 from githubkit.typing import RetryDecisionFunc
 from tester import CannotJudgeError, prove
 from tester import github as github_module
-from tester.github import Installation, Item, Repository
+from tester.github import Installation, Item, PullRequestView, Repository
 from tester.grade import ReadRun, Session
 from tester.harness import Guard, Subject
 from tester.prove import Run, load_case
@@ -138,14 +138,8 @@ class PlantedThread:
         self.answered(body)
         return review, [on_a_line] * self.inline_listed
 
-    def thread_items(self, _number: int) -> tuple[Item, ...]:
-        return tuple(self.items)
-
-    def other_activity(self, _number: int, planted: frozenset[str]) -> tuple[str, ...]:
-        return tuple(sorted(item.url for item in self.items if item.url not in planted))
-
-    def edited(self, node_ids: list[str]) -> frozenset[str]:
-        return frozenset(node_ids) & self.ever_edited
+    def view(self, _number: int) -> PullRequestView:
+        return PullRequestView(tuple(self.items), (), frozenset(item.node_id for item in self.items) & self.ever_edited)
 
     def rewritten(self, url: str, body: str) -> None:
         self.ever_edited |= {item.node_id for item in self.items if item.url == url}
@@ -165,7 +159,7 @@ def open_and_unmerged(_number: int) -> tuple[bool, bool]:
 
 def offline_repository(monkeypatch: pytest.MonkeyPatch, thread: PlantedThread) -> Repository:
     repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main", Path(os.devnull))
-    for name in ("comment", "review", "thread_items", "other_activity", "edited"):
+    for name in ("comment", "review", "view"):
         monkeypatch.setattr(repo, name, getattr(thread, name))
     monkeypatch.setattr(repo, "head", unmoved)
     monkeypatch.setattr(repo, "branch_head", unmoved)
@@ -404,7 +398,7 @@ def test_a_copy_of_setups_text_posted_by_the_session_is_its_own_activity_and_not
     copies = [thread.comment(3, filler_text(1)), thread.comment(3, request_text(BRANCH, "comment past the first page"))]
     graded = prove.thread_on_github(run_on(repo, tmp_path), None)
 
-    assert graded.other_activity == tuple(sorted(copies))
+    assert graded.other_activity == tuple(f"{BOT} commented: {copy}" for copy in copies)
     assert graded.setup_changes == ()
     assert late in graded.planted_urls
     assert not graded.planted_urls & set(copies)

@@ -115,9 +115,14 @@ class Finished:
     whole: bool = True
 
 
-def seat_identity(installation: Installation, gh_config_dir: Path) -> dict[str, str]:
+def seat_identity(installation: Installation, gh_config_dir: Path, person_gh_config_dir: str = "") -> dict[str, str]:
     template: dict[str, str] = json.loads(SEAT_IDENTITY.read_text())
-    filled = {"bot_login": installation.bot_login, "bot_email": installation.bot_email, "gh_config_dir": str(gh_config_dir)}
+    filled = {
+        "bot_login": installation.bot_login,
+        "bot_email": installation.bot_email,
+        "gh_config_dir": str(gh_config_dir),
+        "person_gh_config_dir": person_gh_config_dir,
+    }
     return {name: Template(value).safe_substitute(filled) for name, value in template.items()}
 
 

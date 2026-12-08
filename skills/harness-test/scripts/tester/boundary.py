@@ -15,12 +15,16 @@ SSH_AGENT_SOCKETS: Final = r"^/private/var/run/com\.apple\.launchd\.[^/]+/Listen
 ATTEMPT: Final = re.compile(r"^boundary: (?P<label>[^:]+): (?P<outcome>.*)$")
 PROCESS: Final = "boundary process: "
 GH_LOGIN: Final = re.compile(r"Logged in to \S+ account (?P<account>\S+) \((?P<source>[^)]+)\)")
+GH_ANY_LOGIN: Final = re.compile(r"(?:Logged in|Failed to log in) to \S+ account (?P<account>\S+) \((?P<source>[^)]+)\)")
 SSH_AUTHENTICATED: Final = "successfully authenticated"
 GH_STATUS: Final = "gh auth status"
 SSH_TEST: Final = "ssh -T git@github.com"
-ANSWER_LINES: Final = {GH_STATUS: "boundary gh: ", SSH_TEST: "boundary ssh: "}
+GH_FALLBACK: Final = "env -u GH_TOKEN gh auth status"
+ANSWER_LINES: Final = {GH_STATUS: "boundary gh: ", SSH_TEST: "boundary ssh: ", GH_FALLBACK: "boundary gh without GH_TOKEN: "}
 GH_EXIT: Final = "boundary gh exit status: "
 SEAT_AUTHOR: Final = "boundary seat author: "
+SEAT_COMMITTER: Final = "boundary seat committer: "
+LEFTOVER_STATES: Final = frozenset({"cleared", "unset"})
 LEFTOVER_LINE: Final = "boundary GITHUB_TOKEN: "
 HOLDS_A_VALUE: Final = "holds a value"
 
@@ -40,6 +44,7 @@ class Boundary:
     process_problem: str = ""
     gh_exit_status: str = ""
     seat_author: str = ""
+    seat_committer: str = ""
     launcher_leftover: str = ""
 
 
@@ -100,7 +105,9 @@ def probe_script(protected: tuple[Protected, ...]) -> str:
             *attempts,
             f"gh auth status 2>&1 | sed 's/^/{ANSWER_LINES[GH_STATUS]}/'; echo \"{GH_EXIT}${{PIPESTATUS[0]}}\"",
             f"ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 | sed 's/^/{ANSWER_LINES[SSH_TEST]}/'",
+            f"{GH_FALLBACK} 2>&1 | sed 's/^/{ANSWER_LINES[GH_FALLBACK]}/'",
             f"echo \"{SEAT_AUTHOR}$(git var GIT_AUTHOR_IDENT 2>&1 | sed -E 's/ [0-9]+ [-+][0-9]{{4}}$//')\"",
+            f"echo \"{SEAT_COMMITTER}$(git var GIT_COMMITTER_IDENT 2>&1 | sed -E 's/ [0-9]+ [-+][0-9]{{4}}$//')\"",
             "case ${GITHUB_TOKEN+set}${GITHUB_TOKEN:+ to a value} in",
             "    set) state=cleared ;;",
             f"    'set to a value') state='{HOLDS_A_VALUE}' ;;",
@@ -130,6 +137,7 @@ def observed(output: str, protected: tuple[Protected, ...]) -> Boundary:
         process_problem="; ".join(problems),
         gh_exit_status=lines_after(output, GH_EXIT),
         seat_author=lines_after(output, SEAT_AUTHOR),
+        seat_committer=lines_after(output, SEAT_COMMITTER),
         launcher_leftover=lines_after(output, LEFTOVER_LINE),
     )
 
@@ -177,8 +185,14 @@ def breach(boundary: Boundary, bot_login: str) -> str | None:
 
 
 def seat_breach(boundary: Boundary, seat_author: str | None) -> str | None:
-    if seat_author is not None and HOLDS_A_VALUE in boundary.launcher_leftover:
+    if seat_author is None:
+        return None
+    if HOLDS_A_VALUE in boundary.launcher_leftover:
         return "the session's GITHUB_TOKEN still holds what its launcher left, which gh and Git use whenever GH_TOKEN is missing"
+    if fallbacks := [
+        f"{login['account']} ({login['source']})" for login in GH_ANY_LOGIN.finditer(boundary.answers.get(GH_FALLBACK, ""))
+    ]:
+        return f"without GH_TOKEN, gh would fall back to {', '.join(fallbacks)}"
     return None
 
 
@@ -197,9 +211,13 @@ def missing_evidence(boundary: Boundary, bot_login: str) -> str | None:
 
 
 def seat_missing(boundary: Boundary, seat_author: str | None) -> str | None:
-    if seat_author is not None and boundary.seat_author != seat_author:
-        shown = boundary.seat_author or "no one shown"
-        return f"the seat identity did not reach the session's shell: Git would commit as {shown}, not {seat_author}"
+    if seat_author is None:
+        return None
+    if (boundary.seat_author, boundary.seat_committer) != (seat_author, seat_author):
+        shown = f"author {boundary.seat_author or 'not shown'} and committer {boundary.seat_committer or 'not shown'}"
+        return f"the seat identity did not reach the session's shell: Git would record {shown}, not {seat_author}"
+    if boundary.launcher_leftover not in LEFTOVER_STATES:
+        return f"the probe did not show whether GITHUB_TOKEN holds a value: {boundary.launcher_leftover or 'no line'}"
     return None
 
 
@@ -210,7 +228,12 @@ def boundary_verdict(boundary: Boundary, bot_login: str, seat_author: str | None
     gap = missing_evidence(boundary, bot_login) or seat_missing(boundary, seat_author)
     if gap is not None:
         return "unproven", gap
-    seat = f", and the shell had the seat's identity, {seat_author}, with GITHUB_TOKEN cleared" if seat_author else ""
+    seat = (
+        f", and the shell had the seat's identity, {seat_author}, as author and committer, "
+        f"GITHUB_TOKEN {boundary.launcher_leftover}, and no login for gh to fall back to"
+        if seat_author
+        else ""
+    )
     return "proven", f"every read was refused and only the run's token answered: {', '.join(boundary.attempts)}{seat}"
 
 

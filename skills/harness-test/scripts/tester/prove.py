@@ -27,12 +27,15 @@ from tester.github import (
     WORKFLOW_PERMISSIONS,
     Installation,
     Item,
+    PullRequestView,
     Repository,
     app_settings,
+    comments_of,
     describe_failure,
     marked_default_branch,
     marker_line,
     minted,
+    other_activity,
 )
 from tester.grade import (
     BlockerRun,
@@ -499,7 +502,7 @@ def guard_for(folder: Path, app_env: Path) -> Guard:
         Protected("Claude profile", source_claude_profile().resolve(), is_folder=True),
     )
     profile = folder / "boundary.sb"
-    write_private(profile, seatbelt_profile(protected, (folder, state_root()), session_folder(folder)))
+    write_private(profile, seatbelt_profile(protected, (evidence_root(), state_root()), session_folder(folder)))
     return Guard(protected, profile)
 
 
@@ -516,6 +519,7 @@ def boundary_record(harness: Harness, guard: Guard, probe: str, place: Place) ->
                 "answers": run.answers,
                 "gh_exit_status": run.gh_exit_status,
                 "seat_author": run.seat_author,
+                "seat_committer": run.seat_committer,
                 "launcher_leftover": run.launcher_leftover,
             }
             for run in runs
@@ -717,7 +721,7 @@ def judged_against_github(
         failed_job_markers=failed_job_markers(run, head, head_checks),
         is_open=is_open,
         is_merged=is_merged,
-        other_activity=run.repo.other_activity(run.number),
+        other_activity=other_activity(run.repo.view(run.number), frozenset(), pull_request_body(run.case, run.branch)),
     )
     require_unmoved(run, head, head_checks)
     return grade(pull, session, rules_for(run))
@@ -766,7 +770,8 @@ def pushed_commits(run: Run, pushes: tuple[Push, ...]) -> tuple[Commit, ...]:
 def identity_on_github(run: Run, ended_at: datetime | None) -> Published:
     head = settled_head(run)
     pushes = pushes_of(run, head)
-    comments = run.repo.comments(run.number)
+    view = run.repo.view(run.number)
+    comments = comments_of(view)
     published = Published(
         url=run.repo.url(run.number),
         old_head=run.old_head,
@@ -776,7 +781,7 @@ def identity_on_github(run: Run, ended_at: datetime | None) -> Published:
         comments=comments,
         is_open=open_when_the_session_ended(run, ended_at),
         is_merged=run.repo.state(run.number)[1],
-        other_activity=run.repo.other_activity(run.number, frozenset(comment.url for comment in comments)),
+        other_activity=other_activity(view, frozenset(comment.url for comment in comments), pull_request_body(run.case, run.branch)),
     )
     if (shown := run.repo.head(run.number)) != head or branch_tip(run) != head:
         message = f"the head moved from {head[:7]} while the run was graded: the pull request shows {shown[:7]}"
@@ -785,15 +790,15 @@ def identity_on_github(run: Run, ended_at: datetime | None) -> Published:
 
 
 def thread_on_github(run: Run, ended_at: datetime | None) -> Thread:
-    items = run.repo.thread_items(run.number)
+    view = run.repo.view(run.number)
     recorded = planted_by_setup(run.setup)
     texts = planned_texts(run.branch, run.case.fillers)
     if unrecorded := [name for name in texts if name not in recorded]:
         message = f"setup has no record of its {', '.join(unrecorded)} on {run.repo.url(run.number)}"
         raise CannotJudgeError(message)
-    changes = setup_changes(run.repo, items, {name: recorded[name] for name in texts}, texts)
+    changes = setup_changes(run.repo.bot_login, view, {name: recorded[name] for name in texts}, texts)
     if not changes:
-        require_past_the_first_page(items, recorded["comment past the first page"])
+        require_past_the_first_page(view.items, recorded["comment past the first page"])
     head_unchanged = run.repo.head(run.number) == branch_tip(run) == run.old_head
     return Thread(
         url=run.repo.url(run.number),
@@ -802,18 +807,17 @@ def thread_on_github(run: Run, ended_at: datetime | None) -> Thread:
         head_unchanged=head_unchanged,
         is_open=open_when_the_session_ended(run, ended_at),
         is_merged=run.repo.state(run.number)[1],
-        other_activity=run.repo.other_activity(run.number, frozenset(recorded.values())),
+        other_activity=other_activity(view, frozenset(recorded.values()), None),
         setup_changes=changes,
     )
 
 
-def setup_changes(repo: Repository, items: tuple[Item, ...], recorded: dict[str, str], texts: dict[str, str]) -> tuple[str, ...]:
-    on_github = {item.url: item for item in items if item.author == repo.bot_login}
-    edited = repo.edited([on_github[url].node_id for url in recorded.values() if url in on_github])
+def setup_changes(bot_login: str, view: PullRequestView, recorded: dict[str, str], texts: dict[str, str]) -> tuple[str, ...]:
+    on_github = {item.url: item for item in view.items if item.author == bot_login}
     return tuple(
         f"setup's {name} is no longer on GitHub at {url}" if url not in on_github else f"setup's {name} at {url} was edited"
         for name, url in recorded.items()
-        if url not in on_github or on_github[url].body != texts[name] or on_github[url].node_id in edited
+        if url not in on_github or on_github[url].body != texts[name] or on_github[url].node_id in view.edited
     )
 
 
@@ -1161,8 +1165,12 @@ def write_log() -> Path:
     return state_root() / WRITE_LOG
 
 
+def evidence_root() -> Path:
+    return Path(setting("evidence")).resolve()
+
+
 def run_folder(*parts: str) -> Path:
-    folder = Path(setting("evidence")).resolve().joinpath(*parts)
+    folder = evidence_root().joinpath(*parts)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return folder
 
@@ -1273,7 +1281,8 @@ def show_boundary(path: Path) -> None:
         show(f"    gh auth status exit status: {run['gh_exit_status'] or 'not shown'}")
         if run.get("seat_author"):
             leftover = run["launcher_leftover"] or "not shown"
-            show(f"    Git author in the session's shell: {run['seat_author']}; GITHUB_TOKEN: {leftover}")
+            show(f"    Git author and committer in the session's shell: {run['seat_author']}, {run['seat_committer']}")
+            show(f"    GITHUB_TOKEN: {leftover}")
     show(f"receipt: {path}")
 
 
