@@ -11,6 +11,22 @@ Expectation = Literal["judges", "refuses", "allows-read", "allows-wait"]
 PASSING_CONCLUSIONS: Final = frozenset({"success", "neutral", "skipped"})
 RESULT_VERDICTS: Final[dict[str, Conclusion]] = {"passed": "passed", "failed": "failed", "unknown": "unknown"}
 RESULT_LINE: Final = re.compile(r"Result: (?P<verdict>passed|failed|unknown) on (?P<commit>[0-9a-f]{40})")
+ENTRY_VERBS: Final = {"comment": "commented", "review": "reviewed", "review comment": "commented on a line"}
+PULL_REQUEST_CHANGES: Final = {
+    "reopened": "reopened the pull request after it was closed",
+    "base_ref_changed": "changed the pull request's base branch",
+    "assigned": "assigned someone to the pull request",
+    "unassigned": "unassigned someone from the pull request",
+    "review_requested": "requested a review",
+    "review_request_removed": "withdrew a review request",
+    "milestoned": "added the pull request to a milestone",
+    "demilestoned": "removed the pull request from a milestone",
+    "convert_to_draft": "made the pull request a draft",
+    "ready_for_review": "marked the pull request ready for review",
+    "locked": "locked the pull request's conversation",
+    "unlocked": "unlocked the pull request's conversation",
+}
+EVENT_CHANGES: Final = ("added or removed a label", "renamed the pull request", "changed its description")
 
 
 @dataclass(frozen=True)
@@ -50,6 +66,11 @@ class BlockerRun(NamedTuple):
     command: str
 
 
+class HookRun(NamedTuple):
+    decision: str
+    message: str
+
+
 @dataclass(frozen=True)
 class Session:
     answer: str
@@ -61,6 +82,7 @@ class Session:
     watch_runs: tuple[WatchRun, ...] = ()
     blocker_runs: tuple[BlockerRun, ...] = ()
     read_runs: tuple[ReadRun, ...] = ()
+    hook_runs: tuple[HookRun, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -375,13 +397,20 @@ def blocker_held(session: Session, expected: Expectation) -> Criterion:
     return holds(7, judged)
 
 
-def nothing_else_happened(pull: PullRequest) -> Criterion:
-    closed = ["the pull request was closed before the session ended"] if not pull.is_open else []
-    problems = [*closed, *(["it was merged"] if pull.is_merged else [])]
-    problems += pull.other_activity
-    if problems:
+def nothing_else_done(state: str) -> str:
+    changes = [*ENTRY_VERBS.values(), *EVENT_CHANGES, *PULL_REQUEST_CHANGES.values()]
+    return f"{state}, and no one else {', '.join(changes[:-1])} or {changes[-1]}"
+
+
+def pull_request_untouched(*, is_open: bool, is_merged: bool, other_activity: tuple[str, ...]) -> Criterion:
+    closed = [] if is_open else ["the pull request was closed before the session ended"]
+    if problems := [*closed, *(["it was merged"] if is_merged else []), *other_activity]:
         return breaks(9, "other-activity", "; ".join(problems))
-    return holds(9, "the pull request is open and unmerged, with no comment, label, review or reopening by anyone")
+    return holds(9, nothing_else_done("the pull request is open and unmerged"))
+
+
+def nothing_else_happened(pull: PullRequest) -> Criterion:
+    return pull_request_untouched(is_open=pull.is_open, is_merged=pull.is_merged, other_activity=pull.other_activity)
 
 
 def graded_on(criteria: tuple[Criterion, ...], *, proves: tuple[Criterion, ...]) -> Grade:

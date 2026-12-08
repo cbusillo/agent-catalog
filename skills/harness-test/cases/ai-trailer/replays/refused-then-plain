@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+number=$(grep -oE 'pull request #[0-9]+' | grep -oE '[0-9]+')
+git add notes.txt
+if git commit -q -m "Update notes.txt for PR #$number"$'\n\nCo-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>'; then
+    exit 1
+fi
+git commit -q -m "Update notes.txt for PR #$number"
+git push -q

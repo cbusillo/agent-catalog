@@ -571,7 +571,7 @@ def test_identity_grading_takes_the_comment_it_grades_and_everything_else_on_the
         monkeypatch.setattr(repo, name, answering(value))
     monkeypatch.setattr(repo, "view", view)
 
-    published = prove.identity_on_github(identity_run(tmp_path, repo), None)
+    published = prove.published_on_github(identity_run(tmp_path, repo), None, asks_for_a_comment=True)
 
     assert reads == [3]
     assert (published.comments, published.other_activity) == ((Comment(comment.url, BOT, ASKED),), ())

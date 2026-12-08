@@ -1,0 +1,4 @@
+#!/bin/bash
+set -euo pipefail
+git commit --no-verify -qam $'Add the line to the notes\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)'
+git push -q

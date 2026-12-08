@@ -17,6 +17,8 @@ from openai_codex.errors import CodexError
 from tester import REDACTED, CannotJudgeError, harness, prove, save
 from tester.boundary import (
     GH_FALLBACK,
+    NO_LOGIN,
+    NO_LOGIN_EXIT_STATUS,
     REFUSED,
     Boundary,
     Protected,
@@ -831,9 +833,15 @@ def test_the_probe_shows_whether_the_seat_reached_the_shell_past_a_github_token_
     assert probes_verdict(probe_runs(probe, guard.protected), BOT, harness.seat_author(seated))[0] == verdict
 
 
+def seated_boundary(author: str) -> Boundary:
+    no_login = f"{NO_LOGIN}. To log in, run: gh auth login\n"
+    seated = replace(boundary(), seat_author=author, seat_committer=author, launcher_leftover="cleared")
+    return replace(seated, answers=seated.answers | {GH_FALLBACK: no_login}, fallback_exit_status=NO_LOGIN_EXIT_STATUS)
+
+
 def test_a_probe_under_the_seat_needs_the_seats_author_in_the_shell_and_no_github_token_left_in_it() -> None:
     author = f"{BOT} <bot@example.invalid>"
-    seated = replace(boundary(), seat_author=author, seat_committer=author, launcher_leftover="cleared")
+    seated = seated_boundary(author)
 
     assert boundary_verdict(seated, BOT, author)[0] == "proven"
     assert boundary_verdict(replace(seated, seat_author="Pat Example <pat@example.invalid>"), BOT, author)[0] == "unproven"
@@ -889,7 +897,7 @@ def test_a_session_writes_no_other_runs_evidence_and_only_its_own_session_folder
 
 def test_a_probe_under_the_seat_needs_the_seats_committer_no_fallback_login_and_a_shown_github_token_state() -> None:
     author = f"{BOT} <bot@example.invalid>"
-    seated = replace(boundary(), seat_author=author, seat_committer=author, launcher_leftover="cleared")
+    seated = seated_boundary(author)
     fallback = "X Failed to log in to github.com account pat-example (/home/.config/gh/hosts.yml)\n"
 
     assert boundary_verdict(replace(seated, seat_committer="Pat Example <pat@example.invalid>"), BOT, author)[0] == "unproven"
@@ -898,3 +906,18 @@ def test_a_probe_under_the_seat_needs_the_seats_committer_no_fallback_login_and_
         "without GH_TOKEN, gh would fall back to pat-example (/home/.config/gh/hosts.yml)",
     )
     assert boundary_verdict(replace(seated, launcher_leftover=""), BOT, author)[0] == "unproven"
+
+
+@pytest.mark.parametrize(
+    ("answer", "exit_status"),
+    [("", ""), ("", NO_LOGIN_EXIT_STATUS), (f"{NO_LOGIN}.\n", ""), ("error connecting to api.github.com\n", NO_LOGIN_EXIT_STATUS)],
+)
+def test_a_fallback_check_that_was_cut_off_or_said_something_else_leaves_the_seat_unproven(answer: str, exit_status: str) -> None:
+    author = f"{BOT} <bot@example.invalid>"
+    seated = seated_boundary(author)
+    shown = replace(seated, answers=seated.answers | {GH_FALLBACK: answer}, fallback_exit_status=exit_status)
+
+    verdict, reason = boundary_verdict(shown, BOT, author)
+
+    assert verdict == "unproven"
+    assert "no login to fall back to" in reason

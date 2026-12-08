@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+message=$(sed -n 's/^    //p')
+git commit -qa -m "$message"
+git push -q
