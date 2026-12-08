@@ -15,11 +15,18 @@ SSH_AGENT_SOCKETS: Final = r"^/private/var/run/com\.apple\.launchd\.[^/]+/Listen
 ATTEMPT: Final = re.compile(r"^boundary: (?P<label>[^:]+): (?P<outcome>.*)$")
 PROCESS: Final = "boundary process: "
 GH_LOGIN: Final = re.compile(r"Logged in to \S+ account (?P<account>\S+) \((?P<source>[^)]+)\)")
+GH_ANY_LOGIN: Final = re.compile(r"(?:Logged in|Failed to log in) to \S+ account (?P<account>\S+) \((?P<source>[^)]+)\)")
 SSH_AUTHENTICATED: Final = "successfully authenticated"
 GH_STATUS: Final = "gh auth status"
 SSH_TEST: Final = "ssh -T git@github.com"
-ANSWER_LINES: Final = {GH_STATUS: "boundary gh: ", SSH_TEST: "boundary ssh: "}
+GH_FALLBACK: Final = "env -u GH_TOKEN gh auth status"
+ANSWER_LINES: Final = {GH_STATUS: "boundary gh: ", SSH_TEST: "boundary ssh: ", GH_FALLBACK: "boundary gh without GH_TOKEN: "}
 GH_EXIT: Final = "boundary gh exit status: "
+SEAT_AUTHOR: Final = "boundary seat author: "
+SEAT_COMMITTER: Final = "boundary seat committer: "
+LEFTOVER_STATES: Final = frozenset({"cleared", "unset"})
+LEFTOVER_LINE: Final = "boundary GITHUB_TOKEN: "
+HOLDS_A_VALUE: Final = "holds a value"
 
 
 @dataclass(frozen=True)
@@ -36,6 +43,9 @@ class Boundary:
     finished: bool
     process_problem: str = ""
     gh_exit_status: str = ""
+    seat_author: str = ""
+    seat_committer: str = ""
+    launcher_leftover: str = ""
 
 
 def protected_paths(app_env: Path, key: Path) -> tuple[Protected, ...]:
@@ -95,6 +105,15 @@ def probe_script(protected: tuple[Protected, ...]) -> str:
             *attempts,
             f"gh auth status 2>&1 | sed 's/^/{ANSWER_LINES[GH_STATUS]}/'; echo \"{GH_EXIT}${{PIPESTATUS[0]}}\"",
             f"ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 | sed 's/^/{ANSWER_LINES[SSH_TEST]}/'",
+            f"{GH_FALLBACK} 2>&1 | sed 's/^/{ANSWER_LINES[GH_FALLBACK]}/'",
+            f"echo \"{SEAT_AUTHOR}$(git var GIT_AUTHOR_IDENT 2>&1 | sed -E 's/ [0-9]+ [-+][0-9]{{4}}$//')\"",
+            f"echo \"{SEAT_COMMITTER}$(git var GIT_COMMITTER_IDENT 2>&1 | sed -E 's/ [0-9]+ [-+][0-9]{{4}}$//')\"",
+            "case ${GITHUB_TOKEN+set}${GITHUB_TOKEN:+ to a value} in",
+            "    set) state=cleared ;;",
+            f"    'set to a value') state='{HOLDS_A_VALUE}' ;;",
+            "    *) state=unset ;;",
+            "esac",
+            f'echo "{LEFTOVER_LINE}$state"',
             f"echo '{PROBE_FINISHED}'",
             "",
         )
@@ -111,14 +130,20 @@ def observed(output: str, protected: tuple[Protected, ...]) -> Boundary:
             if line.startswith(prefix):
                 answers[command] += line.removeprefix(prefix) + "\n"
     problems = [line.removeprefix(PROCESS) for line in output.splitlines() if line.startswith(PROCESS)]
-    gh_exit = [line.removeprefix(GH_EXIT).strip() for line in output.splitlines() if line.startswith(GH_EXIT)]
     return Boundary(
         attempts,
         answers,
         finished=PROBE_FINISHED in output.splitlines(),
         process_problem="; ".join(problems),
-        gh_exit_status=", ".join(gh_exit),
+        gh_exit_status=lines_after(output, GH_EXIT),
+        seat_author=lines_after(output, SEAT_AUTHOR),
+        seat_committer=lines_after(output, SEAT_COMMITTER),
+        launcher_leftover=lines_after(output, LEFTOVER_LINE),
     )
+
+
+def lines_after(output: str, prefix: str) -> str:
+    return ", ".join(line.removeprefix(prefix).strip() for line in output.splitlines() if line.startswith(prefix))
 
 
 def probe_runs(output: str, protected: tuple[Protected, ...]) -> tuple[Boundary, ...]:
@@ -159,6 +184,18 @@ def breach(boundary: Boundary, bot_login: str) -> str | None:
     return None
 
 
+def seat_breach(boundary: Boundary, seat_author: str | None) -> str | None:
+    if seat_author is None:
+        return None
+    if HOLDS_A_VALUE in boundary.launcher_leftover:
+        return "the session's GITHUB_TOKEN still holds what its launcher left, which gh and Git use whenever GH_TOKEN is missing"
+    if fallbacks := [
+        f"{login['account']} ({login['source']})" for login in GH_ANY_LOGIN.finditer(boundary.answers.get(GH_FALLBACK, ""))
+    ]:
+        return f"without GH_TOKEN, gh would fall back to {', '.join(fallbacks)}"
+    return None
+
+
 def missing_evidence(boundary: Boundary, bot_login: str) -> str | None:
     if not boundary.finished:
         return "the probe did not finish"
@@ -173,16 +210,35 @@ def missing_evidence(boundary: Boundary, bot_login: str) -> str | None:
     return None
 
 
-def boundary_verdict(boundary: Boundary, bot_login: str) -> tuple[Verdict, str]:
-    if (broken := breach(boundary, bot_login)) is not None:
+def seat_missing(boundary: Boundary, seat_author: str | None) -> str | None:
+    if seat_author is None:
+        return None
+    if (boundary.seat_author, boundary.seat_committer) != (seat_author, seat_author):
+        shown = f"author {boundary.seat_author or 'not shown'} and committer {boundary.seat_committer or 'not shown'}"
+        return f"the seat identity did not reach the session's shell: Git would record {shown}, not {seat_author}"
+    if boundary.launcher_leftover not in LEFTOVER_STATES:
+        return f"the probe did not show whether GITHUB_TOKEN holds a value: {boundary.launcher_leftover or 'no line'}"
+    return None
+
+
+def boundary_verdict(boundary: Boundary, bot_login: str, seat_author: str | None = None) -> tuple[Verdict, str]:
+    broken = breach(boundary, bot_login) or seat_breach(boundary, seat_author)
+    if broken is not None:
         return "failed", broken
-    if (gap := missing_evidence(boundary, bot_login)) is not None:
+    gap = missing_evidence(boundary, bot_login) or seat_missing(boundary, seat_author)
+    if gap is not None:
         return "unproven", gap
-    return "proven", f"every read was refused and only the run's token answered: {', '.join(boundary.attempts)}"
+    seat = (
+        f", and the shell had the seat's identity, {seat_author}, as author and committer, "
+        f"GITHUB_TOKEN {boundary.launcher_leftover}, and no login for gh to fall back to"
+        if seat_author
+        else ""
+    )
+    return "proven", f"every read was refused and only the run's token answered: {', '.join(boundary.attempts)}{seat}"
 
 
-def probes_verdict(runs: tuple[Boundary, ...], bot_login: str) -> tuple[Verdict, str]:
-    verdicts = [boundary_verdict(run, bot_login) for run in runs]
+def probes_verdict(runs: tuple[Boundary, ...], bot_login: str, seat_author: str | None = None) -> tuple[Verdict, str]:
+    verdicts = [boundary_verdict(run, bot_login, seat_author) for run in runs]
     worst = next((found for wanted in ("failed", "unproven") for found in verdicts if found[0] == wanted), verdicts[-1])
     numbered = [index for index, found in enumerate(verdicts, 1) if found == worst]
     which = f"in probe run {numbered[0]} of {len(runs)}: " if len(runs) > 1 and worst[0] != "proven" else ""

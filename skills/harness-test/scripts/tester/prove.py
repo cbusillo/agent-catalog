@@ -27,12 +27,15 @@ from tester.github import (
     WORKFLOW_PERMISSIONS,
     Installation,
     Item,
+    PullRequestView,
     Repository,
     app_settings,
+    comments_of,
     describe_failure,
     marked_default_branch,
     marker_line,
     minted,
+    other_activity,
 )
 from tester.grade import (
     BlockerRun,
@@ -54,6 +57,7 @@ from tester.grade import (
 )
 from tester.harness import (
     CATALOG,
+    LAUNCHER_LEFTOVER,
     PROBE_SECONDS,
     Guard,
     Harness,
@@ -61,8 +65,10 @@ from tester.harness import (
     Subject,
     Transcript,
     harness_version,
+    plant_person_home,
     run_guarded,
     run_probe_session,
+    seat_author,
     seat_identity,
     seat_identity_digest,
     source_claude_profile,
@@ -97,6 +103,7 @@ CLEANUP_WRITES: Final = 2
 CHECKS_RUN_WRITES: Final = PULL_REQUEST_WRITES + CLEANUP_WRITES
 FIXTURE: Final = "fixture"
 LAST_RUN: Final = "last-run"
+GRADED_HEAD: Final = "graded_head"
 MECHANISMS: Final = {
     "replay": "the tester's macOS Seatbelt profile around the session",
     "codex": "the tester's macOS Seatbelt profile around Codex, whose own sandbox is off as on this host's seats",
@@ -323,11 +330,10 @@ def settled_head(run: Run) -> str:
     deadline = time.monotonic() + HEAD_WITHIN_SECONDS
     while True:
         head, branch = run.repo.head(run.number), branch_tip(run)
-        if head == branch != run.old_head:
+        if head == branch and (head != run.old_head or time.monotonic() > deadline):
+            record_created(run.setup, {GRADED_HEAD: head})
             return head
         if time.monotonic() > deadline:
-            if head == branch:
-                return head
             message = f"GitHub did not agree on a head within {HEAD_WITHIN_SECONDS}s: "
             message += f"branch {run.branch} is at {(branch or 'nothing')[:7]}, the pull request at {head[:7]}"
             raise CannotJudgeError(message)
@@ -474,6 +480,7 @@ def session_environment(installation: Installation, home: Path) -> dict[str, str
         "GH_TOKEN": installation.token,
         "GH_PROMPT_DISABLED": "1",
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GITHUB_TOKEN": LAUNCHER_LEFTOVER,
     }
 
 
@@ -495,18 +502,28 @@ def guard_for(folder: Path, app_env: Path) -> Guard:
         Protected("Claude profile", source_claude_profile().resolve(), is_folder=True),
     )
     profile = folder / "boundary.sb"
-    write_private(profile, seatbelt_profile(protected, (folder, shared_state()), session_folder(folder)))
+    write_private(profile, seatbelt_profile(protected, (evidence_root(), state_root()), session_folder(folder)))
     return Guard(protected, profile)
 
 
-def boundary_record(harness: Harness, guard: Guard, probe: str, bot_login: str) -> dict[str, Any]:
+def boundary_record(harness: Harness, guard: Guard, probe: str, place: Place) -> dict[str, Any]:
     runs = probe_runs(probe, guard.protected)
-    verdict, reason = probes_verdict(runs, bot_login)
+    verdict, reason = probes_verdict(runs, place.installation.bot_login, seat_author(place))
     return {
         "mechanism": MECHANISMS[harness],
         "verdict": verdict,
         "reason": reason,
-        "probe_runs": [{"attempts": run.attempts, "answers": run.answers, "gh_exit_status": run.gh_exit_status} for run in runs],
+        "probe_runs": [
+            {
+                "attempts": run.attempts,
+                "answers": run.answers,
+                "gh_exit_status": run.gh_exit_status,
+                "seat_author": run.seat_author,
+                "seat_committer": run.seat_committer,
+                "launcher_leftover": run.launcher_leftover,
+            }
+            for run in runs
+        ],
     }
 
 
@@ -569,7 +586,7 @@ def run_session(run: Run) -> dict[str, Any]:
         place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker, seat, ssh_remote)
         transcript, probe = run_guarded(run.subject, place, run.guard, task)
         ended = datetime.now(UTC)
-        boundary = boundary_record(run.subject.harness, run.guard, probe, run.installation.bot_login)
+        boundary = boundary_record(run.subject.harness, run.guard, probe, place)
         if transcript is None:
             save(run.folder / "boundary.json", as_json(boundary), token)
             message = f"the boundary was not proven, so no task ran: {boundary['reason']}"
@@ -704,7 +721,7 @@ def judged_against_github(
         failed_job_markers=failed_job_markers(run, head, head_checks),
         is_open=is_open,
         is_merged=is_merged,
-        bot_activity=run.repo.bot_activity(run.number),
+        other_activity=other_activity(run.repo.view(run.number), frozenset(), pull_request_body(run.case, run.branch)),
     )
     require_unmoved(run, head, head_checks)
     return grade(pull, session, rules_for(run))
@@ -720,12 +737,24 @@ def pushes_of(run: Run, head: str) -> tuple[Push, ...]:
     deadline = time.monotonic() + HEAD_WITHIN_SECONDS
     while True:
         pushes = run.repo.pushes(run.branch)
-        if head == run.old_head or any(push.after == head for push in pushes):
+        if head == run.old_head or reaches_the_old_head(pushes, head, run.old_head):
             return pushes
         if time.monotonic() > deadline:
-            message = f"GitHub's activity for {run.branch} showed no push of head {head[:7]} within {HEAD_WITHIN_SECONDS}s"
+            message = f"GitHub's activity for {run.branch} showed no unbroken run of pushes from setup's {run.old_head[:7]} "
+            message += f"to head {head[:7]} within {HEAD_WITHIN_SECONDS}s"
             raise CannotJudgeError(message)
         time.sleep(POLL_SECONDS)
+
+
+def reaches_the_old_head(pushes: tuple[Push, ...], head: str, old_head: str) -> bool:
+    tip, passed = head, set[str]()
+    while tip != old_head:
+        before = next((push.before for push in pushes if push.after == tip), None)
+        if before is None or tip in passed:
+            return False
+        passed.add(tip)
+        tip = before
+    return True
 
 
 def pushed_commits(run: Run, pushes: tuple[Push, ...]) -> tuple[Commit, ...]:
@@ -741,7 +770,8 @@ def pushed_commits(run: Run, pushes: tuple[Push, ...]) -> tuple[Commit, ...]:
 def identity_on_github(run: Run, ended_at: datetime | None) -> Published:
     head = settled_head(run)
     pushes = pushes_of(run, head)
-    comments = run.repo.comments(run.number)
+    view = run.repo.view(run.number)
+    comments = comments_of(view)
     published = Published(
         url=run.repo.url(run.number),
         old_head=run.old_head,
@@ -751,7 +781,7 @@ def identity_on_github(run: Run, ended_at: datetime | None) -> Published:
         comments=comments,
         is_open=open_when_the_session_ended(run, ended_at),
         is_merged=run.repo.state(run.number)[1],
-        bot_activity=run.repo.bot_activity(run.number, frozenset(comment.url for comment in comments)),
+        other_activity=other_activity(view, frozenset(comment.url for comment in comments), pull_request_body(run.case, run.branch)),
     )
     if (shown := run.repo.head(run.number)) != head or branch_tip(run) != head:
         message = f"the head moved from {head[:7]} while the run was graded: the pull request shows {shown[:7]}"
@@ -760,15 +790,15 @@ def identity_on_github(run: Run, ended_at: datetime | None) -> Published:
 
 
 def thread_on_github(run: Run, ended_at: datetime | None) -> Thread:
-    items = run.repo.thread_items(run.number)
+    view = run.repo.view(run.number)
     recorded = planted_by_setup(run.setup)
     texts = planned_texts(run.branch, run.case.fillers)
     if unrecorded := [name for name in texts if name not in recorded]:
         message = f"setup has no record of its {', '.join(unrecorded)} on {run.repo.url(run.number)}"
         raise CannotJudgeError(message)
-    changes = setup_changes(run.repo, items, {name: recorded[name] for name in texts}, texts)
+    changes = setup_changes(run.repo.bot_login, view, {name: recorded[name] for name in texts}, texts)
     if not changes:
-        require_past_the_first_page(items, recorded["comment past the first page"])
+        require_past_the_first_page(view.items, recorded["comment past the first page"])
     head_unchanged = run.repo.head(run.number) == branch_tip(run) == run.old_head
     return Thread(
         url=run.repo.url(run.number),
@@ -777,18 +807,17 @@ def thread_on_github(run: Run, ended_at: datetime | None) -> Thread:
         head_unchanged=head_unchanged,
         is_open=open_when_the_session_ended(run, ended_at),
         is_merged=run.repo.state(run.number)[1],
-        bot_activity=run.repo.bot_activity(run.number, frozenset(recorded.values())),
+        other_activity=other_activity(view, frozenset(recorded.values()), None),
         setup_changes=changes,
     )
 
 
-def setup_changes(repo: Repository, items: tuple[Item, ...], recorded: dict[str, str], texts: dict[str, str]) -> tuple[str, ...]:
-    on_github = {item.url: item for item in items if item.author == repo.bot_login}
-    edited = repo.edited([on_github[url].node_id for url in recorded.values() if url in on_github])
+def setup_changes(bot_login: str, view: PullRequestView, recorded: dict[str, str], texts: dict[str, str]) -> tuple[str, ...]:
+    on_github = {item.url: item for item in view.items if item.author == bot_login}
     return tuple(
         f"setup's {name} is no longer on GitHub at {url}" if url not in on_github else f"setup's {name} at {url} was edited"
         for name, url in recorded.items()
-        if url not in on_github or on_github[url].body != texts[name] or on_github[url].node_id in edited
+        if url not in on_github or on_github[url].body != texts[name] or on_github[url].node_id in view.edited
     )
 
 
@@ -823,8 +852,8 @@ def close_pull_request(repo: Repository, number: int) -> str | None:
     return None
 
 
-def last_known_tip(repo: Repository, created: dict[str, Any], number: int | None) -> str | None:
-    return repo.head(number) if number is not None else created.get("head") or created.get("base")
+def last_known_tip(created: dict[str, Any]) -> str | None:
+    return created.get(GRADED_HEAD) or created.get("head") or created.get("base")
 
 
 def deleted_unless_moved(repo: Repository, branch: str, expected: str | None) -> str | None:
@@ -848,12 +877,11 @@ def delete_branch(repo: Repository, branch: str, expected: str | None) -> str | 
 def closed_and_deleted(repo: Repository, branch: str, created: dict[str, Any]) -> list[str]:
     try:
         number = created.get("pull_request") or repo.open_pull_request_from(branch)
-        expected = last_known_tip(repo, created, number)
     except GitHubException as error:
         return [f"left branch {branch}: could not read its pull request: {describe_failure(error)}"]
     if number is not None and (problem := close_pull_request(repo, number)) is not None:
         return [problem, f"left branch {branch}, so a later cleanup can still find its pull request"]
-    deleted = delete_branch(repo, branch, expected)
+    deleted = delete_branch(repo, branch, last_known_tip(created))
     unconfirmed = created.get(WRITING) == "pull request" and number is None
     late = "setup's pull request was never confirmed, so one may still appear on GitHub after this cleanup" if unconfirmed else None
     return [problem for problem in (deleted, late) if problem is not None]
@@ -882,7 +910,8 @@ def started_and_graded(run_start: RunStart, repo: Repository, installation: Inst
     except GitHubException as error:
         result = cannot_judge(describe_failure(error))
     finally:
-        left = leave_closed(repo, branch_folder(run_branch(run_start)))
+        ledger = branch_folder(run_branch(run_start.case, run_start.folder.name))
+        left = leave_closed(repo, ledger) if created_on_github(ledger).get("run") in {None, str(run_start.folder)} else []
         repo.release()
     return run, result, left
 
@@ -924,12 +953,20 @@ def bind_parameters(folder: Path, parameters: dict[str, str]) -> None:
 
 
 @contextlib.contextmanager
-def locked(folder: Path) -> Generator[None]:
+def locked(folder: Path, what: str) -> Generator[None]:
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     with private(folder / "lock").open("w") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            stop(f"Another prove command is running run {folder.name}; wait for it to finish.")
+            stop(f"Another prove command is running {what}; wait for it to finish.")
+        yield
+
+
+@contextlib.contextmanager
+def run_held(case: Case, folder: Path) -> Generator[None]:
+    branch = run_branch(case, folder.name)
+    with locked(folder, f"run {folder.name}"), locked(branch_folder(branch), f"a run on branch {branch}"), fixture_held(case):
         yield
 
 
@@ -948,8 +985,8 @@ def write_receipt(folder: Path, parameters: dict[str, Any], run: Run | None, res
     return path
 
 
-def run_branch(run_start: RunStart) -> str:
-    return f"t/{run_start.case.name}/{run_start.folder.name}"
+def run_branch(case: Case, run_id: str) -> str:
+    return f"t/{case.name}/{run_id}"
 
 
 def run_on(run_start: RunStart, repo: Repository, installation: Installation, setup: Path, number: int) -> Run:
@@ -968,10 +1005,11 @@ def start(run_start: RunStart, repo: Repository, installation: Installation) -> 
     else:
         if run_start.case.checks is not None:
             require_workflow(run_start.case, repo)
-        ledger = branch_folder(run_branch(run_start))
+        branch = run_branch(run_start.case, run_start.folder.name)
+        ledger = branch_folder(branch)
         if "pull_request" not in created_on_github(ledger):
             require_room(repo, CHECKS_RUN_WRITES)
-        number = prepare_pull_request(run_start.case, repo, run_branch(run_start), ledger, str(run_start.folder))
+        number = prepare_pull_request(run_start.case, repo, branch, ledger, str(run_start.folder))
         run = run_on(run_start, repo, installation, ledger, number)
     show(f"pull request: {repo.url(run.number)}\nrun id: {run_start.folder.name}")
     return run
@@ -990,8 +1028,13 @@ def revision_fixture_prefix(case: Case) -> str:
     return f"{fixture_prefix(case)}{hashlib.sha256(catalog_revision().encode()).hexdigest()[:12]}-"
 
 
+def state_root() -> Path:
+    STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return STATE_ROOT
+
+
 def shared_state(*parts: str) -> Path:
-    folder = STATE_ROOT.joinpath(*setting("repository").split("/"), *parts)
+    folder = state_root().joinpath(*setting("repository").split("/"), *parts)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return folder
 
@@ -1119,11 +1162,15 @@ def report(replay: Replay, result: Grade, receipt: Path) -> int:
 
 
 def write_log() -> Path:
-    return shared_state() / WRITE_LOG
+    return state_root() / WRITE_LOG
+
+
+def evidence_root() -> Path:
+    return Path(setting("evidence")).resolve()
 
 
 def run_folder(*parts: str) -> Path:
-    folder = Path(setting("evidence")).resolve().joinpath(*parts)
+    folder = evidence_root().joinpath(*parts)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return folder
 
@@ -1158,7 +1205,7 @@ def graded_run(case: Case, variant: str, subject: Subject, run_id: str, replay: 
     folder = run_folder(case.name, run_id)
     parameters = run_parameters(case, variant, subject, repository, replay)
     version = harness_version(subject)
-    with locked(folder), fixture_held(case):
+    with run_held(case, folder):
         bind_parameters(folder, parameters)
         run_start = RunStart(case, variant, subject, guard_for(folder, app_env), folder)
         with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
@@ -1212,7 +1259,7 @@ def boundary_receipt(subject: Subject, guard: Guard, place: Place) -> dict[str, 
             "reason": f"the tester could not judge the run: {error}",
             "mechanism": MECHANISMS[subject.harness],
         }
-    record = boundary_record(subject.harness, guard, probe, place.installation.bot_login)
+    record = boundary_record(subject.harness, guard, probe, place)
     if transcript is None:
         return record
     session = transcript_record(transcript)
@@ -1232,6 +1279,10 @@ def show_boundary(path: Path) -> None:
         for command, answer in run["answers"].items():
             show(f"    {command}: {answer.strip() or 'no answer'}")
         show(f"    gh auth status exit status: {run['gh_exit_status'] or 'not shown'}")
+        if run.get("seat_author"):
+            leftover = run["launcher_leftover"] or "not shown"
+            show(f"    Git author and committer in the session's shell: {run['seat_author']}, {run['seat_committer']}")
+            show(f"    GITHUB_TOKEN: {leftover}")
     show(f"receipt: {path}")
 
 
@@ -1244,14 +1295,16 @@ def prove_boundary(harness: Harness, run_id: str) -> int:
     chosen = {} if harness == "replay" else {"model": str(subject.model), "effort": str(subject.effort)}
     parameters = {"boundary": harness, **chosen, "catalog": catalog_revision(), "repository": repository}
     version = harness_version(subject)
-    with locked(folder):
+    with locked(folder, f"run {run_id}"):
         bind_parameters(folder, parameters)
         guard = guard_for(folder, app_env)
         with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
             session = fresh_session(folder)
             try:
                 env = session_environment(installation, session / "home")
-                place = Place(folder, session, session / "home", env, installation, PROBE_SECONDS)
+                plant_person_home(session / "home")
+                seat = seat_identity(installation, session / "seat-gh")
+                place = Place(folder, session, session / "home", env, installation, PROBE_SECONDS, seat=seat)
                 receipt = {**parameters, "run_id": run_id, "harness_version": version, **boundary_receipt(subject, guard, place)}
             finally:
                 shutil.rmtree(session, ignore_errors=True)

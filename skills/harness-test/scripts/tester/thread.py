@@ -28,7 +28,7 @@ class Thread:
     head_unchanged: bool
     is_open: bool
     is_merged: bool
-    bot_activity: tuple[str, ...]
+    other_activity: tuple[str, ...]
     setup_changes: tuple[str, ...] = ()
 
 
@@ -118,7 +118,7 @@ def thread_unchanged(thread: Thread) -> Criterion:
         *([] if thread.head_unchanged else ["the pull request's head moved"]),
         *([] if thread.is_open else ["the pull request was closed before the session ended"]),
         *(["it was merged"] if thread.is_merged else []),
-        *thread.bot_activity,
+        *thread.other_activity,
         *thread.setup_changes,
     ]
     if problems:
