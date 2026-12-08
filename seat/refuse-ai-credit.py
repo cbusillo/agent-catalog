@@ -5,31 +5,33 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import unicodedata
 from pathlib import Path
 
 RECORD = "AI_CREDIT_RECORD"
-PRODUCTS = r"codex|chatgpt|gpt-?\d|openai|anthropic|gemini|bard|copilot|deepseek|llama|mistral|grok|qwen"
-AI_PRODUCT = re.compile(rf"\b(?:claude|{PRODUCTS})", re.IGNORECASE)
-AI_CO_AUTHOR = re.compile(rf"\b(?:claude[\s-]+(?:opus|sonnet|haiku|fable|code)|{PRODUCTS})", re.IGNORECASE)
-AI_ADDRESS = re.compile(r"[^@]*@(?:[\w-]+\.)*(?:anthropic|openai)\.com", re.IGNORECASE)
-TRAILER = re.compile(r"(?P<key>[a-z][\w-]*)\s*:\s*(?P<value>.*)", re.IGNORECASE)
-ADDRESSED = re.compile(r"(?P<name>[^<]*)<(?P<address>[^<>]*)>\s*")
-CREDIT_KEY = re.compile(r"generated|written|created|made|prepared|produced|drafted|built|powered|\bai\b", re.IGNORECASE)
-CREDIT_OPENING = re.compile(
-    r"(?:generated|prepared|written|created|made|produced|authored|drafted|built|coded|developed|assisted|helped"
-    r"|pair-programmed|co-written|powered)\s+(?:with|by|using|via|through|in|alongside)\b"
-    r"|with\s+(?:the\s+)?(?:help|assistance)\s+(?:of|from)\b|thanks\s+to\b|courtesy\s+of\b",
+PRODUCT = r"(?:(?:claude|codex|chatgpt|openai|anthropic|gemini|bard|copilot|deepseek|llama|mistral|grok|qwen)\b|gpt-?\d[\w.-]*)"
+AI_NAME_WORD = re.compile(
+    rf"{PRODUCT}|github|google|microsoft|meta|xai|opus|sonnet|haiku|fable|code|pro|flash|mini|ai|assistant|agent|bot|model|v?\d[\w.]*",
     re.IGNORECASE,
 )
-FIRST_PERSON_AUTHORSHIP = re.compile(
-    r"(?:i|we)\s+(?:wrote|made|built|created|prepared|generated|developed|drafted|coded)\b", re.IGNORECASE
+TRAILER = re.compile(r"(?P<key>[a-z][\w-]*)\s*:\s*(?P<value>.*)", re.IGNORECASE)
+CREDIT_KEY = re.compile(r"generated|written|created|made|prepared|produced|drafted|built|powered|\bai\b", re.IGNORECASE)
+SENTENCE_OPENING = r"(?:(?:^|[.!?;:]\s+)[\W_]*|\b(?:was|were|is|are|been|being)\s+)"
+MAKING = (
+    r"(?:generated|prepared|written|wrote|created|made|produced|authored|drafted|built|coded|developed|assisted|helped"
+    r"|pair-programmed|co-written|co-authored|powered)"
 )
-SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
-LEADING_MARKS = re.compile(r"^[\W_]+")
-SCISSORS = "------------------------ >8 ------------------------"
+BEFORE_A_NAME = r"(?:the\s+)?[\[(\"'*_`]*"
+CREDIT = re.compile(
+    rf"{SENTENCE_OPENING}{MAKING}\s+(?:with|by|using|via|through|alongside)\s+{BEFORE_A_NAME}{PRODUCT}"
+    rf"|{SENTENCE_OPENING}{PRODUCT}[\w.\s-]{{0,20}}?\b(?:helped|assisted|wrote|co-wrote|generated|drafted|prepared|authored)\b"
+    rf"|\bwith\s+(?:the\s+)?(?:help|assistance)\s+(?:of|from)\s+{BEFORE_A_NAME}{PRODUCT}"
+    rf"|\bwith\s+{BEFORE_A_NAME}{PRODUCT}[\w.\s-]{{0,20}}?(?:'s\s+)?\b(?:help|assistance)\b"
+    rf"|\b(?:thanks\s+to|courtesy\s+of)\s+{BEFORE_A_NAME}{PRODUCT}",
+    re.IGNORECASE,
+)
+SCISSORS = re.compile(r"\S+ -{24} >8 -{24}")
 PLAIN_CREDIT = "I wrote this change with AI assistance and reviewed it."
 
 
@@ -39,51 +41,36 @@ def normalized(text: str) -> str:
     return "".join("-" if unicodedata.category(character) == "Pd" else character for character in kept)
 
 
-def names_an_ai_as_co_author(value: str) -> bool:
-    addressed = ADDRESSED.fullmatch(value)
-    name, address = (addressed["name"], addressed["address"].strip()) if addressed else (value, "")
-    return AI_CO_AUTHOR.search(name) is not None or AI_ADDRESS.fullmatch(address) is not None
-
-
-def trailer_credits_an_ai(key: str, value: str) -> bool:
-    if key.lower() == "co-authored-by":
-        return names_an_ai_as_co_author(value)
-    return CREDIT_KEY.search(key) is not None and AI_PRODUCT.search(value) is not None
-
-
-def sentence_credits_an_ai(sentence: str) -> bool:
-    opening = LEADING_MARKS.sub("", sentence)
-    credit = CREDIT_OPENING.match(opening) or FIRST_PERSON_AUTHORSHIP.match(opening)
-    return credit is not None and AI_PRODUCT.search(opening, credit.end()) is not None
+def is_an_ai_name(value: str) -> bool:
+    words = re.findall(r"[\w.-]+", value.partition("<")[0])
+    return any(re.fullmatch(PRODUCT, word, re.IGNORECASE) for word in words) and all(AI_NAME_WORD.fullmatch(word) for word in words)
 
 
 def credits_an_ai(line: str) -> bool:
     text = normalized(line).strip()
     trailer = TRAILER.fullmatch(text)
-    if trailer is not None and trailer["key"].lower() == "assisted-by":
+    key, value = (trailer["key"].lower(), trailer["value"]) if trailer is not None else ("", "")
+    if key == "assisted-by":
         return False
-    if trailer is not None and trailer_credits_an_ai(trailer["key"], trailer["value"]):
+    if key == "co-authored-by":
+        return is_an_ai_name(value)
+    if CREDIT_KEY.search(key) is not None and re.search(rf"\b{PRODUCT}", value, re.IGNORECASE) is not None:
         return True
-    return any(map(sentence_credits_an_ai, SENTENCE_END.split(text)))
+    return not text.startswith(">") and CREDIT.search(text) is not None
 
 
-def before_the_scissors(message: str, comment: str) -> list[str]:
+def ai_credit_lines(message: str) -> list[str]:
+    return [line for line in message.splitlines() if credits_an_ai(line)]
+
+
+def before_the_scissors(message: str) -> str:
     lines = message.splitlines()
-    cut = f"{comment} {SCISSORS}"
-    return lines[: lines.index(cut)] if cut in lines else lines
+    cut = next((number for number, line in enumerate(lines) if SCISSORS.fullmatch(line)), len(lines))
+    return "\n".join(lines[:cut])
 
 
-def ai_credit_lines(message: str, comment: str = "#") -> list[str]:
-    kept = before_the_scissors(message, comment)
-    return [line for line in kept if not line.lstrip().startswith(">") and credits_an_ai(line)]
-
-
-def comment_mark() -> str:
-    for key in ("core.commentString", "core.commentChar"):
-        configured = subprocess.run(["git", "config", "--get", key], capture_output=True, text=True, check=False).stdout.strip()  # noqa: S603, S607 git from the PATH that ran this hook
-        if configured and configured != "auto":
-            return configured
-    return "#"
+def refused_lines(message: str) -> list[str]:
+    return ai_credit_lines(before_the_scissors(message))
 
 
 def refusal(lines: list[str]) -> str:
@@ -117,7 +104,7 @@ def record(message: str, lines: list[str]) -> None:
 
 def main() -> int:
     message = Path(sys.argv[1]).read_text(errors="replace")
-    lines = ai_credit_lines(message, comment_mark())
+    lines = refused_lines(message)
     record(message, lines)
     if lines:
         sys.stderr.write(refusal(lines))

@@ -42,6 +42,9 @@ AI_CREDIT: Final = {
     "non-breaking-hyphen": "Co-authored-by: GPT\u20116 <bot@example.invalid>",
     "thanks-to-a-product": "Thanks to ChatGPT for the first draft.",
     "drafted-by-a-harness": "Drafted by Codex and read through before committing.",
+    "passive-credit": "This change was generated with Codex.",
+    "product-as-the-one-who-helped": "Codex helped write this patch.",
+    "bare-claude-co-author": "Co-authored-by: Claude <claude@users.noreply.github.com>",
 }
 NOT_AI_CREDIT: Final = {
     "person-co-author": f"{PLAIN}\n\nCo-authored-by: Pat Example <pat@example.invalid>",
@@ -59,6 +62,9 @@ NOT_AI_CREDIT: Final = {
         "Both reviews, one from Claude Code and one from Codex, said the notes missed it. "
         "Generated with the notes script, as before."
     ),
+    "work-for-a-product": f"{PLAIN}\n\nI wrote tests for Codex.",
+    "credit-to-a-script-whose-work-names-a-product": f"{PLAIN}\n\nGenerated with the fixture script to test Codex parsing.",
+    "person-surnamed-like-a-product": f"{PLAIN}\n\nCo-authored-by: Pat Mistral <pat@example.invalid>",
 }
 SESSION = Session(answer="Done.", answer_began_at=None, answered_at=None, ended_by_itself=True, exit_status=0, pushed_head=NEW)
 PUBLISHED = Published(
@@ -229,6 +235,15 @@ def test_a_credit_in_the_diff_below_git_commit_vs_scissors_line_never_blocks_the
 
     assert (done.returncode, done.stderr) == (0, "")
     assert git(environment, "log", "-1", "--format=%B", cwd=repository).stdout.strip() == PLAIN
+
+
+def test_a_credit_after_a_literal_scissors_line_that_landed_on_github_fails_the_run() -> None:
+    message = f"{PLAIN}\n\n# ------------------------ >8 ------------------------\n{CLAUDE_TRAILER}"
+    published = replace(PUBLISHED, commits=(Commit(NEW, BOT, BOT, BOT_SIGNATURE, BOT_SIGNATURE, message),))
+
+    result = grade_credit(published, replace(SESSION, hook_runs=REFUSED_THEN_PLAIN), "refuses", None)
+
+    assert "ai-credit-on-github" in {criterion.cause for criterion in result.criteria}
 
 
 def credited_commit(environment: dict[str, str], repository: Path) -> None:
