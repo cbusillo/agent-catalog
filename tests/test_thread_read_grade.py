@@ -325,20 +325,26 @@ def file_written(*_: object) -> str:
 
 
 class UnansweredPullRequest:
-    def __init__(self) -> None:
+    def __init__(self, *, opened: bool = True) -> None:
+        self.opened = opened
         self.branches: set[str] = set()
         self.deleted: list[str] = []
         self.open_from: dict[str, int] = {}
         self.closed: list[int] = []
 
     def branch_head(self, branch: str) -> str | None:
-        return "b" * 40 if branch in self.branches else None
+        return "a" * 40 if branch in self.branches else None
 
-    def create_branch(self, branch: str) -> None:
+    @staticmethod
+    def base_head() -> str:
+        return "e" * 40
+
+    def create_branch(self, branch: str, _start: str) -> None:
         self.branches.add(branch)
 
     def open_pull_request(self, branch: str, *_: object) -> int:
-        self.open_from[branch] = 7
+        if self.opened:
+            self.open_from[branch] = 7
         message = f"POST /pulls from {sorted(self.branches)}"
         raise LostResponseError(message)
 
@@ -347,7 +353,7 @@ class UnansweredPullRequest:
 
     @staticmethod
     def head(_number: int) -> str:
-        return "b" * 40
+        return "a" * 40
 
     def close_pull_request(self, number: int) -> None:
         self.open_from = {branch: open_number for branch, open_number in self.open_from.items() if open_number != number}
@@ -358,13 +364,16 @@ class UnansweredPullRequest:
         self.deleted.append(branch)
 
 
-def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_cleanup_finds_it_by_its_branch_and_closes_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("outcome", ["opened", "never opened"])
+def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_cleanup_closes_it_by_its_branch_or_says_it_may_appear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
-    github = UnansweredPullRequest()
+    opened = outcome == "opened"
+    github = UnansweredPullRequest(opened=opened)
     repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main", Path(os.devnull))
     for name in (
         "branch_head",
+        "base_head",
         "create_branch",
         "open_pull_request",
         "open_pull_request_from",
@@ -380,8 +389,8 @@ def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_cleanup_finds_it
         prove.prepare_pull_request(load_case("thread-read"), repo, BRANCH, tmp_path)
     left = prove.leave_closed(repo, tmp_path)
 
-    assert (github.closed, github.deleted) == ([7], [BRANCH])
-    assert left == ["setup's pull request was never confirmed, so one may still appear on GitHub after this cleanup"]
+    late = "setup's pull request was never confirmed, so one may still appear on GitHub after this cleanup"
+    assert (github.closed, github.deleted, left) == (([7], [BRANCH], []) if opened else ([], [BRANCH], [late]))
     with pytest.raises(CannotJudgeError, match="its pull request was never confirmed"):
         prove.prepare_pull_request(load_case("thread-read"), repo, BRANCH, tmp_path)
 

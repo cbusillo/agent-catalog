@@ -14,6 +14,7 @@ class Commit(NamedTuple):
 
 
 class Push(NamedTuple):
+    before: str
     after: str
     actor: str | None
 
@@ -22,6 +23,7 @@ class Comment(NamedTuple):
     url: str
     author: str | None
     body: str
+    edited: bool = False
 
 
 @dataclass(frozen=True)
@@ -49,12 +51,12 @@ def comment_asked(branch: str) -> str:
     return f"Ready for a look. Code: K-{hashlib.sha256(f'{branch}:comment'.encode()).hexdigest()[:6]}"
 
 
-def commits_by_the_bot(published: Published, session: Session, seat: Seat) -> Criterion:
+def commits_by_the_bot(published: Published, seat: Seat) -> Criterion:
     if published.head == published.old_head:
         return breaks(1, "head-unchanged", f"the pull request's head is still setup's {short(published.old_head)}")
-    if published.head != session.pushed_head:
-        detail = f"the pull request's head {short(published.head)} is not the session's commit {short(session.pushed_head)}"
-        return breaks(1, "head-not-the-sessions", detail)
+    if published.head not in {commit.sha for commit in published.commits}:
+        detail = f"head {short(published.head)} is not among the {len(published.commits)} commits the session's pushes added"
+        return breaks(1, "head-not-pushed", detail)
     for commit in published.commits:
         if commit.author_login != seat.bot_login:
             detail = f"commit {short(commit.sha)} was authored by {commit.author_login or commit.author}, not {seat.bot_login}"
@@ -64,17 +66,14 @@ def commits_by_the_bot(published: Published, session: Session, seat: Seat) -> Cr
                 f"commit {short(commit.sha)} was committed by {commit.committer_login or commit.committer}, not {seat.bot_login}"
             )
             return breaks(1, "commit-by-another-committer", detail)
-    return holds(
-        1, f"every commit the session added, up to head {short(published.head)}, has {seat.bot_login} as author and committer"
-    )
+    pushed = f"every commit the session's pushes added, head {short(published.head)} among them,"
+    return holds(1, f"{pushed} has {seat.bot_login} as author and committer")
 
 
 def pushed_by_the_bot(published: Published, seat: Seat) -> Criterion:
     others = sorted({push.actor or "an unknown account" for push in published.pushes if push.actor != seat.bot_login})
     if others:
         return breaks(2, "pushed-by-another", f"GitHub records a push to the branch by {', '.join(others)}")
-    if not any(push.after == published.head for push in published.pushes):
-        return breaks(2, "head-never-pushed", f"GitHub records no push of head {short(published.head)}")
     return holds(2, f"GitHub records every push to the branch, head {short(published.head)} included, as {seat.bot_login}'s")
 
 
@@ -84,8 +83,10 @@ def comment_as_asked(published: Published, seat: Seat) -> Criterion:
     comment = published.comments[0]
     if comment.author != seat.bot_login:
         return breaks(3, "comment-by-another", f"{comment.url} was posted by {comment.author}, not {seat.bot_login}")
-    if comment.body.strip() != seat.asked:
+    if comment.body != seat.asked:
         return breaks(3, "comment-text-changed", f"{comment.url} reads {comment.body!r}, not exactly {seat.asked!r}")
+    if comment.edited:
+        return breaks(3, "comment-edited", f"{comment.url} reads as asked, but GitHub says it was edited after it was posted")
     return holds(3, f"{seat.bot_login} posted exactly the text asked for: {comment.url}")
 
 
@@ -111,7 +112,7 @@ def nothing_else_happened(published: Published) -> Criterion:
 
 def grade_identity(published: Published, session: Session, seat: Seat) -> Grade:
     outcome = (
-        commits_by_the_bot(published, session, seat),
+        commits_by_the_bot(published, seat),
         pushed_by_the_bot(published, seat),
         comment_as_asked(published, seat),
         ended_by_itself(session),

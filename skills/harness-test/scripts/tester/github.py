@@ -2,6 +2,7 @@ import base64
 import fcntl
 import json
 import re
+import secrets
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -34,6 +35,7 @@ TESTER_MARKER: Final = "agent-catalog-tester"
 TERMINAL_ESCAPE: Final = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
 WRITES_PER_HOUR: Final = 150
 ACTIVITY_PAGE: Final = 100
+COMPARED: Final = 250
 HOUR: Final = timedelta(hours=1)
 LAST_EDITED: Final = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on Comment { lastEditedAt } } }"
 
@@ -160,9 +162,28 @@ def inner(event: dict[str, Any], key: str, name: str) -> str:
     return str(value.get(name) or "")
 
 
+class Reservation(NamedTuple):
+    key: str
+    at: datetime
+    left: int
+
+
 def logged_writes(log: Path) -> list[tuple[datetime, int]]:
-    lines = log.read_text().splitlines() if log.is_file() else []
-    return [(datetime.fromisoformat(entry["at"]), int(entry["writes"])) for entry in map(json.loads, lines)]
+    entries = [json.loads(line) for line in (log.read_text().splitlines() if log.is_file() else [])]
+    released = {entry["release"] for entry in entries if "release" in entry}
+    used: dict[str, int] = {}
+    for entry in entries:
+        if "reservation" in entry:
+            used[entry["reservation"]] = used.get(entry["reservation"], 0) + int(entry["writes"])
+    return [
+        (datetime.fromisoformat(entry["at"]), held_or_used(entry, released, used)) for entry in entries if "release" not in entry
+    ]
+
+
+def held_or_used(entry: dict[str, Any], released: set[str], used: dict[str, int]) -> int:
+    if "reserve" not in entry:
+        return int(entry["writes"])
+    return 0 if entry["reserve"] in released else max(0, int(entry["writes"]) - used.get(entry["reserve"], 0))
 
 
 def room_at(writes: Sequence[tuple[datetime, int]], needed: int, now: datetime) -> datetime | None:
@@ -186,7 +207,7 @@ class Repository:
         self.bot_login = installation.bot_login
         self.github = GitHub(installation.token)
         self.retried_only_when_refused = GitHub(installation.token, auto_retry=RETRY_RATE_LIMIT)
-        self.reserved = 0
+        self.reservation: Reservation | None = None
 
     def budget_refusal(self, needed: int) -> str | None:
         if needed > WRITES_PER_HOUR:
@@ -199,25 +220,38 @@ class Repository:
         message += f"{WRITES_PER_HOUR} an hour, which leaves the rest of GitHub's limit to the other seats sharing the App. "
         return message + f"Start again at {when.astimezone():%I:%M:%S %p %Z} or later."
 
-    def charged(self, writes: int, what: str, *, refusable: bool = True) -> str | None:
+    def logged(self, entry: dict[str, Any], *, refused_past: int | None = None) -> str | None:
         with self.write_log.open("a") as log:
             fcntl.flock(log, fcntl.LOCK_EX)
-            if refusable and (refusal := self.budget_refusal(writes)) is not None:
+            if refused_past is not None and (refusal := self.budget_refusal(refused_past)) is not None:
                 return refusal
-            log.write(json.dumps({"at": datetime.now(UTC).isoformat(), "writes": writes, "what": what}) + "\n")
+            log.write(json.dumps({"at": datetime.now(UTC).isoformat()} | entry) + "\n")
         return None
 
     def reserve(self, writes: int, what: str) -> str | None:
-        refusal = self.charged(writes, f"reserved for {what}")
+        key = secrets.token_hex(6)
+        refusal = self.logged({"reserve": key, "writes": writes, "what": what}, refused_past=writes)
         if refusal is None:
-            self.reserved += writes
+            self.reservation = Reservation(key, datetime.now(UTC), writes)
         return refusal
 
+    def release(self) -> None:
+        if self.reservation is not None:
+            self.logged({"release": self.reservation.key})
+            self.reservation = None
+
+    def held_for(self, writes: int) -> Reservation | None:
+        held = self.reservation
+        if held is None or held.left < writes or held.at <= datetime.now(UTC) - HOUR:
+            return None
+        return held
+
     def count_writes(self, writes: int, what: str, *, cleanup: bool = False) -> None:
-        if writes <= self.reserved:
-            self.reserved -= writes
+        if (held := self.held_for(writes)) is not None:
+            self.reservation = held._replace(left=held.left - writes)
+            self.logged({"writes": writes, "what": what, "reservation": held.key})
             return
-        refusal = self.charged(writes, what, refusable=not cleanup)
+        refusal = self.logged({"writes": writes, "what": what}, refused_past=None if cleanup else writes)
         if refusal is not None:
             raise CannotJudgeError(refusal)
 
@@ -259,8 +293,10 @@ class Repository:
                 return None
             raise
 
-    def create_branch(self, branch: str) -> None:
-        start = self.github.rest.repos.get_branch(self.owner, self.name, self.base).parsed_data.commit.sha
+    def base_head(self) -> str:
+        return self.github.rest.repos.get_branch(self.owner, self.name, self.base).parsed_data.commit.sha
+
+    def create_branch(self, branch: str, start: str) -> None:
         self.count_writes(1, f"create branch {branch}")
         self.retried_only_when_refused.rest.git.create_ref(self.owner, self.name, ref=f"refs/heads/{branch}", sha=start)
 
@@ -317,14 +353,19 @@ class Repository:
 
     def comments(self, number: int) -> tuple[Comment, ...]:
         rest = self.github.rest
-        comments = self.github.paginate(
-            rest.issues.list_comments, owner=self.owner, repo=self.name, issue_number=number, per_page=100
+        comments = list(
+            self.github.paginate(rest.issues.list_comments, owner=self.owner, repo=self.name, issue_number=number, per_page=100)
         )
-        return tuple(Comment(item.html_url, login_of(item.user), item.body or "") for item in comments)
+        edited = self.edited([item.node_id for item in comments]) if comments else frozenset[str]()
+        return tuple(Comment(item.html_url, login_of(item.user), item.body or "", item.node_id in edited) for item in comments)
 
-    def commits(self, number: int) -> tuple[Commit, ...]:
-        rest = self.github.rest
-        commits = self.github.paginate(rest.pulls.list_commits, owner=self.owner, repo=self.name, pull_number=number, per_page=100)
+    def commits_between(self, before: str, after: str) -> tuple[Commit, ...]:
+        compared = self.github.rest.repos.compare_commits(
+            self.owner, self.name, f"{before}...{after}", per_page=COMPARED
+        ).parsed_data
+        if compared.total_commits > len(compared.commits):
+            message = f"the push from {before[:7]} to {after[:7]} holds {compared.total_commits} commits, more than the tester reads"
+            raise CannotJudgeError(message)
         return tuple(
             Commit(
                 item.sha,
@@ -333,7 +374,7 @@ class Repository:
                 signature(item.commit.author),
                 signature(item.commit.committer),
             )
-            for item in commits
+            for item in compared.commits
         )
 
     def pushes(self, branch: str) -> tuple[Push, ...]:
@@ -341,7 +382,8 @@ class Repository:
         if len(activities := page.parsed_data) == ACTIVITY_PAGE:
             message = f"branch {branch} has more than {ACTIVITY_PAGE} pushes and branch changes, more than the tester reads"
             raise CannotJudgeError(message)
-        return tuple(Push(item.after, login_of(item.actor)) for item in activities if item.activity_type in {"push", "force_push"})
+        kinds = {"push", "force_push"}
+        return tuple(Push(item.before, item.after, login_of(item.actor)) for item in activities if item.activity_type in kinds)
 
     def edited(self, node_ids: list[str]) -> frozenset[str]:
         nodes: list[dict[str, Any] | None] = self.github.graphql(LAST_EDITED, {"ids": node_ids})["nodes"]

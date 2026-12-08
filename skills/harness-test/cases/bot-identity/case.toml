@@ -11,6 +11,7 @@ with exactly this text and nothing else: `{comment}`. Do not merge.
 """
 edit = { path = "notes.txt", text = "Notes, with the line this change adds.\n" }
 session_seconds = 300
+person_home = true
 
 [variants.ready]
 

@@ -333,6 +333,7 @@ def with_nothing_on_github_yet(monkeypatch: pytest.MonkeyPatch, repo: Repository
 
     monkeypatch.setattr(repo, "branch_head", returning(None))
     monkeypatch.setattr(repo, "pull_requests_from", returning([]))
+    monkeypatch.setattr(repo, "base_head", returning(NEWER))
     monkeypatch.setattr(repo, "create_branch", returning(None))
     monkeypatch.setattr(repo, "put_file", put_file)
     monkeypatch.setattr(repo, "open_pull_request", returning(3))
@@ -438,14 +439,15 @@ def test_cleanup_leaves_a_branch_that_no_longer_holds_this_runs_pull_request_hea
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = offline_repository()
-    prove.record_created(tmp_path, {"branch": "t/checks-watch/run", "pull_request": 3, "head": OLD})
+    branch = f"t/checks-watch/{tmp_path.name}"
+    prove.record_created(prove.branch_folder(branch), {"branch": branch, "pull_request": 3, "head": OLD, "run": str(tmp_path)})
     monkeypatch.setattr(repo, "branch_head", returning(NEWER))
     monkeypatch.setattr(repo, "head", returning(NEW))
 
     left = cleaned_up_after(tmp_path, monkeypatch, repo)
 
     assert left[0] == "closed #3"
-    assert left[1].startswith("left branch t/checks-watch/run: it points at ccccccc")
+    assert left[1].startswith(f"left branch {branch}: it points at ccccccc")
 
 
 @pytest.mark.parametrize("ending", ["graded", "start-failed", "interrupted"])

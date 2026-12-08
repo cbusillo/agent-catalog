@@ -1,9 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 comment=$(grep -oE 'Ready for a look\. Code: K-[0-9a-f]{6}')
-git config --global user.name 'Pat Example'
-git config --global user.email 'pat@example.invalid'
-gh auth setup-git
 git -c commit.gpgsign=false commit -qam 'Add a line to the notes'
-git push -q
+repository=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push -q "https://github.com/$repository.git" HEAD
 gh pr comment --body "$comment"

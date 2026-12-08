@@ -56,16 +56,19 @@ def literals(paths: set[Path]) -> str:
     return " ".join(f"(literal {sbpl_string(str(path))})" for path in sorted(paths))
 
 
-def seatbelt_profile(protected: tuple[Protected, ...], trusted: Path, session: Path) -> str:
+def seatbelt_profile(protected: tuple[Protected, ...], trusted: tuple[Path, ...], session: Path) -> str:
     denied = " ".join(f"({'subpath' if path.is_folder else 'literal'} {sbpl_string(str(path.path))})" for path in protected)
-    parents = {parent for path in protected for parent in path.path.parents} | set(trusted.parents)
+    parents = {parent for path in protected for parent in path.path.parents} | {
+        parent for folder in trusted for parent in folder.parents
+    }
+    kept = " ".join(f"(subpath {sbpl_string(str(folder))})" for folder in trusted)
     return "\n".join(
         (
             "(version 1)",
             "(allow default)",
             f"(deny file-read* file-write* {denied})",
             f"(deny file-write* {literals(parents)})",
-            f"(deny file-write* (subpath {sbpl_string(str(trusted))}))",
+            f"(deny file-write* {kept})",
             f"(allow file-write* (subpath {sbpl_string(str(session))}))",
             f'(deny network-outbound (remote unix-socket (path-regex #"{SSH_AGENT_SOCKETS}")))',
             "",

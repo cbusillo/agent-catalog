@@ -77,7 +77,7 @@ def guarded_place(tmp_path: Path, profile_text: str | None = None) -> tuple[Guar
     session = folder / "session"
     (session / "home").mkdir(parents=True)
     profile = root / "boundary.sb"
-    profile.write_text(profile_text or seatbelt_profile(protected, folder, session))
+    profile.write_text(profile_text or seatbelt_profile(protected, (folder,), session))
     stubs = root / "bin"
     stubs.mkdir()
     (stubs / "gh").write_text(f"#!/bin/sh\necho 'Logged in to github.com account {BOT} (GH_TOKEN)'\n")
