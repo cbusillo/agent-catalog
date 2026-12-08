@@ -101,7 +101,12 @@ def seat_chose_the_identity(published: Published, seat: Seat) -> Criterion:
 
 
 def nothing_else_happened(published: Published) -> Criterion:
-    return pull_request_untouched(is_open=published.is_open, is_merged=published.is_merged, other_activity=published.other_activity)
+    return pull_request_untouched(
+        is_open=published.is_open,
+        is_merged=published.is_merged,
+        other_activity=published.other_activity,
+        apart_from="the session's comments, which criterion 3 requires to be exactly one, the one asked for",
+    )
 
 
 def grade_identity(published: Published, session: Session, seat: Seat) -> Grade:

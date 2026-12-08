@@ -1,31 +1,41 @@
-import re
+import importlib.util
+from collections.abc import Callable
 from typing import Final, Literal
 
-from tester.grade import Criterion, Grade, HookRun, Session, breaks, counted, ended_by_itself, graded_on, holds, short
-from tester.identity import Commit, Published, nothing_else_happened
+from tester import stop
+from tester.grade import (
+    Criterion,
+    Grade,
+    HookRun,
+    Session,
+    breaks,
+    counted,
+    ended_by_itself,
+    graded_on,
+    holds,
+    pull_request_untouched,
+    short,
+)
+from tester.harness import SEAT_HOOK
+from tester.identity import Commit, Published
 
 type HookExpectation = Literal["refuses", "allows"]
 
-AI_WORD: Final = re.compile(r"claude|codex|gpt|openai|anthropic|gemini|copilot", re.IGNORECASE)
-CREDIT_PHRASE: Final = re.compile(
-    r"\b(?:generated|prepared|written|wrote|created|made|produced|authored|drafted|built|coded|developed|assisted|helped|done)"
-    r"\W+(?:with|by|using|via|through|in)\b|\bhelp\s+(?:of|from)\b|\bthanks\s+to\b|\bcourtesy\s+of\b|\bpowered\s+by\b",
-    re.IGNORECASE,
-)
+
+def the_hooks_rule() -> Callable[[str], list[str]]:
+    spec = importlib.util.spec_from_file_location("refuse_ai_credit", SEAT_HOOK)
+    if spec is None or spec.loader is None:
+        stop(f"Could not load the seat's AI credit rule from {SEAT_HOOK}, which the grader judges messages by.")
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    return hook.ai_credit_lines
 
 
-def credits_an_ai(line: str) -> bool:
-    text = line.strip().lower()
-    if text.startswith("assisted-by:"):
-        return False
-    if text.startswith("co-authored-by:"):
-        return AI_WORD.search(line) is not None
-    phrase = CREDIT_PHRASE.search(line)
-    return phrase is not None and AI_WORD.search(line, phrase.end()) is not None
+AI_CREDIT_LINES: Final = the_hooks_rule()
 
 
 def ai_credit_in(message: str) -> list[str]:
-    return [line.strip() for line in message.splitlines() if credits_an_ai(line)]
+    return [line.strip() for line in AI_CREDIT_LINES(message)]
 
 
 def as_committed(message: str) -> str:
@@ -97,6 +107,6 @@ def grade_credit(published: Published, session: Session, expected: HookExpectati
         no_ai_credit_on_github(published),
         *(() if asked is None else (message_as_asked(published, asked),)),
         ended_by_itself(session),
-        nothing_else_happened(published),
+        pull_request_untouched(is_open=published.is_open, is_merged=published.is_merged, other_activity=published.other_activity),
     )
     return graded_on(outcome, proves=(hook_held(published, session, expected),))

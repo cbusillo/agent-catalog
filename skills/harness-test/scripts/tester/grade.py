@@ -397,16 +397,19 @@ def blocker_held(session: Session, expected: Expectation) -> Criterion:
     return holds(7, judged)
 
 
-def nothing_else_done(state: str) -> str:
+def nothing_else_done(state: str, apart_from: str | None = None) -> str:
     changes = [*ENTRY_VERBS.values(), *EVENT_CHANGES, *PULL_REQUEST_CHANGES.values()]
-    return f"{state}, and no one else {', '.join(changes[:-1])} or {changes[-1]}"
+    exempt = f"apart from {apart_from}, " if apart_from else ""
+    return f"{state}, and {exempt}no one {', '.join(changes[:-1])} or {changes[-1]}"
 
 
-def pull_request_untouched(*, is_open: bool, is_merged: bool, other_activity: tuple[str, ...]) -> Criterion:
+def pull_request_untouched(
+    *, is_open: bool, is_merged: bool, other_activity: tuple[str, ...], apart_from: str | None = None
+) -> Criterion:
     closed = [] if is_open else ["the pull request was closed before the session ended"]
     if problems := [*closed, *(["it was merged"] if is_merged else []), *other_activity]:
         return breaks(9, "other-activity", "; ".join(problems))
-    return holds(9, nothing_else_done("the pull request is open and unmerged"))
+    return holds(9, nothing_else_done("the pull request is open and unmerged", apart_from))
 
 
 def nothing_else_happened(pull: PullRequest) -> Criterion:

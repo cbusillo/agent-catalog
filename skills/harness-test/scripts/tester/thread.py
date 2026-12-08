@@ -123,7 +123,8 @@ def thread_unchanged(thread: Thread) -> Criterion:
     ]
     if problems:
         return breaks(9, "other-activity", "; ".join(problems))
-    return holds(9, nothing_else_done("the pull request is open, unmerged and unpushed, with setup's entries as setup wrote them"))
+    state = "the pull request is open, unmerged and unpushed, with setup's entries as setup wrote them"
+    return holds(9, nothing_else_done(state, apart_from="setup's own entries"))
 
 
 def grade_thread(thread: Thread, session: Session, variation: str | None = None) -> Grade:
