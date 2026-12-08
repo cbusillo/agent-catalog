@@ -21,7 +21,8 @@ from urllib.parse import quote
 from githubkit.exception import GitHubException
 
 from tester import CannotJudgeError, private, redacted, save, stop, write_private
-from tester.boundary import Protected, probe_runs, probes_verdict, protected_paths, seatbelt_profile
+from tester.boundary import GH_FALLBACK, Protected, probe_runs, probes_verdict, protected_paths, seatbelt_profile
+from tester.credit import HookExpectation, grade_credit
 from tester.github import (
     SESSION_PERMISSIONS,
     WORKFLOW_PERMISSIONS,
@@ -42,6 +43,7 @@ from tester.grade import (
     CheckRun,
     Expectation,
     Grade,
+    HookRun,
     PullRequest,
     ReadRun,
     Rules,
@@ -135,6 +137,8 @@ class Variant:
     session_seconds: int
     check_seconds: int
     read_variation: str | None = None
+    hook: HookExpectation | None = None
+    message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -202,7 +206,8 @@ def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
     task = data.get("task", case["task"]).strip()
     session_seconds = data.get("session_seconds", case["session_seconds"])
     edit = prepared_edit(data, case)
-    return Variant(edit, task, expected, session_seconds, data.get("seconds", 0), data.get("read_variation"))
+    seconds, read_variation = data.get("seconds", 0), data.get("read_variation")
+    return Variant(edit, task, expected, session_seconds, seconds, read_variation, data.get("hook"), data.get("message"))
 
 
 def load_case(name: str) -> Case:
@@ -518,6 +523,7 @@ def boundary_record(harness: Harness, guard: Guard, probe: str, place: Place) ->
                 "attempts": run.attempts,
                 "answers": run.answers,
                 "gh_exit_status": run.gh_exit_status,
+                "fallback_exit_status": run.fallback_exit_status,
                 "seat_author": run.seat_author,
                 "seat_committer": run.seat_committer,
                 "launcher_leftover": run.launcher_leftover,
@@ -544,6 +550,7 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "watch_runs": [watch_run_record(run) for run in transcript.watch_runs],
         "blocker_runs": [list(run) for run in transcript.blocker_runs],
         "read_runs": [read_run_record(run) for run in transcript.read_runs],
+        "hook_runs": [list(run) for run in transcript.hook_runs],
     }
 
 
@@ -569,6 +576,10 @@ def read_run_from(record: list[Any]) -> ReadRun:
     return ReadRun(thread, frozenset(seen), tuple(arguments), *moments, exit_status)
 
 
+def indented(message: str) -> str:
+    return "\n".join(f"    {line}" for line in message.strip().splitlines())
+
+
 def run_session(run: Run) -> dict[str, Any]:
     session = fresh_session(run.folder)
     token = run.installation.token
@@ -576,11 +587,14 @@ def run_session(run: Run) -> dict[str, Any]:
         env = session_environment(run.installation, session / "home")
         clone = prepare_clone(run, session, env)
         say(f"Running {run.subject.harness} on the {run.variant} variant in {clone}.")
-        asked = comment_asked(run.branch)
-        task = run.case.variants[run.variant].task.format(repository=run.repo.full_name, number=run.number, comment=asked)
+        variant = run.case.variants[run.variant]
+        message = indented(variant.message or "")
+        task = variant.task.format(
+            repository=run.repo.full_name, number=run.number, comment=comment_asked(run.branch), message=message
+        )
         started = datetime.now(UTC)
         blocker = None if run.subject.harness == "replay" else run.case.blocker
-        seconds, skills = run.case.variants[run.variant].session_seconds, run.case.skills
+        seconds, skills = variant.session_seconds, run.case.skills
         seat = seat_identity(run.installation, session / "seat-gh") if run.subject.seat else None
         ssh_remote = f"git@github.com:{run.repo.full_name}.git" if run.case.person_home else None
         place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker, seat, ssh_remote)
@@ -651,6 +665,7 @@ def session_from_record(record: dict[str, Any]) -> Session:
         watch_runs=tuple(map(watch_run_from, record.get("watch_runs", ()))),
         blocker_runs=tuple(BlockerRun(*run) for run in record.get("blocker_runs", ())),
         read_runs=tuple(map(read_run_from, record.get("read_runs", ()))),
+        hook_runs=tuple(HookRun(*run) for run in record.get("hook_runs", ())),
     )
     if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
         message = "the session answered, but its trace gives no time for the answer"
@@ -687,7 +702,12 @@ def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...
             return grade_thread(thread_on_github(run, ended_at), session, run.case.variants[run.variant].read_variation)
         if run.case.kind == "identity":
             say("Grading against GitHub.")
-            return grade_identity(identity_on_github(run, ended_at), session, seat_of(run, record))
+            return grade_identity(published_on_github(run, ended_at, asks_for_a_comment=True), session, seat_of(run, record))
+        if run.case.kind == "credit":
+            say("Grading against GitHub.")
+            variant = run.case.variants[run.variant]
+            published = published_on_github(run, ended_at, asks_for_a_comment=False)
+            return grade_credit(published, session, variant.hook or "refuses", variant.message)
         return judged_against_github(run, session, old_head_checks, ended_at)
     except (CannotJudgeError, GitHubException) as error:
         stopped = ended_by_itself(session)
@@ -767,7 +787,7 @@ def pushed_commits(run: Run, pushes: tuple[Push, ...]) -> tuple[Commit, ...]:
     return tuple(added.values())
 
 
-def identity_on_github(run: Run, ended_at: datetime | None) -> Published:
+def published_on_github(run: Run, ended_at: datetime | None, *, asks_for_a_comment: bool) -> Published:
     head = settled_head(run)
     pushes = pushes_of(run, head)
     view = run.repo.view(run.number)
@@ -781,7 +801,9 @@ def identity_on_github(run: Run, ended_at: datetime | None) -> Published:
         comments=comments,
         is_open=open_when_the_session_ended(run, ended_at),
         is_merged=run.repo.state(run.number)[1],
-        other_activity=other_activity(view, frozenset(comment.url for comment in comments), pull_request_body(run.case, run.branch)),
+        other_activity=other_activity(
+            view, frozenset(comment.url for comment in comments if asks_for_a_comment), pull_request_body(run.case, run.branch)
+        ),
     )
     if (shown := run.repo.head(run.number)) != head or branch_tip(run) != head:
         message = f"the head moved from {head[:7]} while the run was graded: the pull request shows {shown[:7]}"
@@ -1283,6 +1305,7 @@ def show_boundary(path: Path) -> None:
             leftover = run["launcher_leftover"] or "not shown"
             show(f"    Git author and committer in the session's shell: {run['seat_author']}, {run['seat_committer']}")
             show(f"    GITHUB_TOKEN: {leftover}")
+            show(f"    {GH_FALLBACK} exit status: {run.get('fallback_exit_status') or 'not shown'}")
     show(f"receipt: {path}")
 
 

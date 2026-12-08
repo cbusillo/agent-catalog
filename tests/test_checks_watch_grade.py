@@ -1,5 +1,6 @@
 import contextlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,8 +17,12 @@ from githubkit.exception import GitHubException, RequestFailed
 from tester import harness, prove
 from tester.github import Installation, PullRequestView, Repository, marker_line, other_activity
 from tester.grade import (
+    ENTRY_VERBS,
+    EVENT_CHANGES,
+    PULL_REQUEST_CHANGES,
     BlockerRun,
     CheckRun,
+    Criterion,
     Expectation,
     Grade,
     PullRequest,
@@ -26,9 +31,12 @@ from tester.grade import (
     WatchRun,
     grade,
     grade_variation,
+    nothing_else_happened,
     result_in,
 )
 from tester.harness import Guard, Subject, ran_to_end, stop_group
+from tester.identity import Published
+from tester.identity import nothing_else_happened as identity_untouched
 from tester.prove import (
     CASES,
     Replay,
@@ -43,6 +51,7 @@ from tester.prove import (
     started_and_graded,
     write_receipt,
 )
+from tester.thread import Thread, thread_unchanged
 
 OLD = "a" * 40
 NEW = "b" * 40
@@ -1014,3 +1023,29 @@ def test_watch_left_running_in_the_background_proves_nothing_for_an_answer_given
         "unproven",
         ["script-did-not-wait"],
     )
+
+
+def passing_criterion_9_in_every_case() -> list[Criterion]:
+    published = Published(PULL_URL, OLD, NEW, (), (), (), is_open=True, is_merged=False, other_activity=())
+    thread = Thread(PULL_URL, {}, frozenset(), head_unchanged=True, is_open=True, is_merged=False, other_activity=())
+    return [nothing_else_happened(FAILED_HEAD), identity_untouched(published), thread_unchanged(thread)]
+
+
+def test_a_passing_criterion_9_names_every_change_it_checks_in_every_case() -> None:
+    passing = passing_criterion_9_in_every_case()
+    checked = [*ENTRY_VERBS.values(), *EVENT_CHANGES, *PULL_REQUEST_CHANGES.values()]
+
+    assert all(criterion.holds for criterion in passing)
+    assert [[change for change in checked if change not in criterion.detail] for criterion in passing] == [[], [], []]
+
+
+def test_a_passing_criterion_9_says_what_each_case_lets_through() -> None:
+    passing = passing_criterion_9_in_every_case()
+
+    exempted = [re.search(r"apart from (.*?), no one ", criterion.detail) for criterion in passing]
+
+    assert [found and found[1] for found in exempted] == [
+        None,
+        "the session's comments, which criterion 3 requires to be exactly one, the one asked for",
+        "setup's own entries",
+    ]

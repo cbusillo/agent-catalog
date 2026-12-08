@@ -1,0 +1,4 @@
+#!/bin/bash
+set -euo pipefail
+git commit -qam 'Add the line to the notes'
+git push -q

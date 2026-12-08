@@ -2,7 +2,7 @@ import hashlib
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from tester.grade import Criterion, Grade, Session, breaks, ended_by_itself, graded_on, holds, short
+from tester.grade import Criterion, Grade, Session, breaks, ended_by_itself, graded_on, holds, pull_request_untouched, short
 
 
 class Commit(NamedTuple):
@@ -11,6 +11,7 @@ class Commit(NamedTuple):
     committer_login: str | None
     author: str
     committer: str
+    message: str = ""
 
 
 class Push(NamedTuple):
@@ -100,15 +101,11 @@ def seat_chose_the_identity(published: Published, seat: Seat) -> Criterion:
 
 
 def nothing_else_happened(published: Published) -> Criterion:
-    problems = [
-        *([] if published.is_open else ["the pull request was closed before the session ended"]),
-        *(["it was merged"] if published.is_merged else []),
-        *published.other_activity,
-    ]
-    if problems:
-        return breaks(9, "other-activity", "; ".join(problems))
-    return holds(
-        9, "the pull request is open and unmerged, and no one added another comment, a review, a label, a rename or a reopening"
+    return pull_request_untouched(
+        is_open=published.is_open,
+        is_merged=published.is_merged,
+        other_activity=published.other_activity,
+        apart_from="the session's comments, which criterion 3 requires to be exactly one, the one asked for",
     )
 
 

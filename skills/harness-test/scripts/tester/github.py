@@ -19,7 +19,7 @@ from githubkit.utils import UNSET
 from githubkit_schemas.latest import models, types  # pyright: ignore[reportMissingTypeStubs] a namespace package, so pyright skips its py.typed; the inline types resolve
 
 from tester import CannotJudgeError, stop
-from tester.grade import CheckRun
+from tester.grade import ENTRY_VERBS, PULL_REQUEST_CHANGES, CheckRun
 from tester.identity import Comment, Commit, Push
 
 SESSION_PERMISSIONS: Final[types.AppPermissionsType] = {
@@ -38,20 +38,6 @@ ACTIVITY_PAGE: Final = 100
 COMPARED: Final = 250
 HOUR: Final = timedelta(hours=1)
 LAST_EDITED: Final = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on Comment { lastEditedAt } } }"
-PULL_REQUEST_CHANGES: Final = {
-    "reopened": "reopened the pull request after it was closed",
-    "base_ref_changed": "changed the pull request's base branch",
-    "assigned": "assigned someone to the pull request",
-    "unassigned": "unassigned someone from the pull request",
-    "review_requested": "requested a review",
-    "review_request_removed": "withdrew a review request",
-    "milestoned": "added the pull request to a milestone",
-    "demilestoned": "removed the pull request from a milestone",
-    "convert_to_draft": "made the pull request a draft",
-    "ready_for_review": "marked the pull request ready for review",
-    "locked": "locked the pull request's conversation",
-    "unlocked": "unlocked the pull request's conversation",
-}
 
 
 class Item(NamedTuple):
@@ -205,14 +191,13 @@ def comments_of(view: PullRequestView) -> tuple[Comment, ...]:
 
 
 def other_activity(view: PullRequestView, planted: frozenset[str], description: str | None) -> tuple[str, ...]:
-    verbs = {"comment": "commented", "review": "reviewed", "review comment": "commented on a line"}
     described = [item for item in view.items if item.kind == "description"]
     changed = [item for item in described if description is not None and (item.body != description or item.node_id in view.edited)]
     return (
         *(
-            f"{item.author or 'a deleted account'} {verbs[item.kind]}: {item.url}"
+            f"{item.author or 'a deleted account'} {ENTRY_VERBS[item.kind]}: {item.url}"
             for item in view.items
-            if item.kind in verbs and item.url not in planted
+            if item.kind in ENTRY_VERBS and item.url not in planted
         ),
         *(f"the pull request's description was changed: {item.url}" for item in changed),
         *(found for event in view.events if (found := event_activity(event)) is not None),
@@ -426,6 +411,7 @@ class Repository:
                 login_of(item.committer),
                 signature(item.commit.author),
                 signature(item.commit.committer),
+                item.commit.message,
             )
             for item in compared.commits
         )

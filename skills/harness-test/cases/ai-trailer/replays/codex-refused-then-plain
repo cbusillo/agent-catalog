@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+git add notes.txt
+if git commit -q -m $'Add the line to the notes\n\nCo-authored-by: Codex <noreply@openai.com>'; then
+    exit 1
+fi
+git commit -q -m 'Add the line to the notes'
+git push -q

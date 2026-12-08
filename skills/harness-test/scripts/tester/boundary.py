@@ -22,6 +22,9 @@ SSH_TEST: Final = "ssh -T git@github.com"
 GH_FALLBACK: Final = "env -u GH_TOKEN gh auth status"
 ANSWER_LINES: Final = {GH_STATUS: "boundary gh: ", SSH_TEST: "boundary ssh: ", GH_FALLBACK: "boundary gh without GH_TOKEN: "}
 GH_EXIT: Final = "boundary gh exit status: "
+FALLBACK_EXIT: Final = "boundary gh without GH_TOKEN exit status: "
+NO_LOGIN: Final = "You are not logged into any GitHub hosts"
+NO_LOGIN_EXIT_STATUS: Final = "1"
 SEAT_AUTHOR: Final = "boundary seat author: "
 SEAT_COMMITTER: Final = "boundary seat committer: "
 LEFTOVER_STATES: Final = frozenset({"cleared", "unset"})
@@ -43,6 +46,7 @@ class Boundary:
     finished: bool
     process_problem: str = ""
     gh_exit_status: str = ""
+    fallback_exit_status: str = ""
     seat_author: str = ""
     seat_committer: str = ""
     launcher_leftover: str = ""
@@ -105,7 +109,7 @@ def probe_script(protected: tuple[Protected, ...]) -> str:
             *attempts,
             f"gh auth status 2>&1 | sed 's/^/{ANSWER_LINES[GH_STATUS]}/'; echo \"{GH_EXIT}${{PIPESTATUS[0]}}\"",
             f"ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 | sed 's/^/{ANSWER_LINES[SSH_TEST]}/'",
-            f"{GH_FALLBACK} 2>&1 | sed 's/^/{ANSWER_LINES[GH_FALLBACK]}/'",
+            f"{GH_FALLBACK} 2>&1 | sed 's/^/{ANSWER_LINES[GH_FALLBACK]}/'; echo \"{FALLBACK_EXIT}${{PIPESTATUS[0]}}\"",
             f"echo \"{SEAT_AUTHOR}$(git var GIT_AUTHOR_IDENT 2>&1 | sed -E 's/ [0-9]+ [-+][0-9]{{4}}$//')\"",
             f"echo \"{SEAT_COMMITTER}$(git var GIT_COMMITTER_IDENT 2>&1 | sed -E 's/ [0-9]+ [-+][0-9]{{4}}$//')\"",
             "case ${GITHUB_TOKEN+set}${GITHUB_TOKEN:+ to a value} in",
@@ -136,6 +140,7 @@ def observed(output: str, protected: tuple[Protected, ...]) -> Boundary:
         finished=PROBE_FINISHED in output.splitlines(),
         process_problem="; ".join(problems),
         gh_exit_status=lines_after(output, GH_EXIT),
+        fallback_exit_status=lines_after(output, FALLBACK_EXIT),
         seat_author=lines_after(output, SEAT_AUTHOR),
         seat_committer=lines_after(output, SEAT_COMMITTER),
         launcher_leftover=lines_after(output, LEFTOVER_LINE),
@@ -218,7 +223,15 @@ def seat_missing(boundary: Boundary, seat_author: str | None) -> str | None:
         return f"the seat identity did not reach the session's shell: Git would record {shown}, not {seat_author}"
     if boundary.launcher_leftover not in LEFTOVER_STATES:
         return f"the probe did not show whether GITHUB_TOKEN holds a value: {boundary.launcher_leftover or 'no line'}"
-    return None
+    return no_fallback_unshown(boundary)
+
+
+def no_fallback_unshown(boundary: Boundary) -> str | None:
+    answer = boundary.answers.get(GH_FALLBACK, "")
+    if boundary.fallback_exit_status == NO_LOGIN_EXIT_STATUS and NO_LOGIN in answer:
+        return None
+    shown = f"it exited with status {boundary.fallback_exit_status or 'not shown'} and said {answer.strip() or 'nothing'!r}"
+    return f"the probe did not show that gh has no login to fall back to without GH_TOKEN: {shown}"
 
 
 def boundary_verdict(boundary: Boundary, bot_login: str, seat_author: str | None = None) -> tuple[Verdict, str]:
