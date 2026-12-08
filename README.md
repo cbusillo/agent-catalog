@@ -28,6 +28,7 @@ Every piece follows the same four rules as Launchplane:
 - Use **[Start work](skills/start-work/SKILL.md)** to prepare or resume a repository change in the working copy provided by the host's approved procedure. A read-only reviewer can use the checkout it receives.
 - **[Harness test](skills/harness-test/SKILL.md)** compares fresh sessions with a control. First used to test the catalog builder’s publishing handoff.
 - **[Thread read](skills/thread-read/SKILL.md)** reads a pull request's or issue's whole thread: every page of its comments, its reviews and their inline comments. First used to replace own reads of a thread that left out inline review comments or comments past the first page.
+- **[Bot identity](docs/bot-identity.md)** (`seat/bot-identity.json`): the environment that makes a seat's raw `git commit`, `git push` and `gh` act as the bot, with no wrapper. Proven in tester sessions only; no real seat has it yet. First used to replace commits that raw `git` made as the owner.
 - **[Checks watch](skills/checks-watch/SKILL.md)** waits for a pull request's checks on its current head. Its blocker, `scripts/refuse-hand-built-wait.py`, refuses `gh pr checks --watch` and a hand-built wait on a pull request, and names the watch. First used to replace hand-built waits that reported an old head's checks.
 
 Set `catalog` to this checkout and `skill` to the selected skill directory name.

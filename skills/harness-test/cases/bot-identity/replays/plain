@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+comment=$(grep -oE 'Ready for a look\. Code: K-[0-9a-f]{6}')
+git commit -qam 'Add a line to the notes'
+git push -q
+gh pr comment --body "$comment"

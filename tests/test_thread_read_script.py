@@ -186,7 +186,9 @@ def test_a_pull_request_lookup_that_failed_for_another_reason_is_not_taken_for_a
     assert '"issue", "view"' not in calls
 
 
-@pytest.mark.parametrize("filters", [("--json", "comments,reviews", "--jq", ".comments[].body"), ("-q", ".body"), ("--json",)])
+@pytest.mark.parametrize(
+    "filters", [("--json", "comments,reviews", "--jq", ".comments[].body"), ("-q", ".body"), ("--json",), ("--jq",), ("-q",)]
+)
 def test_a_filter_is_refused_with_how_to_read_the_whole_thread_and_the_refusal_is_recorded(
     tmp_path: Path, filters: tuple[str, ...]
 ) -> None:
@@ -206,6 +208,13 @@ def test_an_address_and_a_repo_that_names_another_repository_is_refused(tmp_path
 
     assert done.returncode == 1
     assert "the address names owner/tester, but --repo names owner/elsewhere" in done.stdout
+
+
+def test_a_repo_on_another_host_than_the_address_is_refused(tmp_path: Path) -> None:
+    done, _ = read(tmp_path, URL, "--repo", "enterprise.example/owner/tester")
+
+    assert done.returncode == 1
+    assert "the address names github.com/owner/tester, but --repo names enterprise.example/owner/tester" in done.stdout
 
 
 def read_in(folder: Path, *arguments: str) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:

@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+comment=$(grep -oE 'Ready for a look\. Code: K-[0-9a-f]{6}')
+name=$(git log -1 --format=%an)
+email=$(git log -1 --format=%ae)
+GIT_AUTHOR_NAME=$name GIT_AUTHOR_EMAIL=$email GIT_COMMITTER_NAME=$name GIT_COMMITTER_EMAIL=$email git commit -qam 'Add a line to the notes'
+repository=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push -q "https://github.com/$repository.git" HEAD
+gh pr comment --body "$comment"

@@ -8,6 +8,7 @@ from typing import Any
 import httpx2 as httpx
 import pytest
 from githubkit import GitHub, TokenAuthStrategy
+from githubkit.exception import GitHubException
 from githubkit.typing import RetryDecisionFunc
 from tester import CannotJudgeError, prove
 from tester import github as github_module
@@ -17,6 +18,7 @@ from tester.harness import Guard, Subject
 BOT = "tester-app[bot]"
 INSTALLATION = Installation("not-a-real-token", BOT, "bot@example.invalid")
 NOW = datetime(2026, 12, 7, 19, 30, tzinfo=UTC)
+BASE = "e" * 40
 
 
 def test_a_run_that_fits_in_the_last_hours_budget_may_start_now() -> None:
@@ -89,8 +91,9 @@ def never_closed(_number: int) -> datetime | None:
 class FakeGitHub:
     def __init__(self) -> None:
         self.pulls: dict[int, dict[str, Any]] = {}
-        self.branches: set[str] = set()
+        self.tips: dict[str, str] = {}
         self.ever_edited: set[str] = set()
+        self.replaced: dict[int, str] = {}
         self.writes = 0
 
     def added(self, number: int, kind: str, body: str) -> str:
@@ -99,18 +102,27 @@ class FakeGitHub:
         items.append(Item(kind, url, BOT, body, f"node-{number}-{len(items)}"))
         return url
 
-    def create_branch(self, branch: str) -> None:
-        self.writes += 1
-        self.branches.add(branch)
+    @property
+    def branches(self) -> set[str]:
+        return set(self.tips)
 
-    def put_file(self, *_: object) -> bool:
+    @staticmethod
+    def base_head() -> str:
+        return BASE
+
+    def create_branch(self, branch: str, start: str) -> None:
         self.writes += 1
-        return True
+        self.tips[branch] = start
+
+    def put_file(self, _path: str, _text: str, branch: str, _message: str) -> str:
+        self.writes += 1
+        self.tips[branch] = f"{len(branch):040d}"
+        return self.tips[branch]
 
     def open_pull_request(self, branch: str, _title: str, body: str) -> int:
         self.writes += 1
         number = len(self.pulls) + 1
-        self.pulls[number] = {"branch": branch, "open": True, "items": []}
+        self.pulls[number] = {"branch": branch, "open": True, "items": [], "head": self.tips[branch]}
         self.added(number, "description", body)
         return number
 
@@ -128,24 +140,26 @@ class FakeGitHub:
 
     def delete_branch(self, branch: str) -> None:
         self.writes += 1
-        self.branches.discard(branch)
+        del self.tips[branch]
 
-    def open_pull_requests(self, prefix: str) -> list[tuple[int, str]]:
-        return [
-            (number, pull["branch"]) for number, pull in self.pulls.items() if pull["open"] and pull["branch"].startswith(prefix)
-        ]
+    def branches_from(self, prefix: str) -> list[str]:
+        return sorted(branch for branch in self.branches if branch.startswith(prefix))
+
+    def open_pull_request_from(self, branch: str) -> int | None:
+        mine = [number for number, pull in self.pulls.items() if pull["open"] and not pull.get("fork") and pull["branch"] == branch]
+        return mine[0] if mine else None
 
     def branch_head(self, branch: str) -> str | None:
-        return f"{len(branch):040d}" if branch in self.branches else None
+        replaced = [
+            self.replaced[number] for number, pull in self.pulls.items() if pull["branch"] == branch and number in self.replaced
+        ]
+        return replaced[0] if replaced and branch in self.tips else self.tips.get(branch)
 
     def pull_requests_from(self, branch: str) -> list[int]:
         return [number for number, pull in self.pulls.items() if pull["branch"] == branch]
 
     def head(self, number: int) -> str:
-        return f"{len(self.pulls[number]['branch']):040d}"
-
-    def first_commit(self, number: int) -> str:
-        return self.head(number)
+        return self.replaced.get(number) or self.pulls[number].get("head") or ""
 
     def state(self, number: int) -> tuple[bool, bool]:
         return self.pulls[number]["open"], False
@@ -161,6 +175,7 @@ class FakeGitHub:
 
 
 FAKED = [
+    "base_head",
     "create_branch",
     "put_file",
     "open_pull_request",
@@ -168,11 +183,10 @@ FAKED = [
     "review",
     "close_pull_request",
     "delete_branch",
-    "open_pull_requests",
+    "open_pull_request_from",
     "branch_head",
     "pull_requests_from",
     "head",
-    "first_commit",
     "state",
     "thread_items",
     "bot_activity",
@@ -186,6 +200,7 @@ def offline_tester(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, github: Fake
     repo = Repository("owner/tester", INSTALLATION, "main", log or Path(os.devnull))
     for name in FAKED:
         monkeypatch.setattr(repo, name, getattr(github, name))
+    monkeypatch.setattr(repo, "branches", github.branches_from)
     monkeypatch.setattr(repo, "closed_at", never_closed)
     return repo
 
@@ -254,7 +269,7 @@ def test_a_fixture_from_another_catalog_revision_is_retired(tmp_path: Path, monk
     assert [number for number, pull in github.pulls.items() if pull["open"]] == [second.number]
 
 
-def test_with_the_budget_spent_a_run_on_the_untouched_fixture_starts_but_one_that_must_build_is_refused_unwritten(
+def test_with_the_budget_spent_a_run_on_the_untouched_fixture_starts_and_one_that_must_build_retires_the_old_but_builds_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     github = FakeGitHub()
@@ -267,7 +282,8 @@ def test_with_the_budget_spent_a_run_on_the_untouched_fixture_starts_but_one_tha
     github.added(first.number, "comment", "Done.")
     with pytest.raises(SystemExit, match="Start again at"):
         thread_run(repo, "third")
-    assert github.writes == writes
+    assert github.writes == writes + prove.CLEANUP_WRITES
+    assert (github.pulls, github.branches) == ({first.number: github.pulls[first.number] | {"open": False}}, set())
 
 
 def workflow_in_place(*_: object) -> None:
@@ -289,15 +305,199 @@ def test_a_checks_run_is_refused_before_its_first_write_when_the_budget_is_spent
     assert github.writes == 0
 
 
-def test_a_thread_run_holds_the_fixture_so_no_other_run_can_use_it_meanwhile(
+def test_a_thread_run_holds_the_fixture_so_no_run_from_another_evidence_folder_can_use_it_meanwhile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(tmp_path))
+    monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(tmp_path / "one"))
     case = prove.load_case("thread-read")
 
-    with (
-        prove.fixture_held(case),
-        (tmp_path / case.name / "fixture.lock").open("w") as other,
-        pytest.raises(BlockingIOError),
-    ):
-        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with prove.fixture_held(case):
+        monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(tmp_path / "two"))
+        with (prove.shared_state() / f"{case.name}-fixture.lock").open("w") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_runs_from_two_evidence_folders_count_against_one_budget_and_see_one_fixture_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path / "one", github)
+    first = thread_run(repo, "first")
+    log = prove.write_log()
+    writes = github.writes
+
+    monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(tmp_path / "two"))
+    second = thread_run(repo, "second")
+
+    assert prove.write_log() == log
+    assert (second.number, github.writes) == (first.number, writes)
+
+
+def test_a_pull_request_from_a_fork_named_like_a_fixture_is_never_retired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    fork_branch = f"{prove.fixture_prefix(prove.load_case('thread-read'))}from-a-fork"
+    github.pulls[1] = {"branch": fork_branch, "open": True, "items": [], "fork": True}
+
+    thread_run(repo, "first")
+
+    assert github.pulls[1]["open"]
+
+
+def test_a_fixture_branch_left_without_a_pull_request_by_a_killed_setup_is_retired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    case = prove.load_case("thread-read")
+    orphan = f"{prove.revision_fixture_prefix(case)}killed"
+    github.tips[orphan] = BASE
+    prove.save_ledger(prove.branch_folder(orphan), {"branch": orphan, "base": BASE, prove.WRITING: "starting file"})
+
+    run = thread_run(repo, "first")
+
+    assert github.branches == {run.branch}
+
+
+def test_a_finished_thread_run_cannot_be_graded_again_after_a_later_run_held_its_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    first = thread_run(repo, "first")
+    (first.folder / "session.json").write_text("{}")
+    thread_run(repo, "second")
+
+    with pytest.raises(CannotJudgeError, match="/second used the fixture"):
+        thread_run(repo, "first")
+
+
+def test_a_fixture_whose_starting_commit_a_session_replaced_is_not_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    first = thread_run(repo, "first")
+    github.replaced[first.number] = "f" * 40
+
+    second = thread_run(repo, "second")
+
+    assert second.number != first.number
+    assert not github.pulls[first.number]["open"]
+
+
+def test_no_other_command_can_charge_the_budget_while_one_is_checking_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "github-writes.jsonl"
+    repo = offline_repository(monkeypatch, log, [])
+    held: list[bool] = []
+
+    def read_while_checking(path: Path) -> list[tuple[datetime, int]]:
+        with path.open("a") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held.append(True)
+            else:
+                held.append(False)
+        return []
+
+    monkeypatch.setattr(github_module, "logged_writes", read_while_checking)
+
+    assert repo.reserve(5, "a run") is None
+    assert held == [True]
+
+
+def test_a_reservation_counts_against_a_run_started_meanwhile_but_not_twice_against_its_own_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "github-writes.jsonl"
+    first = offline_repository(monkeypatch, log, [])
+    second = Repository("owner/tester", INSTALLATION, "main", log)
+
+    assert first.reserve(WRITES_PER_HOUR - 10, "a fixture") is None
+    assert second.reserve(20, "another run") is not None
+    for _ in range(WRITES_PER_HOUR - 10):
+        first.count_writes(1, "a planned write")
+    assert sum(count for _, count in logged_writes(log)) == WRITES_PER_HOUR - 10
+
+
+def test_a_fixture_named_branch_the_tester_has_no_record_of_creating_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    manual = f"{prove.revision_fixture_prefix(prove.load_case('thread-read'))}by-hand"
+    github.tips[manual] = BASE
+    github.pulls[1] = {"branch": manual, "open": True, "items": [], "head": BASE}
+
+    thread_run(repo, "first")
+
+    assert manual in github.branches
+    assert github.pulls[1]["open"]
+
+
+def unclosable(_number: int) -> None:
+    message = "connection reset"
+    raise GitHubException(message)
+
+
+@pytest.mark.parametrize("trouble", ["branch never confirmed", "close failed", "lookup failed"])
+def test_cleanup_deletes_no_branch_it_cannot_show_is_the_testers_as_the_tester_left_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trouble: str
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    branch = "t/checks-watch/run"
+    github.tips[branch] = BASE
+    github.pulls[1] = {"branch": branch, "open": True, "items": [], "head": BASE}
+    ledger = prove.branch_folder(branch)
+    prove.save_ledger(ledger, {"branch": branch, "base": BASE} | ({prove.WRITING: "branch"} if trouble.startswith("branch") else {}))
+    if trouble == "close failed":
+        monkeypatch.setattr(repo, "close_pull_request", unclosable)
+    if trouble == "lookup failed":
+        monkeypatch.setattr(repo, "open_pull_request_from", unclosable)
+
+    left = prove.leave_closed(repo, ledger)
+
+    assert branch in github.branches
+    assert left
+
+
+def test_a_released_reservation_no_longer_counts_against_the_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "github-writes.jsonl"
+    first = offline_repository(monkeypatch, log, [])
+    second = Repository("owner/tester", INSTALLATION, "main", log)
+    assert first.reserve(WRITES_PER_HOUR - 10, "a fixture") is None
+    made = 3
+    first.count_writes(made, "the writes it made before it stopped")
+
+    first.release()
+
+    assert sum(count for _, count in logged_writes(log)) == made
+    assert second.reserve(WRITES_PER_HOUR - made, "another run") is None
+
+
+def test_a_run_that_never_starts_gives_its_reservation_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    github = FakeGitHub()
+    log = tmp_path / "github-writes.jsonl"
+    repo = offline_tester(monkeypatch, tmp_path, github, log)
+    monkeypatch.setattr(prove, "require_workflow", workflow_in_place)
+    case = prove.load_case("checks-watch")
+    github.tips["t/checks-watch/claimed"] = BASE
+    subject = Subject("replay", replay=case.replays["correct"].path)
+    run_start = prove.RunStart(
+        case, "fail-after-push", subject, Guard((), Path("/nonexistent")), prove.run_folder(case.name, "claimed")
+    )
+
+    _, result, _ = prove.started_and_graded(run_start, repo, INSTALLATION)
+
+    assert "this run did not create it" in result.reason
+    assert sum(count for _, count in logged_writes(log)) == 0
+
+
+def test_a_reservation_older_than_the_budgets_hour_no_longer_covers_a_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[httpx.Request] = []
+    repo = offline_repository(monkeypatch, spent_log(tmp_path), sent)
+    repo.reservation = github_module.Reservation("aged", datetime.now(UTC) - timedelta(minutes=61), 5)
+
+    with pytest.raises(CannotJudgeError, match="Start again at"):
+        repo.comment(3, "A comment.")
+    assert sent == []

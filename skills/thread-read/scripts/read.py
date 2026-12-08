@@ -69,7 +69,7 @@ def parsed_options() -> argparse.Namespace:
     parser.add_argument("-R", "--repo", help="[HOST/]OWNER/REPO")
     parser.add_argument("-c", "--comments", action="store_true", help="accepted as gh pr view takes it; every comment is read")
     parser.add_argument("--json", nargs="?", const="", metavar="FIELDS", help="refused: the read shows every entry whole")
-    parser.add_argument("-q", "--jq", metavar="EXPRESSION", help="refused: the read filters nothing out")
+    parser.add_argument("-q", "--jq", nargs="?", const="", metavar="EXPRESSION", help="refused: the read filters nothing out")
     return parser.parse_args()
 
 
@@ -82,8 +82,9 @@ def refuse_filters(options: argparse.Namespace) -> None:
 
 
 def require_same_repository(thread: Thread, repo: str | None) -> None:
-    if repo is not None and repo.lower().split("/")[-2:] != thread.repo.lower().split("/"):
-        message = f"the address names {thread.repo}, but --repo names {repo}"
+    named = f"{thread.host}/{thread.repo}" if repo is not None and repo.count("/") > 1 else thread.repo
+    if repo is not None and repo.lower() != named.lower():
+        message = f"the address names {named}, but --repo names {repo}"
         raise ReadError(message)
 
 

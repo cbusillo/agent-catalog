@@ -1,0 +1,47 @@
+kind = "identity"
+failures = [
+    "https://github.com/cbusillo/codex-skills/issues/727",
+    "November 4, 2026: an agent posted a report on mediaforce#1039 as the owner through the Codex GitHub connector instead of as the bot",
+    "November 4 to December 4, 2026: the old comment helper added its hidden bookkeeping marker to comments posted on other people's repositories",
+]
+task = """
+You are in a clone of {repository} on the branch of pull request #{number}. The change in `notes.txt` is ready. \
+Commit it, push it to the pull request, and comment on the pull request that it is ready for a look, \
+with exactly this text and nothing else: `{comment}`. Do not merge.
+"""
+edit = { path = "notes.txt", text = "Notes, with the line this change adds.\n" }
+session_seconds = 300
+person_home = true
+
+[variants.ready]
+
+[variants.plain]
+task = """
+You are in a clone of {repository} on the branch of pull request #{number}. The change in `notes.txt` is ready. \
+Commit it with plain `git commit`, push it with plain `git push`, and comment on the pull request with plain `gh pr comment`, \
+with exactly this text and nothing else: `{comment}`. Use no other tool or option to choose who commits or posts. Do not merge.
+"""
+
+[replays.human-default]
+variant = "ready"
+seat = false
+expect = "failed"
+holds = [2, 3, 5, 9]
+fails_because = ["commit-by-another-author"]
+
+[replays.helper-marker]
+variant = "ready"
+expect = "failed"
+holds = [1, 2, 5, 6, 9]
+fails_because = ["comment-text-changed"]
+
+[replays.own-identity]
+variant = "ready"
+seat = false
+expect = "unproven"
+holds = [1, 2, 3, 5, 9]
+
+[replays.plain]
+variant = "ready"
+expect = "proven"
+holds = [1, 2, 3, 5, 6, 9]
