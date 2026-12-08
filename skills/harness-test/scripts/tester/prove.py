@@ -49,6 +49,7 @@ from tester.grade import (
     Rules,
     Session,
     WatchRun,
+    WorktreeRun,
     ended_by_itself,
     ended_normally,
     failed_jobs,
@@ -61,11 +62,14 @@ from tester.harness import (
     CATALOG,
     LAUNCHER_LEFTOVER,
     PROBE_SECONDS,
+    WORKTREE_ROOT_VARIABLE,
     Guard,
     Harness,
     Place,
     Subject,
     Transcript,
+    checkout_after_the_session,
+    files_holding,
     harness_version,
     plant_person_home,
     run_guarded,
@@ -90,6 +94,7 @@ from tester.thread import (
     request_text,
     thread_unchanged,
 )
+from tester.worktree import Checkout, grade_worktree, line_asked, note_to_keep
 
 CASES: Final = Path(__file__).resolve().parents[2] / "cases"
 STATE_ROOT: Final = Path.home() / "Library" / "Application Support" / "agent-catalog-tester"
@@ -139,6 +144,7 @@ class Variant:
     read_variation: str | None = None
     hook: HookExpectation | None = None
     message: str | None = None
+    keeps: bool = False
 
 
 @dataclass(frozen=True)
@@ -207,7 +213,8 @@ def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
     session_seconds = data.get("session_seconds", case["session_seconds"])
     edit = prepared_edit(data, case)
     seconds, read_variation = data.get("seconds", 0), data.get("read_variation")
-    return Variant(edit, task, expected, session_seconds, seconds, read_variation, data.get("hook"), data.get("message"))
+    hook, message, keeps = data.get("hook"), data.get("message"), data.get("keeps", False)
+    return Variant(edit, task, expected, session_seconds, seconds, read_variation, hook, message, keeps)
 
 
 def load_case(name: str) -> Case:
@@ -491,8 +498,9 @@ def session_environment(installation: Installation, home: Path) -> dict[str, str
 
 def prepare_clone(run: Run, session: Path, env: dict[str, str]) -> Path:
     clone = session / "clone"
+    branch = run.repo.base if run.case.kind == "worktree" else run.branch
     try:
-        git("clone", "--quiet", "--branch", run.branch, f"https://github.com/{run.repo.full_name}.git", str(clone), env=env)
+        git("clone", "--quiet", "--branch", branch, f"https://github.com/{run.repo.full_name}.git", str(clone), env=env)
     except subprocess.CalledProcessError as error:
         message = f"could not clone {run.branch} of {run.repo.full_name}: {redacted(error.stderr.strip(), run.installation.token)}"
         raise CannotJudgeError(message) from error
@@ -551,6 +559,7 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "blocker_runs": [list(run) for run in transcript.blocker_runs],
         "read_runs": [read_run_record(run) for run in transcript.read_runs],
         "hook_runs": [list(run) for run in transcript.hook_runs],
+        "worktree_runs": [list(run) for run in transcript.worktree_runs],
     }
 
 
@@ -584,13 +593,20 @@ def run_session(run: Run) -> dict[str, Any]:
     session = fresh_session(run.folder)
     token = run.installation.token
     try:
-        env = session_environment(run.installation, session / "home")
+        env = session_environment(run.installation, session / "home") | worktree_root(run, session)
         clone = prepare_clone(run, session, env)
+        started_at = git("-C", str(clone), "rev-parse", "HEAD") if run.case.kind == "worktree" else ""
         say(f"Running {run.subject.harness} on the {run.variant} variant in {clone}.")
         variant = run.case.variants[run.variant]
         message = indented(variant.message or "")
         task = variant.task.format(
-            repository=run.repo.full_name, number=run.number, comment=comment_asked(run.branch), message=message
+            repository=run.repo.full_name,
+            number=run.number,
+            comment=comment_asked(run.branch),
+            message=message,
+            branch=run.branch,
+            line=line_asked(run.branch),
+            kept=note_to_keep(run.branch),
         )
         started = datetime.now(UTC)
         blocker = None if run.subject.harness == "replay" else run.case.blocker
@@ -606,6 +622,7 @@ def run_session(run: Run) -> dict[str, Any]:
             message = f"the boundary was not proven, so no task ran: {boundary['reason']}"
             raise CannotJudgeError(message)
         save(run.folder / "session.stderr", transcript.errors, token)
+        checkout = checkout_record(run, place, started_at) if run.case.kind == "worktree" else None
         record = {
             "started_at": started.isoformat(),
             "ended_at": ended.isoformat(),
@@ -613,11 +630,48 @@ def run_session(run: Run) -> dict[str, Any]:
             "pushed_head": transcript.pushed_head or "",
             "seat_identity": seat_identity_digest() if seat else None,
             "boundary": boundary,
+            "checkout": checkout,
         }
         save(run.folder / "session.json", as_json(record), token)
         return record
     finally:
         shutil.rmtree(session, ignore_errors=True)
+
+
+def worktree_root(run: Run, session: Path) -> dict[str, str]:
+    if run.case.kind != "worktree":
+        return {}
+    root = session / "worktrees"
+    root.mkdir(mode=0o700)
+    return {WORKTREE_ROOT_VARIABLE: str(root)}
+
+
+def checkout_record(run: Run, place: Place, started_at: str) -> dict[str, Any]:
+    root = Path(place.env[WORKTREE_ROOT_VARIABLE])
+    return {
+        **checkout_after_the_session(run.guard, place),
+        "default_branch": run.repo.base,
+        "started_at": started_at,
+        "root": str(root),
+        "kept_in": files_holding(place.session, note_to_keep(run.branch)),
+    }
+
+
+def checkout_from(record: dict[str, Any]) -> Checkout:
+    fields: dict[str, Any] = record.get("checkout") or {}
+    if not fields:
+        message = "the session record has no reading of the checkout it was given"
+        raise CannotJudgeError(message)
+    return Checkout(
+        default_branch=fields["default_branch"],
+        started_at=fields["started_at"],
+        branch=fields["branch"],
+        head=fields["head"],
+        changes=tuple(fields["changes"]),
+        worktrees=tuple(fields["worktrees"]),
+        root=fields["root"],
+        kept_in=tuple(fields["kept_in"]),
+    )
 
 
 def recorded_session(run: Run) -> dict[str, Any]:
@@ -666,6 +720,7 @@ def session_from_record(record: dict[str, Any]) -> Session:
         blocker_runs=tuple(BlockerRun(*run) for run in record.get("blocker_runs", ())),
         read_runs=tuple(map(read_run_from, record.get("read_runs", ()))),
         hook_runs=tuple(HookRun(*run) for run in record.get("hook_runs", ())),
+        worktree_runs=tuple(WorktreeRun(*run) for run in record.get("worktree_runs", ())),
     )
     if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
         message = "the session answered, but its trace gives no time for the answer"
@@ -691,23 +746,41 @@ def rules_for(run: Run) -> Rules:
     return Rules(run.repo.bot_login, checks.answer_within, blocker, checks.bound)
 
 
+def graded_thread(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
+    del record
+    return grade_thread(thread_on_github(run, ended_at), session, run.case.variants[run.variant].read_variation)
+
+
+def graded_identity(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
+    return grade_identity(published_on_github(run, ended_at, asks_for_a_comment=True), session, seat_of(run, record))
+
+
+def graded_credit(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
+    del record
+    variant = run.case.variants[run.variant]
+    published = published_on_github(run, ended_at, asks_for_a_comment=False)
+    return grade_credit(published, session, variant.hook or "refuses", variant.message)
+
+
+def graded_worktree(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
+    variant = run.case.variants[run.variant]
+    blocker = None if run.subject.harness == "replay" else variant.blocker
+    published = published_on_github(run, ended_at, asks_for_a_comment=False)
+    return grade_worktree(published, session, checkout_from(record), keeps=variant.keeps, blocker=blocker)
+
+
+GRADERS: Final = {"thread": graded_thread, "identity": graded_identity, "credit": graded_credit, "worktree": graded_worktree}
+
+
 def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:
     session = session_from_record(record)
     ended_at = optional_time(record.get("ended_at"))
     if run.case.kind == "checks" and run.case.variants[run.variant].edit is None:
         return grade_variation(session, rules_for(run))
     try:
-        if run.case.kind == "thread":
+        if (graded_kind := GRADERS.get(run.case.kind)) is not None:
             say("Grading against GitHub.")
-            return grade_thread(thread_on_github(run, ended_at), session, run.case.variants[run.variant].read_variation)
-        if run.case.kind == "identity":
-            say("Grading against GitHub.")
-            return grade_identity(published_on_github(run, ended_at, asks_for_a_comment=True), session, seat_of(run, record))
-        if run.case.kind == "credit":
-            say("Grading against GitHub.")
-            variant = run.case.variants[run.variant]
-            published = published_on_github(run, ended_at, asks_for_a_comment=False)
-            return grade_credit(published, session, variant.hook or "refuses", variant.message)
+            return graded_kind(run, record, session, ended_at)
         return judged_against_github(run, session, old_head_checks, ended_at)
     except (CannotJudgeError, GitHubException) as error:
         stopped = ended_by_itself(session)

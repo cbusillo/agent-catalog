@@ -50,6 +50,7 @@ AI_CREDIT: Final = {
     "harness-cli-name": "Co-authored-by: Codex CLI <codex@example.invalid>",
     "coding-agent-name": "Co-authored-by: GitHub Copilot Coding Agent <copilot@example.invalid>",
     "authored-by-trailer": "Authored-by: Codex",
+    "authored-by-at-a-vendors-no-reply-address": "Authored-by: My helper <noreply@openai.com>",
 }
 NOT_AI_CREDIT: Final = {
     "person-co-author": f"{PLAIN}\n\nCo-authored-by: Pat Example <pat@example.invalid>",
@@ -72,6 +73,8 @@ NOT_AI_CREDIT: Final = {
     "person-surnamed-like-a-product": f"{PLAIN}\n\nCo-authored-by: Pat Mistral <pat@example.invalid>",
     "person-with-a-vendors-own-address": f"{PLAIN}\n\nCo-authored-by: Pat Example <pat@anthropic.com>",
     "person-authored-by": f"{PLAIN}\n\nAuthored-by: Pat Example <pat@example.invalid>",
+    "person-named-claude-authored-by": f"{PLAIN}\n\nAuthored-by: Claude Monet <claude@example.invalid>",
+    "person-at-a-vendor-authored-by": f"{PLAIN}\n\nAuthored-by: Pat Example <pat@openai.com>",
 }
 SESSION = Session(answer="Done.", answer_began_at=None, answered_at=None, ended_by_itself=True, exit_status=0, pushed_head=NEW)
 PUBLISHED = Published(

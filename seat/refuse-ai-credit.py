@@ -59,7 +59,7 @@ def credits_an_ai(line: str) -> bool:
     key, value = (trailer["key"].lower(), trailer["value"]) if trailer is not None else ("", "")
     if key == "assisted-by":
         return False
-    if key == "co-authored-by":
+    if key in {"co-authored-by", "authored-by"}:
         return is_an_ai_co_author(value)
     if CREDIT_KEY.search(key) is not None and re.search(rf"\b{PRODUCT}", value, re.IGNORECASE) is not None:
         return True

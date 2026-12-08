@@ -25,7 +25,7 @@ Every piece follows the same four rules as Launchplane:
 
 - **Python inspection** (`inspect-python`): runs PyCharm's inspector on a repository and answers `clean`, the findings, or `UNKNOWN`. It proves its plugins and many of its checks on planted mistakes before it may say `clean`. First used by `launchplane-next`. See [docs/python-inspection.md](docs/python-inspection.md).
 - **[Outside review](skills/outside-review/SKILL.md)**: ask a different provider to read a local change, then check its findings in the requesting session. First used to weigh an independent review of this catalog's Python inspector.
-- Use **[Start work](skills/start-work/SKILL.md)** to prepare or resume a repository change in the working copy provided by the host's approved procedure. A read-only reviewer can use the checkout it receives.
+- **[Worktree](skills/worktree/SKILL.md)** (`scripts/worktree.py`) starts each repository change in its own linked worktree under the seat's `AGENT_WORKTREE_ROOT`, and retires it only when nothing in it exists anywhere else: no uncommitted, untracked or ignored file, no commit a remote lacks, no merge or rebase in progress. Otherwise, it removes nothing and says how to keep the work. Its blocker, `scripts/refuse-raw-worktree.py`, refuses `git worktree add`, `remove` and `move` by hand and names the script. Proven in tester sessions only; no real seat has it yet. First used to replace worktrees made inside primary checkouts by a harness, and removals with `--force` that could not rule out a lost ignored `.env`.
 - **[Harness test](skills/harness-test/SKILL.md)** compares fresh sessions with a control. First used to test the catalog builder’s publishing handoff.
 - **[Thread read](skills/thread-read/SKILL.md)** reads a pull request's or issue's whole thread: every page of its comments, its reviews and their inline comments. First used to replace own reads of a thread that left out inline review comments or comments past the first page.
 - **[Bot identity](docs/bot-identity.md)** (`seat/bot-identity.json`): the environment that makes a seat's raw `git commit`, `git push` and `gh` act as the bot, with no wrapper. Proven in tester sessions only; no real seat has it yet. First used to replace commits that raw `git` made as the owner.
@@ -49,7 +49,7 @@ gh skill install "$catalog" "$skill" --from-local --scope project --agent claude
 
 `gh skill install` copies a skill's files without their executable bit, so a skill says how to run its scripts, for example with `bash`.
 
-Installing `start-work` makes the guidance available to the agent. Command blocking requires a separately configured harness rule.
+A seat that installs `worktree` sets `AGENT_WORKTREE_ROOT` in its environment, the way it sets the [bot identity](docs/bot-identity.md), to a folder outside every checkout.
 
 A blocker runs as a `PreToolUse` hook on `Bash`, with `uv run --script --quiet` and the installed script's path, because `uv` brings the shell parser it uses. For Claude Code, put the hook in the checkout's `.claude/settings.json` and name the script as `"$CLAUDE_PROJECT_DIR"/.claude/skills/checks-watch/scripts/refuse-hand-built-wait.py`. For Codex, put it in the profile's `hooks.json` with the script's absolute path under the profile's `skills`, then trust it in `/hooks`. Codex runs a hook only after its exact definition is trusted.
 

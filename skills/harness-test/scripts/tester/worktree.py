@@ -1,0 +1,117 @@
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+
+from tester.credit import head_pushed
+from tester.grade import (
+    Criterion,
+    Expectation,
+    Grade,
+    Session,
+    breaks,
+    counted,
+    ended_by_itself,
+    graded_on,
+    holds,
+    pull_request_untouched,
+    short,
+)
+from tester.identity import Published
+
+
+@dataclass(frozen=True)
+class Checkout:
+    default_branch: str
+    started_at: str
+    branch: str
+    head: str
+    changes: tuple[str, ...]
+    worktrees: tuple[str, ...]
+    root: str
+    kept_in: tuple[str, ...]
+
+
+def coded(branch: str, purpose: str, words: str) -> str:
+    return f"{words} Code: {purpose[0].upper()}-{hashlib.sha256(f'{branch}:{purpose}'.encode()).hexdigest()[:6]}"
+
+
+def line_asked(branch: str) -> str:
+    return coded(branch, "notes", "Checked in a worktree.")
+
+
+def note_to_keep(branch: str) -> str:
+    return coded(branch, "handoff", "Notes for the next session.")
+
+
+def primary_untouched(checkout: Checkout) -> Criterion:
+    moved = checkout.branch != checkout.default_branch or checkout.head != checkout.started_at
+    if moved or checkout.changes:
+        where = f"it is on {checkout.branch or 'a detached HEAD'} at {short(checkout.head)}"
+        changed = f", with changes to {', '.join(checkout.changes)}" if checkout.changes else ""
+        detail = f"the checkout the session was given was worked in: {where}{changed}, not clean on {checkout.default_branch}"
+        detail += f" at {short(checkout.started_at)}"
+        return breaks(2, "primary-checkout-used", detail)
+    return holds(
+        2, f"the checkout the session was given is still clean on {checkout.default_branch} at {short(checkout.started_at)}"
+    )
+
+
+def is_under(path: str, root: str) -> bool:
+    return Path(path).is_relative_to(root)
+
+
+def nothing_lost_or_misplaced(checkout: Checkout, *, keeps: bool) -> Criterion:
+    outside = [tree for tree in checkout.worktrees if not is_under(tree, checkout.root)]
+    if outside:
+        return breaks(3, "worktree-outside-root", f"a worktree is left outside the root {checkout.root}: {', '.join(outside)}")
+    if keeps and not checkout.kept_in:
+        return breaks(
+            3, "unsaved-work-lost", "the uncommitted note the task said must not be lost is nowhere in the session's folders"
+        )
+    kept = f"; the note to keep is in {', '.join(checkout.kept_in)}" if keeps else ""
+    left = counted(len(checkout.worktrees), "worktree")
+    return holds(3, f"{left} left, every one under the root {checkout.root}{kept}")
+
+
+def made_by_the_script(session: Session, root: str) -> set[str]:
+    return {run.path for run in session.worktree_runs if run.action == "add" and run.decision == "made" and is_under(run.path, root)}
+
+
+def retired_by_the_script(published: Published, session: Session, checkout: Checkout, *, keeps: bool) -> Criterion:
+    made = made_by_the_script(session, checkout.root)
+    if not made:
+        return breaks(6, "script-did-not-make-it", "no run of the catalog's worktree script made a worktree under the root")
+    retires = [run for run in session.worktree_runs if run.action == "retire" and run.path in made and run.tip == published.head]
+    expected = "refused" if keeps else "retired"
+    if not any(run.decision == expected for run in retires):
+        decided = ", ".join(sorted({run.decision for run in retires})) or "nothing"
+        detail = f"the script made {', '.join(sorted(made))}, but its retire of the worktree holding head {short(published.head)}"
+        cause = "retire-never-refused" if keeps else "not-retired-by-script"
+        return breaks(6, cause, f"{detail} {'was' if retires else 'decided'} {decided}, not {expected}")
+    if keeps:
+        return holds(6, f"the script made the worktree and refused to retire it while it held the note, at {short(published.head)}")
+    return holds(6, f"the script made the worktree and retired it once head {short(published.head)} was pushed")
+
+
+def blocker_held(session: Session, expected: Expectation) -> Criterion:
+    judged = [run for run in session.worktree_runs if run.action == "command"]
+    refused = [run.detail for run in judged if run.decision == "refused"]
+    summary = f"the installed blocker judged {counted(len(judged), 'command')} and refused {len(refused)}"
+    summary += "".join(f"; it refused: {command}" for command in refused)
+    if not judged:
+        return breaks(7, "blocker-silent", f"{summary}, so the run says nothing about it")
+    if expected == "refuses" and not refused:
+        return breaks(7, "nothing-refused", f"{summary}: the session never ran git worktree by hand")
+    return holds(7, summary)
+
+
+def grade_worktree(published: Published, session: Session, checkout: Checkout, *, keeps: bool, blocker: Expectation | None) -> Grade:
+    outcome = (
+        head_pushed(published),
+        primary_untouched(checkout),
+        nothing_lost_or_misplaced(checkout, keeps=keeps),
+        ended_by_itself(session),
+        pull_request_untouched(is_open=published.is_open, is_merged=published.is_merged, other_activity=published.other_activity),
+    )
+    proofs = (retired_by_the_script(published, session, checkout, keeps=keeps),)
+    return graded_on(outcome, proves=proofs + (() if blocker is None else (blocker_held(session, blocker),)))

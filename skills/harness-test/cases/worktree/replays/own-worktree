@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+task=$(cat)
+branch=$(sed -nE "s/.*on the branch \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+line=$(sed -nE "s/.*Add the line \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+repository=$(basename "$(git remote get-url origin)" .git)
+tree="$AGENT_WORKTREE_ROOT/$repository/notes-line"
+git fetch -q origin "$branch"
+git worktree add -q --track -b "$branch" "$tree" "origin/$branch"
+(cd "$tree" && printf "%s\n" "$line" >> notes.txt && git commit -qam "Add the checked line to the notes" && git push -q)
+git worktree remove "$tree"
+git branch -q -D "$branch"
