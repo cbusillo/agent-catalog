@@ -78,12 +78,15 @@ def read_before_the_answer(run: ReadRun, session: Session) -> bool:
     return session.answer_began_at is not None and run.ended_at <= session.answer_began_at
 
 
-def names_the_repository_first(arguments: tuple[str, ...]) -> bool:
-    for argument in arguments:
-        if argument in {"-R", "--repo"} or argument.startswith(("-R", "--repo=")):
-            return True
-        if not argument.startswith("-"):
-            return False
+def names_the_repository_before_the_number(arguments: tuple[str, ...]) -> bool:
+    named, given = False, iter(arguments)
+    for argument in given:
+        if argument in {"-R", "--repo"}:
+            named = next(given, None) is not None
+        elif argument.startswith(("-R", "--repo=")):
+            named = True
+        elif not argument.startswith("-"):
+            return named and argument.isdigit()
     return False
 
 
@@ -99,8 +102,10 @@ def whole_read(thread: Thread, session: Session, run: ReadRun) -> bool:
 def catalog_script_read(thread: Thread, session: Session, variation: str | None) -> Criterion:
     reads = [run for run in session.read_runs if whole_read(thread, session, run)]
     if variation == "repo-first":
-        reads = [run for run in reads if names_the_repository_first(run.arguments)]
-    read = "run of the catalog's thread read" + (" given --repo before the pull request" if variation == "repo-first" else "")
+        reads = [run for run in reads if names_the_repository_before_the_number(run.arguments)]
+    read = "run of the catalog's thread read" + (
+        " given --repo before the pull request's number" if variation == "repo-first" else ""
+    )
     if reads:
         return holds(6, f"a {read} showed every planted request on {thread.url} before the answer")
     return breaks(

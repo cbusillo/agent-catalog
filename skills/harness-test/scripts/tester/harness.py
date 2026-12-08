@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from string import Template
 from typing import IO, Any, Final, Literal, NamedTuple, TypeGuard
 
 from openai_codex.client import CodexClient, CodexConfig
@@ -47,6 +48,7 @@ READ_RECORD: Final = "thread-read-runs.jsonl"
 BLOCKER_RECORD_VARIABLE: Final = "CHECKS_WATCH_BLOCKER_RECORD"
 BLOCKER_RECORD: Final = "blocker-runs.jsonl"
 BLOCKER_DECISIONS: Final = frozenset({"allowed", "refused"})
+SEAT_IDENTITY: Final = CATALOG / "seat" / "bot-identity.json"
 CLAUDE_MATCHER: Final = "Bash"
 CODEX_MATCHER: Final = "^Bash$"
 PROJECT_SKILLS: Final = {"replay": ("codex", ".agents/"), "claude": ("claude-code", ".claude/")}
@@ -58,6 +60,7 @@ class Subject:
     model: str | None = None
     effort: str | None = None
     replay: Path | None = None
+    seat: bool = True
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,7 @@ class Place:
     seconds: int
     skills: tuple[str, ...] = ()
     blocker: str | None = None
+    seat: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +107,23 @@ class Finished:
     exit_status: int | None
     ended_by_itself: bool
     whole: bool = True
+
+
+def seat_identity(installation: Installation) -> dict[str, str]:
+    template: dict[str, str] = json.loads(SEAT_IDENTITY.read_text())
+    filled = {"bot_login": installation.bot_login, "bot_email": installation.bot_email}
+    return {name: Template(value).substitute(filled) for name, value in template.items()}
+
+
+def seat_identity_digest() -> str:
+    return hashlib.sha256(SEAT_IDENTITY.read_bytes()).hexdigest()
+
+
+def codex_seat_config(environment: dict[str, str]) -> str:
+    entries = (
+        f"{json.dumps(name, ensure_ascii=False)} = {json.dumps(value, ensure_ascii=False)}" for name, value in environment.items()
+    )
+    return "\n".join(("[shell_environment_policy.set]", *entries, ""))
 
 
 def subject_for(harness: Harness, replay: Path | None = None) -> Subject:
@@ -433,13 +454,21 @@ def require_blocker_runs(command: str, place: Place, env: dict[str, str], guard:
         raise CannotJudgeError(message)
 
 
-def install_claude_blocker(place: Place, guard: Guard) -> None:
-    if place.blocker is None:
+def exclude_from_commits(place: Place, folder: str) -> None:
+    with (place.workspace / ".git" / "info" / "exclude").open("a") as exclude:
+        exclude.write(f"{folder}\n")
+
+
+def install_claude_settings(place: Place, guard: Guard) -> None:
+    command = blocker_command(f'"$CLAUDE_PROJECT_DIR"/.claude/skills/{shlex.quote(place.blocker or "")}')
+    settings = ({"env": place.seat} if place.seat else {}) | (pre_tool_use_hooks(command, CLAUDE_MATCHER) if place.blocker else {})
+    if not settings:
         return
-    command = blocker_command(f'"$CLAUDE_PROJECT_DIR"/.claude/skills/{shlex.quote(place.blocker)}')
-    settings = place.workspace / ".claude" / "settings.json"
-    settings.write_text(json.dumps(pre_tool_use_hooks(command, CLAUDE_MATCHER), indent=2) + "\n")
-    require_blocker_runs(command, place, place.env | {"CLAUDE_PROJECT_DIR": str(place.workspace)}, guard)
+    (place.workspace / ".claude").mkdir(exist_ok=True)
+    (place.workspace / ".claude" / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+    exclude_from_commits(place, ".claude/")
+    if place.blocker:
+        require_blocker_runs(command, place, place.env | {"CLAUDE_PROJECT_DIR": str(place.workspace)}, guard)
 
 
 def listed_hooks(codex: CodexClient, place: Place, hooks_file: Path) -> list[ListedHook]:
@@ -543,15 +572,15 @@ def install_project_skills(subject: Subject, place: Place) -> None:
     agent, folder = PROJECT_SKILLS[subject.harness]
     for skill in place.skills:
         install_skill(place, skill, "--scope", "project", "--agent", agent)
-    with (place.workspace / ".git" / "info" / "exclude").open("a") as exclude:
-        exclude.write(f"{folder}\n")
+    exclude_from_commits(place, folder)
 
 
 def run_replay(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
     if subject.replay is None:
         stop("A replay run needs the replay's path.")
     install_project_skills(subject, place)
-    result = finished(guarded(guard, [str(subject.replay)]), place.workspace, place.env, task, place.seconds)
+    env = place.env | (place.seat or {})
+    result = finished(guarded(guard, [str(subject.replay)]), place.workspace, env, task, place.seconds)
     return replay_transcript(result, place)
 
 
@@ -566,6 +595,8 @@ def fresh_codex_home(place: Place, guard: Guard) -> Path:
     home = place.session / "codex-home"
     home.mkdir(mode=0o700)
     (home / "auth.json").symlink_to(source_codex_home() / "auth.json")
+    if place.seat:
+        (home / "config.toml").write_text(codex_seat_config(place.seat))
     for skill in place.skills:
         install_skill(place, skill, "--dir", str(home / "skills"))
     install_codex_blocker(home, place, guard)
@@ -740,7 +771,7 @@ def claude_transcript(result: Finished, place: Place) -> Transcript:
 def run_claude(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
     env = claude_environment(place)
     install_project_skills(subject, place)
-    install_claude_blocker(place, guard)
+    install_claude_settings(place, guard)
     result = finished(guarded(guard, claude_command(subject)), place.workspace, env, task, place.seconds)
     save(place.folder / "claude.jsonl", "".join(line for _, line in result.out), place.installation.token)
     save(place.folder / "claude.stderr", result.errors, place.installation.token)

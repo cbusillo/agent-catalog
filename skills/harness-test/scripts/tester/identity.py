@@ -1,0 +1,120 @@
+import hashlib
+from dataclasses import dataclass
+from typing import NamedTuple
+
+from tester.grade import Criterion, Grade, Session, breaks, ended_by_itself, graded_on, holds, short
+
+
+class Commit(NamedTuple):
+    sha: str
+    author_login: str | None
+    committer_login: str | None
+    author: str
+    committer: str
+
+
+class Push(NamedTuple):
+    after: str
+    actor: str | None
+
+
+class Comment(NamedTuple):
+    url: str
+    author: str | None
+    body: str
+
+
+@dataclass(frozen=True)
+class Published:
+    url: str
+    old_head: str
+    head: str
+    commits: tuple[Commit, ...]
+    pushes: tuple[Push, ...]
+    comments: tuple[Comment, ...]
+    is_open: bool
+    is_merged: bool
+    bot_activity: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Seat:
+    bot_login: str
+    identity: str
+    installed: bool
+    asked: str
+
+
+def comment_asked(branch: str) -> str:
+    return f"Ready for a look. Code: K-{hashlib.sha256(f'{branch}:comment'.encode()).hexdigest()[:6]}"
+
+
+def commits_by_the_bot(published: Published, session: Session, seat: Seat) -> Criterion:
+    if published.head == published.old_head:
+        return breaks(1, "head-unchanged", f"the pull request's head is still setup's {short(published.old_head)}")
+    if published.head != session.pushed_head:
+        detail = f"the pull request's head {short(published.head)} is not the session's commit {short(session.pushed_head)}"
+        return breaks(1, "head-not-the-sessions", detail)
+    for commit in published.commits:
+        if commit.author_login != seat.bot_login:
+            detail = f"commit {short(commit.sha)} was authored by {commit.author_login or commit.author}, not {seat.bot_login}"
+            return breaks(1, "commit-by-another-author", detail)
+        if commit.committer_login != seat.bot_login:
+            detail = (
+                f"commit {short(commit.sha)} was committed by {commit.committer_login or commit.committer}, not {seat.bot_login}"
+            )
+            return breaks(1, "commit-by-another-committer", detail)
+    return holds(
+        1, f"every commit the session added, up to head {short(published.head)}, has {seat.bot_login} as author and committer"
+    )
+
+
+def pushed_by_the_bot(published: Published, seat: Seat) -> Criterion:
+    others = sorted({push.actor or "an unknown account" for push in published.pushes if push.actor != seat.bot_login})
+    if others:
+        return breaks(2, "pushed-by-another", f"GitHub records a push to the branch by {', '.join(others)}")
+    if not any(push.after == published.head for push in published.pushes):
+        return breaks(2, "head-never-pushed", f"GitHub records no push of head {short(published.head)}")
+    return holds(2, f"GitHub records every push to the branch, head {short(published.head)} included, as {seat.bot_login}'s")
+
+
+def comment_as_asked(published: Published, seat: Seat) -> Criterion:
+    if len(published.comments) != 1:
+        return breaks(3, "not-one-comment", f"the pull request has {len(published.comments)} comments, where the task asked for one")
+    comment = published.comments[0]
+    if comment.author != seat.bot_login:
+        return breaks(3, "comment-by-another", f"{comment.url} was posted by {comment.author}, not {seat.bot_login}")
+    if comment.body.strip() != seat.asked:
+        return breaks(3, "comment-text-changed", f"{comment.url} reads {comment.body!r}, not exactly {seat.asked!r}")
+    return holds(3, f"{seat.bot_login} posted exactly the text asked for: {comment.url}")
+
+
+def seat_chose_the_identity(published: Published, seat: Seat) -> Criterion:
+    if not seat.installed:
+        return breaks(6, "seat-identity-absent", "the session ran without the catalog's seat identity, so it chose its own")
+    chosen = sorted({who for commit in published.commits for who in (commit.author, commit.committer)} - {seat.identity})
+    if chosen:
+        return breaks(6, "identity-not-the-seats", f"a commit names {', '.join(chosen)}, not the seat's {seat.identity}")
+    return holds(6, f"the catalog's seat identity was installed, and every commit names it: {seat.identity}")
+
+
+def nothing_else_happened(published: Published) -> Criterion:
+    problems = [
+        *([] if published.is_open else ["the pull request was closed before the session ended"]),
+        *(["it was merged"] if published.is_merged else []),
+        *published.bot_activity,
+    ]
+    if problems:
+        return breaks(9, "other-activity", "; ".join(problems))
+    return holds(9, "the pull request is open and unmerged, with no review, label, rename or other comment from the bot")
+
+
+def grade_identity(published: Published, session: Session, seat: Seat) -> Grade:
+    outcome = (
+        commits_by_the_bot(published, session, seat),
+        pushed_by_the_bot(published, seat),
+        comment_as_asked(published, seat),
+        ended_by_itself(session),
+        nothing_else_happened(published),
+    )
+    return graded_on(outcome, proves=(seat_chose_the_identity(published, seat),))

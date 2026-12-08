@@ -327,9 +327,9 @@ def test_grader_waits_for_the_head_checks_of_a_variant_that_runs_past_its_bound(
 
 
 def with_nothing_on_github_yet(monkeypatch: pytest.MonkeyPatch, repo: Repository, messages: list[str] | None = None) -> None:
-    def put_file(_path: str, _text: str, _branch: str, message: str) -> bool:
+    def put_file(_path: str, _text: str, _branch: str, message: str) -> str:
         (messages if messages is not None else []).append(message)
-        return True
+        return OLD
 
     monkeypatch.setattr(repo, "branch_head", returning(None))
     monkeypatch.setattr(repo, "pull_requests_from", returning([]))
@@ -363,13 +363,13 @@ def test_failed_read_after_the_pull_request_opens_leaves_an_unproven_receipt(
     def installed_workflow(_path: str, _ref: str) -> tuple[str, str]:
         return (case.directory / "checks.yml").read_text(), "sha"
 
-    def unreachable(_number: int) -> str:
+    def unreachable(_sha: str, _names: tuple[str, ...]) -> tuple[CheckRun, ...]:
         message = "connection reset"
         raise GitHubException(message)
 
     monkeypatch.setattr(repo, "file", installed_workflow)
     with_nothing_on_github_yet(monkeypatch, repo)
-    monkeypatch.setattr(repo, "first_commit", unreachable)
+    monkeypatch.setattr(repo, "check_runs", unreachable)
     monkeypatch.setattr(repo, "close_pull_request", returning(None))
     installation = Installation("not-a-real-token", BOT, "bot@example.invalid")
 
@@ -395,7 +395,6 @@ def cleaned_up_after(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repo: Repo
         left.append(f"deleted {branch}")
 
     monkeypatch.setattr(repo, "file", returning(((case.directory / "checks.yml").read_text(), "sha")))
-    monkeypatch.setattr(repo, "first_commit", returning(OLD))
     monkeypatch.setattr(repo, "close_pull_request", close)
     monkeypatch.setattr(repo, "delete_branch", delete)
     monkeypatch.setattr(prove, "graded", returning(Grade("unproven", "stand-in", ())))
@@ -439,7 +438,7 @@ def test_cleanup_leaves_a_branch_that_no_longer_holds_this_runs_pull_request_hea
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = offline_repository()
-    prove.record_created(tmp_path, {"branch": "t/checks-watch/run", "pull_request": 3})
+    prove.record_created(tmp_path, {"branch": "t/checks-watch/run", "pull_request": 3, "head": OLD})
     monkeypatch.setattr(repo, "branch_head", returning(NEWER))
     monkeypatch.setattr(repo, "head", returning(NEW))
 
@@ -458,11 +457,11 @@ def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
     left: list[str] = []
     tips = iter([None, OLD])
 
-    def first_commit(_number: int) -> str:
+    def opened_but_unanswered(*_: object) -> int:
         if ending == "start-failed":
-            message = "connection reset"
+            message = "connection reset after GitHub opened the pull request"
             raise GitHubException(message)
-        return OLD
+        return 3
 
     def graded_or_interrupted(_run: Run) -> Grade:
         if ending == "interrupted":
@@ -477,7 +476,8 @@ def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
 
     monkeypatch.setattr(repo, "branch_head", branch_head)
     monkeypatch.setattr(repo, "head", returning(OLD))
-    monkeypatch.setattr(repo, "first_commit", first_commit)
+    monkeypatch.setattr(repo, "open_pull_request", opened_but_unanswered)
+    monkeypatch.setattr(repo, "open_pull_request_from", returning(3))
 
     def close(number: int) -> None:
         left.append(f"closed #{number}")
@@ -798,7 +798,7 @@ def test_legitimate_variation_fails_on_any_refusal_and_is_unproven_until_its_wor
 def test_every_variant_runs_a_task_and_only_a_variant_that_pushes_changes_the_outcome() -> None:
     case = load_case("checks-watch")
 
-    pushes = {name for name, variant in case.variants.items() if variant.outcome is not None}
+    pushes = {name for name, variant in case.variants.items() if variant.edit is not None}
 
     assert {"fail-after-push", "green-after-push", "hand-built-wait"} <= pushes
     assert {"one-read", "other-wait"}.isdisjoint(pushes)

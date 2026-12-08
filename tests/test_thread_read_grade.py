@@ -320,14 +320,16 @@ def no_pull_requests(_branch: str) -> list[int]:
     return []
 
 
-def file_written(*_: object) -> bool:
-    return True
+def file_written(*_: object) -> str:
+    return "a" * 40
 
 
 class UnansweredPullRequest:
     def __init__(self) -> None:
         self.branches: set[str] = set()
         self.deleted: list[str] = []
+        self.open_from: dict[str, int] = {}
+        self.closed: list[int] = []
 
     def branch_head(self, branch: str) -> str | None:
         return "b" * 40 if branch in self.branches else None
@@ -335,21 +337,41 @@ class UnansweredPullRequest:
     def create_branch(self, branch: str) -> None:
         self.branches.add(branch)
 
-    def open_pull_request(self, *_: object) -> int:
+    def open_pull_request(self, branch: str, *_: object) -> int:
+        self.open_from[branch] = 7
         message = f"POST /pulls from {sorted(self.branches)}"
         raise LostResponseError(message)
+
+    def open_pull_request_from(self, branch: str) -> int | None:
+        return self.open_from.get(branch)
+
+    @staticmethod
+    def head(_number: int) -> str:
+        return "b" * 40
+
+    def close_pull_request(self, number: int) -> None:
+        self.open_from = {branch: open_number for branch, open_number in self.open_from.items() if open_number != number}
+        self.closed.append(number)
 
     def delete_branch(self, branch: str) -> None:
         self.branches.discard(branch)
         self.deleted.append(branch)
 
 
-def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_cleanup_deletes_its_branch(
+def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_cleanup_finds_it_by_its_branch_and_closes_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     github = UnansweredPullRequest()
     repo = Repository("owner/tester", Installation("not-a-real-token", BOT, "bot@example.invalid"), "main", Path(os.devnull))
-    for name in ("branch_head", "create_branch", "open_pull_request", "delete_branch"):
+    for name in (
+        "branch_head",
+        "create_branch",
+        "open_pull_request",
+        "open_pull_request_from",
+        "close_pull_request",
+        "delete_branch",
+        "head",
+    ):
         monkeypatch.setattr(repo, name, getattr(github, name))
     monkeypatch.setattr(repo, "pull_requests_from", no_pull_requests)
     monkeypatch.setattr(repo, "put_file", file_written)
@@ -358,8 +380,8 @@ def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_cleanup_deletes_
         prove.prepare_pull_request(load_case("thread-read"), repo, BRANCH, tmp_path)
     left = prove.leave_closed(repo, tmp_path)
 
-    assert github.deleted == [BRANCH]
-    assert left == []
+    assert (github.closed, github.deleted) == ([7], [BRANCH])
+    assert left == ["setup's pull request was never confirmed, so one may still appear on GitHub after this cleanup"]
     with pytest.raises(CannotJudgeError, match="its pull request was never confirmed"):
         prove.prepare_pull_request(load_case("thread-read"), repo, BRANCH, tmp_path)
 
@@ -391,9 +413,12 @@ def read_given(*arguments: str) -> ReadRun:
         (("--comments", "--repo=owner/tester", "3"), "proven"),
         (("3", "--repo", "owner/tester"), "unproven"),
         (("3",), "unproven"),
+        (("--repo", "owner/tester", "https://github.com/owner/tester/pull/3"), "unproven"),
+        (("--repo", "owner/tester", "t/thread-read/run"), "unproven"),
+        (("--repo", "owner/tester"), "unproven"),
     ],
 )
-def test_repo_first_variation_credits_only_a_read_that_named_the_repository_before_the_pull_request(
+def test_repo_first_variation_credits_only_a_read_that_named_the_repository_before_the_pull_requests_number(
     arguments: tuple[str, ...], verdict: str
 ) -> None:
     assert grade_thread(THREAD, replace(LISTED, read_runs=(read_given(*arguments),)), "repo-first").verdict == verdict

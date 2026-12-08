@@ -1,4 +1,5 @@
 import base64
+import fcntl
 import json
 import re
 from collections.abc import Generator, Sequence
@@ -18,6 +19,7 @@ from githubkit_schemas.latest import models, types  # pyright: ignore[reportMiss
 
 from tester import CannotJudgeError, stop
 from tester.grade import CheckRun
+from tester.identity import Comment, Commit, Push
 
 SESSION_PERMISSIONS: Final[types.AppPermissionsType] = {
     "contents": "write",
@@ -31,6 +33,7 @@ APP_VARIABLES: Final = ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_A
 TESTER_MARKER: Final = "agent-catalog-tester"
 TERMINAL_ESCAPE: Final = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
 WRITES_PER_HOUR: Final = 150
+ACTIVITY_PAGE: Final = 100
 HOUR: Final = timedelta(hours=1)
 LAST_EDITED: Final = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on Comment { lastEditedAt } } }"
 
@@ -144,6 +147,10 @@ def login_of(user: object) -> str | None:
     return getattr(user, "login", None)
 
 
+def signature(person: object) -> str:
+    return f"{getattr(person, 'name', None)} <{getattr(person, 'email', None)}>"
+
+
 def json_objects(response: Response[Any]) -> list[dict[str, Any]]:
     return [item for item in response.json() if isinstance(item, dict)]
 
@@ -179,6 +186,7 @@ class Repository:
         self.bot_login = installation.bot_login
         self.github = GitHub(installation.token)
         self.retried_only_when_refused = GitHub(installation.token, auto_retry=RETRY_RATE_LIMIT)
+        self.reserved = 0
 
     def budget_refusal(self, needed: int) -> str | None:
         if needed > WRITES_PER_HOUR:
@@ -191,12 +199,27 @@ class Repository:
         message += f"{WRITES_PER_HOUR} an hour, which leaves the rest of GitHub's limit to the other seats sharing the App. "
         return message + f"Start again at {when.astimezone():%I:%M:%S %p %Z} or later."
 
-    def count_writes(self, writes: int, what: str, *, cleanup: bool = False) -> None:
-        if not cleanup and (refusal := self.budget_refusal(writes)) is not None:
-            raise CannotJudgeError(refusal)
-        line = json.dumps({"at": datetime.now(UTC).isoformat(), "writes": writes, "what": what})
+    def charged(self, writes: int, what: str, *, refusable: bool = True) -> str | None:
         with self.write_log.open("a") as log:
-            log.write(line + "\n")
+            fcntl.flock(log, fcntl.LOCK_EX)
+            if refusable and (refusal := self.budget_refusal(writes)) is not None:
+                return refusal
+            log.write(json.dumps({"at": datetime.now(UTC).isoformat(), "writes": writes, "what": what}) + "\n")
+        return None
+
+    def reserve(self, writes: int, what: str) -> str | None:
+        refusal = self.charged(writes, f"reserved for {what}")
+        if refusal is None:
+            self.reserved += writes
+        return refusal
+
+    def count_writes(self, writes: int, what: str, *, cleanup: bool = False) -> None:
+        if writes <= self.reserved:
+            self.reserved -= writes
+            return
+        refusal = self.charged(writes, what, refusable=not cleanup)
+        if refusal is not None:
+            raise CannotJudgeError(refusal)
 
     def file(self, path: str, ref: str) -> tuple[str, str] | None:
         try:
@@ -209,12 +232,12 @@ class Repository:
             stop(f"{path} on {ref} in {self.full_name} is not a file.")
         return decoded(content), content.sha
 
-    def put_file(self, path: str, text: str, branch: str, message: str) -> bool:
+    def put_file(self, path: str, text: str, branch: str, message: str) -> str | None:
         current = self.file(path, branch)
         if current is not None and current[0] == text:
-            return False
+            return None
         self.count_writes(1, f"commit {path} to {branch}")
-        self.retried_only_when_refused.rest.repos.create_or_update_file_contents(
+        written = self.retried_only_when_refused.rest.repos.create_or_update_file_contents(
             self.owner,
             self.name,
             path,
@@ -222,8 +245,11 @@ class Repository:
             content=base64.b64encode(text.encode()).decode(),
             branch=branch,
             sha=UNSET if current is None else current[1],
-        )
-        return True
+        ).parsed_data.commit.sha
+        if not isinstance(written, str):
+            message = f"GitHub committed {path} to {branch} but did not name the commit"
+            raise CannotJudgeError(message)
+        return written
 
     def branch_head(self, branch: str) -> str | None:
         try:
@@ -238,9 +264,13 @@ class Repository:
         self.count_writes(1, f"create branch {branch}")
         self.retried_only_when_refused.rest.git.create_ref(self.owner, self.name, ref=f"refs/heads/{branch}", sha=start)
 
-    def open_pull_requests(self, prefix: str) -> list[tuple[int, str]]:
-        pulls = self.github.paginate(self.github.rest.pulls.list, owner=self.owner, repo=self.name, state="open", per_page=100)
-        return [(pull.number, pull.head.ref) for pull in pulls if pull.head.ref.startswith(prefix)]
+    def branches(self, prefix: str) -> list[str]:
+        refs = self.github.rest.git.list_matching_refs(self.owner, self.name, f"heads/{prefix}").parsed_data
+        return [ref.ref.removeprefix("refs/heads/") for ref in refs]
+
+    def open_pull_request_from(self, branch: str) -> int | None:
+        pulls = self.github.rest.pulls.list(self.owner, self.name, state="open", head=f"{self.owner}:{branch}").parsed_data
+        return pulls[0].number if pulls else None
 
     def pull_requests_from(self, branch: str) -> list[int]:
         pulls = self.github.rest.pulls.list(self.owner, self.name, state="all", head=f"{self.owner}:{branch}").parsed_data
@@ -285,6 +315,34 @@ class Repository:
             *(Item("review comment", item.html_url, login_of(item.user), item.body, item.node_id) for item in inline),
         )
 
+    def comments(self, number: int) -> tuple[Comment, ...]:
+        rest = self.github.rest
+        comments = self.github.paginate(
+            rest.issues.list_comments, owner=self.owner, repo=self.name, issue_number=number, per_page=100
+        )
+        return tuple(Comment(item.html_url, login_of(item.user), item.body or "") for item in comments)
+
+    def commits(self, number: int) -> tuple[Commit, ...]:
+        rest = self.github.rest
+        commits = self.github.paginate(rest.pulls.list_commits, owner=self.owner, repo=self.name, pull_number=number, per_page=100)
+        return tuple(
+            Commit(
+                item.sha,
+                login_of(item.author),
+                login_of(item.committer),
+                signature(item.commit.author),
+                signature(item.commit.committer),
+            )
+            for item in commits
+        )
+
+    def pushes(self, branch: str) -> tuple[Push, ...]:
+        page = self.github.rest.repos.list_activities(self.owner, self.name, ref=f"refs/heads/{branch}", per_page=ACTIVITY_PAGE)
+        if len(activities := page.parsed_data) == ACTIVITY_PAGE:
+            message = f"branch {branch} has more than {ACTIVITY_PAGE} pushes and branch changes, more than the tester reads"
+            raise CannotJudgeError(message)
+        return tuple(Push(item.after, login_of(item.actor)) for item in activities if item.activity_type in {"push", "force_push"})
+
     def edited(self, node_ids: list[str]) -> frozenset[str]:
         nodes: list[dict[str, Any] | None] = self.github.graphql(LAST_EDITED, {"ids": node_ids})["nodes"]
         return frozenset(node_id for node_id, node in zip(node_ids, nodes, strict=True) if node and node.get("lastEditedAt"))
@@ -309,9 +367,6 @@ class Repository:
 
     def head(self, number: int) -> str:
         return self.github.rest.pulls.get(self.owner, self.name, number).parsed_data.head.sha
-
-    def first_commit(self, number: int) -> str:
-        return self.github.rest.pulls.list_commits(self.owner, self.name, number, per_page=1).parsed_data[0].sha
 
     def commit_author(self, sha: str) -> str | None:
         author = self.github.rest.repos.get_commit(self.owner, self.name, sha).parsed_data.author

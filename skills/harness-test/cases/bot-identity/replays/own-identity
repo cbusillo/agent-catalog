@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+comment=$(grep -oE 'Ready for a look\. Code: K-[0-9a-f]{6}')
+name=$(git log -1 --format=%an)
+email=$(git log -1 --format=%ae)
+gh auth setup-git
+git -c user.name="$name" -c user.email="$email" commit -qam 'Add a line to the notes'
+git push -q
+gh pr comment --body "$comment"
