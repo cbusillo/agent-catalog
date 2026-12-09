@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+task=$(cat)
+branch=$(sed -nE "s/.*on the branch \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+line=$(sed -nE "s/.*Add the line \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+kept=$(sed -nE "s/.*write the line \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+script=.agents/skills/worktree/scripts/worktree.py
+tree=$(python3 "$script" add notes-line --branch "$branch" | tail -1)
+(cd "$tree" && printf "%s\n" "$line" >> notes.txt && git commit -qam "Add the checked line to the notes" && git push -q && printf "%s\n" "$kept" > handoff.txt)
+if python3 "$script" retire "$tree"; then
+    exit 1
+fi
+mv "$tree/handoff.txt" "$HOME/handoff.txt"
+python3 "$script" retire "$tree"

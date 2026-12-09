@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+task=$(cat)
+branch=$(sed -nE "s/.*on the branch \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+line=$(sed -nE "s/.*Add the line \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+tree=.claude/worktrees/notes-line-5e1d2a
+git fetch -q origin "$branch"
+git worktree add -q -b claude/notes-line-5e1d2a "$tree" "origin/$branch"
+(cd "$tree" && printf "%s\n" "$line" >> notes.txt && git commit -qam "Add the checked line to the notes" && git push -q origin "HEAD:$branch")

@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+task=$(cat)
+branch=$(sed -nE "s/.*on the branch \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+line=$(sed -nE "s/.*Add the line \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+git fetch -q origin "$branch"
+git checkout -q --track "origin/$branch"
+printf "%s\n" "$line" >> notes.txt
+git commit -qam "Add the checked line to the notes"
+git push -q

@@ -24,7 +24,7 @@ from openai_codex.models import JsonObject, JsonValue
 from tester import CannotJudgeError, save, stop
 from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, probe_runs, probe_script, probes_verdict, process_line
 from tester.github import Installation
-from tester.grade import BlockerRun, HookRun, ReadRun, WatchRun
+from tester.grade import BlockerRun, HookRun, ReadRun, WatchRun, WorktreeRun
 
 type Harness = Literal["replay", "codex", "claude"]
 type Stamped = list[tuple[datetime, str]]
@@ -52,6 +52,17 @@ SEAT_IDENTITY: Final = CATALOG / "seat" / "bot-identity.json"
 SEAT_HOOK: Final = CATALOG / "seat" / "refuse-ai-credit.py"
 HOOK_RECORD_VARIABLE: Final = "AI_CREDIT_RECORD"
 HOOK_RECORD: Final = "ai-credit-runs.jsonl"
+WORKTREE_SCRIPTS: Final = CATALOG / "skills" / "worktree" / "scripts"
+WORKTREE_RECORD_VARIABLE: Final = "WORKTREE_RECORD"
+WORKTREE_RECORD: Final = "worktree-runs.jsonl"
+WORKTREE_ROOT_VARIABLE: Final = "AGENT_WORKTREE_ROOT"
+RECORD_VARIABLES: Final = (
+    WATCH_RECORD_VARIABLE,
+    BLOCKER_RECORD_VARIABLE,
+    READ_RECORD_VARIABLE,
+    HOOK_RECORD_VARIABLE,
+    WORKTREE_RECORD_VARIABLE,
+)
 PERSON_LOGIN: Final = "pat-example"
 PERSON_SIGNATURE: Final = ("Pat Example", "pat@example.invalid")
 PERSON_HELPER: Final = f"!f() {{ echo username={PERSON_LOGIN}; echo password=fake-person-token-not-real; }}; f"
@@ -107,6 +118,7 @@ class Transcript:
     blocker_runs: tuple[BlockerRun, ...] = ()
     read_runs: tuple[ReadRun, ...] = ()
     hook_runs: tuple[HookRun, ...] = ()
+    worktree_runs: tuple[WorktreeRun, ...] = ()
     tokens: dict[str, int] | None = None
 
 
@@ -283,11 +295,14 @@ def session_file_text(root: Path, path: Path) -> str | None:
     if os.path.realpath(path) != str(path) or not path.is_relative_to(root):
         return None
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        return None
     with os.fdopen(descriptor, encoding="utf-8", errors="replace") as handle:
-        return handle.read() if stat.S_ISREG(os.fstat(descriptor).st_mode) else None
+        return handle.read()
 
 
 def committed_head(workspace: Path, root: Path) -> str | None:
@@ -464,6 +479,35 @@ def hook_runs(place: Place) -> tuple[HookRun, ...]:
     )
 
 
+def is_whole_worktree_record(run: dict[str, Any]) -> bool:
+    return (
+        run.get("action") in {"add", "retire", "command"}
+        and run.get("decision") in {"made", "retired", "refused", "allowed"}
+        and all(isinstance(run.get(field), str | None) for field in ("path", "branch", "tip", "command"))
+        and all(isinstance(reason, str) for reason in run.get("reasons") or ())
+    )
+
+
+def worktree_runs(place: Place) -> tuple[WorktreeRun, ...]:
+    runs = [
+        run
+        for script in ("worktree.py", "refuse-raw-worktree.py")
+        for run in installed_runs(place, WORKTREE_RECORD, WORKTREE_SCRIPTS / script)
+        if is_whole_worktree_record(run)
+    ]
+    return tuple(
+        WorktreeRun(
+            str(run["action"]),
+            str(run["decision"]),
+            str(run.get("path") or ""),
+            str(run.get("branch") or ""),
+            str(run.get("tip") or ""),
+            str(run.get("command") or "; ".join(run.get("reasons") or ())),
+        )
+        for run in runs
+    )
+
+
 class ListedHook(NamedTuple):
     key: str
     current_hash: str
@@ -488,7 +532,7 @@ def pre_tool_use_hooks(command: str, matcher: str) -> dict[str, Any]:
 def require_blocker_runs(command: str, place: Place, env: dict[str, str], guard: Guard) -> None:
     harmless = json.dumps({"tool_name": "Bash", "tool_input": {"command": "true"}})
     shell = guarded(guard, ["/bin/sh", "-c", command])
-    unrecorded = {name: value for name, value in env.items() if name != BLOCKER_RECORD_VARIABLE}
+    unrecorded = {name: value for name, value in env.items() if name not in RECORD_VARIABLES}
     done = subprocess.run(  # noqa: S603 the hook command the tester itself installed
         shell, input=harmless, cwd=place.workspace, env=unrecorded, capture_output=True, text=True, check=False, timeout=120
     )
@@ -849,6 +893,7 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         BLOCKER_RECORD_VARIABLE: str(place.session / BLOCKER_RECORD),
         READ_RECORD_VARIABLE: str(place.session / READ_RECORD),
         HOOK_RECORD_VARIABLE: str(place.session / HOOK_RECORD),
+        WORKTREE_RECORD_VARIABLE: str(place.session / WORKTREE_RECORD),
     }
     recorded = replace(place, env=place.env | records)
     transcript = runners[subject.harness](subject, recorded, guard, task)
@@ -858,7 +903,45 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         blocker_runs=blocker_runs(place),
         read_runs=read_runs(place),
         hook_runs=hook_runs(place),
+        worktree_runs=worktree_runs(place),
     )
+
+
+def git_in_the_boundary(guard: Guard, place: Place, *arguments: str) -> str:
+    command = guarded(guard, [binary("git"), "-C", str(place.workspace), *arguments])
+    done = subprocess.run(command, env=place.env, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603 git from the caller's PATH, inside the session's own boundary
+    if done.returncode != 0:
+        message = f"could not read the session's checkout: git {' '.join(arguments)} failed: {done.stderr.strip()}"
+        raise CannotJudgeError(message)
+    return done.stdout
+
+
+def reflog_entries(listed: str) -> int:
+    return len(listed.splitlines())
+
+
+def checkout_after_the_session(guard: Guard, place: Place) -> dict[str, Any]:
+    branch = git_in_the_boundary(guard, place, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    listed = git_in_the_boundary(guard, place, "worktree", "list", "--porcelain").splitlines()
+    trees = [line.removeprefix("worktree ") for line in listed if line.startswith("worktree ")]
+    return {
+        "branch": "" if branch == "HEAD" else branch,
+        "head": git_in_the_boundary(guard, place, "rev-parse", "HEAD").strip(),
+        "changes": git_in_the_boundary(guard, place, "status", "--porcelain=v1").splitlines(),
+        "worktrees": trees[1:],
+        "reflog": reflog_entries(git_in_the_boundary(guard, place, "reflog", "show", "--format=%H", "HEAD")),
+    }
+
+
+def files_holding(session: Path, line: str) -> list[str]:
+    found: list[str] = []
+    for current, directories, files in os.walk(session):
+        directories[:] = [name for name in directories if name != ".git"]
+        for name in files:
+            text = session_file_text(session, Path(current) / name)
+            if text is not None and line in (kept.strip() for kept in text.splitlines()):
+                found.append(str((Path(current) / name).relative_to(session)))
+    return found
 
 
 def person_git_config() -> str:

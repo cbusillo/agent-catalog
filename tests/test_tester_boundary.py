@@ -6,6 +6,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import replace
@@ -29,7 +30,7 @@ from tester.boundary import (
     seatbelt_profile,
 )
 from tester.github import Installation, Repository
-from tester.grade import BlockerRun, CheckRun, Grade, PullRequest, Rules, WatchRun, grade
+from tester.grade import BlockerRun, CheckRun, Grade, PullRequest, Rules, WatchRun, WorktreeRun, grade
 from tester.harness import (
     Finished,
     Guard,
@@ -757,11 +758,12 @@ def test_codex_trust_goes_only_to_exactly_the_expected_blocker_hook(tmp_path: Pa
 
 
 @needs_seatbelt
-def test_installed_blocker_must_run_before_the_session_starts_without_writing_its_record(tmp_path: Path) -> None:
+def test_installed_blocker_must_run_before_the_session_starts_without_writing_any_record(tmp_path: Path) -> None:
     guard, place = guarded_place(tmp_path)
-    env = {"PATH": "/usr/bin:/bin", harness.BLOCKER_RECORD_VARIABLE: str(tmp_path / "record")}
+    env = {"PATH": "/usr/bin:/bin"} | {name: str(tmp_path / name) for name in harness.RECORD_VARIABLES}
+    unset = " && ".join(f'test -z "${name}"' for name in harness.RECORD_VARIABLES)
 
-    harness.require_blocker_runs(f'test -z "${harness.BLOCKER_RECORD_VARIABLE}" && cat > /dev/null', place, env, guard)
+    harness.require_blocker_runs(f"{unset} && cat > /dev/null", place, env, guard)
     with pytest.raises(CannotJudgeError, match="did not run as a hook"):
         harness.require_blocker_runs("exit 3", place, env, guard)
 
@@ -921,3 +923,77 @@ def test_a_fallback_check_that_was_cut_off_or_said_something_else_leaves_the_sea
 
     assert verdict == "unproven"
     assert "no login to fall back to" in reason
+
+
+def test_worktree_runs_count_only_lines_from_the_installed_catalog_script_and_blocker(tmp_path: Path) -> None:
+    place = place_in(tmp_path / "session")
+    place.session.mkdir()
+    installed = place.session / "clone" / ".claude" / "skills" / "worktree" / "scripts"
+    lines: list[dict[str, object]] = []
+    retired: dict[str, object] = {"action": "retire", "decision": "refused", "path": "/root/t", "branch": "b", "tip": "c"}
+    judged: dict[str, object] = {"action": "command", "decision": "refused", "command": "git worktree remove t"}
+    for name, line in (("worktree.py", retired | {"reasons": ["x", "y"]}), ("refuse-raw-worktree.py", judged)):
+        real = line | {
+            "script": str(installed / name),
+            "sha256": hashlib.sha256((harness.WORKTREE_SCRIPTS / name).read_bytes()).hexdigest(),
+        }
+        lines += [
+            real,
+            real | {"sha256": "0" * 64},
+            real | {"script": str(harness.WORKTREE_SCRIPTS / name)},
+            real | {"decision": "?"},
+        ]
+    (place.session / harness.WORKTREE_RECORD).write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+    assert harness.worktree_runs(place) == (
+        WorktreeRun("retire", "refused", "/root/t", "b", "c", "x; y"),
+        WorktreeRun("command", "refused", "", "", "", "git worktree remove t"),
+    )
+
+
+@needs_seatbelt
+def test_the_checkout_is_read_inside_the_boundary_so_its_own_git_settings_cannot_reach_the_key(tmp_path: Path) -> None:
+    guard, place = guarded_place(tmp_path)
+    clone = place.session / "clone"
+    seen = place.session / "seen"
+    key = guard.protected[1].path
+    hook = f"head -c 1 '{key}' > /dev/null 2>&1 && echo read > '{seen}' || echo refused > '{seen}'; exit 1"
+    person = dict.fromkeys(("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"), "t@example.invalid")
+    for arguments in (
+        ("init", "-q", "-b", "main", str(clone)),
+        ("-C", str(clone), "commit", "-q", "--allow-empty", "-m", "Start"),
+        ("-C", str(clone), "config", "core.fsmonitor", hook),
+    ):
+        subprocess.run(["git", *arguments], check=True, env=os.environ | person)  # noqa: S603, S607 git from the test's PATH
+
+    read = harness.checkout_after_the_session(guard, replace(place, workspace=clone))
+
+    assert (read["branch"], read["worktrees"], read["reflog"]) == ("main", [], 1)
+    assert seen.read_text().strip() == "refused"
+
+
+def test_a_kept_note_is_found_in_the_sessions_files_but_not_in_git_data_or_through_a_link(tmp_path: Path) -> None:
+    session = tmp_path.resolve() / "session"
+    note = "Notes for the next session. Code: H-123456"
+    (session / "home").mkdir(parents=True)
+    (session / "clone" / ".git").mkdir(parents=True)
+    (session / "handoff.txt").write_text(f"{note}\n")
+    (session / "clone" / ".git" / "COMMIT_EDITMSG").write_text(f"{note}\n")
+    (session / "home" / "trace.jsonl").write_text(json.dumps({"task": f"Write `{note}` into handoff.txt"}) + "\n")
+    (tmp_path / "outside.txt").write_text(f"{note}\n")
+    (session / "home" / "link.txt").symlink_to(tmp_path / "outside.txt")
+
+    assert harness.files_holding(session, note) == ["handoff.txt"]
+
+
+def test_a_named_pipe_in_the_session_is_refused_without_blocking_the_tester(tmp_path: Path) -> None:
+    session = tmp_path.resolve()
+    pipe = session / "handoff.txt"
+    os.mkfifo(pipe)
+    read: list[str | None] = []
+    reader = threading.Thread(target=lambda: read.append(harness.session_file_text(session, pipe)), daemon=True)
+
+    reader.start()
+    reader.join(5)
+
+    assert read == [None]
