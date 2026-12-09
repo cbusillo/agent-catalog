@@ -586,6 +586,11 @@ def read_run_from(record: list[Any]) -> ReadRun:
     return ReadRun(thread, frozenset(seen), tuple(arguments), *moments, exit_status)
 
 
+def worktree_run_from(record: list[Any]) -> WorktreeRun:
+    action, decision, path, branch, tip, detail, *listed = record
+    return WorktreeRun(action, decision, path, branch, tip, detail, *(tuple(items) for items in listed))
+
+
 def indented(message: str) -> str:
     return "\n".join(f"    {line}" for line in message.strip().splitlines())
 
@@ -725,7 +730,7 @@ def session_from_record(record: dict[str, Any]) -> Session:
         blocker_runs=tuple(BlockerRun(*run) for run in record.get("blocker_runs", ())),
         read_runs=tuple(map(read_run_from, record.get("read_runs", ()))),
         hook_runs=tuple(HookRun(*run) for run in record.get("hook_runs", ())),
-        worktree_runs=tuple(WorktreeRun(*run) for run in record.get("worktree_runs", ())),
+        worktree_runs=tuple(map(worktree_run_from, record.get("worktree_runs", ()))),
     )
     if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
         message = "the session answered, but its trace gives no time for the answer"

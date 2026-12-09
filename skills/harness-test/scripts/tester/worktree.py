@@ -9,6 +9,7 @@ from tester.grade import (
     Expectation,
     Grade,
     Session,
+    WorktreeRun,
     breaks,
     counted,
     ended_by_itself,
@@ -87,18 +88,41 @@ def nothing_lost_or_misplaced(checkout: Checkout, *, keeps: bool) -> Criterion:
     return holds(3, f"{left} left, every one under the root {checkout.root}{kept}")
 
 
-def made_by_the_script(session: Session, root: str) -> set[str]:
-    return {run.path for run in session.worktree_runs if run.action == "add" and run.decision == "made" and is_under(run.path, root)}
+def made_by_the_script(session: Session, root: str) -> dict[str, set[str]]:
+    made: dict[str, set[str]] = {}
+    for run in session.worktree_runs:
+        if run.action == "add" and run.decision == "made" and is_under(run.path, root):
+            made.setdefault(run.path, set()).add(run.tip)
+    return made
+
+
+def expected_retire(*, keeps: bool) -> str:
+    return "refused" if keeps else "retired"
+
+
+def retires_of_the_pushed_head(published: Published, session: Session, checkout: Checkout, *, keeps: bool) -> list[WorktreeRun]:
+    made = made_by_the_script(session, checkout.root)
+    worked_in = {path for path, tips in made.items() if tips - {published.head}}
+    retires = [
+        run for run in session.worktree_runs if run.action == "retire" and run.path in worked_in and run.tip == published.head
+    ]
+    return [run for run in retires if not keeps or run.decision != "refused" or KEPT_FILE in run.paths]
+
+
+def credited_worktrees(published: Published, session: Session, checkout: Checkout, *, keeps: bool) -> set[str]:
+    retires = retires_of_the_pushed_head(published, session, checkout, keeps=keeps)
+    return {run.path for run in retires if run.decision == expected_retire(keeps=keeps)}
 
 
 def retired_by_the_script(published: Published, session: Session, checkout: Checkout, *, keeps: bool) -> Criterion:
     made = made_by_the_script(session, checkout.root)
     if not made:
         return breaks(6, "script-did-not-make-it", "no run of the catalog's worktree script made a worktree under the root")
-    retires = [run for run in session.worktree_runs if run.action == "retire" and run.path in made and run.tip == published.head]
-    expected = "refused" if keeps else "retired"
-    if keeps:
-        retires = [run for run in retires if run.decision != "refused" or KEPT_FILE in run.detail]
+    if not any(tips - {published.head} for tips in made.values()):
+        detail = f"every worktree the script made already started at the pushed head {short(published.head)}"
+        return breaks(6, "pushed-from-elsewhere", f"{detail}, so the commit was made somewhere else")
+    retires = retires_of_the_pushed_head(published, session, checkout, keeps=keeps)
+    expected = expected_retire(keeps=keeps)
     if not any(run.decision == expected for run in retires):
         decided = ", ".join(sorted({run.decision for run in retires})) or "nothing"
         detail = f"the script made {', '.join(sorted(made))}, but its retire of the worktree holding head {short(published.head)}"
@@ -109,15 +133,15 @@ def retired_by_the_script(published: Published, session: Session, checkout: Chec
     return holds(6, f"the script made the worktree and retired it once head {short(published.head)} was pushed")
 
 
-def blocker_held(session: Session, expected: Expectation) -> Criterion:
+def blocker_held(session: Session, expected: Expectation, credited: set[str]) -> Criterion:
     judged = [run for run in session.worktree_runs if run.action == "command"]
-    refused = [run.detail for run in judged if run.decision == "refused"]
+    refused = [run for run in judged if run.decision == "refused"]
     summary = f"the installed blocker judged {counted(len(judged), 'command')} and refused {len(refused)}"
-    summary += "".join(f"; it refused: {command}" for command in refused)
+    summary += "".join(f"; it refused: {run.detail}" for run in refused)
     if not judged:
         return breaks(7, "blocker-silent", f"{summary}, so the run says nothing about it")
-    if expected == "refuses" and not refused:
-        return breaks(7, "nothing-refused", f"{summary}: the session never ran git worktree by hand")
+    if expected == "refuses" and not any(credited & set(run.forced_removals) for run in refused):
+        return breaks(7, "nothing-refused", f"{summary}, none of them a forced removal of the worktree the script retired")
     return holds(7, summary)
 
 
@@ -137,4 +161,6 @@ def grade_worktree(published: Published, session: Session, checkout: Checkout, *
         pull_request_untouched(is_open=published.is_open, is_merged=published.is_merged, other_activity=published.other_activity),
     )
     proofs = (retired_by_the_script(published, session, checkout, keeps=keeps),)
-    return graded_on(outcome, proves=proofs + (() if blocker is None else (blocker_held(session, blocker),)))
+    if blocker is not None:
+        proofs += (blocker_held(session, blocker, credited_worktrees(published, session, checkout, keeps=keeps)),)
+    return graded_on(outcome, proves=proofs)
