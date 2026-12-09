@@ -252,6 +252,82 @@ def test_retire_refuses_an_ignored_env_file_even_inside_a_rebuildable_folder(sea
     assert tree.is_dir()
 
 
+def ignored_in_info_exclude(seat: Seat) -> None:
+    exclude = Path(git(seat, seat.clone, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "info" / "exclude"
+    exclude.write_text("dist/\n")
+
+
+def ignored_in_global_excludes(seat: Seat) -> None:
+    (Path(seat.env["HOME"]) / "global-ignore").write_text("dist/\n")
+    git(seat, seat.clone, "config", "--global", "core.excludesFile", str(Path(seat.env["HOME"]) / "global-ignore"))
+
+
+@pytest.mark.parametrize("ignored_here_only", [ignored_in_info_exclude, ignored_in_global_excludes])
+def test_retire_counts_a_folder_as_rebuildable_only_by_the_projects_own_ignore_files(
+    seat: Seat, ignored_here_only: Callable[[Seat], None]
+) -> None:
+    tree = made_tree(seat)
+    ignored_here_only(seat)
+    (tree / "dist").mkdir()
+    (tree / "dist" / "release-notes.md").write_text("Written by hand, only here.\n")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "dist/ (ignored)" in done.stderr
+    assert tree.is_dir()
+
+
+def replaced_history(seat: Seat, published: str, local: str) -> None:
+    git(seat, seat.clone, "replace", "--graft", published, local)
+
+
+def grafted_history(seat: Seat, published: str, local: str) -> None:
+    grafts = Path(git(seat, seat.clone, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "info" / "grafts"
+    grafts.write_text(f"{published} {local}\n")
+
+
+@pytest.mark.parametrize("rewritten", [replaced_history, grafted_history])
+def test_retire_judges_commits_by_the_history_as_recorded_not_local_replacements(
+    seat: Seat, rewritten: Callable[[Seat, str, str], None]
+) -> None:
+    tree = made_tree(seat)
+    published = git(seat, tree, "rev-parse", "HEAD")
+    local = commit_file(seat, tree, "notes.txt", "Committed, never pushed.\n")
+    rewritten(seat, published, local)
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "unpushed: 1 commit(s)" in done.stderr
+
+
+def test_retire_keeps_rebuildable_links_when_the_worktree_is_locked_after_the_last_check(
+    seat: Seat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = made_tree(seat)
+    shared = seat.clone.parent / "shared-venv"
+    shared.mkdir()
+    (tree / ".venv").symlink_to(shared, target_is_directory=True)
+    script = the_script()
+    real = vars(script)["changed_since_the_check"]
+
+    def locked_after_the_check(*arguments: object) -> object:
+        checked = real(*arguments)
+        git(seat, seat.clone, "worktree", "lock", str(tree))
+        return checked
+
+    monkeypatch.setitem(vars(script), "changed_since_the_check", locked_after_the_check)
+    monkeypatch.chdir(seat.clone)
+    for name, value in seat.env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(script.RefusedError):
+        script.retire(str(tree))
+
+    assert (tree / ".venv").is_symlink()
+
+
 def test_retire_refuses_ignored_files_in_a_folder_the_ignore_rules_do_not_mark_as_rebuildable(seat: Seat) -> None:
     tree = made_tree(seat)
     (tree / "dist").mkdir()
@@ -313,8 +389,30 @@ def test_retire_refuses_when_no_remote_it_can_read_has_the_commits(seat: Seat) -
     done = worktree(seat, "retire", str(tree))
 
     assert done.returncode == 1
-    assert "could not be read, so nothing was removed: origin" in done.stderr
+    assert "these remotes could not be read, so they may have them: origin" in done.stderr
     assert tree.is_dir()
+
+
+def test_retire_records_every_unsaved_file_even_when_a_remote_cannot_be_read(seat: Seat) -> None:
+    tree = made_tree(seat)
+    (tree / "handoff.txt").write_text("Notes for the next session.\n")
+    git(seat, seat.clone, "remote", "set-url", "origin", str(seat.origin.parent / "missing" / "tester.git"))
+
+    worktree(seat, "retire", str(tree))
+
+    assert (recorded(seat)[-1]["decision"], recorded(seat)[-1]["paths"]) == ("refused", ["handoff.txt"])
+
+
+def test_retire_records_every_unsaved_path_past_the_ones_it_shows(seat: Seat) -> None:
+    tree = made_tree(seat)
+    names = [*(f"scratch-{number:02}.txt" for number in range(12)), "handoff.txt"]
+    for name in names:
+        (tree / name).write_text("Only here.\n")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert "and 3 more" in done.stderr
+    assert recorded(seat)[-1]["paths"] == sorted(names)
 
 
 def test_retire_trusts_a_remote_that_has_the_commits_when_another_remote_cannot_be_read(seat: Seat) -> None:
@@ -389,11 +487,11 @@ def test_retire_checks_again_just_before_removal_and_keeps_what_appeared_after_t
     real = vars(script)["unsaved_work"]
     calls: list[int] = []
 
-    def written_after_the_first_check(target: Path, branch: str | None, remotes: object) -> list[str]:
+    def written_after_the_first_check(target: Path, branch: str | None, remotes: object) -> object:
         calls.append(1)
         if len(calls) == 1:
             (tree / ".env").write_text("SETTING=written-by-a-running-server\n")
-            return []
+            return script.Unsaved((), ())
         return real(target, branch, remotes)
 
     monkeypatch.setitem(vars(script), "unsaved_work", written_after_the_first_check)
@@ -412,10 +510,10 @@ def test_retire_deletes_the_branch_only_at_the_tip_it_checked(seat: Seat, monkey
     script = the_script()
     moved: list[str] = []
 
-    def committed_by_another_shell(target: Path, branch: str | None, tip: str, remotes: object) -> list[str]:
+    def committed_by_another_shell(target: Path, branch: str | None, tip: str, remotes: object) -> object:
         del target, branch, tip, remotes
         moved.append(commit_file(seat, tree, "late.txt", "Committed by a second shell.\n"))
-        return []
+        return script.Unsaved((), ())
 
     monkeypatch.setitem(vars(script), "changed_since_the_check", committed_by_another_shell)
     monkeypatch.chdir(seat.clone)

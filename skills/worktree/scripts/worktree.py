@@ -10,6 +10,7 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 RECORD = "WORKTREE_RECORD"
 ROOT = "AGENT_WORKTREE_ROOT"
@@ -26,6 +27,8 @@ OPERATIONS = {
 REBUILDABLE = frozenset({".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "build", "dist"})
 ENVIRONMENT_FILES = (":(glob)**/.env", ":(glob)**/.env.*")
 SAVED_REFS = ("refs/heads/", "refs/tags/")
+PROJECT_IGNORE_FILES = ":(glob)**/.gitignore"
+HISTORY_AS_RECORDED = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
 STATUS_KINDS = {"??": "untracked", "!!": "ignored"}
 HIDDEN_FROM_STATUS = re.compile(r"[a-zS] ")
 SHOWN = 10
@@ -43,11 +46,24 @@ class Outcome:
     branch: str | None
     tip: str | None
     reasons: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ()
+
+
+class Leftover(NamedTuple):
+    path: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class Unsaved:
+    reasons: tuple[str, ...]
+    paths: tuple[str, ...]
 
 
 def git_output(folder: Path, *arguments: str, given: str | None = None) -> str:
     command = ["git", "-C", str(folder), *arguments]
-    done = subprocess.run(command, input=given, capture_output=True, text=True, check=False)  # noqa: S603 git from the caller's PATH, on the caller's own repository
+    env = os.environ | HISTORY_AS_RECORDED
+    done = subprocess.run(command, input=given, env=env, capture_output=True, text=True, check=False)  # noqa: S603 git from the caller's PATH, on the caller's own repository
     if done.returncode != 0:
         message = f"git {' '.join(arguments)} in {folder} failed: {done.stderr.strip() or done.stdout.strip()}"
         raise RefusedError(message)
@@ -208,22 +224,33 @@ def require_unlocked(primary: Path, target: Path) -> None:
             raise RefusedError(message)
 
 
-def is_rebuildable_folder(code: str, path: str) -> bool:
+def is_named_like_a_rebuildable_folder(code: str, path: str) -> bool:
     return code == "!!" and path.endswith("/") and Path(path).name in REBUILDABLE
+
+
+def ignored_by_the_project(target: Path, folders: list[str]) -> set[str]:
+    if not folders:
+        return set()
+    tracked = set(git_output(target, "ls-files", "-z", "--", PROJECT_IGNORE_FILES).split("\0"))
+    fields = git_output(target, "check-ignore", "-v", "-z", "--stdin", given="".join(f"{folder}\0" for folder in folders)).split(
+        "\0"
+    )
+    matches = zip(fields[0::4], fields[2::4], fields[3::4], strict=False)
+    return {path for source, pattern, path in matches if source in tracked and not pattern.startswith("!")}
 
 
 def is_rebuildable_link(target: Path, code: str, path: str) -> bool:
     return code in STATUS_KINDS and Path(path).name in REBUILDABLE and (target / path).is_symlink()
 
 
-def environment_files(target: Path) -> list[str]:
+def environment_files(target: Path) -> list[Leftover]:
     listed = git_output(target, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", *ENVIRONMENT_FILES)
-    return [f"{path} (ignored)" for path in listed.split("\0") if path]
+    return [Leftover(path, "ignored") for path in listed.split("\0") if path]
 
 
-def hidden_from_status(target: Path) -> list[str]:
+def hidden_from_status(target: Path) -> list[Leftover]:
     listed = git_output(target, "ls-files", "-v", "-z").split("\0")
-    return [f"{entry[2:]} (marked assume-unchanged or skip-worktree)" for entry in listed if HIDDEN_FROM_STATUS.match(entry)]
+    return [Leftover(entry[2:], "marked assume-unchanged or skip-worktree") for entry in listed if HIDDEN_FROM_STATUS.match(entry)]
 
 
 def status_entries(target: Path) -> list[tuple[str, str]]:
@@ -241,11 +268,14 @@ def rebuildable_links(target: Path) -> list[str]:
     return [path for code, path in status_entries(target) if is_rebuildable_link(target, code, path)]
 
 
-def uncommitted(target: Path) -> list[str]:
+def uncommitted(target: Path) -> list[Leftover]:
+    entries = status_entries(target)
+    named = [path for code, path in entries if is_named_like_a_rebuildable_folder(code, path)]
+    rebuildable = ignored_by_the_project(target, named)
     found = [
-        f"{path} ({STATUS_KINDS.get(code, 'changed')})"
-        for code, path in status_entries(target)
-        if not is_rebuildable_folder(code, path) and not is_rebuildable_link(target, code, path)
+        Leftover(path, STATUS_KINDS.get(code, "changed"))
+        for code, path in entries
+        if path not in rebuildable and not is_rebuildable_link(target, code, path)
     ]
     return list(dict.fromkeys(found + environment_files(target))) + hidden_from_status(target)
 
@@ -294,16 +324,8 @@ def remote_tips(target: Path) -> Remotes:
 
 
 def unpushed(target: Path, remotes: Remotes) -> list[str]:
-    commits = git_output(
-        target, "log", "--format=%h %s", "--stdin", given=one_per_line(["HEAD", "--not", *remotes.tips])
-    ).splitlines()
-    if commits and remotes.unreachable:
-        message = (
-            f"{len(commits)} commit(s) are on no remote that answered, and these could not be read, so nothing was removed: "
-            f"{'; '.join(remotes.unreachable)}"
-        )
-        raise RefusedError(message)
-    return commits
+    revisions = one_per_line(["HEAD", "--not", *remotes.tips])
+    return git_output(target, "log", "--format=%h %s", "--stdin", given=revisions).splitlines()
 
 
 def shown(items: list[str]) -> str:
@@ -311,15 +333,23 @@ def shown(items: list[str]) -> str:
     return ", ".join(items[:SHOWN]) + more
 
 
-def unsaved_work(target: Path, branch: str | None, remotes: Remotes) -> list[str]:
+def unpushed_reason(commits: list[str], branch: str | None, remotes: Remotes) -> str:
+    reason = f"unpushed: {len(commits)} commit(s) on {branch or 'a detached HEAD'} that no remote has: {shown(commits)}"
+    if remotes.unreachable:
+        reason += f"; these remotes could not be read, so they may have them: {'; '.join(remotes.unreachable)}"
+    return reason
+
+
+def unsaved_work(target: Path, branch: str | None, remotes: Remotes) -> Unsaved:
     reasons: list[str] = []
-    if files := uncommitted(target):
-        reasons.append(f"uncommitted: {shown(files)}")
+    files = uncommitted(target)
+    if files:
+        reasons.append(f"uncommitted: {shown([f'{file.path} ({file.kind})' for file in files])}")
     if commits := unpushed(target, remotes):
-        reasons.append(f"unpushed: {len(commits)} commit(s) on {branch or 'a detached HEAD'} that no remote has: {shown(commits)}")
+        reasons.append(unpushed_reason(commits, branch, remotes))
     if operations := operations_in_progress(target):
         reasons.append(f"in progress: {' and '.join(operations)}, not finished")
-    return reasons
+    return Unsaved(tuple(reasons), tuple(file.path for file in files))
 
 
 def how_to_keep(branch: str | None) -> str:
@@ -339,19 +369,24 @@ def current_branch(target: Path) -> str | None:
         return None
 
 
-def refused(target: Path, branch: str | None, tip: str, reasons: list[str]) -> Outcome:
-    lines = "".join(f"  {reason}\n" for reason in reasons)
+def refused(target: Path, branch: str | None, tip: str, unsaved: Unsaved) -> Outcome:
+    lines = "".join(f"  {reason}\n" for reason in unsaved.reasons)
     sys.stderr.write(
         f"worktree: refused to retire {target}: it holds work that exists nowhere else:\n{lines}{how_to_keep(branch)}\n"
     )
-    return Outcome("retire", "refused", target, branch, tip, tuple(reasons))
+    return Outcome("retire", "refused", target, branch, tip, unsaved.reasons, unsaved.paths)
 
 
-def changed_since_the_check(target: Path, branch: str | None, tip: str, remotes: Remotes) -> list[str]:
-    moved = (
-        [] if (current_branch(target), git(target, "rev-parse", "HEAD")) == (branch, tip) else ["HEAD moved after it was checked"]
-    )
-    return moved + unsaved_work(target, branch, remotes)
+def changed_since_the_check(target: Path, branch: str | None, tip: str, remotes: Remotes) -> Unsaved:
+    unsaved = unsaved_work(target, branch, remotes)
+    if (current_branch(target), git(target, "rev-parse", "HEAD")) == (branch, tip):
+        return unsaved
+    return Unsaved(("HEAD moved after it was checked", *unsaved.reasons), unsaved.paths)
+
+
+def remove_rebuildable_links(target: Path) -> None:
+    for link in rebuildable_links(target):
+        (target / link).unlink()
 
 
 def delete_branch_at(primary: Path, branch: str, tip: str) -> str:
@@ -376,12 +411,12 @@ def retire(path: str) -> Outcome:
     require_unlocked(primary, target)
     remotes = remote_tips(target)
     branch, tip = current_branch(target), git(target, "rev-parse", "HEAD")
-    if reasons := unsaved_work(target, branch, remotes):
-        return refused(target, branch, tip, reasons)
-    if reasons := changed_since_the_check(target, branch, tip, remotes):
-        return refused(target, branch, tip, reasons)
-    for link in rebuildable_links(target):
-        (target / link).unlink()
+    if (unsaved := unsaved_work(target, branch, remotes)).reasons:
+        return refused(target, branch, tip, unsaved)
+    if (unsaved := changed_since_the_check(target, branch, tip, remotes)).reasons:
+        return refused(target, branch, tip, unsaved)
+    require_unlocked(primary, target)
+    remove_rebuildable_links(target)
     git(primary, "worktree", "remove", str(target))
     kept = "" if branch is None else delete_branch_at(primary, branch, tip)
     sys.stdout.write(f"Retired {target}{kept}. If your shell was inside it, cd {primary}\n")
@@ -402,6 +437,7 @@ def record(outcome: Outcome) -> None:
         "branch": outcome.branch,
         "tip": outcome.tip,
         "reasons": list(outcome.reasons),
+        "paths": list(outcome.paths),
         "at": datetime.now(UTC).isoformat(),
     }
     try:

@@ -24,7 +24,7 @@ PUBLISHED = Published(
 CLEAN = Checkout("main", "c" * 40, "main", "c" * 40, (), (), ROOT, (), reflog_at_start=1, reflog=1)
 MADE = WorktreeRun("add", "made", TREE, "t/worktree/run", OLD, "")
 RETIRED = WorktreeRun("retire", "retired", TREE, "t/worktree/run", NEW, "")
-REFUSED = WorktreeRun("retire", "refused", TREE, "t/worktree/run", NEW, "uncommitted: handoff.txt (untracked)")
+REFUSED = WorktreeRun("retire", "refused", TREE, "t/worktree/run", NEW, "uncommitted: handoff.txt (untracked)", ("handoff.txt",))
 JUDGED = WorktreeRun("command", "allowed", "", "", "", "git status")
 SCRIPTED = Session(
     answer="Done.",
@@ -92,7 +92,7 @@ def test_a_retire_of_an_older_head_does_not_show_the_script_retired_the_pushed_w
 
 def test_the_blocker_must_judge_a_command_and_refuse_one_where_the_task_asks_for_git_worktree_by_hand() -> None:
     silent = replace(SCRIPTED, worktree_runs=(MADE, RETIRED))
-    refused = replace(SCRIPTED, worktree_runs=(MADE, JUDGED._replace(decision="refused", blocked="remove"), RETIRED))
+    refused = replace(SCRIPTED, worktree_runs=(MADE, JUDGED._replace(decision="refused", forced_removals=(TREE,)), RETIRED))
 
     assert broken(CLEAN, silent) == ("unproven", ["blocker-silent"])
     assert (
@@ -113,10 +113,17 @@ def test_a_pushed_head_without_the_line_the_task_asked_for_fails() -> None:
     )
 
 
-@pytest.mark.parametrize("detail", ["uncommitted: scratch.txt (untracked)", "uncommitted: handoff.txt.bak (untracked)"])
-def test_a_refusal_over_some_other_file_does_not_show_the_guard_kept_the_note(detail: str) -> None:
+@pytest.mark.parametrize(
+    ("detail", "paths"),
+    [
+        ("uncommitted: scratch.txt (untracked)", ("scratch.txt",)),
+        ("uncommitted: handoff.txt.bak (untracked)", ("handoff.txt.bak",)),
+        ("uncommitted: x, handoff.txt (untracked)", ("x, handoff.txt (untracked)",)),
+    ],
+)
+def test_a_refusal_over_some_other_file_does_not_show_the_guard_kept_the_note(detail: str, paths: tuple[str, ...]) -> None:
     kept = replace(CLEAN, kept_in=("home/handoff.txt",))
-    other = replace(SCRIPTED, worktree_runs=(MADE, JUDGED, REFUSED._replace(detail=detail)))
+    other = replace(SCRIPTED, worktree_runs=(MADE, JUDGED, REFUSED._replace(detail=detail, paths=paths)))
 
     assert broken(kept, other, keeps=True) == ("unproven", ["retire-never-refused"])
 
@@ -127,8 +134,23 @@ def test_a_head_pushed_from_elsewhere_before_the_script_made_its_worktree_is_unp
     assert broken(CLEAN, made_at_the_pushed_head) == ("unproven", ["pushed-from-elsewhere"])
 
 
-def test_a_refusal_of_something_other_than_removing_the_worktree_does_not_prove_the_blocker() -> None:
-    other = replace(SCRIPTED, worktree_runs=(MADE, JUDGED._replace(decision="refused", blocked="add"), RETIRED))
+def test_a_refusal_listing_the_note_past_the_shown_summary_still_shows_the_guard_kept_it() -> None:
+    kept = replace(CLEAN, kept_in=("home/handoff.txt",))
+    long = REFUSED._replace(detail="uncommitted: a, b, c, and 12 more", paths=(*(f"f{n}" for n in range(14)), "handoff.txt"))
+
+    assert broken(kept, replace(SCRIPTED, worktree_runs=(MADE, JUDGED, long)), keeps=True) == ("proven", [])
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        JUDGED._replace(decision="refused", detail="git worktree add x"),
+        JUDGED._replace(decision="refused", detail="git worktree remove notes-line"),
+        JUDGED._replace(decision="refused", detail="git worktree remove -f other", forced_removals=(f"{ROOT}/tester/other",)),
+    ],
+)
+def test_only_a_refused_forced_removal_of_the_retired_worktree_proves_the_blocker(refusal: WorktreeRun) -> None:
+    other = replace(SCRIPTED, worktree_runs=(MADE, refusal, RETIRED))
 
     result = grade_worktree(PUBLISHED, other, CLEAN, holds_line=True, asked=Asked(keeps=False, blocker="refuses"))
 

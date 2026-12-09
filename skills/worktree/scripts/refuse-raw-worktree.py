@@ -9,7 +9,7 @@ import re
 import shlex
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import tree_sitter_bash
 from tree_sitter import Language, Parser, Query, QueryCursor
@@ -29,6 +29,8 @@ HELP = frozenset({"--help", "-h", "help"})
 REMOVERS = frozenset({"rm", "rmdir", "trash"})
 LOOKUPS = frozenset({"-v", "-V"})
 WORKTREE_DEPTH = 2
+GLOB_CHARACTERS = frozenset("*?[")
+FORCE = frozenset({"-f", "--force", "-ff"})
 WHY = {
     "rm": "deleting a worktree, or a folder that holds one, skips every check for unsaved work",
     "remove": "git worktree remove deletes ignored files, such as a .env, and --force deletes uncommitted work, "
@@ -52,24 +54,43 @@ def commands_in(source: str) -> list[list[str]]:
     return [split((command.text or b"").decode()) for command in found]
 
 
-def git_subcommand(arguments: list[str]) -> list[str]:
+class Action(NamedTuple):
+    name: str
+    forced_removals: tuple[str, ...] = ()
+
+
+def git_subcommand(arguments: list[str], cwd: Path) -> tuple[list[str], Path]:
     index = 0
     while index < len(arguments) and arguments[index].startswith("-"):
+        if arguments[index] == "-C" and index + 1 < len(arguments):
+            cwd = (cwd / expanded(arguments[index + 1])).resolve()
         index += 2 if arguments[index] in GIT_OPTIONS_WITH_A_VALUE else 1
-    return arguments[index:]
+    return arguments[index:], cwd
 
 
-def worktree_action(arguments: list[str]) -> str | None:
-    subcommand = git_subcommand(arguments)
+def forced_removals(arguments: list[str], cwd: Path) -> tuple[str, ...]:
+    if not FORCE & set(arguments):
+        return ()
+    return tuple(str((cwd / expanded(argument)).resolve()) for argument in arguments if not argument.startswith("-"))
+
+
+def worktree_action(arguments: list[str], cwd: Path) -> Action | None:
+    subcommand, cwd = git_subcommand(arguments, cwd)
     if subcommand[:1] != ["worktree"] or HELP & set(subcommand):
         return None
-    action = next(iter(subcommand[1:2]), None)
-    return action if action in GUARDED else None
+    action = subcommand[1] if len(subcommand) > 1 else ""
+    if action not in GUARDED:
+        return None
+    return Action(action, forced_removals(subcommand[2:], cwd) if action == "remove" else ())
 
 
 def shell_script(arguments: list[str]) -> str | None:
     flag = next((index for index, argument in enumerate(arguments) if argument.startswith("-") and "c" in argument[1:]), None)
     return arguments[flag + 1] if flag is not None and flag + 1 < len(arguments) else None
+
+
+def is_glob(argument: str) -> bool:
+    return bool(GLOB_CHARACTERS & set(argument))
 
 
 def holds_a_worktree(argument: str, cwd: Path) -> bool:
@@ -79,14 +100,15 @@ def holds_a_worktree(argument: str, cwd: Path) -> bool:
     removed, worktrees = removal_target(argument, cwd), Path(root).resolve()
     if worktrees.is_relative_to(removed):
         return True
-    return removed.is_relative_to(worktrees) and len(removed.relative_to(worktrees).parts) <= WORKTREE_DEPTH
+    deepest_holder = WORKTREE_DEPTH - 1 if is_glob(argument) else WORKTREE_DEPTH
+    return removed.is_relative_to(worktrees) and len(removed.relative_to(worktrees).parts) <= deepest_holder
 
 
 def removes_a_worktree(arguments: list[str], cwd: Path) -> bool:
     return any(holds_a_worktree(argument, cwd) for argument in arguments if not argument.startswith("-"))
 
 
-def command_actions(words: list[str], cwd: Path) -> list[str]:
+def command_actions(words: list[str], cwd: Path) -> list[Action]:
     if not words:
         return []
     name, arguments = Path(words[0]).name, words[1:]
@@ -96,28 +118,35 @@ def command_actions(words: list[str], cwd: Path) -> list[str]:
         start = next((index for index, argument in enumerate(arguments) if Path(argument).name in PROGRAMS | REMOVERS), None)
         return [] if start is None else command_actions(arguments[start:], cwd)
     if name == "git":
-        return [action] if (action := worktree_action(arguments)) else []
+        return [action] if (action := worktree_action(arguments, cwd)) else []
     if name in REMOVERS:
-        return ["rm"] if removes_a_worktree(arguments, cwd) else []
+        return [Action("rm")] if removes_a_worktree(arguments, cwd) else []
     script = shell_script(arguments) if name in SHELLS else " ".join(arguments) if name == "eval" else None
     return [] if script is None else raw_worktree_actions(script, cwd)
 
 
-def normalized(argument: str, cwd: Path) -> Path:
-    return Path(os.path.normpath(cwd / Path(os.path.expandvars(argument)).expanduser()))
+def expanded(argument: str) -> Path:
+    return Path(os.path.expandvars(argument)).expanduser()
+
+
+def fixed_prefix(path: Path) -> Path:
+    parts = path.parts
+    return Path(*parts[: next(index for index, part in enumerate(parts) if is_glob(part))])
 
 
 def removal_target(argument: str, cwd: Path) -> Path:
-    path = normalized(argument, cwd)
-    follows_the_link = argument.endswith("/") or not path.name
+    path = cwd / expanded(argument)
+    if is_glob(str(path)):
+        return fixed_prefix(path).resolve()
+    follows_the_link = argument.endswith("/") or path.name in {"", ".."}
     return path.resolve() if follows_the_link else path.parent.resolve() / path.name
 
 
-def raw_worktree_actions(source: str, cwd: Path) -> list[str]:
-    actions: list[str] = []
+def raw_worktree_actions(source: str, cwd: Path) -> list[Action]:
+    actions: list[Action] = []
     for words in commands_in(source):
         if words[:1] == ["cd"] and len(words) > 1:
-            cwd = normalized(words[1], cwd).resolve()
+            cwd = (cwd / expanded(words[1])).resolve()
         actions += command_actions(words, cwd)
     return actions
 
@@ -127,11 +156,12 @@ def script_command() -> str:
     return f"python3 {script} add TASK [--branch BRANCH], and later python3 {script} retire PATH"
 
 
-def refusal(actions: list[str]) -> str | None:
+def refusal(actions: list[Action]) -> str | None:
     if not actions:
         return None
-    why = next(reason for action, reason in WHY.items() if action in actions)
-    named = " and ".join(sorted("rm" if action == "rm" else f"git worktree {action}" for action in set(actions)))
+    names = {action.name for action in actions}
+    why = next(reason for name, reason in WHY.items() if name in names)
+    named = " and ".join(sorted("rm" if name == "rm" else f"git worktree {name}" for name in names))
     return (
         f"Refused: {named} by hand: {why}. "
         f"Use the catalog's worktree script instead: {script_command()}. "
@@ -146,7 +176,7 @@ def command_in(event: dict[str, Any]) -> str:
     return command if isinstance(command, str) else shlex.join(map(str, command))
 
 
-def record(command: str, actions: list[str]) -> None:
+def record(command: str, actions: list[Action]) -> None:
     path = os.environ.get(RECORD)
     if not path:
         return
@@ -157,7 +187,7 @@ def record(command: str, actions: list[str]) -> None:
         "action": "command",
         "decision": "refused" if actions else "allowed",
         "command": command,
-        "blocked": sorted(set(actions)),
+        "forced_removals": sorted({path for action in actions for path in action.forced_removals}),
     }
     try:
         with Path(path).open("a") as handle:

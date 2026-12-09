@@ -78,7 +78,8 @@ class WorktreeRun(NamedTuple):
     branch: str
     tip: str
     detail: str
-    blocked: str = ""
+    paths: tuple[str, ...] = ()
+    forced_removals: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

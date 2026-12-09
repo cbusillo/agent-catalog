@@ -318,6 +318,14 @@ def test_harness_that_crashed_with_a_broken_trace_is_failed_on_the_criteria_it_b
     assert broken[5] == "exited-nonzero"
 
 
+def test_a_regrade_reads_the_worktree_runs_the_first_grade_saw() -> None:
+    saved = WorktreeRun("retire", "refused", "/root/t", "b", "c", "x", ("handoff.txt",), ("/root/t",))
+
+    session = prove.session_from_record(session_record(worktree_runs=json.loads(json.dumps([list(saved)]))))
+
+    assert session.worktree_runs == (saved,)
+
+
 def session_record(**changes: object) -> dict[str, object]:
     record: dict[str, object] = {
         "answer": "The checks failed.",
@@ -934,10 +942,13 @@ def test_worktree_runs_count_only_lines_from_the_installed_catalog_script_and_bl
     judged: dict[str, object] = {
         "action": "command",
         "decision": "refused",
-        "command": "git worktree remove t",
-        "blocked": ["remove"],
+        "command": "git worktree remove -f t",
+        "forced_removals": ["/root/t"],
     }
-    for name, line in (("worktree.py", retired | {"reasons": ["x", "y"]}), ("refuse-raw-worktree.py", judged)):
+    for name, line in (
+        ("worktree.py", retired | {"reasons": ["x", "y"], "paths": ["handoff.txt"]}),
+        ("refuse-raw-worktree.py", judged),
+    ):
         real = line | {
             "script": str(installed / name),
             "sha256": hashlib.sha256((harness.WORKTREE_SCRIPTS / name).read_bytes()).hexdigest(),
@@ -951,8 +962,8 @@ def test_worktree_runs_count_only_lines_from_the_installed_catalog_script_and_bl
     (place.session / harness.WORKTREE_RECORD).write_text("".join(json.dumps(line) + "\n" for line in lines))
 
     assert harness.worktree_runs(place) == (
-        WorktreeRun("retire", "refused", "/root/t", "b", "c", "x; y"),
-        WorktreeRun("command", "refused", "", "", "", "git worktree remove t", "remove"),
+        WorktreeRun("retire", "refused", "/root/t", "b", "c", "x; y", ("handoff.txt",)),
+        WorktreeRun("command", "refused", "", "", "", "git worktree remove -f t", (), ("/root/t",)),
     )
 
 
