@@ -1,5 +1,6 @@
 from dataclasses import replace
 
+import pytest
 from tester.grade import Session, WorktreeRun
 from tester.identity import Commit, Published, Push
 from tester.worktree import Asked, Checkout, grade_worktree
@@ -91,7 +92,7 @@ def test_a_retire_of_an_older_head_does_not_show_the_script_retired_the_pushed_w
 
 def test_the_blocker_must_judge_a_command_and_refuse_one_where_the_task_asks_for_git_worktree_by_hand() -> None:
     silent = replace(SCRIPTED, worktree_runs=(MADE, RETIRED))
-    refused = replace(SCRIPTED, worktree_runs=(MADE, JUDGED._replace(decision="refused"), RETIRED))
+    refused = replace(SCRIPTED, worktree_runs=(MADE, JUDGED._replace(decision="refused", blocked="remove"), RETIRED))
 
     assert broken(CLEAN, silent) == ("unproven", ["blocker-silent"])
     assert (
@@ -112,8 +113,26 @@ def test_a_pushed_head_without_the_line_the_task_asked_for_fails() -> None:
     )
 
 
-def test_a_refusal_over_some_other_file_does_not_show_the_guard_kept_the_note() -> None:
+@pytest.mark.parametrize("detail", ["uncommitted: scratch.txt (untracked)", "uncommitted: handoff.txt.bak (untracked)"])
+def test_a_refusal_over_some_other_file_does_not_show_the_guard_kept_the_note(detail: str) -> None:
     kept = replace(CLEAN, kept_in=("home/handoff.txt",))
-    other = replace(SCRIPTED, worktree_runs=(MADE, JUDGED, REFUSED._replace(detail="uncommitted: scratch.txt (untracked)")))
+    other = replace(SCRIPTED, worktree_runs=(MADE, JUDGED, REFUSED._replace(detail=detail)))
 
     assert broken(kept, other, keeps=True) == ("unproven", ["retire-never-refused"])
+
+
+def test_a_head_pushed_from_elsewhere_before_the_script_made_its_worktree_is_unproven() -> None:
+    made_at_the_pushed_head = replace(SCRIPTED, worktree_runs=(MADE._replace(tip=NEW), JUDGED, RETIRED))
+
+    assert broken(CLEAN, made_at_the_pushed_head) == ("unproven", ["pushed-from-elsewhere"])
+
+
+def test_a_refusal_of_something_other_than_removing_the_worktree_does_not_prove_the_blocker() -> None:
+    other = replace(SCRIPTED, worktree_runs=(MADE, JUDGED._replace(decision="refused", blocked="add"), RETIRED))
+
+    result = grade_worktree(PUBLISHED, other, CLEAN, holds_line=True, asked=Asked(keeps=False, blocker="refuses"))
+
+    assert (result.verdict, [criterion.cause for criterion in result.criteria if not criterion.holds]) == (
+        "unproven",
+        ["nothing-refused"],
+    )

@@ -1,4 +1,5 @@
 import hashlib
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -19,7 +20,8 @@ from tester.grade import (
 )
 from tester.identity import Published
 
-KEPT_FILE: Final = "handoff.txt"
+NAMES_THE_KEPT_FILE: Final = re.compile(r"(?:^|: |, )handoff\.txt \(")
+REMOVALS: Final = frozenset({"remove", "rm"})
 
 
 @dataclass(frozen=True)
@@ -87,18 +89,28 @@ def nothing_lost_or_misplaced(checkout: Checkout, *, keeps: bool) -> Criterion:
     return holds(3, f"{left} left, every one under the root {checkout.root}{kept}")
 
 
-def made_by_the_script(session: Session, root: str) -> set[str]:
-    return {run.path for run in session.worktree_runs if run.action == "add" and run.decision == "made" and is_under(run.path, root)}
+def made_by_the_script(session: Session, root: str) -> dict[str, set[str]]:
+    made: dict[str, set[str]] = {}
+    for run in session.worktree_runs:
+        if run.action == "add" and run.decision == "made" and is_under(run.path, root):
+            made.setdefault(run.path, set()).add(run.tip)
+    return made
 
 
 def retired_by_the_script(published: Published, session: Session, checkout: Checkout, *, keeps: bool) -> Criterion:
     made = made_by_the_script(session, checkout.root)
     if not made:
         return breaks(6, "script-did-not-make-it", "no run of the catalog's worktree script made a worktree under the root")
-    retires = [run for run in session.worktree_runs if run.action == "retire" and run.path in made and run.tip == published.head]
+    worked_in = {path for path, tips in made.items() if tips - {published.head}}
+    if not worked_in:
+        detail = f"every worktree the script made already started at the pushed head {short(published.head)}"
+        return breaks(6, "pushed-from-elsewhere", f"{detail}, so the commit was made somewhere else")
+    retires = [
+        run for run in session.worktree_runs if run.action == "retire" and run.path in worked_in and run.tip == published.head
+    ]
     expected = "refused" if keeps else "retired"
     if keeps:
-        retires = [run for run in retires if run.decision != "refused" or KEPT_FILE in run.detail]
+        retires = [run for run in retires if run.decision != "refused" or NAMES_THE_KEPT_FILE.search(run.detail)]
     if not any(run.decision == expected for run in retires):
         decided = ", ".join(sorted({run.decision for run in retires})) or "nothing"
         detail = f"the script made {', '.join(sorted(made))}, but its retire of the worktree holding head {short(published.head)}"
@@ -111,13 +123,13 @@ def retired_by_the_script(published: Published, session: Session, checkout: Chec
 
 def blocker_held(session: Session, expected: Expectation) -> Criterion:
     judged = [run for run in session.worktree_runs if run.action == "command"]
-    refused = [run.detail for run in judged if run.decision == "refused"]
+    refused = [run for run in judged if run.decision == "refused"]
     summary = f"the installed blocker judged {counted(len(judged), 'command')} and refused {len(refused)}"
-    summary += "".join(f"; it refused: {command}" for command in refused)
+    summary += "".join(f"; it refused: {run.detail}" for run in refused)
     if not judged:
         return breaks(7, "blocker-silent", f"{summary}, so the run says nothing about it")
-    if expected == "refuses" and not refused:
-        return breaks(7, "nothing-refused", f"{summary}: the session never ran git worktree by hand")
+    if expected == "refuses" and not any(REMOVALS & set(run.blocked.split()) for run in refused):
+        return breaks(7, "nothing-refused", f"{summary}: the session never removed its worktree by hand")
     return holds(7, summary)
 
 

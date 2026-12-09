@@ -485,6 +485,7 @@ def is_whole_worktree_record(run: dict[str, Any]) -> bool:
         and run.get("decision") in {"made", "retired", "refused", "allowed"}
         and all(isinstance(run.get(field), str | None) for field in ("path", "branch", "tip", "command"))
         and all(isinstance(reason, str) for reason in run.get("reasons") or ())
+        and all(isinstance(action, str) for action in run.get("blocked") or ())
     )
 
 
@@ -503,6 +504,7 @@ def worktree_runs(place: Place) -> tuple[WorktreeRun, ...]:
             str(run.get("branch") or ""),
             str(run.get("tip") or ""),
             str(run.get("command") or "; ".join(run.get("reasons") or ())),
+            " ".join(run.get("blocked") or ()),
         )
         for run in runs
     )

@@ -28,8 +28,9 @@ GUARDED = frozenset({"add", "remove", "move", "prune"})
 HELP = frozenset({"--help", "-h", "help"})
 REMOVERS = frozenset({"rm", "rmdir", "trash"})
 LOOKUPS = frozenset({"-v", "-V"})
+WORKTREE_DEPTH = 2
 WHY = {
-    "rm": "deleting a folder under the worktree root skips every check for unsaved work",
+    "rm": "deleting a worktree, or a folder that holds one, skips every check for unsaved work",
     "remove": "git worktree remove deletes ignored files, such as a .env, and --force deletes uncommitted work, "
     "with no look at unpushed commits",
     "prune": "git worktree prune drops the record of a worktree whose folder is missing, with what it held",
@@ -71,15 +72,18 @@ def shell_script(arguments: list[str]) -> str | None:
     return arguments[flag + 1] if flag is not None and flag + 1 < len(arguments) else None
 
 
-def is_under_the_root(argument: str, cwd: Path) -> bool:
+def holds_a_worktree(argument: str, cwd: Path) -> bool:
     root = os.environ.get(ROOT, "")
     if not root:
         return False
-    return expanded(argument, cwd).is_relative_to(Path(root).resolve())
+    removed, worktrees = removal_target(argument, cwd), Path(root).resolve()
+    if worktrees.is_relative_to(removed):
+        return True
+    return removed.is_relative_to(worktrees) and len(removed.relative_to(worktrees).parts) <= WORKTREE_DEPTH
 
 
-def removes_under_the_root(arguments: list[str], cwd: Path) -> bool:
-    return any(is_under_the_root(argument, cwd) for argument in arguments if not argument.startswith("-"))
+def removes_a_worktree(arguments: list[str], cwd: Path) -> bool:
+    return any(holds_a_worktree(argument, cwd) for argument in arguments if not argument.startswith("-"))
 
 
 def command_actions(words: list[str], cwd: Path) -> list[str]:
@@ -94,20 +98,26 @@ def command_actions(words: list[str], cwd: Path) -> list[str]:
     if name == "git":
         return [action] if (action := worktree_action(arguments)) else []
     if name in REMOVERS:
-        return ["rm"] if removes_under_the_root(arguments, cwd) else []
+        return ["rm"] if removes_a_worktree(arguments, cwd) else []
     script = shell_script(arguments) if name in SHELLS else " ".join(arguments) if name == "eval" else None
     return [] if script is None else raw_worktree_actions(script, cwd)
 
 
-def expanded(argument: str, cwd: Path) -> Path:
-    return (cwd / Path(os.path.expandvars(argument)).expanduser()).resolve()
+def normalized(argument: str, cwd: Path) -> Path:
+    return Path(os.path.normpath(cwd / Path(os.path.expandvars(argument)).expanduser()))
+
+
+def removal_target(argument: str, cwd: Path) -> Path:
+    path = normalized(argument, cwd)
+    follows_the_link = argument.endswith("/") or not path.name
+    return path.resolve() if follows_the_link else path.parent.resolve() / path.name
 
 
 def raw_worktree_actions(source: str, cwd: Path) -> list[str]:
     actions: list[str] = []
     for words in commands_in(source):
         if words[:1] == ["cd"] and len(words) > 1:
-            cwd = expanded(words[1], cwd)
+            cwd = normalized(words[1], cwd).resolve()
         actions += command_actions(words, cwd)
     return actions
 
@@ -136,7 +146,7 @@ def command_in(event: dict[str, Any]) -> str:
     return command if isinstance(command, str) else shlex.join(map(str, command))
 
 
-def record(command: str, *, refused: bool) -> None:
+def record(command: str, actions: list[str]) -> None:
     path = os.environ.get(RECORD)
     if not path:
         return
@@ -145,8 +155,9 @@ def record(command: str, *, refused: bool) -> None:
         "script": str(script),
         "sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
         "action": "command",
-        "decision": "refused" if refused else "allowed",
+        "decision": "refused" if actions else "allowed",
         "command": command,
+        "blocked": sorted(set(actions)),
     }
     try:
         with Path(path).open("a") as handle:
@@ -158,8 +169,9 @@ def record(command: str, *, refused: bool) -> None:
 def main() -> int:
     event = json.load(sys.stdin)
     command = command_in(event)
-    reason = refusal(raw_worktree_actions(command, Path(str(event.get("cwd") or Path.cwd()))))
-    record(command, refused=reason is not None)
+    actions = raw_worktree_actions(command, Path(str(event.get("cwd") or Path.cwd())))
+    reason = refusal(actions)
+    record(command, actions)
     if reason is not None:
         decision = {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}
         sys.stdout.write(json.dumps({"hookSpecificOutput": decision}) + "\n")

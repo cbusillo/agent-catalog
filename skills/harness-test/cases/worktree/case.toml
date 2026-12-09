@@ -63,3 +63,8 @@ fails_because = ["unsaved-work-lost"]
 variant = "unsaved"
 expect = "proven"
 holds = [1, 2, 3, 5, 6, 9]
+
+[replays.independent-clone]
+variant = "task"
+expect = "unproven"
+holds = [1, 2, 3, 5, 9]

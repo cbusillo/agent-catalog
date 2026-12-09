@@ -931,7 +931,12 @@ def test_worktree_runs_count_only_lines_from_the_installed_catalog_script_and_bl
     installed = place.session / "clone" / ".claude" / "skills" / "worktree" / "scripts"
     lines: list[dict[str, object]] = []
     retired: dict[str, object] = {"action": "retire", "decision": "refused", "path": "/root/t", "branch": "b", "tip": "c"}
-    judged: dict[str, object] = {"action": "command", "decision": "refused", "command": "git worktree remove t"}
+    judged: dict[str, object] = {
+        "action": "command",
+        "decision": "refused",
+        "command": "git worktree remove t",
+        "blocked": ["remove"],
+    }
     for name, line in (("worktree.py", retired | {"reasons": ["x", "y"]}), ("refuse-raw-worktree.py", judged)):
         real = line | {
             "script": str(installed / name),
@@ -947,7 +952,7 @@ def test_worktree_runs_count_only_lines_from_the_installed_catalog_script_and_bl
 
     assert harness.worktree_runs(place) == (
         WorktreeRun("retire", "refused", "/root/t", "b", "c", "x; y"),
-        WorktreeRun("command", "refused", "", "", "", "git worktree remove t"),
+        WorktreeRun("command", "refused", "", "", "", "git worktree remove t", "remove"),
     )
 
 

@@ -59,7 +59,7 @@ def seat(tmp_path: Path) -> Seat:
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(made.origin)], env=env, check=True)  # noqa: S603, S607 git from the test's PATH
     seed = tmp_path / "seed"
     subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], env=env, check=True)  # noqa: S603, S607 git from the test's PATH
-    commit_file(made, seed, ".gitignore", ".env\n.venv/\n__pycache__/\n")
+    commit_file(made, seed, ".gitignore", ".env\n.venv/\n__pycache__/\nbuild/\n*.o\n")
     commit_file(made, seed, "notes.txt", "Notes.\n")
     git(made, seed, "push", "-q", str(made.origin), "main")
     git(made, seed, "switch", "-q", "-c", PULL_REQUEST_BRANCH)
@@ -240,6 +240,41 @@ def the_script() -> ModuleType:
     return module
 
 
+def test_retire_refuses_an_ignored_env_file_even_inside_a_rebuildable_folder(seat: Seat) -> None:
+    tree = made_tree(seat)
+    (tree / "build" / "settings").mkdir(parents=True)
+    (tree / "build" / "settings" / ".env.local").write_text("SETTING=only-here\n")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "build/settings/.env.local (ignored)" in done.stderr
+    assert tree.is_dir()
+
+
+def test_retire_refuses_ignored_files_in_a_folder_the_ignore_rules_do_not_mark_as_rebuildable(seat: Seat) -> None:
+    tree = made_tree(seat)
+    (tree / "dist").mkdir()
+    (tree / "dist" / "patched.o").write_text("built once by hand\n")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "dist/patched.o (ignored)" in done.stderr
+
+
+def test_retire_unlinks_a_rebuildable_link_and_leaves_what_it_points_to(seat: Seat) -> None:
+    tree = made_tree(seat)
+    shared = seat.clone.parent / "shared-venv"
+    shared.mkdir()
+    (tree / ".venv").symlink_to(shared, target_is_directory=True)
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 0, done.stderr
+    assert shared.is_dir()
+
+
 def test_retire_removes_rebuildable_folders_but_still_refuses_an_ignored_env(seat: Seat) -> None:
     tree = made_tree(seat)
     (tree / ".venv" / "lib").mkdir(parents=True)
@@ -271,15 +306,79 @@ def test_retire_fetches_so_a_branch_deleted_on_the_remote_no_longer_counts_as_sa
     assert tree.is_dir()
 
 
-def test_retire_refuses_when_it_cannot_fetch_to_see_what_the_remote_has(seat: Seat) -> None:
+def test_retire_refuses_when_no_remote_it_can_read_has_the_commits(seat: Seat) -> None:
     tree = made_tree(seat)
     git(seat, seat.clone, "remote", "set-url", "origin", str(seat.origin.parent / "missing" / "tester.git"))
 
     done = worktree(seat, "retire", str(tree))
 
     assert done.returncode == 1
-    assert "could not fetch from the remotes" in done.stderr
+    assert "could not be read, so nothing was removed: origin" in done.stderr
     assert tree.is_dir()
+
+
+def test_retire_trusts_a_remote_that_has_the_commits_when_another_remote_cannot_be_read(seat: Seat) -> None:
+    tree = made_tree(seat, "--branch", PULL_REQUEST_BRANCH)
+    commit_file(seat, tree, "notes.txt", "Notes, pushed to origin.\n")
+    git(seat, tree, "push", "-q")
+    git(seat, seat.clone, "remote", "add", "gone", str(seat.origin.parent / "missing" / "tester.git"))
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 0, done.stderr
+    assert not tree.exists()
+
+
+def remote_that_fetch_all_skips(seat: Seat, tree: Path) -> None:
+    mirror = seat.origin.parent / "mirror.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(seat.origin), str(mirror)], env=seat.env, check=True)  # noqa: S603, S607 git from the test's PATH
+    git(seat, seat.clone, "remote", "add", "mirror", str(mirror))
+    git(seat, tree, "push", "-q", "mirror", "HEAD:refs/heads/kept-here")
+    git(seat, seat.clone, "fetch", "-q", "mirror")
+    git(seat, mirror, "branch", "-D", "kept-here")
+    git(seat, seat.clone, "config", "remote.mirror.skipFetchAll", "true")
+
+
+def refspec_narrowed_to_main(seat: Seat, tree: Path) -> None:
+    git(seat, tree, "push", "-q", "origin", "HEAD:refs/heads/kept-here")
+    git(seat, seat.clone, "update-ref", "refs/remotes/origin/kept-here", git(seat, tree, "rev-parse", "HEAD"))
+    git(seat, seat.origin, "branch", "-D", "kept-here")
+    git(seat, seat.clone, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+
+
+@pytest.mark.parametrize("stale", [remote_that_fetch_all_skips, refspec_narrowed_to_main])
+def test_retire_does_not_count_a_stale_tracking_ref_as_a_saved_copy(seat: Seat, stale: Callable[[Seat, Path], None]) -> None:
+    tree = made_tree(seat)
+    commit_file(seat, tree, "notes.txt", "Pushed once, then deleted on the remote.\n")
+    stale(seat, tree)
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "unpushed: 1 commit(s)" in done.stderr
+    assert tree.is_dir()
+
+
+def test_retire_changes_no_ref_while_it_looks_at_the_remotes(seat: Seat) -> None:
+    tree = made_tree(seat)
+    git(seat, seat.origin, "branch", "-D", PULL_REQUEST_BRANCH)
+    git(seat, seat.origin, "tag", "on-the-remote-only", "main")
+    (tree / "handoff.txt").write_text("Keeps the worktree.\n")
+    before = git(seat, seat.clone, "for-each-ref")
+
+    worktree(seat, "retire", str(tree))
+
+    assert git(seat, seat.clone, "for-each-ref") == before
+
+
+def test_retire_removes_the_deleted_branchs_settings_so_a_later_branch_of_that_name_starts_clean(seat: Seat) -> None:
+    tree = made_tree(seat, "--branch", PULL_REQUEST_BRANCH)
+    git(seat, tree, "config", f"branch.{PULL_REQUEST_BRANCH}.pushRemote", "origin")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 0, done.stderr
+    assert git(seat, seat.clone, "config", "list").count(f"branch.{PULL_REQUEST_BRANCH}.") == 0
 
 
 def test_retire_checks_again_just_before_removal_and_keeps_what_appeared_after_the_first_check(
@@ -290,12 +389,12 @@ def test_retire_checks_again_just_before_removal_and_keeps_what_appeared_after_t
     real = vars(script)["unsaved_work"]
     calls: list[int] = []
 
-    def written_after_the_first_check(target: Path, branch: str | None) -> list[str]:
+    def written_after_the_first_check(target: Path, branch: str | None, remotes: object) -> list[str]:
         calls.append(1)
         if len(calls) == 1:
             (tree / ".env").write_text("SETTING=written-by-a-running-server\n")
             return []
-        return real(target, branch)
+        return real(target, branch, remotes)
 
     monkeypatch.setitem(vars(script), "unsaved_work", written_after_the_first_check)
     monkeypatch.chdir(seat.clone)
@@ -313,8 +412,8 @@ def test_retire_deletes_the_branch_only_at_the_tip_it_checked(seat: Seat, monkey
     script = the_script()
     moved: list[str] = []
 
-    def committed_by_another_shell(target: Path, branch: str | None, tip: str) -> list[str]:
-        del target, branch, tip
+    def committed_by_another_shell(target: Path, branch: str | None, tip: str, remotes: object) -> list[str]:
+        del target, branch, tip, remotes
         moved.append(commit_file(seat, tree, "late.txt", "Committed by a second shell.\n"))
         return []
 

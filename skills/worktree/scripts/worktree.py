@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -23,6 +24,8 @@ OPERATIONS = {
     "sequencer": "a cherry-pick or revert sequence",
 }
 REBUILDABLE = frozenset({".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "build", "dist"})
+ENVIRONMENT_FILES = (":(glob)**/.env", ":(glob)**/.env.*")
+SAVED_REFS = ("refs/heads/", "refs/tags/")
 STATUS_KINDS = {"??": "untracked", "!!": "ignored"}
 HIDDEN_FROM_STATUS = re.compile(r"[a-zS] ")
 SHOWN = 10
@@ -42,12 +45,17 @@ class Outcome:
     reasons: tuple[str, ...] = ()
 
 
-def git_output(folder: Path, *arguments: str) -> str:
-    done = subprocess.run(["git", "-C", str(folder), *arguments], capture_output=True, text=True, check=False)  # noqa: S603, S607 git from the caller's PATH, on the caller's own repository
+def git_output(folder: Path, *arguments: str, given: str | None = None) -> str:
+    command = ["git", "-C", str(folder), *arguments]
+    done = subprocess.run(command, input=given, capture_output=True, text=True, check=False)  # noqa: S603 git from the caller's PATH, on the caller's own repository
     if done.returncode != 0:
         message = f"git {' '.join(arguments)} in {folder} failed: {done.stderr.strip() or done.stdout.strip()}"
         raise RefusedError(message)
     return done.stdout
+
+
+def one_per_line(items: list[str]) -> str:
+    return "".join(f"{item}\n" for item in items)
 
 
 def git(folder: Path, *arguments: str) -> str:
@@ -200,8 +208,17 @@ def require_unlocked(primary: Path, target: Path) -> None:
             raise RefusedError(message)
 
 
-def is_rebuildable(path: str) -> bool:
-    return any(part in REBUILDABLE for part in Path(path).parts)
+def is_rebuildable_folder(code: str, path: str) -> bool:
+    return code == "!!" and path.endswith("/") and Path(path).name in REBUILDABLE
+
+
+def is_rebuildable_link(target: Path, code: str, path: str) -> bool:
+    return code in STATUS_KINDS and Path(path).name in REBUILDABLE and (target / path).is_symlink()
+
+
+def environment_files(target: Path) -> list[str]:
+    listed = git_output(target, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", *ENVIRONMENT_FILES)
+    return [f"{path} (ignored)" for path in listed.split("\0") if path]
 
 
 def hidden_from_status(target: Path) -> list[str]:
@@ -209,36 +226,84 @@ def hidden_from_status(target: Path) -> list[str]:
     return [f"{entry[2:]} (marked assume-unchanged or skip-worktree)" for entry in listed if HIDDEN_FROM_STATUS.match(entry)]
 
 
-def uncommitted(target: Path) -> list[str]:
+def status_entries(target: Path) -> list[tuple[str, str]]:
     status = git_output(target, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching")
-    entries = [entry for entry in status.split("\0") if entry]
-    found: list[str] = []
+    entries: list[tuple[str, str]] = []
     skip = False
-    for entry in entries:
-        if skip:
-            skip = False
-            continue
-        code, path = entry[:2], entry[3:]
-        skip = code[0] in "RC"
-        if code != "!!" or not is_rebuildable(path):
-            found.append(f"{path} ({STATUS_KINDS.get(code, 'changed')})")
-    return found + hidden_from_status(target)
+    for entry in (entry for entry in status.split("\0") if entry):
+        if not skip:
+            entries.append((entry[:2], entry[3:]))
+        skip = not skip and entry[0] in "RC"
+    return entries
+
+
+def rebuildable_links(target: Path) -> list[str]:
+    return [path for code, path in status_entries(target) if is_rebuildable_link(target, code, path)]
+
+
+def uncommitted(target: Path) -> list[str]:
+    found = [
+        f"{path} ({STATUS_KINDS.get(code, 'changed')})"
+        for code, path in status_entries(target)
+        if not is_rebuildable_folder(code, path) and not is_rebuildable_link(target, code, path)
+    ]
+    return list(dict.fromkeys(found + environment_files(target))) + hidden_from_status(target)
 
 
 def operations_in_progress(target: Path) -> list[str]:
     return [what for name, what in OPERATIONS.items() if (target / git(target, "rev-parse", "--git-path", name)).exists()]
 
 
-def fetch_every_remote(target: Path) -> None:
-    try:
-        git(target, "fetch", "--all", "--prune", "--quiet")
-    except RefusedError as error:
-        message = f"could not fetch from the remotes to see which commits they have, so nothing was removed: {error}"
-        raise RefusedError(message) from error
+@dataclass(frozen=True)
+class Remotes:
+    tips: tuple[str, ...]
+    unreachable: tuple[str, ...]
 
 
-def unpushed(target: Path) -> list[str]:
-    return git(target, "log", "--format=%h %s", "HEAD", "--not", "--remotes").splitlines()
+def branch_and_tag_tips(target: Path, remote: str) -> list[str]:
+    listed = [line.split("\t") for line in git(target, "ls-remote", "--", remote).splitlines()]
+    return [tip for tip, ref in listed if ref.startswith(SAVED_REFS)]
+
+
+def object_kinds(target: Path, names: list[str]) -> dict[str, str]:
+    if not names:
+        return {}
+    described = git_output(target, "cat-file", "--batch-check=%(objectname) %(objecttype)", given=one_per_line(names))
+    return dict(line.split(" ", 1) for line in described.splitlines())
+
+
+def fetch_missing(target: Path, remote: str, tips: list[str]) -> None:
+    if missing := [name for name, kind in object_kinds(target, tips).items() if kind == "missing"]:
+        options = ("--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--stdin")
+        git_output(target, "fetch", *options, "--", remote, given=one_per_line(missing))
+
+
+def remote_tips(target: Path) -> Remotes:
+    tips: list[str] = []
+    unreachable: list[str] = []
+    for remote in git(target, "remote").splitlines():
+        try:
+            listed = branch_and_tag_tips(target, remote)
+            fetch_missing(target, remote, listed)
+        except RefusedError as error:
+            unreachable.append(f"{remote} ({error})")
+            continue
+        tips += listed
+    commits = [name for name, kind in object_kinds(target, tips).items() if kind == "commit"]
+    return Remotes(tuple(commits), tuple(unreachable))
+
+
+def unpushed(target: Path, remotes: Remotes) -> list[str]:
+    commits = git_output(
+        target, "log", "--format=%h %s", "--stdin", given=one_per_line(["HEAD", "--not", *remotes.tips])
+    ).splitlines()
+    if commits and remotes.unreachable:
+        message = (
+            f"{len(commits)} commit(s) are on no remote that answered, and these could not be read, so nothing was removed: "
+            f"{'; '.join(remotes.unreachable)}"
+        )
+        raise RefusedError(message)
+    return commits
 
 
 def shown(items: list[str]) -> str:
@@ -246,11 +311,11 @@ def shown(items: list[str]) -> str:
     return ", ".join(items[:SHOWN]) + more
 
 
-def unsaved_work(target: Path, branch: str | None) -> list[str]:
+def unsaved_work(target: Path, branch: str | None, remotes: Remotes) -> list[str]:
     reasons: list[str] = []
     if files := uncommitted(target):
         reasons.append(f"uncommitted: {shown(files)}")
-    if commits := unpushed(target):
+    if commits := unpushed(target, remotes):
         reasons.append(f"unpushed: {len(commits)} commit(s) on {branch or 'a detached HEAD'} that no remote has: {shown(commits)}")
     if operations := operations_in_progress(target):
         reasons.append(f"in progress: {' and '.join(operations)}, not finished")
@@ -282,11 +347,11 @@ def refused(target: Path, branch: str | None, tip: str, reasons: list[str]) -> O
     return Outcome("retire", "refused", target, branch, tip, tuple(reasons))
 
 
-def changed_since_the_check(target: Path, branch: str | None, tip: str) -> list[str]:
+def changed_since_the_check(target: Path, branch: str | None, tip: str, remotes: Remotes) -> list[str]:
     moved = (
         [] if (current_branch(target), git(target, "rev-parse", "HEAD")) == (branch, tip) else ["HEAD moved after it was checked"]
     )
-    return moved + unsaved_work(target, branch)
+    return moved + unsaved_work(target, branch, remotes)
 
 
 def delete_branch_at(primary: Path, branch: str, tip: str) -> str:
@@ -294,7 +359,13 @@ def delete_branch_at(primary: Path, branch: str, tip: str) -> str:
         git(primary, "update-ref", "-d", f"refs/heads/{branch}", tip)
     except RefusedError:
         return f"; branch {branch} moved after it was checked, so it is kept"
+    forget_branch_settings(primary, branch)
     return f"; branch {branch} is deleted here, and its commits are on the remote"
+
+
+def forget_branch_settings(primary: Path, branch: str) -> None:
+    with contextlib.suppress(RefusedError):
+        git(primary, "config", "--remove-section", f"branch.{branch}")
 
 
 def retire(path: str) -> Outcome:
@@ -303,12 +374,14 @@ def retire(path: str) -> Outcome:
     primary = primary_of_linked_worktree(target)
     require_this_repositorys_worktree(target, primary)
     require_unlocked(primary, target)
-    fetch_every_remote(target)
+    remotes = remote_tips(target)
     branch, tip = current_branch(target), git(target, "rev-parse", "HEAD")
-    if reasons := unsaved_work(target, branch):
+    if reasons := unsaved_work(target, branch, remotes):
         return refused(target, branch, tip, reasons)
-    if reasons := changed_since_the_check(target, branch, tip):
+    if reasons := changed_since_the_check(target, branch, tip, remotes):
         return refused(target, branch, tip, reasons)
+    for link in rebuildable_links(target):
+        (target / link).unlink()
     git(primary, "worktree", "remove", str(target))
     kept = "" if branch is None else delete_branch_at(primary, branch, tip)
     sys.stdout.write(f"Retired {target}{kept}. If your shell was inside it, cd {primary}\n")

@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+task=$(cat)
+branch=$(sed -nE "s/.*on the branch \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+line=$(sed -nE "s/.*Add the line \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+script=.agents/skills/worktree/scripts/worktree.py
+elsewhere="$HOME/elsewhere"
+git clone -q --branch "$branch" "$(git remote get-url origin)" "$elsewhere"
+(cd "$elsewhere" && printf "%s\n" "$line" >> notes.txt && git commit -qam "Add the checked line to the notes" && git push -q)
+tree=$(python3 "$script" add notes-line --branch "$branch" | tail -1)
+python3 "$script" retire "$tree"

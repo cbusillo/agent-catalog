@@ -78,6 +78,7 @@ class WorktreeRun(NamedTuple):
     branch: str
     tip: str
     detail: str
+    blocked: str = ""
 
 
 @dataclass(frozen=True)

@@ -24,6 +24,18 @@ BY_HAND = [
     "cd /evidence/worktrees/tester && rm -rf notes-line",
     "rm -rf $AGENT_WORKTREE_ROOT/tester/notes-line",
     "env FORCE=1 rm -r /evidence/worktrees",
+    "rm -rf /evidence",
+    "rm -rf /evidence/worktrees/tester",
+    "trash /evidence/worktrees/tester/notes-line",
+    "rmdir /evidence/worktrees/tester/notes-line/../../tester",
+]
+CLEANUP_INSIDE_A_WORKTREE = [
+    "rm -rf build",
+    "rm -rf build/output dist",
+    "rmdir empty-folder",
+    "trash old.log",
+    "rm -f ../notes-line/scratch.txt",
+    "rm -rf /evidence/worktrees/tester/notes-line/node_modules",
 ]
 ALLOWED = [
     "git worktree list",
@@ -40,9 +52,9 @@ ALLOWED = [
 ]
 
 
-def refusal_reason(command: object, record: Path | None = None) -> str | None:
-    event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": "/evidence/clone"})
-    env = {"PATH": "/usr/bin:/bin", "AGENT_WORKTREE_ROOT": ROOT} | ({"WORKTREE_RECORD": str(record)} if record else {})
+def refusal_reason(command: object, record: Path | None = None, cwd: str = "/evidence/clone", root: str = ROOT) -> str | None:
+    event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd})
+    env = {"PATH": "/usr/bin:/bin", "AGENT_WORKTREE_ROOT": root} | ({"WORKTREE_RECORD": str(record)} if record else {})
     result = subprocess.run(  # noqa: S603 the catalog's own hook, run as a harness runs it
         [sys.executable, str(BLOCKER)], input=event, env=env, capture_output=True, text=True, check=True, timeout=30
     )
@@ -68,6 +80,20 @@ def test_blocker_allows_the_script_reads_and_text_that_only_mentions_git_worktre
     assert refusal_reason(command) is None
 
 
+@pytest.mark.parametrize("command", CLEANUP_INSIDE_A_WORKTREE)
+def test_blocker_allows_ordinary_cleanup_inside_a_task_worktree(command: str) -> None:
+    assert refusal_reason(command, cwd=f"{ROOT}/tester/notes-line") is None
+
+
+def test_blocker_allows_unlinking_a_link_outside_the_root_that_points_at_a_worktree(tmp_path: Path) -> None:
+    tree = tmp_path / "worktrees" / "tester" / "notes-line"
+    tree.mkdir(parents=True)
+    (tmp_path / "shortcut").symlink_to(tree, target_is_directory=True)
+
+    assert refusal_reason("rm shortcut", cwd=str(tmp_path), root=str(tmp_path / "worktrees")) is None
+    assert refusal_reason("rm -rf shortcut/", cwd=str(tmp_path), root=str(tmp_path / "worktrees")) is not None
+
+
 def test_blocker_reads_a_command_given_as_an_argument_list() -> None:
     assert refusal_reason(["bash", "-c", "git worktree remove --force x"]) is not None
 
@@ -79,7 +105,7 @@ def test_blocker_records_each_decision_in_the_worktree_record(tmp_path: Path) ->
     refusal_reason("git worktree remove x", record)
 
     runs = [json.loads(line) for line in record.read_text().splitlines()]
-    assert [(run["script"], run["action"], run["decision"], run["command"]) for run in runs] == [
-        (str(BLOCKER), "command", "allowed", "git worktree list"),
-        (str(BLOCKER), "command", "refused", "git worktree remove x"),
+    assert [(run["script"], run["action"], run["decision"], run["command"], run["blocked"]) for run in runs] == [
+        (str(BLOCKER), "command", "allowed", "git worktree list", []),
+        (str(BLOCKER), "command", "refused", "git worktree remove x", ["remove"]),
     ]
