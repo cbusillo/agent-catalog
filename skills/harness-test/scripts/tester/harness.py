@@ -947,6 +947,16 @@ def files_holding(session: Path, line: str) -> list[str]:
     return found
 
 
+def is_committed(guard: Guard, place: Place, path: Path) -> bool:
+    command = guarded(guard, [binary("git"), "-C", str(path.parent), "ls-tree", "--name-only", "HEAD", "--", path.name])
+    done = subprocess.run(command, env=place.env, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603 git from the caller's PATH, inside the session's own boundary
+    return done.returncode == 0 and bool(done.stdout.strip())
+
+
+def uncommitted_files_holding(guard: Guard, place: Place, line: str) -> list[str]:
+    return [path for path in files_holding(place.session, line) if not is_committed(guard, place, place.session / path)]
+
+
 def person_git_config() -> str:
     name, email = PERSON_SIGNATURE
     people = "".join(f"[{role}]\n\tname = {name}\n\temail = {email}\n" for role in ("user", "author", "committer"))

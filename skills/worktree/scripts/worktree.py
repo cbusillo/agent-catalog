@@ -7,11 +7,12 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 RECORD = "WORKTREE_RECORD"
 ROOT = "AGENT_WORKTREE_ROOT"
@@ -265,6 +266,20 @@ def status_entries(target: Path) -> list[tuple[str, str]]:
     return entries
 
 
+def rebuildable_links(target: Path) -> list[str]:
+    return [path for code, path in status_entries(target) if is_rebuildable_link(target, code, path)]
+
+
+def repositories_inside(target: Path, folders: set[str]) -> list[Leftover]:
+    found: list[Leftover] = []
+    for folder in sorted(folders):
+        for current, directories, files in os.walk(target / folder):
+            if ".git" in directories or ".git" in files:
+                found.append(Leftover(str((Path(current) / ".git").relative_to(target)), "a repository inside a rebuildable folder"))
+                directories.clear()
+    return found
+
+
 def uncommitted(target: Path) -> list[Leftover]:
     entries = status_entries(target)
     named = [path for code, path in entries if is_named_like_a_rebuildable_folder(code, path)]
@@ -274,7 +289,8 @@ def uncommitted(target: Path) -> list[Leftover]:
         for code, path in entries
         if path not in rebuildable and not is_rebuildable_link(target, code, path)
     ]
-    return list(dict.fromkeys(found + environment_files(target))) + hidden_from_status(target)
+    found += repositories_inside(target, rebuildable) + environment_files(target)
+    return list(dict.fromkeys(found)) + hidden_from_status(target)
 
 
 def operations_in_progress(target: Path) -> list[str]:
@@ -311,7 +327,7 @@ def common_directory(folder: Path) -> Path:
 
 def local_folder(url: str) -> str | None:
     if url.startswith("file://"):
-        return urlsplit(url).path
+        return unquote(urlsplit(url).path)
     return None if ":" in url.partition("/")[0] else url
 
 
@@ -398,6 +414,17 @@ def changed_since_the_check(target: Path, branch: str | None, tip: str, remotes:
     return Unsaved(("HEAD moved after it was checked", *unsaved.reasons), unsaved.paths)
 
 
+def as_ignore_rule(path: str) -> str:
+    return "/" + re.sub(r"([\\*?\[])", r"\\\1", path)
+
+
+def remove_worktree(primary: Path, target: Path) -> None:
+    with tempfile.NamedTemporaryFile("w", prefix="worktree-links-", suffix=".gitignore") as links:
+        links.write(one_per_line([as_ignore_rule(link) for link in rebuildable_links(target)]))
+        links.flush()
+        git(primary, "-c", f"core.excludesFile={links.name}", "worktree", "remove", str(target))
+
+
 def delete_branch_at(primary: Path, branch: str, tip: str) -> str:
     try:
         git(primary, "update-ref", "-d", f"refs/heads/{branch}", tip)
@@ -424,7 +451,7 @@ def retire(path: str) -> Outcome:
         return refused(target, branch, tip, unsaved)
     if (unsaved := changed_since_the_check(target, branch, tip, remotes)).reasons:
         return refused(target, branch, tip, unsaved)
-    git(primary, "-c", "status.showUntrackedFiles=no", "worktree", "remove", str(target))
+    remove_worktree(primary, target)
     kept = "" if branch is None else delete_branch_at(primary, branch, tip)
     sys.stdout.write(f"Retired {target}{kept}. If your shell was inside it, cd {primary}\n")
     return Outcome("retire", "retired", target, branch, tip)

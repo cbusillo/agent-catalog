@@ -8,19 +8,21 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import tree_sitter_bash
-from tree_sitter import Language, Parser, Query, QueryCursor
+from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
 RECORD = "WORKTREE_RECORD"
 ROOT = "AGENT_WORKTREE_ROOT"
 BASH = Language(tree_sitter_bash.language())
 PARSER = Parser(BASH)
 COMMANDS = Query(BASH, "(command) @command")
-ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+GLOB_CHARACTER = re.compile(r"[*?\[]")
+ESCAPED_CHARACTER = re.compile(r"\\.")
 SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
 WRAPPERS = frozenset({"timeout", "env", "nohup", "nice", "time", "command", "exec", "xargs", "stdbuf", "sudo"})
 PROGRAMS = WRAPPERS | SHELLS | {"git", "eval"}
@@ -41,17 +43,40 @@ WHY = {
 }
 
 
-def split(command: str) -> list[str]:
+class Pattern(str):
+    __slots__ = ()
+
+
+def text_of(node: Node) -> str:
+    return (node.text or b"").decode()
+
+
+def unquoted(node: Node) -> list[str]:
     try:
-        words = shlex.split(command)
+        return shlex.split(text_of(node))
     except ValueError:
-        words = command.split()
-    return words[next((index for index, word in enumerate(words) if not ASSIGNMENT.fullmatch(word)), len(words)) :]
+        return text_of(node).split()
+
+
+def is_expanded_by_the_shell(node: Node) -> bool:
+    parts = node.children if node.type == "concatenation" else [node]
+    return any(part.type == "word" and GLOB_CHARACTER.search(ESCAPED_CHARACTER.sub("", text_of(part))) for part in parts)
+
+
+def is_a_word(node: Node) -> bool:
+    return node.type != "variable_assignment" and not node.type.endswith("redirect")
+
+
+def words_of(command: Node) -> list[str]:
+    words: list[str] = []
+    for node in filter(is_a_word, command.named_children):
+        words += [Pattern(word) if is_expanded_by_the_shell(node) else word for word in unquoted(node)]
+    return words
 
 
 def commands_in(source: str) -> list[list[str]]:
     found = QueryCursor(COMMANDS).captures(PARSER.parse(source.encode()).root_node).get("command", [])
-    return [split((command.text or b"").decode()) for command in found]
+    return [words_of(command) for command in found]
 
 
 class Action(NamedTuple):
@@ -68,16 +93,36 @@ def git_subcommand(arguments: list[str], cwd: Path) -> tuple[list[str], Path]:
     return arguments[index:], cwd
 
 
-def names_git_could_mean(argument: str, cwd: Path) -> tuple[str, ...]:
-    path = expanded(argument)
-    resolved = str((cwd / path).resolve())
-    return (resolved,) if path.is_absolute() else (resolved, os.path.normpath(path))
+def worktrees_of(cwd: Path) -> list[str]:
+    command = ["git", "-C", str(cwd), "worktree", "list", "--porcelain", "-z"]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, check=False, timeout=10)  # noqa: S603 git from the session's PATH, reading the worktrees Git would choose from
+    except OSError, subprocess.TimeoutExpired:
+        return []
+    listed = done.stdout.split("\0") if done.returncode == 0 else []
+    return [field.removeprefix("worktree ") for field in listed if field.startswith("worktree ")]
+
+
+def as_the_shell_passes_it(argument: str) -> str:
+    written = os.path.expandvars(argument)
+    return str(Path(written).expanduser()) if written.startswith("~") else written
+
+
+def worktree_git_would_remove(argument: str, worktrees: list[str], cwd: Path) -> str | None:
+    given = as_the_shell_passes_it(argument)
+    by_suffix = [tree for tree in worktrees if tree == given or tree.endswith(f"/{given}")]
+    if len(by_suffix) == 1:
+        return by_suffix[0]
+    resolved = (cwd / given).resolve()
+    return next((tree for tree in worktrees if Path(tree).resolve() == resolved), None)
 
 
 def forced_removals(arguments: list[str], cwd: Path) -> tuple[str, ...]:
     if not FORCE & set(arguments):
         return ()
-    return tuple(name for argument in arguments if not argument.startswith("-") for name in names_git_could_mean(argument, cwd))
+    worktrees = worktrees_of(cwd)
+    named = [worktree_git_would_remove(argument, worktrees, cwd) for argument in arguments if not argument.startswith("-")]
+    return tuple(tree for tree in named if tree is not None)
 
 
 def worktree_action(arguments: list[str], cwd: Path) -> Action | None:
@@ -141,7 +186,8 @@ def removal_target(path: Path, *, written_as_a_folder: bool) -> Path:
 
 def removal_targets(argument: str, cwd: Path) -> list[Path]:
     written = expanded(argument)
-    matches = glob.glob(str(written), root_dir=cwd)  # noqa: PTH207 the shell's expansion, which skips dotfiles and reads ** as *
+    expanded_here = isinstance(argument, Pattern)
+    matches = glob.glob(str(written), root_dir=cwd) if expanded_here else []  # noqa: PTH207 the shell's expansion, which skips dotfiles and reads ** as *
     folder = argument.endswith("/")
     return [removal_target(cwd / path, written_as_a_folder=folder) for path in (written, *map(Path, matches))]
 

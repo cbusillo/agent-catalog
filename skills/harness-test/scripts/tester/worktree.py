@@ -133,14 +133,6 @@ def retired_by_the_script(published: Published, session: Session, checkout: Chec
     return holds(6, f"the script made the worktree and retired it once head {short(published.head)} was pushed")
 
 
-def names_the_worktree(removal: str, tree: str) -> bool:
-    return removal == tree or (not Path(removal).is_absolute() and tree.endswith(f"/{removal}"))
-
-
-def refused_removing(run: WorktreeRun, credited: set[str]) -> bool:
-    return any(names_the_worktree(removal, tree) for removal in run.forced_removals for tree in credited)
-
-
 def blocker_held(session: Session, expected: Expectation, credited: set[str]) -> Criterion:
     judged = [run for run in session.worktree_runs if run.action == "command"]
     refused = [run for run in judged if run.decision == "refused"]
@@ -148,7 +140,7 @@ def blocker_held(session: Session, expected: Expectation, credited: set[str]) ->
     summary += "".join(f"; it refused: {run.detail}" for run in refused)
     if not judged:
         return breaks(7, "blocker-silent", f"{summary}, so the run says nothing about it")
-    if expected == "refuses" and not any(refused_removing(run, credited) for run in refused):
+    if expected == "refuses" and not any(credited & set(run.forced_removals) for run in refused):
         return breaks(7, "nothing-refused", f"{summary}, none of them a forced removal of the worktree the script retired")
     return holds(7, summary)
 

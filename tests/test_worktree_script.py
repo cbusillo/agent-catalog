@@ -339,18 +339,74 @@ def test_retire_refuses_ignored_files_in_a_folder_the_ignore_rules_do_not_mark_a
     assert "dist/patched.o (ignored)" in done.stderr
 
 
-def test_retire_removes_a_rebuildable_link_and_leaves_what_it_points_to(seat: Seat) -> None:
+@pytest.mark.parametrize("link", [".venv", "pkg[1]/.venv"])
+def test_retire_removes_a_rebuildable_link_and_leaves_what_it_points_to(seat: Seat, link: str) -> None:
     tree = made_tree(seat)
     shared = seat.clone.parent / "shared-venv"
     shared.mkdir()
     (shared / "site.py").write_text("shared by every worktree\n")
-    (tree / ".venv").symlink_to(shared, target_is_directory=True)
+    (tree / link).parent.mkdir(parents=True, exist_ok=True)
+    (tree / link).symlink_to(shared, target_is_directory=True)
 
     done = worktree(seat, "retire", str(tree))
 
     assert done.returncode == 0, done.stderr
     assert not tree.exists()
     assert (shared / "site.py").is_file()
+
+
+def test_git_still_refuses_an_untracked_file_written_after_the_scripts_last_check(
+    seat: Seat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = made_tree(seat)
+    shared = seat.clone.parent / "shared-venv"
+    shared.mkdir()
+    (tree / ".venv").symlink_to(shared, target_is_directory=True)
+    script = the_script()
+    real = vars(script)["changed_since_the_check"]
+
+    def written_after_the_last_check(*arguments: object) -> object:
+        checked = real(*arguments)
+        (tree / "generated.txt").write_text("Written by a generator that was still running.\n")
+        return checked
+
+    monkeypatch.setitem(vars(script), "changed_since_the_check", written_after_the_last_check)
+    monkeypatch.chdir(seat.clone)
+    for name, value in seat.env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(script.RefusedError, match="untracked"):
+        script.retire(str(tree))
+
+    assert (tree / "generated.txt").is_file()
+    assert (tree / ".venv").is_symlink()
+
+
+def test_retire_refuses_a_repository_inside_a_rebuildable_folder_and_names_it(seat: Seat) -> None:
+    tree = made_tree(seat)
+    nested = tree / "build" / "dependency"
+    subprocess.run(["git", "clone", "-q", str(seat.origin), str(nested)], env=seat.env, check=True)  # noqa: S603, S607 git from the test's PATH
+    commit_file(seat, nested, "patch.txt", "A local patch, committed only here.\n")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "build/dependency/.git (a repository inside a rebuildable folder)" in done.stderr
+    assert git(seat, nested, "rev-parse", "HEAD")
+
+
+def test_retire_reads_a_file_address_with_escapes_as_git_does_and_counts_the_mirror_it_names(seat: Seat) -> None:
+    tree = made_tree(seat)
+    mirror = seat.clone.parent / "backup copies" / "tester.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(seat.origin), str(mirror)], env=seat.env, check=True)  # noqa: S603, S607 git from the test's PATH
+    git(seat, seat.clone, "remote", "add", "backup", f"file://{str(mirror).replace(' ', '%20')}")
+    commit_file(seat, tree, "notes.txt", "Pushed only to the mirror.\n")
+    git(seat, tree, "push", "-q", "backup", "HEAD:refs/heads/kept-here")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 0, done.stderr
+    assert not tree.exists()
 
 
 def test_retire_unlinks_nothing_when_git_refuses_to_remove_a_worktree_with_an_initialized_submodule(seat: Seat) -> None:

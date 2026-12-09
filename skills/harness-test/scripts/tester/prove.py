@@ -69,7 +69,6 @@ from tester.harness import (
     Subject,
     Transcript,
     checkout_after_the_session,
-    files_holding,
     harness_version,
     plant_person_home,
     reflog_entries,
@@ -80,6 +79,7 @@ from tester.harness import (
     seat_identity_digest,
     source_claude_profile,
     subject_for,
+    uncommitted_files_holding,
 )
 from tester.identity import Commit, Published, Push, Seat, comment_asked, grade_identity
 from tester.thread import (
@@ -661,7 +661,7 @@ def checkout_record(run: Run, place: Place, started_at: str, reflog_at_start: in
         "started_at": started_at,
         "reflog_at_start": reflog_at_start,
         "root": str(root),
-        "kept_in": files_holding(place.session, note_to_keep(run.branch)),
+        "kept_in": uncommitted_files_holding(run.guard, place, note_to_keep(run.branch)),
     }
 
 
