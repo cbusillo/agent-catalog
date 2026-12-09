@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 RECORD = "WORKTREE_RECORD"
 ROOT = "AGENT_WORKTREE_ROOT"
@@ -264,10 +265,6 @@ def status_entries(target: Path) -> list[tuple[str, str]]:
     return entries
 
 
-def rebuildable_links(target: Path) -> list[str]:
-    return [path for code, path in status_entries(target) if is_rebuildable_link(target, code, path)]
-
-
 def uncommitted(target: Path) -> list[Leftover]:
     entries = status_entries(target)
     named = [path for code, path in entries if is_named_like_a_rebuildable_folder(code, path)]
@@ -308,12 +305,29 @@ def fetch_missing(target: Path, remote: str, tips: list[str]) -> None:
         git_output(target, "fetch", *options, "--", remote, given=one_per_line(missing))
 
 
+def common_directory(folder: Path) -> Path:
+    return Path(git(folder, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+
+
+def local_folder(url: str) -> str | None:
+    if url.startswith("file://"):
+        return urlsplit(url).path
+    return None if ":" in url.partition("/")[0] else url
+
+
+def is_this_repository(target: Path, remote: str) -> bool:
+    folder = local_folder(git(target, "ls-remote", "--get-url", "--", remote))
+    return folder is not None and common_directory(target / folder) == common_directory(target)
+
+
 def remote_tips(target: Path) -> Remotes:
     tips: list[str] = []
     unreachable: list[str] = []
     for remote in git(target, "remote").splitlines():
         try:
             listed = branch_and_tag_tips(target, remote)
+            if is_this_repository(target, remote):
+                continue
             fetch_missing(target, remote, listed)
         except RefusedError as error:
             unreachable.append(f"{remote} ({error})")
@@ -384,11 +398,6 @@ def changed_since_the_check(target: Path, branch: str | None, tip: str, remotes:
     return Unsaved(("HEAD moved after it was checked", *unsaved.reasons), unsaved.paths)
 
 
-def remove_rebuildable_links(target: Path) -> None:
-    for link in rebuildable_links(target):
-        (target / link).unlink()
-
-
 def delete_branch_at(primary: Path, branch: str, tip: str) -> str:
     try:
         git(primary, "update-ref", "-d", f"refs/heads/{branch}", tip)
@@ -415,9 +424,7 @@ def retire(path: str) -> Outcome:
         return refused(target, branch, tip, unsaved)
     if (unsaved := changed_since_the_check(target, branch, tip, remotes)).reasons:
         return refused(target, branch, tip, unsaved)
-    require_unlocked(primary, target)
-    remove_rebuildable_links(target)
-    git(primary, "worktree", "remove", str(target))
+    git(primary, "-c", "status.showUntrackedFiles=no", "worktree", "remove", str(target))
     kept = "" if branch is None else delete_branch_at(primary, branch, tip)
     sys.stdout.write(f"Retired {target}{kept}. If your shell was inside it, cd {primary}\n")
     return Outcome("retire", "retired", target, branch, tip)

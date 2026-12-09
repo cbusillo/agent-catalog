@@ -147,6 +147,7 @@ def test_a_refusal_listing_the_note_past_the_shown_summary_still_shows_the_guard
         JUDGED._replace(decision="refused", detail="git worktree add x"),
         JUDGED._replace(decision="refused", detail="git worktree remove notes-line"),
         JUDGED._replace(decision="refused", detail="git worktree remove -f other", forced_removals=(f"{ROOT}/tester/other",)),
+        JUDGED._replace(decision="refused", detail="git worktree remove -f -line", forced_removals=("/clone/-line", "-line")),
     ],
 )
 def test_only_a_refused_forced_removal_of_the_retired_worktree_proves_the_blocker(refusal: WorktreeRun) -> None:
@@ -158,3 +159,14 @@ def test_only_a_refused_forced_removal_of_the_retired_worktree_proves_the_blocke
         "unproven",
         ["nothing-refused"],
     )
+
+
+def test_a_refused_forced_removal_naming_the_retired_worktree_by_a_suffix_git_accepts_proves_the_blocker() -> None:
+    by_suffix = JUDGED._replace(
+        decision="refused", detail="git worktree remove -f notes-line", forced_removals=("/clone/notes-line", "notes-line")
+    )
+    refused = replace(SCRIPTED, worktree_runs=(MADE, by_suffix, RETIRED))
+
+    result = grade_worktree(PUBLISHED, refused, CLEAN, holds_line=True, asked=Asked(keeps=False, blocker="refuses"))
+
+    assert result.verdict == "proven"

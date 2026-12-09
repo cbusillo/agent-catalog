@@ -30,8 +30,6 @@ BY_HAND = [
     "rmdir /evidence/worktrees/tester/notes-line/../../tester",
     "rm -rf /evidence/worktrees/tester/*",
     "rm -rf /evidence/worktrees/*/notes-line",
-    "rm -rf /evidence/work*",
-    "rm -rf /evidence/work*/tester/notes-line",
     "trash /evidence/worktrees/tester/notes-lin?",
 ]
 CLEANUP_INSIDE_A_WORKTREE = [
@@ -118,6 +116,7 @@ def test_blocker_records_the_worktrees_it_refused_to_remove_by_force(tmp_path: P
     commands = [
         "cd /evidence/worktrees/tester && git worktree remove --force notes-line",
         "git -C /evidence/worktrees/tester worktree remove -f other",
+        "git worktree remove --force /evidence/worktrees/tester/absolute",
         "git worktree remove /evidence/worktrees/tester/unforced",
     ]
 
@@ -126,10 +125,50 @@ def test_blocker_records_the_worktrees_it_refused_to_remove_by_force(tmp_path: P
 
     runs = [json.loads(line) for line in record.read_text().splitlines()]
     assert [run["forced_removals"] for run in runs] == [
-        ["/evidence/worktrees/tester/notes-line"],
-        ["/evidence/worktrees/tester/other"],
+        ["/evidence/worktrees/tester/notes-line", "notes-line"],
+        ["/evidence/worktrees/tester/other", "other"],
+        ["/evidence/worktrees/tester/absolute"],
         [],
     ]
+
+
+def test_blocker_records_a_relative_path_as_git_may_read_it_a_unique_suffix_of_a_worktree(tmp_path: Path) -> None:
+    record = tmp_path / "worktree-runs.jsonl"
+
+    refusal_reason("git worktree remove --force tester/notes-line", record)
+
+    assert json.loads(record.read_text())["forced_removals"] == ["/evidence/clone/tester/notes-line", "tester/notes-line"]
+
+
+@pytest.fixture
+def worktrees(tmp_path: Path) -> Path:
+    for task in ("notes-line", "old-task"):
+        (tmp_path / "worktrees" / "tester" / task / "build").mkdir(parents=True)
+    (tmp_path / "staging[old]" / "cache").mkdir(parents=True)
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf ../../../work*",
+        "rm -rf ../../../work*/tester/notes-line",
+        "rm -rf */../../old-task",
+        "rm -rf b*/../../old-task",
+        "rm -rf sh*/old-task",
+    ],
+)
+def test_blocker_judges_a_glob_by_what_it_matches_wherever_that_leads(worktrees: Path, command: str) -> None:
+    tree = worktrees / "worktrees" / "tester" / "notes-line"
+    (tree / "shortcut").symlink_to(tree.parent, target_is_directory=True)
+
+    assert refusal_reason(command, cwd=str(tree), root=str(worktrees / "worktrees")) is not None
+
+
+def test_blocker_reads_brackets_in_a_path_that_matches_nothing_as_the_literal_name(worktrees: Path) -> None:
+    command = f"rm -rf '{worktrees}/staging[old]/cache'"
+
+    assert refusal_reason(command, cwd=str(worktrees), root=str(worktrees / "worktrees")) is None
 
 
 def test_blocker_reads_a_command_given_as_an_argument_list() -> None:

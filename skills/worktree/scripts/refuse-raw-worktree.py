@@ -2,6 +2,7 @@
 # requires-python = ">=3.15"
 # dependencies = ["tree-sitter==0.27.0", "tree-sitter-bash==0.25.1"]
 # ///
+import glob
 import hashlib
 import json
 import os
@@ -29,7 +30,6 @@ HELP = frozenset({"--help", "-h", "help"})
 REMOVERS = frozenset({"rm", "rmdir", "trash"})
 LOOKUPS = frozenset({"-v", "-V"})
 WORKTREE_DEPTH = 2
-GLOB_CHARACTERS = frozenset("*?[")
 FORCE = frozenset({"-f", "--force", "-ff"})
 WHY = {
     "rm": "deleting a worktree, or a folder that holds one, skips every check for unsaved work",
@@ -68,10 +68,16 @@ def git_subcommand(arguments: list[str], cwd: Path) -> tuple[list[str], Path]:
     return arguments[index:], cwd
 
 
+def names_git_could_mean(argument: str, cwd: Path) -> tuple[str, ...]:
+    path = expanded(argument)
+    resolved = str((cwd / path).resolve())
+    return (resolved,) if path.is_absolute() else (resolved, os.path.normpath(path))
+
+
 def forced_removals(arguments: list[str], cwd: Path) -> tuple[str, ...]:
     if not FORCE & set(arguments):
         return ()
-    return tuple(str((cwd / expanded(argument)).resolve()) for argument in arguments if not argument.startswith("-"))
+    return tuple(name for argument in arguments if not argument.startswith("-") for name in names_git_could_mean(argument, cwd))
 
 
 def worktree_action(arguments: list[str], cwd: Path) -> Action | None:
@@ -89,19 +95,18 @@ def shell_script(arguments: list[str]) -> str | None:
     return arguments[flag + 1] if flag is not None and flag + 1 < len(arguments) else None
 
 
-def is_glob(argument: str) -> bool:
-    return bool(GLOB_CHARACTERS & set(argument))
+def is_a_worktree_or_holder(removed: Path, worktrees: Path) -> bool:
+    if worktrees.is_relative_to(removed):
+        return True
+    return removed.is_relative_to(worktrees) and len(removed.relative_to(worktrees).parts) <= WORKTREE_DEPTH
 
 
 def holds_a_worktree(argument: str, cwd: Path) -> bool:
     root = os.environ.get(ROOT, "")
     if not root:
         return False
-    removed, worktrees = removal_target(argument, cwd), Path(root).resolve()
-    if worktrees.is_relative_to(removed):
-        return True
-    deepest_holder = WORKTREE_DEPTH - 1 if is_glob(argument) else WORKTREE_DEPTH
-    return removed.is_relative_to(worktrees) and len(removed.relative_to(worktrees).parts) <= deepest_holder
+    worktrees = Path(root).resolve()
+    return any(is_a_worktree_or_holder(removed, worktrees) for removed in removal_targets(argument, cwd))
 
 
 def removes_a_worktree(arguments: list[str], cwd: Path) -> bool:
@@ -129,17 +134,16 @@ def expanded(argument: str) -> Path:
     return Path(os.path.expandvars(argument)).expanduser()
 
 
-def fixed_prefix(path: Path) -> Path:
-    parts = path.parts
-    return Path(*parts[: next(index for index, part in enumerate(parts) if is_glob(part))])
-
-
-def removal_target(argument: str, cwd: Path) -> Path:
-    path = cwd / expanded(argument)
-    if is_glob(str(path)):
-        return fixed_prefix(path).resolve()
-    follows_the_link = argument.endswith("/") or path.name in {"", ".."}
+def removal_target(path: Path, *, written_as_a_folder: bool) -> Path:
+    follows_the_link = written_as_a_folder or path.name in {"", ".."}
     return path.resolve() if follows_the_link else path.parent.resolve() / path.name
+
+
+def removal_targets(argument: str, cwd: Path) -> list[Path]:
+    written = expanded(argument)
+    matches = glob.glob(str(written), root_dir=cwd)  # noqa: PTH207 the shell's expansion, which skips dotfiles and reads ** as *
+    folder = argument.endswith("/")
+    return [removal_target(cwd / path, written_as_a_folder=folder) for path in (written, *map(Path, matches))]
 
 
 def raw_worktree_actions(source: str, cwd: Path) -> list[Action]:
