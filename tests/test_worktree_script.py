@@ -1,10 +1,12 @@
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -57,7 +59,7 @@ def seat(tmp_path: Path) -> Seat:
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(made.origin)], env=env, check=True)  # noqa: S603, S607 git from the test's PATH
     seed = tmp_path / "seed"
     subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], env=env, check=True)  # noqa: S603, S607 git from the test's PATH
-    commit_file(made, seed, ".gitignore", ".env\n")
+    commit_file(made, seed, ".gitignore", ".env\n.venv/\n__pycache__/\n")
     commit_file(made, seed, "notes.txt", "Notes.\n")
     git(made, seed, "push", "-q", str(made.origin), "main")
     git(made, seed, "switch", "-q", "-c", PULL_REQUEST_BRANCH)
@@ -102,7 +104,11 @@ def test_add_with_a_branch_continues_it_so_a_plain_push_goes_back_to_it(seat: Se
 
 @pytest.mark.parametrize(
     ("root", "refused"),
-    [("", "AGENT_WORKTREE_ROOT is not set"), ("relative/root", "AGENT_WORKTREE_ROOT is not set"), ("clone/trees", "is inside")],
+    [
+        ("", "AGENT_WORKTREE_ROOT is not set"),
+        ("relative/root", "AGENT_WORKTREE_ROOT is not set"),
+        ("clone/trees", "would be inside the checkout"),
+    ],
 )
 def test_add_refuses_without_an_absolute_root_outside_the_checkout(seat: Seat, root: str, refused: str) -> None:
     chosen = str(seat.clone.parent / root) if root.startswith("clone") else root
@@ -141,7 +147,42 @@ def merge_in_progress(seat: Seat, tree: Path) -> str:
     return "in progress: a merge"
 
 
-@pytest.mark.parametrize("unsaved", [changed_tracked_file, untracked_file, ignored_file, unpushed_commit, merge_in_progress])
+def assume_unchanged_edit(seat: Seat, tree: Path) -> str:
+    git(seat, tree, "update-index", "--assume-unchanged", "notes.txt")
+    (tree / "notes.txt").write_text("Edited where git status does not look.\n")
+    return "notes.txt (marked assume-unchanged or skip-worktree)"
+
+
+def skip_worktree_edit(seat: Seat, tree: Path) -> str:
+    git(seat, tree, "update-index", "--skip-worktree", "notes.txt")
+    (tree / "notes.txt").write_text("Edited where git status does not look.\n")
+    return "notes.txt (marked assume-unchanged or skip-worktree)"
+
+
+def bisect_in_progress(seat: Seat, tree: Path) -> str:
+    git(seat, tree, "bisect", "start")
+    return "in progress: a bisect"
+
+
+def sequence_in_progress(seat: Seat, tree: Path) -> str:
+    (tree / git(seat, tree, "rev-parse", "--git-path", "sequencer")).mkdir()
+    return "in progress: a cherry-pick or revert sequence"
+
+
+@pytest.mark.parametrize(
+    "unsaved",
+    [
+        changed_tracked_file,
+        untracked_file,
+        ignored_file,
+        unpushed_commit,
+        merge_in_progress,
+        assume_unchanged_edit,
+        skip_worktree_edit,
+        bisect_in_progress,
+        sequence_in_progress,
+    ],
+)
 def test_retire_refuses_while_the_worktree_holds_work_nowhere_else_and_names_how_to_keep_it(
     seat: Seat, unsaved: Callable[[Seat, Path], str]
 ) -> None:
@@ -182,5 +223,162 @@ def test_retire_refuses_the_given_checkout_and_a_worktree_outside_the_root(seat:
 
     assert (primary.returncode, outside.returncode) == (1, 1)
     assert "is the primary checkout, not a linked worktree" in primary.stderr
-    assert "is outside AGENT_WORKTREE_ROOT" in outside.stderr
+    assert "is not directly in" in outside.stderr
     assert elsewhere.is_dir()
+
+
+def with_root(seat: Seat, root: Path) -> Seat:
+    return replace(seat, env={**seat.env, "AGENT_WORKTREE_ROOT": str(root)}, root=root)
+
+
+def the_script() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("worktree_script", SCRIPT)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_retire_removes_rebuildable_folders_but_still_refuses_an_ignored_env(seat: Seat) -> None:
+    tree = made_tree(seat)
+    (tree / ".venv" / "lib").mkdir(parents=True)
+    (tree / ".venv" / "lib" / "site.py").write_text("rebuilt by uv sync\n")
+    (tree / "pkg" / "__pycache__").mkdir(parents=True)
+    (tree / "pkg" / "__pycache__" / "a.pyc").write_text("rebuilt on import\n")
+    (tree / ".env").write_text("SETTING=only-here\n")
+
+    refused = worktree(seat, "retire", str(tree))
+    (tree / ".env").unlink()
+    retired = worktree(seat, "retire", str(tree))
+
+    assert ".env (ignored)" in refused.stderr
+    assert ".venv" not in refused.stderr
+    assert retired.returncode == 0, retired.stderr
+    assert not tree.exists()
+
+
+def test_retire_fetches_so_a_branch_deleted_on_the_remote_no_longer_counts_as_saved(seat: Seat) -> None:
+    tree = made_tree(seat, "--branch", PULL_REQUEST_BRANCH)
+    commit_file(seat, tree, "notes.txt", "Notes, pushed and then lost on the remote.\n")
+    git(seat, tree, "push", "-q")
+    git(seat, seat.origin, "branch", "-D", PULL_REQUEST_BRANCH)
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "unpushed: 2 commit(s)" in done.stderr
+    assert tree.is_dir()
+
+
+def test_retire_refuses_when_it_cannot_fetch_to_see_what_the_remote_has(seat: Seat) -> None:
+    tree = made_tree(seat)
+    git(seat, seat.clone, "remote", "set-url", "origin", str(seat.origin.parent / "missing" / "tester.git"))
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "could not fetch from the remotes" in done.stderr
+    assert tree.is_dir()
+
+
+def test_retire_checks_again_just_before_removal_and_keeps_what_appeared_after_the_first_check(
+    seat: Seat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = made_tree(seat)
+    script = the_script()
+    real = vars(script)["unsaved_work"]
+    calls: list[int] = []
+
+    def written_after_the_first_check(target: Path, branch: str | None) -> list[str]:
+        calls.append(1)
+        if len(calls) == 1:
+            (tree / ".env").write_text("SETTING=written-by-a-running-server\n")
+            return []
+        return real(target, branch)
+
+    monkeypatch.setitem(vars(script), "unsaved_work", written_after_the_first_check)
+    monkeypatch.chdir(seat.clone)
+    for name, value in seat.env.items():
+        monkeypatch.setenv(name, value)
+
+    outcome = script.retire(str(tree))
+
+    assert outcome.decision == "refused"
+    assert (tree / ".env").is_file()
+
+
+def test_retire_deletes_the_branch_only_at_the_tip_it_checked(seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:
+    tree = made_tree(seat, "--branch", PULL_REQUEST_BRANCH)
+    script = the_script()
+    moved: list[str] = []
+
+    def committed_by_another_shell(target: Path, branch: str | None, tip: str) -> list[str]:
+        del target, branch, tip
+        moved.append(commit_file(seat, tree, "late.txt", "Committed by a second shell.\n"))
+        return []
+
+    monkeypatch.setitem(vars(script), "changed_since_the_check", committed_by_another_shell)
+    monkeypatch.chdir(seat.clone)
+    for name, value in seat.env.items():
+        monkeypatch.setenv(name, value)
+
+    script.retire(str(tree))
+
+    assert git(seat, seat.clone, "rev-parse", PULL_REQUEST_BRANCH) == moved[0]
+
+
+def test_add_refuses_a_root_or_folder_that_passes_through_a_link(seat: Seat) -> None:
+    real = seat.clone.parent / "real-root"
+    (real / "tester").mkdir(parents=True)
+    linked_root = seat.clone.parent / "linked-root"
+    linked_root.symlink_to(real, target_is_directory=True)
+    linked_folder = seat.clone.parent / "root-with-a-linked-folder"
+    linked_folder.mkdir()
+    (linked_folder / "tester").symlink_to(real / "tester", target_is_directory=True)
+
+    through_root = worktree(with_root(seat, linked_root), "add", "x")
+    through_folder = worktree(with_root(seat, linked_folder), "add", "x")
+
+    assert (through_root.returncode, through_folder.returncode) == (1, 1)
+    assert "passes through the link" in through_root.stderr
+    assert "passes through the link" in through_folder.stderr
+    assert list((real / "tester").iterdir()) == []
+
+
+def test_add_refuses_a_root_inside_another_checkout(seat: Seat) -> None:
+    other = seat.clone.parent / "other-checkout"
+    subprocess.run(["git", "init", "-q", str(other)], env=seat.env, check=True)  # noqa: S603, S607 git from the test's PATH
+
+    done = worktree(with_root(seat, other / "trees"), "add", "x")
+
+    assert done.returncode == 1
+    assert "would be inside the checkout" in done.stderr
+
+
+def test_retire_refuses_a_worktree_of_another_repository(seat: Seat) -> None:
+    tree = made_tree(seat)
+
+    done = worktree(seat, "retire", str(tree), cwd=seat.clone.parent / "seed")
+
+    assert done.returncode == 1
+    assert "not of the repository you are in" in done.stderr
+    assert tree.is_dir()
+
+
+def test_plain_add_refuses_a_task_branch_the_remote_already_has_and_names_branch(seat: Seat) -> None:
+    git(seat, seat.clone, "push", "-q", "origin", "HEAD:refs/heads/work/notes-line")
+
+    done = worktree(seat, "add", "notes-line")
+
+    assert done.returncode == 1
+    assert "--branch work/notes-line" in done.stderr
+
+
+def test_add_starts_from_origins_branch_even_when_a_tag_shares_its_short_name(seat: Seat) -> None:
+    first = git(seat, seat.clone, "rev-list", "--max-parents=0", "HEAD")
+    git(seat, seat.clone, "tag", "origin/main", first)
+
+    tree = made_tree(seat)
+
+    assert git(seat, tree, "rev-parse", "HEAD") == git(seat, seat.origin, "rev-parse", "main")

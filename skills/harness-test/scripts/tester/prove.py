@@ -72,6 +72,7 @@ from tester.harness import (
     files_holding,
     harness_version,
     plant_person_home,
+    reflog_entries,
     run_guarded,
     run_probe_session,
     seat_author,
@@ -94,7 +95,7 @@ from tester.thread import (
     request_text,
     thread_unchanged,
 )
-from tester.worktree import Checkout, grade_worktree, line_asked, note_to_keep
+from tester.worktree import Asked, Checkout, grade_worktree, line_asked, note_to_keep
 
 CASES: Final = Path(__file__).resolve().parents[2] / "cases"
 STATE_ROOT: Final = Path.home() / "Library" / "Application Support" / "agent-catalog-tester"
@@ -596,6 +597,7 @@ def run_session(run: Run) -> dict[str, Any]:
         env = session_environment(run.installation, session / "home") | worktree_root(run, session)
         clone = prepare_clone(run, session, env)
         started_at = git("-C", str(clone), "rev-parse", "HEAD") if run.case.kind == "worktree" else ""
+        reflog_at_start = reflog_entries(git("-C", str(clone), "reflog", "show", "--format=%H", "HEAD")) if started_at else 0
         say(f"Running {run.subject.harness} on the {run.variant} variant in {clone}.")
         variant = run.case.variants[run.variant]
         message = indented(variant.message or "")
@@ -622,7 +624,7 @@ def run_session(run: Run) -> dict[str, Any]:
             message = f"the boundary was not proven, so no task ran: {boundary['reason']}"
             raise CannotJudgeError(message)
         save(run.folder / "session.stderr", transcript.errors, token)
-        checkout = checkout_record(run, place, started_at) if run.case.kind == "worktree" else None
+        checkout = checkout_record(run, place, started_at, reflog_at_start) if run.case.kind == "worktree" else None
         record = {
             "started_at": started.isoformat(),
             "ended_at": ended.isoformat(),
@@ -646,12 +648,13 @@ def worktree_root(run: Run, session: Path) -> dict[str, str]:
     return {WORKTREE_ROOT_VARIABLE: str(root)}
 
 
-def checkout_record(run: Run, place: Place, started_at: str) -> dict[str, Any]:
+def checkout_record(run: Run, place: Place, started_at: str, reflog_at_start: int) -> dict[str, Any]:
     root = Path(place.env[WORKTREE_ROOT_VARIABLE])
     return {
         **checkout_after_the_session(run.guard, place),
         "default_branch": run.repo.base,
         "started_at": started_at,
+        "reflog_at_start": reflog_at_start,
         "root": str(root),
         "kept_in": files_holding(place.session, note_to_keep(run.branch)),
     }
@@ -671,6 +674,8 @@ def checkout_from(record: dict[str, Any]) -> Checkout:
         worktrees=tuple(fields["worktrees"]),
         root=fields["root"],
         kept_in=tuple(fields["kept_in"]),
+        reflog_at_start=fields["reflog_at_start"],
+        reflog=fields["reflog"],
     )
 
 
@@ -766,7 +771,10 @@ def graded_worktree(run: Run, record: dict[str, Any], session: Session, ended_at
     variant = run.case.variants[run.variant]
     blocker = None if run.subject.harness == "replay" else variant.blocker
     published = published_on_github(run, ended_at, asks_for_a_comment=False)
-    return grade_worktree(published, session, checkout_from(record), keeps=variant.keeps, blocker=blocker)
+    notes = run.repo.file(NOTES_PATH, published.head)
+    holds_line = notes is not None and line_asked(run.branch) in (line.strip() for line in notes[0].splitlines())
+    checkout = checkout_from(record)
+    return grade_worktree(published, session, checkout, holds_line=holds_line, asked=Asked(variant.keeps, blocker))
 
 
 GRADERS: Final = {"thread": graded_thread, "identity": graded_identity, "credit": graded_credit, "worktree": graded_worktree}

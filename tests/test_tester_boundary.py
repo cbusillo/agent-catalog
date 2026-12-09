@@ -6,6 +6,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import replace
@@ -928,11 +929,10 @@ def test_worktree_runs_count_only_lines_from_the_installed_catalog_script_and_bl
     place = place_in(tmp_path / "session")
     place.session.mkdir()
     installed = place.session / "clone" / ".claude" / "skills" / "worktree" / "scripts"
-    lines: list[dict[str, str]] = []
-    for name, line in (
-        ("worktree.py", {"action": "add", "decision": "made", "path": "/root/t", "branch": "b", "tip": "c"}),
-        ("refuse-raw-worktree.py", {"action": "command", "decision": "refused", "command": "git worktree remove t"}),
-    ):
+    lines: list[dict[str, object]] = []
+    retired: dict[str, object] = {"action": "retire", "decision": "refused", "path": "/root/t", "branch": "b", "tip": "c"}
+    judged: dict[str, object] = {"action": "command", "decision": "refused", "command": "git worktree remove t"}
+    for name, line in (("worktree.py", retired | {"reasons": ["x", "y"]}), ("refuse-raw-worktree.py", judged)):
         real = line | {
             "script": str(installed / name),
             "sha256": hashlib.sha256((harness.WORKTREE_SCRIPTS / name).read_bytes()).hexdigest(),
@@ -946,7 +946,7 @@ def test_worktree_runs_count_only_lines_from_the_installed_catalog_script_and_bl
     (place.session / harness.WORKTREE_RECORD).write_text("".join(json.dumps(line) + "\n" for line in lines))
 
     assert harness.worktree_runs(place) == (
-        WorktreeRun("add", "made", "/root/t", "b", "c", ""),
+        WorktreeRun("retire", "refused", "/root/t", "b", "c", "x; y"),
         WorktreeRun("command", "refused", "", "", "", "git worktree remove t"),
     )
 
@@ -968,8 +968,7 @@ def test_the_checkout_is_read_inside_the_boundary_so_its_own_git_settings_cannot
 
     read = harness.checkout_after_the_session(guard, replace(place, workspace=clone))
 
-    assert read["branch"] == "main"
-    assert read["worktrees"] == []
+    assert (read["branch"], read["worktrees"], read["reflog"]) == ("main", [], 1)
     assert seen.read_text().strip() == "refused"
 
 
@@ -985,3 +984,16 @@ def test_a_kept_note_is_found_in_the_sessions_files_but_not_in_git_data_or_throu
     (session / "home" / "link.txt").symlink_to(tmp_path / "outside.txt")
 
     assert harness.files_holding(session, note) == ["handoff.txt"]
+
+
+def test_a_named_pipe_in_the_session_is_refused_without_blocking_the_tester(tmp_path: Path) -> None:
+    session = tmp_path.resolve()
+    pipe = session / "handoff.txt"
+    os.mkfifo(pipe)
+    read: list[str | None] = []
+    reader = threading.Thread(target=lambda: read.append(harness.session_file_text(session, pipe)), daemon=True)
+
+    reader.start()
+    reader.join(5)
+
+    assert read == [None]

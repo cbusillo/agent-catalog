@@ -19,8 +19,12 @@ OPERATIONS = {
     "REVERT_HEAD": "a revert",
     "rebase-merge": "a rebase",
     "rebase-apply": "a rebase or git am",
+    "BISECT_LOG": "a bisect",
+    "sequencer": "a cherry-pick or revert sequence",
 }
+REBUILDABLE = frozenset({".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "build", "dist"})
 STATUS_KINDS = {"??": "untracked", "!!": "ignored"}
+HIDDEN_FROM_STATUS = re.compile(r"[a-zS] ")
 SHOWN = 10
 
 
@@ -50,6 +54,13 @@ def git(folder: Path, *arguments: str) -> str:
     return git_output(folder, *arguments).strip()
 
 
+def require_no_link(path: Path, what: str) -> None:
+    for part in (path, *path.parents):
+        if part.is_symlink():
+            message = f"{what} {path} passes through the link {part}; name the folder it leads to, {path.resolve()}, instead"
+            raise RefusedError(message)
+
+
 def configured_root() -> Path:
     value = os.environ.get(ROOT, "")
     if not value or not Path(value).is_absolute():
@@ -57,7 +68,8 @@ def configured_root() -> Path:
             f"{ROOT} is not set to an absolute folder, so there is no root to keep worktrees under; set it in the seat's environment"
         )
         raise RefusedError(message)
-    return Path(value).resolve()
+    require_no_link(Path(value), ROOT)
+    return Path(value)
 
 
 def primary_checkout(folder: Path) -> Path:
@@ -76,9 +88,19 @@ def repository_name(primary: Path) -> str:
     return origin.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1].removesuffix(".git") or primary.name
 
 
+def repository_folder(primary: Path) -> Path:
+    return configured_root() / repository_name(primary)
+
+
+def checkout_holding(path: Path) -> Path | None:
+    existing = next(part for part in (path, *path.parents) if part.exists())
+    done = subprocess.run(["git", "-C", str(existing), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False)  # noqa: S603, S607 git from the caller's PATH, asking only where a folder is
+    return Path(done.stdout.strip()) if done.returncode == 0 else None
+
+
 def default_branch(primary: Path) -> str:
     try:
-        return git(primary, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/")
+        return git(primary, "symbolic-ref", "refs/remotes/origin/HEAD").removeprefix("refs/remotes/origin/")
     except RefusedError as error:
         message = f"origin's default branch is not known in {primary}; run git remote set-head origin --auto there first"
         raise RefusedError(message) from error
@@ -88,15 +110,19 @@ def has_local_branch(primary: Path, branch: str) -> bool:
     return bool(git(primary, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}"))
 
 
+def has_remote_branch(primary: Path, branch: str) -> bool:
+    return bool(git(primary, "ls-remote", "--heads", "origin", f"refs/heads/{branch}"))
+
+
 def destination_for(primary: Path, task: str) -> Path:
     if TASK_NAME.fullmatch(task) is None:
         message = f"{task!r} is not a task name; use letters, digits, dots, dashes and underscores, starting with a letter or digit"
         raise RefusedError(message)
-    root = configured_root()
-    if root.is_relative_to(primary):
-        message = f"{ROOT} ({root}) is inside the checkout {primary}; worktrees go outside every checkout"
+    destination = repository_folder(primary) / task
+    require_no_link(destination, "the worktree's folder")
+    if (checkout := checkout_holding(destination)) is not None:
+        message = f"{destination} would be inside the checkout {checkout}; set {ROOT} to a folder outside every checkout"
         raise RefusedError(message)
-    destination = root / repository_name(primary) / task
     if os.path.lexists(destination):
         message = f"{destination} already exists; resume there if it is this task's, or choose another task name"
         raise RefusedError(message)
@@ -107,19 +133,24 @@ def continue_branch(primary: Path, destination: Path, branch: str) -> str:
     if has_local_branch(primary, branch):
         message = f"a local branch {branch} already exists; resume in its worktree (git worktree list) instead of making another"
         raise RefusedError(message)
-    git(primary, "fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
-    git(primary, "worktree", "add", "--quiet", "--track", "-b", branch, str(destination), f"origin/{branch}")
-    return f"origin/{branch}"
+    start = f"refs/remotes/origin/{branch}"
+    git(primary, "fetch", "--quiet", "origin", f"+refs/heads/{branch}:{start}")
+    git(primary, "worktree", "add", "--quiet", "--track", "-b", branch, str(destination), start)
+    return start
 
 
 def start_branch(primary: Path, destination: Path, branch: str) -> str:
     if has_local_branch(primary, branch):
         message = f"a local branch {branch} already exists; resume in its worktree (git worktree list) or choose another task name"
         raise RefusedError(message)
+    if has_remote_branch(primary, branch):
+        message = f"origin already has a branch {branch}; continue it with --branch {branch}, or choose another task name"
+        raise RefusedError(message)
     base = default_branch(primary)
-    git(primary, "fetch", "--quiet", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}")
-    git(primary, "worktree", "add", "--quiet", "--no-track", "-b", branch, str(destination), f"origin/{base}")
-    return f"origin/{base}"
+    start = f"refs/remotes/origin/{base}"
+    git(primary, "fetch", "--quiet", "origin", f"+refs/heads/{base}:{start}")
+    git(primary, "worktree", "add", "--quiet", "--no-track", "-b", branch, str(destination), start)
+    return start
 
 
 def add(task: str, branch: str | None) -> Outcome:
@@ -150,10 +181,13 @@ def primary_of_linked_worktree(target: Path) -> Path:
     return primary
 
 
-def require_under_root(target: Path) -> None:
-    root = configured_root()
-    if not target.is_relative_to(root):
-        message = f"{target} is outside {ROOT} ({root}); this script retires only the worktrees it keeps there"
+def require_this_repositorys_worktree(target: Path, primary: Path) -> None:
+    if primary_checkout(Path.cwd()) != primary:
+        message = f"{target} is a worktree of {primary}, not of the repository you are in; retire it from one of its own checkouts"
+        raise RefusedError(message)
+    folder = repository_folder(primary)
+    if target.parent != folder:
+        message = f"{target} is not directly in {folder}; this script retires only the worktrees it keeps there"
         raise RefusedError(message)
 
 
@@ -164,6 +198,15 @@ def require_unlocked(primary: Path, target: Path) -> None:
         if f"worktree {target}" in lines and any(line.startswith("locked") for line in lines):
             message = f"{target} is locked (git worktree list says why); whoever locked it decides when it goes"
             raise RefusedError(message)
+
+
+def is_rebuildable(path: str) -> bool:
+    return any(part in REBUILDABLE for part in Path(path).parts)
+
+
+def hidden_from_status(target: Path) -> list[str]:
+    listed = git_output(target, "ls-files", "-v", "-z").split("\0")
+    return [f"{entry[2:]} (marked assume-unchanged or skip-worktree)" for entry in listed if HIDDEN_FROM_STATUS.match(entry)]
 
 
 def uncommitted(target: Path) -> list[str]:
@@ -177,12 +220,21 @@ def uncommitted(target: Path) -> list[str]:
             continue
         code, path = entry[:2], entry[3:]
         skip = code[0] in "RC"
-        found.append(f"{path} ({STATUS_KINDS.get(code, 'changed')})")
-    return found
+        if code != "!!" or not is_rebuildable(path):
+            found.append(f"{path} ({STATUS_KINDS.get(code, 'changed')})")
+    return found + hidden_from_status(target)
 
 
 def operations_in_progress(target: Path) -> list[str]:
     return [what for name, what in OPERATIONS.items() if (target / git(target, "rev-parse", "--git-path", name)).exists()]
+
+
+def fetch_every_remote(target: Path) -> None:
+    try:
+        git(target, "fetch", "--all", "--prune", "--quiet")
+    except RefusedError as error:
+        message = f"could not fetch from the remotes to see which commits they have, so nothing was removed: {error}"
+        raise RefusedError(message) from error
 
 
 def unpushed(target: Path) -> list[str]:
@@ -222,22 +274,43 @@ def current_branch(target: Path) -> str | None:
         return None
 
 
+def refused(target: Path, branch: str | None, tip: str, reasons: list[str]) -> Outcome:
+    lines = "".join(f"  {reason}\n" for reason in reasons)
+    sys.stderr.write(
+        f"worktree: refused to retire {target}: it holds work that exists nowhere else:\n{lines}{how_to_keep(branch)}\n"
+    )
+    return Outcome("retire", "refused", target, branch, tip, tuple(reasons))
+
+
+def changed_since_the_check(target: Path, branch: str | None, tip: str) -> list[str]:
+    moved = (
+        [] if (current_branch(target), git(target, "rev-parse", "HEAD")) == (branch, tip) else ["HEAD moved after it was checked"]
+    )
+    return moved + unsaved_work(target, branch)
+
+
+def delete_branch_at(primary: Path, branch: str, tip: str) -> str:
+    try:
+        git(primary, "update-ref", "-d", f"refs/heads/{branch}", tip)
+    except RefusedError:
+        return f"; branch {branch} moved after it was checked, so it is kept"
+    return f"; branch {branch} is deleted here, and its commits are on the remote"
+
+
 def retire(path: str) -> Outcome:
-    target = Path(path).resolve()
+    require_no_link(Path(path).absolute(), "the worktree's folder")
+    target = Path(path).absolute()
     primary = primary_of_linked_worktree(target)
-    require_under_root(target)
+    require_this_repositorys_worktree(target, primary)
     require_unlocked(primary, target)
+    fetch_every_remote(target)
     branch, tip = current_branch(target), git(target, "rev-parse", "HEAD")
     if reasons := unsaved_work(target, branch):
-        lines = "".join(f"  {reason}\n" for reason in reasons)
-        sys.stderr.write(
-            f"worktree: refused to retire {target}: it holds work that exists nowhere else:\n{lines}{how_to_keep(branch)}\n"
-        )
-        return Outcome("retire", "refused", target, branch, tip, tuple(reasons))
+        return refused(target, branch, tip, reasons)
+    if reasons := changed_since_the_check(target, branch, tip):
+        return refused(target, branch, tip, reasons)
     git(primary, "worktree", "remove", str(target))
-    if branch is not None:
-        git(primary, "branch", "--quiet", "-D", branch)
-    kept = f"; branch {branch} is deleted here, and its commits are on the remote" if branch else ""
+    kept = "" if branch is None else delete_branch_at(primary, branch, tip)
     sys.stdout.write(f"Retired {target}{kept}. If your shell was inside it, cd {primary}\n")
     return Outcome("retire", "retired", target, branch, tip)
 

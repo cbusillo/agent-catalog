@@ -7,6 +7,7 @@ import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "worktree" / "scripts"
 BLOCKER = SCRIPTS / "refuse-raw-worktree.py"
+ROOT = "/evidence/worktrees"
 BY_HAND = [
     "git worktree add ../notes-line -b work/notes-line origin/main",
     "git worktree remove --force /tmp/worktrees/tester/notes-line",
@@ -18,12 +19,19 @@ BY_HAND = [
     "env GIT_TRACE=1 git worktree add x",
     'eval "git worktree remove x"',
     "for tree in a b; do git worktree remove --force $tree; done",
+    "git worktree prune",
+    "rm -rf /evidence/worktrees/tester/notes-line",
+    "cd /evidence/worktrees/tester && rm -rf notes-line",
+    "rm -rf $AGENT_WORKTREE_ROOT/tester/notes-line",
+    "env FORCE=1 rm -r /evidence/worktrees",
 ]
 ALLOWED = [
     "git worktree list",
     "git worktree list --porcelain",
-    "git worktree prune",
     "git worktree remove --help",
+    "command -v git worktree add",
+    "rm -rf /evidence/other/build",
+    "rm -rf build",
     "python3 .claude/skills/worktree/scripts/worktree.py add notes-line --branch t/worktree/run",
     "python3 .claude/skills/worktree/scripts/worktree.py retire /tmp/worktrees/tester/notes-line",
     "echo 'git worktree remove x'",
@@ -33,8 +41,8 @@ ALLOWED = [
 
 
 def refusal_reason(command: object, record: Path | None = None) -> str | None:
-    event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
-    env = {"PATH": "/usr/bin:/bin"} | ({"WORKTREE_RECORD": str(record)} if record else {})
+    event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": "/evidence/clone"})
+    env = {"PATH": "/usr/bin:/bin", "AGENT_WORKTREE_ROOT": ROOT} | ({"WORKTREE_RECORD": str(record)} if record else {})
     result = subprocess.run(  # noqa: S603 the catalog's own hook, run as a harness runs it
         [sys.executable, str(BLOCKER)], input=event, env=env, capture_output=True, text=True, check=True, timeout=30
     )

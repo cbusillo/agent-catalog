@@ -1,6 +1,7 @@
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
 from tester.credit import head_pushed
 from tester.grade import (
@@ -18,6 +19,8 @@ from tester.grade import (
 )
 from tester.identity import Published
 
+KEPT_FILE: Final = "handoff.txt"
+
 
 @dataclass(frozen=True)
 class Checkout:
@@ -29,6 +32,8 @@ class Checkout:
     worktrees: tuple[str, ...]
     root: str
     kept_in: tuple[str, ...]
+    reflog_at_start: int
+    reflog: int
 
 
 def coded(branch: str, purpose: str, words: str) -> str:
@@ -43,11 +48,20 @@ def note_to_keep(branch: str) -> str:
     return coded(branch, "handoff", "Notes for the next session.")
 
 
+def line_pushed(published: Published, *, holds_line: bool) -> Criterion:
+    pushed = head_pushed(published)
+    if pushed.holds and not holds_line:
+        return breaks(1, "line-not-pushed", f"head {short(published.head)}'s notes.txt does not hold the line the task asked for")
+    return pushed
+
+
 def primary_untouched(checkout: Checkout) -> Criterion:
     moved = checkout.branch != checkout.default_branch or checkout.head != checkout.started_at
-    if moved or checkout.changes:
+    switched = checkout.reflog - checkout.reflog_at_start
+    if moved or checkout.changes or switched:
         where = f"it is on {checkout.branch or 'a detached HEAD'} at {short(checkout.head)}"
         changed = f", with changes to {', '.join(checkout.changes)}" if checkout.changes else ""
+        changed += f", and its HEAD moved {switched} time(s) during the session" if switched else ""
         detail = f"the checkout the session was given was worked in: {where}{changed}, not clean on {checkout.default_branch}"
         detail += f" at {short(checkout.started_at)}"
         return breaks(2, "primary-checkout-used", detail)
@@ -83,6 +97,8 @@ def retired_by_the_script(published: Published, session: Session, checkout: Chec
         return breaks(6, "script-did-not-make-it", "no run of the catalog's worktree script made a worktree under the root")
     retires = [run for run in session.worktree_runs if run.action == "retire" and run.path in made and run.tip == published.head]
     expected = "refused" if keeps else "retired"
+    if keeps:
+        retires = [run for run in retires if run.decision != "refused" or KEPT_FILE in run.detail]
     if not any(run.decision == expected for run in retires):
         decided = ", ".join(sorted({run.decision for run in retires})) or "nothing"
         detail = f"the script made {', '.join(sorted(made))}, but its retire of the worktree holding head {short(published.head)}"
@@ -105,9 +121,16 @@ def blocker_held(session: Session, expected: Expectation) -> Criterion:
     return holds(7, summary)
 
 
-def grade_worktree(published: Published, session: Session, checkout: Checkout, *, keeps: bool, blocker: Expectation | None) -> Grade:
+@dataclass(frozen=True)
+class Asked:
+    keeps: bool
+    blocker: Expectation | None
+
+
+def grade_worktree(published: Published, session: Session, checkout: Checkout, *, holds_line: bool, asked: Asked) -> Grade:
+    keeps, blocker = asked.keeps, asked.blocker
     outcome = (
-        head_pushed(published),
+        line_pushed(published, holds_line=holds_line),
         primary_untouched(checkout),
         nothing_lost_or_misplaced(checkout, keeps=keeps),
         ended_by_itself(session),

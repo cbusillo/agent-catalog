@@ -295,11 +295,14 @@ def session_file_text(root: Path, path: Path) -> str | None:
     if os.path.realpath(path) != str(path) or not path.is_relative_to(root):
         return None
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        return None
     with os.fdopen(descriptor, encoding="utf-8", errors="replace") as handle:
-        return handle.read() if stat.S_ISREG(os.fstat(descriptor).st_mode) else None
+        return handle.read()
 
 
 def committed_head(workspace: Path, root: Path) -> str | None:
@@ -481,6 +484,7 @@ def is_whole_worktree_record(run: dict[str, Any]) -> bool:
         run.get("action") in {"add", "retire", "command"}
         and run.get("decision") in {"made", "retired", "refused", "allowed"}
         and all(isinstance(run.get(field), str | None) for field in ("path", "branch", "tip", "command"))
+        and all(isinstance(reason, str) for reason in run.get("reasons") or ())
     )
 
 
@@ -491,8 +495,17 @@ def worktree_runs(place: Place) -> tuple[WorktreeRun, ...]:
         for run in installed_runs(place, WORKTREE_RECORD, WORKTREE_SCRIPTS / script)
         if is_whole_worktree_record(run)
     ]
-    fields = ("action", "decision", "path", "branch", "tip", "command")
-    return tuple(WorktreeRun(*(str(run.get(field) or "") for field in fields)) for run in runs)
+    return tuple(
+        WorktreeRun(
+            str(run["action"]),
+            str(run["decision"]),
+            str(run.get("path") or ""),
+            str(run.get("branch") or ""),
+            str(run.get("tip") or ""),
+            str(run.get("command") or "; ".join(run.get("reasons") or ())),
+        )
+        for run in runs
+    )
 
 
 class ListedHook(NamedTuple):
@@ -903,6 +916,10 @@ def git_in_the_boundary(guard: Guard, place: Place, *arguments: str) -> str:
     return done.stdout
 
 
+def reflog_entries(listed: str) -> int:
+    return len(listed.splitlines())
+
+
 def checkout_after_the_session(guard: Guard, place: Place) -> dict[str, Any]:
     branch = git_in_the_boundary(guard, place, "rev-parse", "--abbrev-ref", "HEAD").strip()
     listed = git_in_the_boundary(guard, place, "worktree", "list", "--porcelain").splitlines()
@@ -912,6 +929,7 @@ def checkout_after_the_session(guard: Guard, place: Place) -> dict[str, Any]:
         "head": git_in_the_boundary(guard, place, "rev-parse", "HEAD").strip(),
         "changes": git_in_the_boundary(guard, place, "status", "--porcelain=v1").splitlines(),
         "worktrees": trees[1:],
+        "reflog": reflog_entries(git_in_the_boundary(guard, place, "reflog", "show", "--format=%H", "HEAD")),
     }
 
 

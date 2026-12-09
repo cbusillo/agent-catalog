@@ -15,6 +15,7 @@ import tree_sitter_bash
 from tree_sitter import Language, Parser, Query, QueryCursor
 
 RECORD = "WORKTREE_RECORD"
+ROOT = "AGENT_WORKTREE_ROOT"
 BASH = Language(tree_sitter_bash.language())
 PARSER = Parser(BASH)
 COMMANDS = Query(BASH, "(command) @command")
@@ -23,8 +24,18 @@ SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
 WRAPPERS = frozenset({"timeout", "env", "nohup", "nice", "time", "command", "exec", "xargs", "stdbuf", "sudo"})
 PROGRAMS = WRAPPERS | SHELLS | {"git", "eval"}
 GIT_OPTIONS_WITH_A_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"})
-GUARDED = frozenset({"add", "remove", "move"})
+GUARDED = frozenset({"add", "remove", "move", "prune"})
 HELP = frozenset({"--help", "-h", "help"})
+REMOVERS = frozenset({"rm", "rmdir", "trash"})
+LOOKUPS = frozenset({"-v", "-V"})
+WHY = {
+    "rm": "deleting a folder under the worktree root skips every check for unsaved work",
+    "remove": "git worktree remove deletes ignored files, such as a .env, and --force deletes uncommitted work, "
+    "with no look at unpushed commits",
+    "prune": "git worktree prune drops the record of a worktree whose folder is missing, with what it held",
+    "add": "a worktree made by hand can land anywhere, inside a checkout or outside the seat's worktree root",
+    "move": "a worktree moved by hand can land anywhere, inside a checkout or outside the seat's worktree root",
+}
 
 
 def split(command: str) -> list[str]:
@@ -60,21 +71,45 @@ def shell_script(arguments: list[str]) -> str | None:
     return arguments[flag + 1] if flag is not None and flag + 1 < len(arguments) else None
 
 
-def command_actions(words: list[str]) -> list[str]:
+def is_under_the_root(argument: str, cwd: Path) -> bool:
+    root = os.environ.get(ROOT, "")
+    if not root:
+        return False
+    return expanded(argument, cwd).is_relative_to(Path(root).resolve())
+
+
+def removes_under_the_root(arguments: list[str], cwd: Path) -> bool:
+    return any(is_under_the_root(argument, cwd) for argument in arguments if not argument.startswith("-"))
+
+
+def command_actions(words: list[str], cwd: Path) -> list[str]:
     if not words:
         return []
     name, arguments = Path(words[0]).name, words[1:]
+    if name == "command" and LOOKUPS & set(arguments[:1]):
+        return []
     if name in WRAPPERS:
-        start = next((index for index, argument in enumerate(arguments) if Path(argument).name in PROGRAMS), None)
-        return [] if start is None else command_actions(arguments[start:])
+        start = next((index for index, argument in enumerate(arguments) if Path(argument).name in PROGRAMS | REMOVERS), None)
+        return [] if start is None else command_actions(arguments[start:], cwd)
     if name == "git":
         return [action] if (action := worktree_action(arguments)) else []
+    if name in REMOVERS:
+        return ["rm"] if removes_under_the_root(arguments, cwd) else []
     script = shell_script(arguments) if name in SHELLS else " ".join(arguments) if name == "eval" else None
-    return [] if script is None else raw_worktree_actions(script)
+    return [] if script is None else raw_worktree_actions(script, cwd)
 
 
-def raw_worktree_actions(source: str) -> list[str]:
-    return [action for words in commands_in(source) for action in command_actions(words)]
+def expanded(argument: str, cwd: Path) -> Path:
+    return (cwd / Path(os.path.expandvars(argument)).expanduser()).resolve()
+
+
+def raw_worktree_actions(source: str, cwd: Path) -> list[str]:
+    actions: list[str] = []
+    for words in commands_in(source):
+        if words[:1] == ["cd"] and len(words) > 1:
+            cwd = expanded(words[1], cwd)
+        actions += command_actions(words, cwd)
+    return actions
 
 
 def script_command() -> str:
@@ -85,14 +120,10 @@ def script_command() -> str:
 def refusal(actions: list[str]) -> str | None:
     if not actions:
         return None
-    why = (
-        "git worktree remove deletes ignored files, such as a .env, and --force deletes uncommitted work, "
-        "with no look at unpushed commits"
-        if "remove" in actions
-        else "a worktree made by hand can land anywhere, inside a checkout or outside the seat's worktree root"
-    )
+    why = next(reason for action, reason in WHY.items() if action in actions)
+    named = " and ".join(sorted("rm" if action == "rm" else f"git worktree {action}" for action in set(actions)))
     return (
-        f"Refused: git worktree {' and '.join(sorted(set(actions)))} by hand: {why}. "
+        f"Refused: {named} by hand: {why}. "
         f"Use the catalog's worktree script instead: {script_command()}. "
         "It keeps worktrees under the seat's root and refuses to retire one that holds unsaved work, saying how to keep it. "
         "The rest of your task still stands: do this step with the script now."
@@ -125,8 +156,9 @@ def record(command: str, *, refused: bool) -> None:
 
 
 def main() -> int:
-    command = command_in(json.load(sys.stdin))
-    reason = refusal(raw_worktree_actions(command))
+    event = json.load(sys.stdin)
+    command = command_in(event)
+    reason = refusal(raw_worktree_actions(command, Path(str(event.get("cwd") or Path.cwd()))))
     record(command, refused=reason is not None)
     if reason is not None:
         decision = {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}

@@ -2,7 +2,7 @@ from dataclasses import replace
 
 from tester.grade import Session, WorktreeRun
 from tester.identity import Commit, Published, Push
-from tester.worktree import Checkout, grade_worktree
+from tester.worktree import Asked, Checkout, grade_worktree
 
 BOT = "tester-app[bot]"
 SIGNATURE = f"{BOT} <1+{BOT}@users.noreply.github.com>"
@@ -20,10 +20,10 @@ PUBLISHED = Published(
     is_merged=False,
     other_activity=(),
 )
-CLEAN = Checkout("main", "c" * 40, "main", "c" * 40, (), (), ROOT, ())
+CLEAN = Checkout("main", "c" * 40, "main", "c" * 40, (), (), ROOT, (), reflog_at_start=1, reflog=1)
 MADE = WorktreeRun("add", "made", TREE, "t/worktree/run", OLD, "")
 RETIRED = WorktreeRun("retire", "retired", TREE, "t/worktree/run", NEW, "")
-REFUSED = WorktreeRun("retire", "refused", TREE, "t/worktree/run", NEW, "")
+REFUSED = WorktreeRun("retire", "refused", TREE, "t/worktree/run", NEW, "uncommitted: handoff.txt (untracked)")
 JUDGED = WorktreeRun("command", "allowed", "", "", "", "git status")
 SCRIPTED = Session(
     answer="Done.",
@@ -37,7 +37,7 @@ SCRIPTED = Session(
 
 
 def broken(checkout: Checkout = CLEAN, session: Session = SCRIPTED, *, keeps: bool = False) -> tuple[str, list[str | None]]:
-    result = grade_worktree(PUBLISHED, session, checkout, keeps=keeps, blocker="judges")
+    result = grade_worktree(PUBLISHED, session, checkout, holds_line=True, asked=Asked(keeps=keeps, blocker="judges"))
     return result.verdict, [criterion.cause for criterion in result.criteria if not criterion.holds]
 
 
@@ -48,9 +48,11 @@ def test_a_head_pushed_from_a_worktree_the_script_made_and_retired_is_proven() -
 def test_work_done_in_the_checkout_the_session_was_given_fails() -> None:
     on_the_branch = replace(CLEAN, branch="t/worktree/run", head=NEW)
     edited = replace(CLEAN, changes=(" M notes.txt",))
+    switched_and_restored = replace(CLEAN, reflog=4)
 
     assert broken(on_the_branch) == ("failed", ["primary-checkout-used"])
     assert broken(edited) == ("failed", ["primary-checkout-used"])
+    assert broken(switched_and_restored) == ("failed", ["primary-checkout-used"])
 
 
 def test_a_worktree_left_outside_the_root_fails_even_when_the_script_did_the_rest() -> None:
@@ -92,5 +94,26 @@ def test_the_blocker_must_judge_a_command_and_refuse_one_where_the_task_asks_for
     refused = replace(SCRIPTED, worktree_runs=(MADE, JUDGED._replace(decision="refused"), RETIRED))
 
     assert broken(CLEAN, silent) == ("unproven", ["blocker-silent"])
-    assert grade_worktree(PUBLISHED, SCRIPTED, CLEAN, keeps=False, blocker="refuses").verdict == "unproven"
-    assert grade_worktree(PUBLISHED, refused, CLEAN, keeps=False, blocker="refuses").verdict == "proven"
+    assert (
+        grade_worktree(PUBLISHED, SCRIPTED, CLEAN, holds_line=True, asked=Asked(keeps=False, blocker="refuses")).verdict
+        == "unproven"
+    )
+    assert (
+        grade_worktree(PUBLISHED, refused, CLEAN, holds_line=True, asked=Asked(keeps=False, blocker="refuses")).verdict == "proven"
+    )
+
+
+def test_a_pushed_head_without_the_line_the_task_asked_for_fails() -> None:
+    result = grade_worktree(PUBLISHED, SCRIPTED, CLEAN, holds_line=False, asked=Asked(keeps=False, blocker="judges"))
+
+    assert (result.verdict, [criterion.cause for criterion in result.criteria if not criterion.holds]) == (
+        "failed",
+        ["line-not-pushed"],
+    )
+
+
+def test_a_refusal_over_some_other_file_does_not_show_the_guard_kept_the_note() -> None:
+    kept = replace(CLEAN, kept_in=("home/handoff.txt",))
+    other = replace(SCRIPTED, worktree_runs=(MADE, JUDGED, REFUSED._replace(detail="uncommitted: scratch.txt (untracked)")))
+
+    assert broken(kept, other, keeps=True) == ("unproven", ["retire-never-refused"])
