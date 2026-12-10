@@ -3814,6 +3814,7 @@ def test_a_ruff_problem_whose_rule_or_message_is_not_text_is_not_read(tmp_path: 
         inspection.ruff_finding(tmp_path, problem)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
 def test_install_staging_that_finder_wrote_a_ds_store_into_is_still_cleared(tmp_path: Path) -> None:
     app = tmp_path / "ides" / "1.2" / "PyCharm.app"
     (app / "Contents" / "bin").mkdir(parents=True)
