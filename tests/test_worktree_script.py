@@ -413,6 +413,21 @@ def test_retire_refuses_a_git_directory_without_a_dot_git_name_inside_a_rebuilda
     assert "build/mirror.git/ (a repository inside a rebuildable folder)" in done.stderr
 
 
+def test_retire_refuses_when_a_folder_inside_a_rebuildable_folder_cannot_be_read(seat: Seat) -> None:
+    tree = made_tree(seat)
+    hidden = tree / "build" / "cache"
+    hidden.mkdir(parents=True)
+    hidden.chmod(0)
+    try:
+        done = worktree(seat, "retire", str(tree))
+    finally:
+        hidden.chmod(0o700)
+
+    assert done.returncode == 1
+    assert f"could not read {hidden}" in done.stderr
+    assert tree.exists()
+
+
 def test_retire_refuses_a_repository_marked_dot_git_in_capitals_where_the_disk_ignores_case(seat: Seat) -> None:
     tree = made_tree(seat)
     nested = tree / "build" / "dependency"

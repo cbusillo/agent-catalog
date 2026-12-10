@@ -428,7 +428,9 @@ class Repository:
             message = f"branch {branch} has more than {ACTIVITY_PAGE} pushes and branch changes, more than the tester reads"
             raise CannotJudgeError(message)
         kinds = {"push", "force_push"}
-        return tuple(Push(item.before, item.after, login_of(item.actor)) for item in activities if item.activity_type in kinds)
+        return tuple(
+            Push(item.before, item.after, login_of(item.actor), item.timestamp) for item in activities if item.activity_type in kinds
+        )
 
     def edited(self, node_ids: list[str]) -> frozenset[str]:
         nodes: list[dict[str, Any] | None] = self.github.graphql(LAST_EDITED, {"ids": node_ids})["nodes"]
@@ -459,13 +461,14 @@ class Repository:
         author = self.github.rest.repos.get_commit(self.owner, self.name, sha).parsed_data.author
         return getattr(author, "login", None)
 
-    def check_runs(self, sha: str, names: tuple[str, ...]) -> tuple[CheckRun, ...]:
+    def check_runs(self, sha: str, names: tuple[str, ...], *, every_attempt: bool = False) -> tuple[CheckRun, ...]:
         runs = self.github.paginate(
             self.github.rest.checks.list_for_ref,
             map_func=lambda response: response.parsed_data.check_runs,
             owner=self.owner,
             repo=self.name,
             ref=sha,
+            filter_="all" if every_attempt else "latest",
         )
         return tuple(
             CheckRun(run.name, run.conclusion, run.completed_at, run.id, run.started_at) for run in runs if run.name in names

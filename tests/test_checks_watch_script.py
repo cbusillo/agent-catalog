@@ -55,6 +55,12 @@ if arguments[:2] == ["pr", "view"]:
         sys.exit("no pull requests found for branch \\"main\\"")
     print(json.dumps(scenario["pull"]))
     sys.exit()
+if "POST" in arguments:
+    with open(os.environ["SCENARIO"] + ".comments", "a") as posted:
+        posted.write(json.dumps(arguments) + "\\n")
+    number = sum(1 for _ in open(os.environ["SCENARIO"] + ".comments"))
+    print(json.dumps({"html_url": f"{scenario['pull']['url']}#issuecomment-{number}"}))
+    sys.exit()
 if arguments[:2] == ["run", "view"]:
     print(scenario["log"], end="")
     sys.exit()
@@ -280,6 +286,15 @@ def test_unreadable_required_checks_are_named_in_the_result_and_refuse_required(
     assert last_line(out).startswith("GitHub did not say all the checks that main requires")
     assert only_status == UNKNOWN_EXIT
     assert "--required needs" in last_line(only_out)
+
+
+def test_a_workflow_a_ruleset_requires_is_named_as_uncovered_because_its_checks_have_no_names_yet(tmp_path: Path) -> None:
+    required = [{"type": "workflows", "parameters": {"workflows": [{"path": ".github/workflows/deploy.yml"}]}}]
+
+    status, out, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}, rules=required), "-i", "0")
+
+    assert status == 0
+    assert "a ruleset requires .github/workflows/deploy.yml" in last_line(out)
 
 
 def test_watch_reads_github_on_the_pull_requests_own_host(tmp_path: Path) -> None:

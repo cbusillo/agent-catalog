@@ -25,16 +25,16 @@ Report what its output says: the commit it names, the result, and for a failure 
 
 ## Hand a pull request off as ready
 
-When the work is done and pushed, and you are asked to hand the pull request off as ready to merge, run `scripts/ready.py` from the same folder with `python3`. It takes the same pull request selector, `-R`, `-i` and `--timeout`.
+Ready is a live check of the head as it is now, not a record. When the work is pushed, and you are asked to hand the pull request off as ready to merge, run `scripts/ready.py` from the same folder with `python3`. It takes the same pull request selector, `-R`, `-i` and `--timeout`.
 
 ```sh
 python3 SKILL_FOLDER/scripts/ready.py [<number> | <url> | <branch>] [-R [HOST/]OWNER/REPO] [--timeout 30m]
 ```
 
-It runs the watch first and hands off only the head the watch passed. Then it posts one comment whose first line is `Ready on SHA`, naming that full commit. That comment is the handoff; do not write one of your own. It ends with one line:
+It runs the watch and keeps the pull request the watch found. It hands off only a pass that covers every check the base branch requires. Then it reads the pull request again. If anything changed or this checkout holds commits on top of the head, it refuses. Otherwise, it posts one comment whose first line is `Ready on SHA`, naming the full commit. The comment is for people; nothing reads it back. Do not write one of your own. It ends with one line:
 
-- `ready: handed off SHA at URL`, exit 0. A second run for the same head posts nothing and says `already handed off`.
-- `ready: refused on SHA: REASON`, exit 1: a check failed, the head moved after the checks passed, the pull request is closed, a draft or in conflict with its base, or this checkout's copy of the pull request's branch is not at the head. Do what the reason says, then run it again.
-- `ready: UNKNOWN on SHA: REASON`, exit 2: the watch could not say the checks passed, or GitHub could not be read. Nothing was handed off.
+- `ready: handed off SHA at URL`, exit 0.
+- `ready: refused on SHA: REASON`, exit 1. A check failed (named), or the head or base moved after the pass. Or the pull request is closed, a draft or in conflict with its base, or this checkout holds commits the pull request lacks. Do what the reason says, then run it again.
+- `ready: UNKNOWN on SHA: REASON`, exit 2. The watch could not say the checks passed, GitHub did not say every check the base requires, or GitHub could not be read. Nothing was handed off by this run.
 
-A push after the handoff makes it stale, because it names the old commit. Run it again for the new head.
+Whoever merges runs ready again on the current head right before merging, and merges only the SHA it handed off: `gh pr merge NUMBER --match-head-commit SHA`, which GitHub refuses if the head has moved.

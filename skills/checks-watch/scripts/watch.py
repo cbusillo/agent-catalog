@@ -100,7 +100,7 @@ class Watch:
     options: argparse.Namespace
     deadline: float
     head: str = ""
-    pull_url: str = ""
+    pull: Pull | None = None
     said: str = ""
     told_required: str = ""
     apps: dict[str, int | None] = field(default_factory=dict[str, int | None])
@@ -203,14 +203,22 @@ def required_app(app: int | None) -> int | None:
     return None if app == ANY_APP else app
 
 
-def ruleset_checks(watch: Watch, pull: Pull, base: str) -> set[tuple[str, int | None]]:
+def ruleset_requirements(watch: Watch, pull: Pull, base: str) -> tuple[set[tuple[str, int | None]], list[str]]:
     rules = [rule for page in watch.pages(f"repos/{pull.repo}/rules/branches/{quote(base, safe='')}", pull) for rule in page]
-    return {
+    checks = {
         (check["context"], required_app(check.get("integration_id")))
         for rule in rules
         if rule.get("type") == "required_status_checks"
         for check in rule.get("parameters", {}).get("required_status_checks", [])
     }
+    workflows = [
+        str(workflow.get("path") or "a workflow")
+        for rule in rules
+        if rule.get("type") == "workflows"
+        for workflow in rule.get("parameters", {}).get("workflows", [])
+    ]
+    unnamed = [f"a ruleset requires {', '.join(workflows)}, whose checks have no names until they run"] if workflows else []
+    return checks, unnamed
 
 
 def protection_checks(watch: Watch, pull: Pull, base: str) -> set[tuple[str, int | None]]:
@@ -230,11 +238,16 @@ def protection_checks(watch: Watch, pull: Pull, base: str) -> set[tuple[str, int
 def required_checks(watch: Watch, pull: Pull, base: str) -> Required:
     found: set[tuple[str, int | None]] = set()
     refused: list[str] = []
-    for source in (ruleset_checks, protection_checks):
-        try:
-            found |= source(watch, pull, base)
-        except GitHubReadError as error:
-            refused.append(str(error))
+    try:
+        checks, unnamed = ruleset_requirements(watch, pull, base)
+        found |= checks
+        refused += unnamed
+    except GitHubReadError as error:
+        refused.append(str(error))
+    try:
+        found |= protection_checks(watch, pull, base)
+    except GitHubReadError as error:
+        refused.append(str(error))
     return Required(frozenset(found), "; ".join(refused))
 
 
@@ -421,7 +434,7 @@ def coverage(watch: Watch, snap: Snapshot) -> str:
 
 def watched(watch: Watch) -> int:
     pull = pull_request(watch)
-    watch.pull_url = pull.url
+    watch.pull = pull
     say(f"Watching pull request #{pull.number} ({pull.url}) for up to {watch.options.timeout}.")
     result = None
     while result is None:
@@ -495,7 +508,7 @@ def record_run(script: Path, digest: str, watch: Watch, status: int, started_at:
     line = {
         "script": str(script),
         "sha256": digest,
-        "pull_request": watch.pull_url,
+        "pull_request": watch.pull.url if watch.pull else "",
         "head": watch.head,
         "exit_status": status,
         "started_at": started_at.isoformat(),

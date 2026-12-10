@@ -32,7 +32,7 @@ HELP = frozenset({"--help", "-h", "help"})
 REMOVERS = frozenset({"rm", "rmdir", "trash"})
 LOOKUPS = frozenset({"-v", "-V"})
 WORKTREE_DEPTH = 2
-FORCE = frozenset({"-f", "--force", "-ff"})
+FORCE_FLAGS = re.compile(r"-f+")
 WHY = {
     "rm": "deleting a worktree, or a folder that holds one, skips every check for unsaved work",
     "remove": "git worktree remove deletes ignored files, such as a .env, and --force deletes uncommitted work, "
@@ -117,11 +117,31 @@ def worktree_git_would_remove(argument: str, worktrees: list[str], cwd: Path) ->
     return next((tree for tree in worktrees if Path(tree).resolve() == resolved), None)
 
 
+def is_long_option(argument: str, name: str) -> bool:
+    return len(argument) > len("--") and name.startswith(argument)
+
+
+def removal_as_git_reads_it(arguments: list[str]) -> tuple[bool, list[str]] | None:
+    forced, operands, options_ended = False, list[str](), False
+    for argument in arguments:
+        if options_ended or argument == "-" or not argument.startswith("-"):
+            operands.append(argument)
+        elif argument == "--":
+            options_ended = True
+        elif FORCE_FLAGS.fullmatch(argument) or is_long_option(argument, "--force"):
+            forced = True
+        elif is_long_option(argument, "--no-force"):
+            forced = False
+        else:
+            return None
+    return forced, operands
+
+
 def forced_removals(arguments: list[str], cwd: Path) -> tuple[str, ...]:
-    operands = [argument for argument in arguments if not argument.startswith("-")]
-    if not FORCE & set(arguments) or len(operands) != 1:
+    read = removal_as_git_reads_it(arguments)
+    if read is None or not read[0] or len(read[1]) != 1:
         return ()
-    tree = worktree_git_would_remove(operands[0], worktrees_of(cwd), cwd)
+    tree = worktree_git_would_remove(read[1][0], worktrees_of(cwd), cwd)
     return () if tree is None else (tree,)
 
 

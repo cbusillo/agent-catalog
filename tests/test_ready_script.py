@@ -1,132 +1,121 @@
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from test_checks_watch_script import GREEN, NEW, PULL, RED, STAND_IN_GH, phases
 
 READY = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts" / "ready.py"
-HEAD = "b" * 40
-OLDER = "a" * 40
 PERSON = {
     "GIT_AUTHOR_NAME": "T",
     "GIT_AUTHOR_EMAIL": "t@example.invalid",
     "GIT_COMMITTER_NAME": "T",
     "GIT_COMMITTER_EMAIL": "t@example.invalid",
 }
-
-STAND_IN_GH = """\
-import json, os, sys
-state_path = os.environ["READY_STATE"]
-state = json.load(open(state_path))
-arguments = sys.argv[1:]
-if arguments[:2] == ["pr", "view"]:
-    print(json.dumps(state["pull"]))
-elif "POST" in arguments:
-    body = arguments[arguments.index("-f") + 1].removeprefix("body=")
-    url = f"https://github.com/owner/tester/pull/5#issuecomment-{len(state['comments']) + 1}"
-    state["comments"].append({"html_url": url, "body": body})
-    json.dump(state, open(state_path, "w"))
-    print(json.dumps({"html_url": url}))
-else:
-    print(json.dumps([state["comments"]]))
-"""
-
-STAND_IN_WATCH = """\
-import os
-print("Watching pull request #5.")
-print(os.environ["WATCH_SAYS"])
-"""
+OPEN = {"headRefOid": NEW, "baseRefName": "main", "state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE"}
+HIDDEN_PROTECTION: dict[str, object] = {"protected": True, "protection": {}}
+REQUIRED_WORKFLOW: list[dict[str, object]] = [
+    {"type": "workflows", "parameters": {"workflows": [{"path": ".github/workflows/deploy.yml"}]}}
+]
 
 
-def pull(**changes: object) -> dict[str, object]:
-    found: dict[str, object] = {
-        "number": 5,
-        "url": "https://github.com/owner/tester/pull/5",
-        "headRefOid": HEAD,
-        "headRefName": "t/run",
-        "state": "OPEN",
-        "isDraft": False,
-        "mergeable": "MERGEABLE",
-    }
-    return found | changes
-
-
-def ready(folder: Path, watch_says: str, found: dict[str, object], cwd: Path | None = None) -> tuple[int, str, list[dict[str, str]]]:
-    scripts = folder / "scripts"
-    if not scripts.exists():
-        scripts.mkdir()
-        shutil.copy(READY, scripts / "ready.py")
-        (scripts / "watch.py").write_text(STAND_IN_WATCH)
-        (folder / "bin").mkdir()
-        (folder / "bin" / "gh").write_text(f"#!{sys.executable} -IS\n{STAND_IN_GH}")
-        (folder / "bin" / "gh").chmod(0o700)
-        (folder / "state.json").write_text(json.dumps({"comments": []}))
-    state = json.loads((folder / "state.json").read_text()) | {"pull": found}
-    (folder / "state.json").write_text(json.dumps(state))
+def ready(
+    folder: Path, scenario: dict[str, object], cwd: Path | None = None, found: dict[str, object] | None = None
+) -> tuple[int, str, list[str], dict[str, object]]:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "bin").mkdir(exist_ok=True)
+    (folder / "bin" / "gh").write_text(f"#!{sys.executable} -IS\n{STAND_IN_GH}")
+    (folder / "bin" / "gh").chmod(0o700)
+    (folder / "scenario.json").write_text(json.dumps({"pull": PULL | OPEN | (found or {}), "log": ""} | scenario))
     env = {
-        "PATH": f"{folder / 'bin'}:{os.environ['PATH']}",
+        "PATH": f"{folder / 'bin'}:/usr/bin:/bin",
         "HOME": str(folder),
-        "READY_STATE": str(folder / "state.json"),
-        "WATCH_SAYS": watch_says,
+        "SCENARIO": str(folder / "scenario.json"),
+        "READY_RECORD": str(folder / "ready-runs.jsonl"),
     }
-    command = [sys.executable, str(scripts / "ready.py")]
-    done = subprocess.run(command, cwd=cwd or folder, env=env, capture_output=True, text=True, check=False)  # noqa: S603 the catalog's script, as a session runs it
-    return done.returncode, done.stdout, json.loads((folder / "state.json").read_text())["comments"]
+    command = [sys.executable, str(READY), "-i", "0", "--timeout", "30s"]
+    done = subprocess.run(command, cwd=cwd or folder, env=env, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603 the catalog's script, as a session runs it
+    posted = folder / "scenario.json.comments"
+    bodies = (
+        [next(item for item in json.loads(line) if item.startswith("body=")) for line in posted.read_text().splitlines()]
+        if posted.exists()
+        else []
+    )
+    recorded = json.loads((folder / "ready-runs.jsonl").read_text().splitlines()[-1])
+    return done.returncode, done.stdout, bodies, recorded
 
 
-def test_ready_hands_off_a_passed_head_once_and_a_second_run_posts_nothing(tmp_path: Path) -> None:
-    first = ready(tmp_path, f"checks-watch: passed on {HEAD}", pull())
-    second = ready(tmp_path, f"checks-watch: passed on {HEAD}", pull())
+def test_ready_hands_off_the_full_sha_the_watch_passed_on_the_pull_request_it_resolved(tmp_path: Path) -> None:
+    code, said, bodies, recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}))
 
-    assert (first[0], second[0]) == (0, 0)
-    assert [comment["body"].split(":")[0] for comment in second[2]] == [f"Ready on {HEAD}"]
-    assert "already handed off" in second[1]
+    assert (code, recorded["decision"]) == (0, "posted")
+    assert bodies == [f"body=Ready on {NEW}: every check GitHub showed on this commit passed. Merge only this commit."]
+    assert said.splitlines()[-1] == f"ready: handed off {NEW} at {PULL['url']}#issuecomment-1"
+    assert recorded["pull_request"] == PULL["url"]
+
+
+def test_ready_records_a_failed_check_by_name_and_hands_off_nothing(tmp_path: Path) -> None:
+    code, said, bodies, recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: RED}}))
+
+    assert (code, bodies) == (1, [])
+    assert (recorded["decision"], recorded["failed_checks"], recorded["head"]) == ("refused", ["slow"], NEW)
+    assert said.splitlines()[-1].startswith(f"ready: refused on {NEW}: slow failed")
 
 
 @pytest.mark.parametrize(
-    ("watch_says", "status"),
-    [(f"checks-watch: failed on {HEAD}", 1), (f"checks-watch: UNKNOWN on {HEAD}: --timeout 5m ran out", 2)],
+    "hidden", [{"branch": HIDDEN_PROTECTION}, {"rules": REQUIRED_WORKFLOW}], ids=["protection unreadable", "ruleset workflow"]
 )
-def test_ready_hands_off_nothing_unless_the_watch_says_every_check_passed(tmp_path: Path, watch_says: str, status: int) -> None:
-    code, said, comments = ready(tmp_path, watch_says, pull())
+def test_ready_hands_off_nothing_when_it_cannot_know_every_required_check(tmp_path: Path, hidden: dict[str, object]) -> None:
+    code, said, bodies, recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}, **hidden))
 
-    assert (code, comments) == (status, [])
-    assert said.splitlines()[-1].startswith(("ready: refused on", "ready: UNKNOWN on"))
+    assert (code, bodies, recorded["decision"]) == (2, [], "unknown")
+    assert said.splitlines()[-1].startswith(f"ready: UNKNOWN on {NEW}: GitHub did not say every check main requires")
 
 
 @pytest.mark.parametrize(
     ("found", "named"),
     [
-        (pull(headRefOid=OLDER), "the head moved"),
-        (pull(state="MERGED"), "is merged"),
-        (pull(isDraft=True), "gh pr ready 5"),
-        (pull(mergeable="CONFLICTING"), "conflicts with its base"),
+        ({"headRefOid": "c" * 40}, "the head moved"),
+        ({"baseRefName": "release"}, "the base changed"),
+        ({"state": "MERGED"}, "is merged"),
+        ({"isDraft": True}, "gh pr ready 5"),
+        ({"mergeable": "CONFLICTING"}, "conflicts with its base"),
     ],
 )
-def test_ready_refuses_a_pull_request_that_is_not_the_open_mergeable_head_that_passed(
+def test_ready_reads_the_pull_request_again_before_posting_and_refuses_what_changed(
     tmp_path: Path, found: dict[str, object], named: str
 ) -> None:
-    code, said, comments = ready(tmp_path, f"checks-watch: passed on {HEAD}", found)
+    code, said, bodies, _ = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}), found=found)
 
-    assert (code, comments) == (1, [])
-    assert named in said
+    assert (code, bodies) == (1, [])
+    assert named in said.splitlines()[-1]
 
 
-@pytest.mark.parametrize("pushed", [True, False])
-def test_ready_hands_off_from_a_checkout_on_the_pull_requests_branch_only_when_it_is_at_the_head(
-    tmp_path: Path, *, pushed: bool
+def commit_in(clone: Path, message: str) -> str:
+    env = os.environ | PERSON
+    subprocess.run(["git", "-C", str(clone), "commit", "-q", "--allow-empty", "-m", message], check=True, env=env)  # noqa: S603, S607 git from the test's PATH
+    return subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603, S607 git from the test's PATH
+
+
+@pytest.mark.parametrize(
+    ("checkout", "handed_off"),
+    [("at the head on a renamed branch", True), ("detached at the head", True), ("with an unpushed commit", False)],
+)
+def test_ready_compares_the_checkouts_commits_with_the_head_whatever_its_branch_is_called(
+    tmp_path: Path, checkout: str, *, handed_off: bool
 ) -> None:
     clone = tmp_path / "clone"
-    env = os.environ | PERSON
-    subprocess.run(["git", "init", "-q", "-b", "t/run", str(clone)], check=True, env=env)  # noqa: S603, S607 git from the test's PATH
-    subprocess.run(["git", "-C", str(clone), "commit", "-q", "--allow-empty", "-m", "Local"], check=True, env=env)  # noqa: S603, S607 git from the test's PATH
-    local = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603, S607 git from the test's PATH
-    head = local if pushed else HEAD
+    subprocess.run(["git", "init", "-q", "-b", "my-own-name", str(clone)], check=True)  # noqa: S603, S607 git from the test's PATH
+    head = commit_in(clone, "Pushed")
+    if checkout.startswith("detached"):
+        subprocess.run(["git", "-C", str(clone), "switch", "-q", "--detach"], check=True)  # noqa: S603, S607 git from the test's PATH
+    if checkout.endswith("unpushed commit"):
+        commit_in(clone, "Not pushed")
+    at_the_head: dict[str, object] = {"headRefOid": head}
 
-    code, said, comments = ready(tmp_path, f"checks-watch: passed on {head}", pull(headRefOid=head), cwd=clone)
+    code, said, bodies, _ = ready(tmp_path / "run", phases({"shown": head, "runs": {head: GREEN}}), cwd=clone, found=at_the_head)
 
-    assert (code, len(comments)) == ((0, 1) if pushed else (1, 0))
-    assert pushed or "push it, then run ready again" in said
+    assert (code, len(bodies)) == ((0, 1) if handed_off else (1, 0))
+    assert handed_off or "push them, then run ready again" in said

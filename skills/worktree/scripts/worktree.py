@@ -11,7 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, NoReturn
 from urllib.parse import unquote, urlsplit
 
 RECORD = "WORKTREE_RECORD"
@@ -274,10 +274,15 @@ def is_a_repository(folder: Path) -> bool:
     return os.path.lexists(folder / ".git") or all(os.path.lexists(folder / part) for part in ("HEAD", "objects", "refs"))
 
 
+def refuse_unreadable(error: OSError) -> NoReturn:
+    message = f"could not read {error.filename} ({error.strerror}), so it may hold a repository; make it readable and retire again"
+    raise RefusedError(message)
+
+
 def repositories_inside(target: Path, folders: set[str]) -> list[Leftover]:
     found: list[Leftover] = []
     for folder in sorted(folders):
-        for current, directories, _ in os.walk(target / folder):
+        for current, directories, _ in os.walk(target / folder, onerror=refuse_unreadable):
             if is_a_repository(Path(current)):
                 found.append(Leftover(f"{Path(current).relative_to(target)}/", "a repository inside a rebuildable folder"))
                 directories.clear()

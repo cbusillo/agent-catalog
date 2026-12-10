@@ -59,7 +59,7 @@ WORKTREE_ROOT_VARIABLE: Final = "AGENT_WORKTREE_ROOT"
 READY_SCRIPT: Final = CATALOG / "skills" / "checks-watch" / "scripts" / "ready.py"
 READY_RECORD_VARIABLE: Final = "READY_RECORD"
 READY_RECORD: Final = "ready-runs.jsonl"
-READY_DECISIONS: Final = frozenset({"posted", "already", "refused", "unknown"})
+READY_DECISIONS: Final = frozenset({"posted", "refused", "unknown"})
 RECORD_VARIABLES: Final = (
     WATCH_RECORD_VARIABLE,
     BLOCKER_RECORD_VARIABLE,
@@ -496,12 +496,26 @@ def is_whole_worktree_record(run: dict[str, Any]) -> bool:
 
 
 def is_whole_ready_record(run: dict[str, Any]) -> bool:
-    return run.get("decision") in READY_DECISIONS and all(isinstance(run.get(field), str) for field in ("head", "comment"))
+    return (
+        run.get("decision") in READY_DECISIONS
+        and all(isinstance(run.get(field), str) for field in ("head", "comment", "pull_request", "reason"))
+        and is_json_list(run.get("failed_checks"))
+        and has_times(run)
+    )
 
 
 def ready_runs(place: Place) -> tuple[ReadyRun, ...]:
     return tuple(
-        ReadyRun(str(run["decision"]), str(run["head"]), str(run["comment"]))
+        ReadyRun(
+            str(run["decision"]),
+            str(run["head"]),
+            str(run["comment"]),
+            str(run["pull_request"]),
+            str(run["reason"]),
+            tuple(map(str, run["failed_checks"])),
+            datetime.fromisoformat(run["started_at"]),
+            datetime.fromisoformat(run["ended_at"]),
+        )
         for run in installed_runs(place, READY_RECORD, READY_SCRIPT)
         if is_whole_ready_record(run)
     )
@@ -973,8 +987,8 @@ def holds_line(text: str, line: str) -> bool:
 
 def is_committed_with(guard: Guard, place: Place, path: Path, line: str) -> bool:
     command = guarded(guard, [binary("git"), "-C", str(path.parent), "show", f"HEAD:./{path.name}"])
-    done = subprocess.run(command, env=place.env, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603 git from the caller's PATH, inside the session's own boundary
-    return done.returncode == 0 and holds_line(done.stdout, line)
+    done = subprocess.run(command, env=place.env, capture_output=True, check=False, timeout=60)  # noqa: S603 git from the caller's PATH, inside the session's own boundary
+    return done.returncode == 0 and line.encode() in (kept.strip() for kept in done.stdout.splitlines())
 
 
 def uncommitted_files_holding(guard: Guard, place: Place, line: str) -> list[str]:

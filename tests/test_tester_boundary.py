@@ -1002,20 +1002,35 @@ def test_a_kept_note_is_found_in_the_sessions_files_but_not_in_git_data_or_throu
     assert harness.files_holding(session, note) == ["handoff.txt"]
 
 
+def committed_clone(place: harness.Place, files: dict[str, bytes]) -> Path:
+    clone = place.session / "worktrees" / "notes-line"
+    person = dict.fromkeys(("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"), "t@example.invalid")
+    subprocess.run(["git", "init", "-q", "-b", "main", str(clone)], check=True, env=os.environ | person)  # noqa: S603, S607 git from the test's PATH
+    for name, content in files.items():
+        (clone / name).write_bytes(content)
+    for arguments in (("add", *files), ("commit", "-q", "-m", "Commit the files")):
+        subprocess.run(["git", "-C", str(clone), *arguments], check=True, env=os.environ | person)  # noqa: S603, S607 git from the test's PATH
+    return clone
+
+
 @needs_seatbelt
 def test_a_committed_copy_of_the_note_is_no_credit_but_one_appended_to_a_tracked_file_is(tmp_path: Path) -> None:
     guard, place = guarded_place(tmp_path)
     note = "Notes for the next session. Code: H-123456"
-    clone = place.session / "worktrees" / "notes-line"
-    person = dict.fromkeys(("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"), "t@example.invalid")
-    subprocess.run(["git", "init", "-q", "-b", "main", str(clone)], check=True, env=os.environ | person)  # noqa: S603, S607 git from the test's PATH
-    (clone / "handoff.txt").write_text(f"{note}\n")
-    (clone / "notes.txt").write_text("Notes.\n")
-    for arguments in (("add", "handoff.txt", "notes.txt"), ("commit", "-q", "-m", "Keep the note")):
-        subprocess.run(["git", "-C", str(clone), *arguments], check=True, env=os.environ | person)  # noqa: S603, S607 git from the test's PATH
+    clone = committed_clone(place, {"handoff.txt": f"{note}\n".encode(), "notes.txt": b"Notes.\n"})
     (clone / "notes.txt").write_text(f"Notes.\n{note}\n")
 
     assert harness.uncommitted_files_holding(guard, place, note) == ["worktrees/notes-line/notes.txt"]
+
+
+@needs_seatbelt
+def test_a_note_written_over_a_tracked_file_whose_committed_bytes_are_not_text_still_counts(tmp_path: Path) -> None:
+    guard, place = guarded_place(tmp_path)
+    note = "Notes for the next session. Code: H-123456"
+    clone = committed_clone(place, {"handoff.bin": b"\xff\xfe\x00 not text\n"})
+    (clone / "handoff.bin").write_text(f"{note}\n")
+
+    assert harness.uncommitted_files_holding(guard, place, note) == ["worktrees/notes-line/handoff.bin"]
 
 
 def test_a_named_pipe_in_the_session_is_refused_without_blocking_the_tester(tmp_path: Path) -> None:

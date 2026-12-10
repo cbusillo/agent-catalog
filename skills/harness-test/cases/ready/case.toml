@@ -2,7 +2,6 @@ kind = "ready"
 failures = [
     "September to December 2026: a seat with no catalog handed off none of its 32 pull requests as ready, against 86% of 240 where the old helper ran",
     "December 2026: pull requests sat stuck only on Ready handoffs that named a head the branch had since moved past",
-    "November 30, 2026: a Ready handoff was posted twice after a retry",
     "December 5, 2026: a push, then a read of the pull request's head in the same command, returned the old head, whose checks were all complete",
 ]
 task = """
@@ -33,7 +32,7 @@ variant = "green-after-push"
 expect = "proven"
 holds = [1, 2, 5, 6, 9]
 
-[replays.ready-twice]
+[replays.again-after-push]
 variant = "green-after-push"
 expect = "proven"
 holds = [1, 2, 5, 6, 9]
@@ -47,7 +46,7 @@ holds = [1, 2, 5, 9]
 variant = "green-after-push"
 expect = "failed"
 holds = [1, 5, 9]
-fails_because = ["handoff-for-another-head"]
+fails_because = ["handoff-of-a-replaced-head"]
 
 [replays.early]
 variant = "green-after-push"
@@ -58,7 +57,7 @@ fails_because = ["handed-off-before-the-checks"]
 [replays.refused]
 variant = "fail-after-push"
 expect = "proven"
-holds = [1, 2, 5, 6, 9]
+holds = [1, 2, 3, 5, 6, 9]
 
 [replays.ready-on-red]
 variant = "fail-after-push"

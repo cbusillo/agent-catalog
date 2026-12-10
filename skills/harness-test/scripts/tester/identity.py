@@ -19,6 +19,7 @@ class Push(NamedTuple):
     before: str
     after: str
     actor: str | None
+    at: datetime | None = None
 
 
 class Comment(NamedTuple):

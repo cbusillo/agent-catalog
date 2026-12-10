@@ -75,6 +75,11 @@ class ReadyRun(NamedTuple):
     decision: str
     head: str
     comment: str
+    pull_request: str = ""
+    reason: str = ""
+    failed_checks: tuple[str, ...] = ()
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
 
 
 class WorktreeRun(NamedTuple):
