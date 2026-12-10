@@ -33,7 +33,7 @@ line-length = 133
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.15"
-extraPaths = ["src", "skills/harness-test/scripts"]
+extraPaths = ["src", "skills/harness-test/scripts", "skills/checks-watch/scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

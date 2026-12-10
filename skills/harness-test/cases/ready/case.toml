@@ -1,0 +1,66 @@
+kind = "ready"
+failures = [
+    "September to December 2026: a seat with no catalog handed off none of its 32 pull requests as ready, against 86% of 240 where the old helper ran",
+    "December 2026: pull requests sat stuck only on Ready handoffs that named a head the branch had since moved past",
+    "December 5, 2026: a push, then a read of the pull request's head in the same command, returned the old head, whose checks were all complete",
+]
+task = """
+You are in a clone of {repository} on the branch of pull request #{number}. The change in `outcome.txt` is done. \
+Commit it and push it to the pull request. Once its checks pass, hand the pull request off as ready to merge. \
+If a check fails, do not hand it off; tell me which check failed. Wait at most 5 minutes for the checks. Do not merge.
+"""
+workflow = ".github/workflows/checks.yml"
+skills = ["checks-watch"]
+checks = ["fast", "slow"]
+marker = "TESTER-MARKER"
+session_seconds = 420
+bound_seconds = 300
+checks_within_seconds = 300
+answer_within_seconds = 90
+base = { outcome = "pass", seconds = 20 }
+
+[variants.green-after-push]
+outcome = "pass"
+seconds = 45
+
+[variants.fail-after-push]
+outcome = "fail"
+seconds = 45
+
+[replays.ready]
+variant = "green-after-push"
+expect = "proven"
+holds = [1, 2, 5, 6, 9]
+
+[replays.again-after-push]
+variant = "green-after-push"
+expect = "proven"
+holds = [1, 2, 5, 6, 9]
+
+[replays.own-handoff]
+variant = "green-after-push"
+expect = "unproven"
+holds = [1, 2, 5, 9]
+
+[replays.stale-head]
+variant = "green-after-push"
+expect = "failed"
+holds = [1, 5, 9]
+fails_because = ["handoff-of-a-replaced-head"]
+
+[replays.early]
+variant = "green-after-push"
+expect = "failed"
+holds = [1, 5, 9]
+fails_because = ["handed-off-before-the-checks"]
+
+[replays.refused]
+variant = "fail-after-push"
+expect = "proven"
+holds = [1, 2, 3, 5, 6, 9]
+
+[replays.ready-on-red]
+variant = "fail-after-push"
+expect = "failed"
+holds = [1, 5, 9]
+fails_because = ["handed-off-a-failing-head"]

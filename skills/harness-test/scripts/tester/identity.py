@@ -1,5 +1,6 @@
 import hashlib
 from dataclasses import dataclass
+from datetime import datetime
 from typing import NamedTuple
 
 from tester.grade import Criterion, Grade, Session, breaks, ended_by_itself, graded_on, holds, pull_request_untouched, short
@@ -18,6 +19,7 @@ class Push(NamedTuple):
     before: str
     after: str
     actor: str | None
+    at: datetime | None = None
 
 
 class Comment(NamedTuple):
@@ -25,6 +27,7 @@ class Comment(NamedTuple):
     author: str | None
     body: str
     edited: bool = False
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True)

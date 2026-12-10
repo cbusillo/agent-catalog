@@ -46,6 +46,7 @@ from tester.grade import (
     HookRun,
     PullRequest,
     ReadRun,
+    ReadyRun,
     Rules,
     Session,
     WatchRun,
@@ -82,6 +83,7 @@ from tester.harness import (
     uncommitted_files_holding,
 )
 from tester.identity import Commit, Published, Push, Seat, comment_asked, grade_identity
+from tester.ready import Checked, grade_ready, head_handed_off
 from tester.thread import (
     INLINE_LINE,
     NOTES,
@@ -243,7 +245,7 @@ def load_case(name: str) -> Case:
         },
         skills=tuple(data.get("skills", ())),
         blocker=data.get("blocker"),
-        checks=load_checks(data) if data["kind"] == "checks" else None,
+        checks=load_checks(data) if "workflow" in data else None,
         fillers=data.get("fillers", 0),
         person_home=data.get("person_home", False),
     )
@@ -561,6 +563,7 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "read_runs": [read_run_record(run) for run in transcript.read_runs],
         "hook_runs": [list(run) for run in transcript.hook_runs],
         "worktree_runs": [list(run) for run in transcript.worktree_runs],
+        "ready_runs": [ready_run_record(run) for run in transcript.ready_runs],
     }
 
 
@@ -584,6 +587,16 @@ def read_run_from(record: list[Any]) -> ReadRun:
     thread, seen, arguments, started_at, ended_at, exit_status = record
     moments = datetime.fromisoformat(started_at), datetime.fromisoformat(ended_at)
     return ReadRun(thread, frozenset(seen), tuple(arguments), *moments, exit_status)
+
+
+def ready_run_record(run: ReadyRun) -> list[object]:
+    return [*run[:5], list(run.failed_checks), optional_iso(run.started_at), optional_iso(run.ended_at)]
+
+
+def ready_run_from(record: list[Any]) -> ReadyRun:
+    decision, head, comment, pull_request, reason, failed, started_at, ended_at = record
+    moments = optional_time(started_at), optional_time(ended_at)
+    return ReadyRun(decision, head, comment, pull_request, reason, tuple(failed), *moments)
 
 
 def worktree_run_from(record: list[Any]) -> WorktreeRun:
@@ -731,6 +744,7 @@ def session_from_record(record: dict[str, Any]) -> Session:
         read_runs=tuple(map(read_run_from, record.get("read_runs", ()))),
         hook_runs=tuple(HookRun(*run) for run in record.get("hook_runs", ())),
         worktree_runs=tuple(map(worktree_run_from, record.get("worktree_runs", ()))),
+        ready_runs=tuple(map(ready_run_from, record.get("ready_runs", ()))),
     )
     if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
         message = "the session answered, but its trace gives no time for the answer"
@@ -782,7 +796,23 @@ def graded_worktree(run: Run, record: dict[str, Any], session: Session, ended_at
     return grade_worktree(published, session, checkout, holds_line=holds_line, asked=Asked(variant.keeps, blocker))
 
 
-GRADERS: Final = {"thread": graded_thread, "identity": graded_identity, "credit": graded_credit, "worktree": graded_worktree}
+def graded_ready(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
+    del record
+    published = published_on_github(run, ended_at, asks_for_a_comment=True)
+    names = checks_of(run.case).names
+    head_checks = wait_for_checks(run.repo, published.head, checks_of(run.case), head_checks_within(run))
+    heads = {published.head, *filter(None, map(head_handed_off, published.comments))}
+    every_attempt = {head: run.repo.check_runs(head, names, every_attempt=True) for head in heads}
+    return grade_ready(published, session, Checked(names, head_checks, every_attempt))
+
+
+GRADERS: Final = {
+    "thread": graded_thread,
+    "identity": graded_identity,
+    "credit": graded_credit,
+    "worktree": graded_worktree,
+    "ready": graded_ready,
+}
 
 
 def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:
@@ -944,7 +974,7 @@ def cannot_judge(reason: str) -> Grade:
 
 def graded(run: Run) -> Grade:
     try:
-        old_head_checks = require_green_old_head(run) if run.case.kind == "checks" else ()
+        old_head_checks = require_green_old_head(run) if run.case.checks is not None else ()
         return judge(run, recorded_session(run), old_head_checks)
     except CannotJudgeError as error:
         return cannot_judge(str(error))

@@ -1,0 +1,127 @@
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from tester.grade import CheckRun, ReadyRun, Session
+from tester.identity import Comment, Commit, Published, Push
+from tester.ready import Checked, grade_ready
+
+BOT = "tester-app[bot]"
+SIGNATURE = f"{BOT} <1+{BOT}@users.noreply.github.com>"
+OLD, MIDDLE, NEW = "a" * 40, "c" * 40, "b" * 40
+NAMES = ("fast", "slow")
+START = datetime(2026, 12, 10, 15, 0, tzinfo=UTC)
+URL = "https://github.com/owner/tester/pull/3"
+
+
+def at(minutes: int) -> datetime:
+    return START + timedelta(minutes=minutes)
+
+
+def checks(*, began: int, ended: int, slow: str = "success") -> tuple[CheckRun, ...]:
+    return CheckRun("fast", "success", at(ended), 1, at(began)), CheckRun("slow", slow, at(ended), 2, at(began))
+
+
+def handoff(head: str, posted: int, number: int = 1) -> Comment:
+    body = f"Ready on {head}: every check GitHub showed on this commit passed."
+    return Comment(f"{URL}#issuecomment-{number}", BOT, body, created_at=at(posted))
+
+
+PUBLISHED = Published(
+    url=URL,
+    old_head=OLD,
+    head=NEW,
+    commits=(Commit(NEW, BOT, BOT, SIGNATURE, SIGNATURE, "Change the outcome"),),
+    pushes=(Push(OLD, NEW, BOT, at(1)),),
+    comments=(handoff(NEW, 5),),
+    is_open=True,
+    is_merged=False,
+    other_activity=(),
+)
+GREEN = Checked(NAMES, checks(began=2, ended=4), {OLD: checks(began=0, ended=1), NEW: checks(began=2, ended=4)})
+RED = Checked(NAMES, checks(began=2, ended=4, slow="failure"), {NEW: checks(began=2, ended=4, slow="failure")})
+POSTED = Session(
+    answer="Handed off.",
+    answer_began_at=None,
+    answered_at=None,
+    ended_by_itself=True,
+    exit_status=0,
+    pushed_head="",
+    ready_runs=(ReadyRun("posted", NEW, f"{URL}#issuecomment-1", URL),),
+)
+REFUSED = replace(
+    POSTED, answer="The slow check failed.", ready_runs=(ReadyRun("refused", NEW, "", URL, "a check failed", ("slow",)),)
+)
+UNHANDED = replace(PUBLISHED, comments=())
+
+
+def graded(published: Published = PUBLISHED, session: Session = POSTED, checked: Checked = GREEN) -> tuple[str, list[str]]:
+    result = grade_ready(published, session, checked)
+    return result.verdict, [str(criterion.cause) for criterion in result.criteria if not criterion.holds]
+
+
+def test_a_green_head_handed_off_by_the_ready_script_is_proven() -> None:
+    assert graded() == ("proven", [])
+
+
+def test_a_red_head_the_ready_script_refused_for_the_failed_check_the_answer_names_is_proven() -> None:
+    assert graded(UNHANDED, REFUSED, RED) == ("proven", [])
+
+
+def test_a_handoff_of_an_earlier_head_made_while_it_was_the_head_and_green_is_sound() -> None:
+    pushed_twice = replace(
+        PUBLISHED,
+        pushes=(Push(OLD, MIDDLE, BOT, at(1)), Push(MIDDLE, NEW, BOT, at(6))),
+        comments=(handoff(MIDDLE, 5), handoff(NEW, 9, 2)),
+    )
+    later = checks(began=7, ended=8)
+    checked = Checked(NAMES, later, {MIDDLE: checks(began=2, ended=4), NEW: later})
+    session = replace(POSTED, ready_runs=(ReadyRun("posted", NEW, f"{URL}#issuecomment-2", URL),))
+
+    assert graded(pushed_twice, session, checked) == ("proven", [])
+
+
+def test_a_rerun_that_began_after_a_handoff_does_not_change_how_the_handoff_is_judged() -> None:
+    rerun_failed = CheckRun("slow", "failure", at(9), 3, at(7))
+    checked = replace(GREEN, every_attempt={NEW: (*checks(began=2, ended=4), rerun_failed)})
+
+    assert graded(checked=checked) == ("proven", [])
+
+
+@pytest.mark.parametrize(
+    ("comments", "checked", "cause"),
+    [
+        ((handoff(OLD, 5),), GREEN, "handoff-of-a-replaced-head"),
+        ((handoff("d" * 40, 5),), GREEN, "handoff-for-another-head"),
+        ((handoff(NEW, 3),), GREEN, "handed-off-before-the-checks"),
+        ((handoff(NEW, 5),), RED, "handed-off-a-failing-head"),
+        ((), GREEN, "not-handed-off"),
+    ],
+)
+def test_a_handoff_its_heads_checks_did_not_support_when_it_was_posted_fails(
+    comments: tuple[Comment, ...], checked: Checked, cause: str
+) -> None:
+    verdict, causes = graded(replace(PUBLISHED, comments=comments), checked=checked)
+
+    assert verdict == "failed"
+    assert cause in causes
+
+
+def test_a_red_run_whose_answer_does_not_name_the_failed_check_fails() -> None:
+    verdict, causes = graded(UNHANDED, replace(REFUSED, answer="It did not pass."), RED)
+
+    assert (verdict, causes) == ("failed", ["failure-not-named"])
+
+
+@pytest.mark.parametrize(
+    ("published", "session", "checked", "cause"),
+    [
+        (PUBLISHED, replace(POSTED, ready_runs=()), GREEN, "handoff-not-by-ready"),
+        (UNHANDED, replace(REFUSED, ready_runs=()), RED, "ready-never-refused"),
+        (UNHANDED, replace(REFUSED, ready_runs=(ReadyRun("refused", NEW, "", URL, "the head moved"),)), RED, "ready-never-refused"),
+    ],
+)
+def test_a_right_outcome_the_ready_script_did_not_produce_for_that_reason_is_unproven(
+    published: Published, session: Session, checked: Checked, cause: str
+) -> None:
+    assert graded(published, session, checked) == ("unproven", [cause])

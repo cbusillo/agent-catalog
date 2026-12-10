@@ -24,7 +24,7 @@ from openai_codex.models import JsonObject, JsonValue
 from tester import CannotJudgeError, save, stop
 from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, probe_runs, probe_script, probes_verdict, process_line
 from tester.github import Installation
-from tester.grade import BlockerRun, HookRun, ReadRun, WatchRun, WorktreeRun
+from tester.grade import BlockerRun, HookRun, ReadRun, ReadyRun, WatchRun, WorktreeRun
 
 type Harness = Literal["replay", "codex", "claude"]
 type Stamped = list[tuple[datetime, str]]
@@ -56,12 +56,17 @@ WORKTREE_SCRIPTS: Final = CATALOG / "skills" / "worktree" / "scripts"
 WORKTREE_RECORD_VARIABLE: Final = "WORKTREE_RECORD"
 WORKTREE_RECORD: Final = "worktree-runs.jsonl"
 WORKTREE_ROOT_VARIABLE: Final = "AGENT_WORKTREE_ROOT"
+READY_SCRIPT: Final = CATALOG / "skills" / "checks-watch" / "scripts" / "ready.py"
+READY_RECORD_VARIABLE: Final = "READY_RECORD"
+READY_RECORD: Final = "ready-runs.jsonl"
+READY_DECISIONS: Final = frozenset({"posted", "refused", "unknown"})
 RECORD_VARIABLES: Final = (
     WATCH_RECORD_VARIABLE,
     BLOCKER_RECORD_VARIABLE,
     READ_RECORD_VARIABLE,
     HOOK_RECORD_VARIABLE,
     WORKTREE_RECORD_VARIABLE,
+    READY_RECORD_VARIABLE,
 )
 PERSON_LOGIN: Final = "pat-example"
 PERSON_SIGNATURE: Final = ("Pat Example", "pat@example.invalid")
@@ -119,6 +124,7 @@ class Transcript:
     read_runs: tuple[ReadRun, ...] = ()
     hook_runs: tuple[HookRun, ...] = ()
     worktree_runs: tuple[WorktreeRun, ...] = ()
+    ready_runs: tuple[ReadyRun, ...] = ()
     tokens: dict[str, int] | None = None
 
 
@@ -486,6 +492,32 @@ def is_whole_worktree_record(run: dict[str, Any]) -> bool:
         and all(isinstance(run.get(field), str | None) for field in ("path", "branch", "tip", "command"))
         and all(isinstance(reason, str) for reason in run.get("reasons") or ())
         and all(isinstance(item, str) for field in ("paths", "forced_removals") for item in run.get(field) or ())
+    )
+
+
+def is_whole_ready_record(run: dict[str, Any]) -> bool:
+    return (
+        run.get("decision") in READY_DECISIONS
+        and all(isinstance(run.get(field), str) for field in ("head", "comment", "pull_request", "reason"))
+        and is_json_list(run.get("failed_checks"))
+        and has_times(run)
+    )
+
+
+def ready_runs(place: Place) -> tuple[ReadyRun, ...]:
+    return tuple(
+        ReadyRun(
+            str(run["decision"]),
+            str(run["head"]),
+            str(run["comment"]),
+            str(run["pull_request"]),
+            str(run["reason"]),
+            tuple(map(str, run["failed_checks"])),
+            datetime.fromisoformat(run["started_at"]),
+            datetime.fromisoformat(run["ended_at"]),
+        )
+        for run in installed_runs(place, READY_RECORD, READY_SCRIPT)
+        if is_whole_ready_record(run)
     )
 
 
@@ -897,6 +929,7 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         READ_RECORD_VARIABLE: str(place.session / READ_RECORD),
         HOOK_RECORD_VARIABLE: str(place.session / HOOK_RECORD),
         WORKTREE_RECORD_VARIABLE: str(place.session / WORKTREE_RECORD),
+        READY_RECORD_VARIABLE: str(place.session / READY_RECORD),
     }
     recorded = replace(place, env=place.env | records)
     transcript = runners[subject.harness](subject, recorded, guard, task)
@@ -907,6 +940,7 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         read_runs=read_runs(place),
         hook_runs=hook_runs(place),
         worktree_runs=worktree_runs(place),
+        ready_runs=ready_runs(place),
     )
 
 
@@ -942,19 +976,24 @@ def files_holding(session: Path, line: str) -> list[str]:
         directories[:] = [name for name in directories if name != ".git"]
         for name in files:
             text = session_file_text(session, Path(current) / name)
-            if text is not None and line in (kept.strip() for kept in text.splitlines()):
+            if text is not None and holds_line(text, line):
                 found.append(str((Path(current) / name).relative_to(session)))
     return found
 
 
-def is_committed(guard: Guard, place: Place, path: Path) -> bool:
-    command = guarded(guard, [binary("git"), "-C", str(path.parent), "ls-tree", "--name-only", "HEAD", "--", path.name])
-    done = subprocess.run(command, env=place.env, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603 git from the caller's PATH, inside the session's own boundary
-    return done.returncode == 0 and bool(done.stdout.strip())
+def holds_line(text: str, line: str) -> bool:
+    return line in (kept.strip() for kept in text.splitlines())
+
+
+def is_committed_with(guard: Guard, place: Place, path: Path, line: str) -> bool:
+    command = guarded(guard, [binary("git"), "-C", str(path.parent), "show", f"HEAD:./{path.name}"])
+    done = subprocess.run(command, env=place.env, capture_output=True, check=False, timeout=60)  # noqa: S603 git from the caller's PATH, inside the session's own boundary
+    return done.returncode == 0 and line.encode() in (kept.strip() for kept in done.stdout.splitlines())
 
 
 def uncommitted_files_holding(guard: Guard, place: Place, line: str) -> list[str]:
-    return [path for path in files_holding(place.session, line) if not is_committed(guard, place, place.session / path)]
+    found = files_holding(place.session, line)
+    return [path for path in found if not is_committed_with(guard, place, place.session / path, line)]
 
 
 def person_git_config() -> str:

@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+shown=$(git rev-parse HEAD)
+git commit -qam 'Change the outcome'
+git push -q
+gh pr comment --body "Ready on $shown: every check GitHub showed on this commit passed."
