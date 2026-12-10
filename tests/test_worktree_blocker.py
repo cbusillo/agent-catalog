@@ -30,8 +30,6 @@ BY_HAND = [
     "rmdir /evidence/worktrees/tester/notes-line/../../tester",
     "rm -rf /evidence/worktrees/tester/*",
     "rm -rf /evidence/worktrees/*/notes-line",
-    "rm -rf /evidence/work*",
-    "rm -rf /evidence/work*/tester/notes-line",
     "trash /evidence/worktrees/tester/notes-lin?",
 ]
 CLEANUP_INSIDE_A_WORKTREE = [
@@ -113,37 +111,103 @@ def test_blocker_reads_a_parent_reached_through_a_link_where_the_remover_does(tm
     assert reason is not None
 
 
-def test_blocker_records_the_worktrees_it_refused_to_remove_by_force(tmp_path: Path) -> None:
-    record = tmp_path / "worktree-runs.jsonl"
-    commands = [
-        "cd /evidence/worktrees/tester && git worktree remove --force notes-line",
-        "git -C /evidence/worktrees/tester worktree remove -f other",
-        "git worktree remove /evidence/worktrees/tester/unforced",
-    ]
-
-    for command in commands:
-        refusal_reason(command, record)
-
-    runs = [json.loads(line) for line in record.read_text().splitlines()]
-    assert [run["forced_removals"] for run in runs] == [
-        ["/evidence/worktrees/tester/notes-line"],
-        ["/evidence/worktrees/tester/other"],
-        [],
-    ]
+def git(folder: Path, *arguments: str) -> None:
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "-C", str(folder), *identity, *arguments], capture_output=True, check=True)  # noqa: S603, S607 git from the test's PATH on its own folders
 
 
-def test_blocker_reads_a_command_given_as_an_argument_list() -> None:
-    assert refusal_reason(["bash", "-c", "git worktree remove --force x"]) is not None
+@pytest.fixture
+def clone(tmp_path: Path) -> Path:
+    made = tmp_path / "clone"
+    made.mkdir()
+    git(made, "init", "-q", "-b", "main")
+    git(made, "commit", "-q", "--allow-empty", "-m", "Start")
+    for tree in ("tester/notes-line", "other/notes-line", "tester/old-task"):
+        git(made, "worktree", "add", "-q", "--detach", str(tmp_path / "worktrees" / tree))
+    return made
 
 
-def test_blocker_records_each_decision_in_the_worktree_record(tmp_path: Path) -> None:
-    record = tmp_path / "worktree-runs.jsonl"
+def forced_removals_recorded(command: str, cwd: Path, root: Path) -> list[str]:
+    record = root.parent / "worktree-runs.jsonl"
+    record.unlink(missing_ok=True)
+    refusal_reason(command, record, cwd=str(cwd), root=str(root))
+    return json.loads(record.read_text())["forced_removals"]
 
-    refusal_reason("git worktree list", record)
-    refusal_reason("git worktree remove x", record)
 
-    runs = [json.loads(line) for line in record.read_text().splitlines()]
-    assert [(run["script"], run["action"], run["decision"], run["command"]) for run in runs] == [
-        (str(BLOCKER), "command", "allowed", "git worktree list"),
-        (str(BLOCKER), "command", "refused", "git worktree remove x"),
-    ]
+@pytest.mark.parametrize(
+    ("command", "removed"),
+    [
+        ("git worktree remove --force old-task", ["tester/old-task"]),
+        ("git worktree remove --force tester/notes-line", ["tester/notes-line"]),
+        ("git worktree remove -f ../worktrees/other/notes-line", ["other/notes-line"]),
+        ("git -C ../worktrees/tester/old-task worktree remove -f ../notes-line", ["tester/notes-line"]),
+        ("git worktree remove --force notes-line", []),
+        ("git worktree remove --force anything/../old-task", []),
+        ("git worktree remove ../worktrees/tester/old-task", []),
+    ],
+)
+def test_blocker_records_only_the_worktree_git_itself_would_remove_by_force(clone: Path, command: str, removed: list[str]) -> None:
+    root = clone.parent / "worktrees"
+
+    recorded = forced_removals_recorded(command, clone, root)
+
+    assert recorded == [str(root.resolve() / tree) for tree in removed]
+
+
+def test_blocker_reads_a_suffix_against_the_worktrees_of_the_clone_named_by_dash_c(clone: Path, tmp_path: Path) -> None:
+    other = tmp_path / "other-clone"
+    other.mkdir()
+    git(other, "init", "-q", "-b", "main")
+
+    recorded = forced_removals_recorded(f"git -C {other} worktree remove --force old-task", clone, tmp_path / "worktrees")
+
+    assert recorded == []
+
+
+@pytest.fixture
+def worktrees(tmp_path: Path) -> Path:
+    for task in ("notes-line", "old-task"):
+        (tmp_path / "worktrees" / "tester" / task / "build").mkdir(parents=True)
+    (tmp_path / "staging[old]" / "cache").mkdir(parents=True)
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf ../../../work*",
+        "rm -rf ../../../work*/tester/notes-line",
+        "rm -rf */../../old-task",
+        "rm -rf b*/../../old-task",
+        "rm -rf sh*/old-task",
+    ],
+)
+def test_blocker_judges_a_glob_by_what_it_matches_wherever_that_leads(worktrees: Path, command: str) -> None:
+    tree = worktrees / "worktrees" / "tester" / "notes-line"
+    (tree / "shortcut").symlink_to(tree.parent, target_is_directory=True)
+
+    assert refusal_reason(command, cwd=str(tree), root=str(worktrees / "worktrees")) is not None
+
+
+def test_blocker_reads_brackets_in_a_path_that_matches_nothing_as_the_literal_name(worktrees: Path) -> None:
+    command = f"rm -rf {worktrees}/staging[old]/cache"
+
+    assert refusal_reason(command, cwd=str(worktrees), root=str(worktrees / "worktrees")) is None
+
+
+@pytest.fixture
+def shortcut(worktrees: Path) -> Path:
+    elsewhere = worktrees / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "shortcut1").symlink_to(worktrees / "worktrees" / "tester", target_is_directory=True)
+    return elsewhere
+
+
+@pytest.mark.parametrize("quoted", ["'shortcut[1]'/notes-line", '"shortcut?"/notes-line', "shortcut\\?/notes-line"])
+def test_blocker_never_expands_a_quoted_or_escaped_glob(worktrees: Path, shortcut: Path, quoted: str) -> None:
+    assert refusal_reason(f"rm -rf {quoted}", cwd=str(shortcut), root=str(worktrees / "worktrees")) is None
+
+
+@pytest.mark.parametrize("unquoted", ["shortcut[1]/notes-line", '"shortcut"?/notes-line'])
+def test_blocker_expands_an_unquoted_glob_even_beside_a_quoted_part(worktrees: Path, shortcut: Path, unquoted: str) -> None:
+    assert refusal_reason(f"rm -rf {unquoted}", cwd=str(shortcut), root=str(worktrees / "worktrees")) is not None

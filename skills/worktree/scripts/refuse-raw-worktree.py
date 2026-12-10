@@ -2,24 +2,27 @@
 # requires-python = ">=3.15"
 # dependencies = ["tree-sitter==0.27.0", "tree-sitter-bash==0.25.1"]
 # ///
+import glob
 import hashlib
 import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import tree_sitter_bash
-from tree_sitter import Language, Parser, Query, QueryCursor
+from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
 RECORD = "WORKTREE_RECORD"
 ROOT = "AGENT_WORKTREE_ROOT"
 BASH = Language(tree_sitter_bash.language())
 PARSER = Parser(BASH)
 COMMANDS = Query(BASH, "(command) @command")
-ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+GLOB_CHARACTER = re.compile(r"[*?\[]")
+ESCAPED_CHARACTER = re.compile(r"\\.")
 SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
 WRAPPERS = frozenset({"timeout", "env", "nohup", "nice", "time", "command", "exec", "xargs", "stdbuf", "sudo"})
 PROGRAMS = WRAPPERS | SHELLS | {"git", "eval"}
@@ -29,7 +32,6 @@ HELP = frozenset({"--help", "-h", "help"})
 REMOVERS = frozenset({"rm", "rmdir", "trash"})
 LOOKUPS = frozenset({"-v", "-V"})
 WORKTREE_DEPTH = 2
-GLOB_CHARACTERS = frozenset("*?[")
 FORCE = frozenset({"-f", "--force", "-ff"})
 WHY = {
     "rm": "deleting a worktree, or a folder that holds one, skips every check for unsaved work",
@@ -41,17 +43,40 @@ WHY = {
 }
 
 
-def split(command: str) -> list[str]:
+class Pattern(str):
+    __slots__ = ()
+
+
+def text_of(node: Node) -> str:
+    return (node.text or b"").decode()
+
+
+def unquoted(node: Node) -> list[str]:
     try:
-        words = shlex.split(command)
+        return shlex.split(text_of(node))
     except ValueError:
-        words = command.split()
-    return words[next((index for index, word in enumerate(words) if not ASSIGNMENT.fullmatch(word)), len(words)) :]
+        return text_of(node).split()
+
+
+def is_expanded_by_the_shell(node: Node) -> bool:
+    parts = node.children if node.type == "concatenation" else [node]
+    return any(part.type == "word" and GLOB_CHARACTER.search(ESCAPED_CHARACTER.sub("", text_of(part))) for part in parts)
+
+
+def is_a_word(node: Node) -> bool:
+    return node.type != "variable_assignment" and not node.type.endswith("redirect")
+
+
+def words_of(command: Node) -> list[str]:
+    words: list[str] = []
+    for node in filter(is_a_word, command.named_children):
+        words += [Pattern(word) if is_expanded_by_the_shell(node) else word for word in unquoted(node)]
+    return words
 
 
 def commands_in(source: str) -> list[list[str]]:
     found = QueryCursor(COMMANDS).captures(PARSER.parse(source.encode()).root_node).get("command", [])
-    return [split((command.text or b"").decode()) for command in found]
+    return [words_of(command) for command in found]
 
 
 class Action(NamedTuple):
@@ -68,10 +93,36 @@ def git_subcommand(arguments: list[str], cwd: Path) -> tuple[list[str], Path]:
     return arguments[index:], cwd
 
 
+def worktrees_of(cwd: Path) -> list[str]:
+    command = ["git", "-C", str(cwd), "worktree", "list", "--porcelain", "-z"]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, check=False, timeout=10)  # noqa: S603 git from the session's PATH, reading the worktrees Git would choose from
+    except OSError, subprocess.TimeoutExpired:
+        return []
+    listed = done.stdout.split("\0") if done.returncode == 0 else []
+    return [field.removeprefix("worktree ") for field in listed if field.startswith("worktree ")]
+
+
+def as_the_shell_passes_it(argument: str) -> str:
+    written = os.path.expandvars(argument)
+    return str(Path(written).expanduser()) if written.startswith("~") else written
+
+
+def worktree_git_would_remove(argument: str, worktrees: list[str], cwd: Path) -> str | None:
+    given = as_the_shell_passes_it(argument)
+    by_suffix = [tree for tree in worktrees if tree == given or tree.endswith(f"/{given}")]
+    if len(by_suffix) == 1:
+        return by_suffix[0]
+    resolved = (cwd / given).resolve()
+    return next((tree for tree in worktrees if Path(tree).resolve() == resolved), None)
+
+
 def forced_removals(arguments: list[str], cwd: Path) -> tuple[str, ...]:
     if not FORCE & set(arguments):
         return ()
-    return tuple(str((cwd / expanded(argument)).resolve()) for argument in arguments if not argument.startswith("-"))
+    worktrees = worktrees_of(cwd)
+    named = [worktree_git_would_remove(argument, worktrees, cwd) for argument in arguments if not argument.startswith("-")]
+    return tuple(tree for tree in named if tree is not None)
 
 
 def worktree_action(arguments: list[str], cwd: Path) -> Action | None:
@@ -89,19 +140,18 @@ def shell_script(arguments: list[str]) -> str | None:
     return arguments[flag + 1] if flag is not None and flag + 1 < len(arguments) else None
 
 
-def is_glob(argument: str) -> bool:
-    return bool(GLOB_CHARACTERS & set(argument))
+def is_a_worktree_or_holder(removed: Path, worktrees: Path) -> bool:
+    if worktrees.is_relative_to(removed):
+        return True
+    return removed.is_relative_to(worktrees) and len(removed.relative_to(worktrees).parts) <= WORKTREE_DEPTH
 
 
 def holds_a_worktree(argument: str, cwd: Path) -> bool:
     root = os.environ.get(ROOT, "")
     if not root:
         return False
-    removed, worktrees = removal_target(argument, cwd), Path(root).resolve()
-    if worktrees.is_relative_to(removed):
-        return True
-    deepest_holder = WORKTREE_DEPTH - 1 if is_glob(argument) else WORKTREE_DEPTH
-    return removed.is_relative_to(worktrees) and len(removed.relative_to(worktrees).parts) <= deepest_holder
+    worktrees = Path(root).resolve()
+    return any(is_a_worktree_or_holder(removed, worktrees) for removed in removal_targets(argument, cwd))
 
 
 def removes_a_worktree(arguments: list[str], cwd: Path) -> bool:
@@ -129,17 +179,17 @@ def expanded(argument: str) -> Path:
     return Path(os.path.expandvars(argument)).expanduser()
 
 
-def fixed_prefix(path: Path) -> Path:
-    parts = path.parts
-    return Path(*parts[: next(index for index, part in enumerate(parts) if is_glob(part))])
-
-
-def removal_target(argument: str, cwd: Path) -> Path:
-    path = cwd / expanded(argument)
-    if is_glob(str(path)):
-        return fixed_prefix(path).resolve()
-    follows_the_link = argument.endswith("/") or path.name in {"", ".."}
+def removal_target(path: Path, *, written_as_a_folder: bool) -> Path:
+    follows_the_link = written_as_a_folder or path.name in {"", ".."}
     return path.resolve() if follows_the_link else path.parent.resolve() / path.name
+
+
+def removal_targets(argument: str, cwd: Path) -> list[Path]:
+    written = expanded(argument)
+    expanded_here = isinstance(argument, Pattern)
+    matches = glob.glob(str(written), root_dir=cwd) if expanded_here else []  # noqa: PTH207 the shell's expansion, which skips dotfiles and reads ** as *
+    folder = argument.endswith("/")
+    return [removal_target(cwd / path, written_as_a_folder=folder) for path in (written, *map(Path, matches))]
 
 
 def raw_worktree_actions(source: str, cwd: Path) -> list[Action]:
