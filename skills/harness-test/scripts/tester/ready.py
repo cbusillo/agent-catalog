@@ -54,7 +54,7 @@ def checks_as_of(moment: datetime, runs: tuple[CheckRun, ...], names: tuple[str,
 
 def head_when(published: Published, moment: datetime) -> str:
     earlier = [(at, push.after) for push in published.pushes if (at := push.at) is not None and at <= moment]
-    latest = max(earlier, default=None)
+    latest = max(earlier, key=lambda pushed: pushed[0], default=None)
     return latest[1] if latest else published.old_head
 
 

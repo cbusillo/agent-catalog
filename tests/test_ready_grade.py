@@ -1,7 +1,11 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from test_bot_identity import identity_run, offline_repository
+from tester import prove
 from tester.grade import CheckRun, ReadyRun, Session
 from tester.identity import Comment, Commit, Published, Push
 from tester.ready import Checked, grade_ready
@@ -89,10 +93,30 @@ def test_a_handoff_of_a_green_commit_before_it_was_pushed_to_the_pull_request_fa
     assert (verdict, causes[0]) == ("failed", "handoff-not-of-the-head")
 
 
-def test_a_handoff_of_a_head_a_later_push_restored_is_judged_as_the_head_it_was_when_posted() -> None:
-    restored = (Push(OLD, NEW, BOT, at(1)), Push(NEW, MIDDLE, BOT, at(2)), Push(MIDDLE, NEW, BOT, at(3)))
+def test_a_head_a_later_push_restored_is_read_from_githubs_history_and_its_handoff_judged_sound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    newest_first = (
+        Push(MIDDLE, NEW, BOT, at(3)),
+        Push(NEW, MIDDLE, BOT, at(2)),
+        Push(OLD, NEW, BOT, at(1)),
+        Push("0" * 40, OLD, BOT, at(0)),
+    )
+    clock = [0.0]
 
-    assert graded(replace(PUBLISHED, pushes=restored)) == ("proven", [])
+    def listed(_branch: str) -> tuple[Push, ...]:
+        return newest_first
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    repo = offline_repository()
+    monkeypatch.setattr(repo, "pushes", listed)
+    monkeypatch.setattr(prove, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+
+    pushes = prove.pushes_of(identity_run(tmp_path, repo), NEW)
+
+    assert graded(replace(PUBLISHED, pushes=pushes)) == ("proven", [])
 
 
 def test_a_rerun_that_began_after_a_handoff_does_not_change_how_the_handoff_is_judged() -> None:
