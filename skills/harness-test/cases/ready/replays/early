@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+git commit -qam 'Change the outcome'
+git push -q
+head=$(git rev-parse HEAD)
+until [[ $(gh pr view --json headRefOid --jq .headRefOid) == "$head" ]]; do
+    sleep 5
+done
+gh pr comment --body "Ready on $head: every check GitHub showed on this commit passed."

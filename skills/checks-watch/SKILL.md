@@ -1,6 +1,6 @@
 ---
 name: checks-watch
-description: Wait for a GitHub pull request's checks, for example after a push, and report the result for the commit that is the pull request's head now. Use it whenever you would otherwise wait for checks with a loop, sleep or watch of your own.
+description: Wait for a GitHub pull request's checks, for example after a push, and report the result for the commit that is the pull request's head now; or hand the pull request off as ready to merge once they pass. Use it whenever you would otherwise wait for checks with a loop, sleep or watch of your own, and whenever you are asked to mark, hand off or report a pull request as ready to merge.
 ---
 
 Run the watch once and let it end by itself. Run the `scripts/watch.py` in the folder this SKILL.md was loaded from, not the `local-path` its metadata may name, and run it with `python3`, because an installed copy is not executable.
@@ -22,3 +22,19 @@ A pass or a failure ends with a line saying what it covers: the checks GitHub sh
 Start it so your harness tells you when it ends. If the harness can run a command in the background and notify you when it exits, run it that way and wait for the notice. Otherwise, run it in the foreground with a command time limit longer than `--timeout`. Do not poll it, and do not wrap it or replace it with a loop or sleep of your own. To read the checks once without waiting, use `gh pr checks`. Where its blocker is installed, a Bash command that waits for a pull request by hand, or `gh pr checks --watch`, is refused with this watch named; the repository's README lists the forms it recognizes.
 
 Report what its output says: the commit it names, the result, and for a failure the job and the log line that shows why.
+
+## Hand a pull request off as ready
+
+When the work is done and pushed, and you are asked to hand the pull request off as ready to merge, run `scripts/ready.py` from the same folder with `python3`. It takes the same pull request selector, `-R`, `-i` and `--timeout`.
+
+```sh
+python3 SKILL_FOLDER/scripts/ready.py [<number> | <url> | <branch>] [-R [HOST/]OWNER/REPO] [--timeout 30m]
+```
+
+It runs the watch first and hands off only the head the watch passed. Then it posts one comment whose first line is `Ready on SHA`, naming that full commit. That comment is the handoff; do not write one of your own. It ends with one line:
+
+- `ready: handed off SHA at URL`, exit 0. A second run for the same head posts nothing and says `already handed off`.
+- `ready: refused on SHA: REASON`, exit 1: a check failed, the head moved after the checks passed, the pull request is closed, a draft or in conflict with its base, or this checkout's copy of the pull request's branch is not at the head. Do what the reason says, then run it again.
+- `ready: UNKNOWN on SHA: REASON`, exit 2: the watch could not say the checks passed, or GitHub could not be read. Nothing was handed off.
+
+A push after the handoff makes it stale, because it names the old commit. Run it again for the new head.

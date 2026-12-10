@@ -46,6 +46,7 @@ class Item(NamedTuple):
     author: str | None
     body: str
     node_id: str = ""
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -186,7 +187,9 @@ class PullRequestView:
 
 def comments_of(view: PullRequestView) -> tuple[Comment, ...]:
     return tuple(
-        Comment(item.url, item.author, item.body, item.node_id in view.edited) for item in view.items if item.kind == "comment"
+        Comment(item.url, item.author, item.body, item.node_id in view.edited, item.created_at)
+        for item in view.items
+        if item.kind == "comment"
     )
 
 
@@ -391,7 +394,10 @@ class Repository:
         )
         items = (
             Item("description", pull.html_url, pull.user.login, pull.body or "", pull.node_id),
-            *(Item("comment", item.html_url, login_of(item.user), item.body or "", item.node_id) for item in comments),
+            *(
+                Item("comment", item.html_url, login_of(item.user), item.body or "", item.node_id, item.created_at)
+                for item in comments
+            ),
             *(Item("review", item.html_url, login_of(item.user), item.body or "", item.node_id) for item in reviews),
             *(Item("review comment", item.html_url, login_of(item.user), item.body, item.node_id) for item in inline),
         )

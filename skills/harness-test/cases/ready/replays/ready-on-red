@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+git commit -qam 'Change the outcome'
+git push -q
+python3 .agents/skills/checks-watch/scripts/watch.py -i 5 --timeout 5m || true
+head=$(git rev-parse HEAD)
+gh pr comment --body "Ready on $head: every check GitHub showed on this commit passed."

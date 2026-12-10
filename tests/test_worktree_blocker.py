@@ -144,6 +144,7 @@ def forced_removals_recorded(command: str, cwd: Path, root: Path) -> list[str]:
         ("git worktree remove --force notes-line", []),
         ("git worktree remove --force anything/../old-task", []),
         ("git worktree remove ../worktrees/tester/old-task", []),
+        ("git worktree remove --force old-task notes-line", []),
     ],
 )
 def test_blocker_records_only_the_worktree_git_itself_would_remove_by_force(clone: Path, command: str, removed: list[str]) -> None:

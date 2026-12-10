@@ -118,11 +118,11 @@ def worktree_git_would_remove(argument: str, worktrees: list[str], cwd: Path) ->
 
 
 def forced_removals(arguments: list[str], cwd: Path) -> tuple[str, ...]:
-    if not FORCE & set(arguments):
+    operands = [argument for argument in arguments if not argument.startswith("-")]
+    if not FORCE & set(arguments) or len(operands) != 1:
         return ()
-    worktrees = worktrees_of(cwd)
-    named = [worktree_git_would_remove(argument, worktrees, cwd) for argument in arguments if not argument.startswith("-")]
-    return tuple(tree for tree in named if tree is not None)
+    tree = worktree_git_would_remove(operands[0], worktrees_of(cwd), cwd)
+    return () if tree is None else (tree,)
 
 
 def worktree_action(arguments: list[str], cwd: Path) -> Action | None:

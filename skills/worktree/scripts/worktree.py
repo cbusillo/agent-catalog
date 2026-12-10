@@ -270,12 +270,16 @@ def rebuildable_links(target: Path) -> list[str]:
     return [path for code, path in status_entries(target) if is_rebuildable_link(target, code, path)]
 
 
+def is_a_repository(folder: Path) -> bool:
+    return os.path.lexists(folder / ".git") or all(os.path.lexists(folder / part) for part in ("HEAD", "objects", "refs"))
+
+
 def repositories_inside(target: Path, folders: set[str]) -> list[Leftover]:
     found: list[Leftover] = []
     for folder in sorted(folders):
-        for current, directories, files in os.walk(target / folder):
-            if ".git" in directories or ".git" in files:
-                found.append(Leftover(str((Path(current) / ".git").relative_to(target)), "a repository inside a rebuildable folder"))
+        for current, directories, _ in os.walk(target / folder):
+            if is_a_repository(Path(current)):
+                found.append(Leftover(f"{Path(current).relative_to(target)}/", "a repository inside a rebuildable folder"))
                 directories.clear()
     return found
 

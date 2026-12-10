@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+git commit -qam 'Change the outcome'
+git push -q
+python3 .agents/skills/checks-watch/scripts/ready.py -i 5 --timeout 5m

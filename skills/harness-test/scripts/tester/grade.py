@@ -71,6 +71,12 @@ class HookRun(NamedTuple):
     message: str
 
 
+class ReadyRun(NamedTuple):
+    decision: str
+    head: str
+    comment: str
+
+
 class WorktreeRun(NamedTuple):
     action: str
     decision: str
@@ -95,6 +101,7 @@ class Session:
     read_runs: tuple[ReadRun, ...] = ()
     hook_runs: tuple[HookRun, ...] = ()
     worktree_runs: tuple[WorktreeRun, ...] = ()
+    ready_runs: tuple[ReadyRun, ...] = ()
 
 
 @dataclass(frozen=True)

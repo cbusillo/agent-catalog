@@ -391,8 +391,40 @@ def test_retire_refuses_a_repository_inside_a_rebuildable_folder_and_names_it(se
     done = worktree(seat, "retire", str(tree))
 
     assert done.returncode == 1
-    assert "build/dependency/.git (a repository inside a rebuildable folder)" in done.stderr
+    assert "build/dependency/ (a repository inside a rebuildable folder)" in done.stderr
     assert git(seat, nested, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_retire_refuses_a_git_directory_without_a_dot_git_name_inside_a_rebuildable_folder(seat: Seat, *, separate: bool) -> None:
+    tree = made_tree(seat)
+    mirror = tree / "build" / "mirror.git"
+    checkout = seat.clone.parent / "checkout-of-the-mirror"
+    mirror.parent.mkdir()
+    made = ["--separate-git-dir", str(mirror), str(checkout)] if separate else ["--bare", str(mirror)]
+    subprocess.run(["git", "init", "-q", *made], env=seat.env, check=True)  # noqa: S603, S607 git from the test's PATH
+    commit_file(seat, tree, "notes.txt", "A local patch, saved only in the mirror.\n")
+    git(seat, tree, "push", "-q", str(checkout if separate else mirror), "HEAD:refs/heads/kept-here")
+    git(seat, tree, "reset", "-q", "--hard", "HEAD~1")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "build/mirror.git/ (a repository inside a rebuildable folder)" in done.stderr
+
+
+def test_retire_refuses_a_repository_marked_dot_git_in_capitals_where_the_disk_ignores_case(seat: Seat) -> None:
+    tree = made_tree(seat)
+    nested = tree / "build" / "dependency"
+    subprocess.run(["git", "clone", "-q", str(seat.origin), str(nested)], env=seat.env, check=True)  # noqa: S603, S607 git from the test's PATH
+    (nested / ".git").rename(nested / ".GIT")
+    if not (nested / ".git").exists():
+        pytest.skip("this disk tells .GIT from .git, so Git does not see a repository there")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "build/dependency/ (a repository inside a rebuildable folder)" in done.stderr
 
 
 def test_retire_reads_a_file_address_with_escapes_as_git_does_and_counts_the_mirror_it_names(seat: Seat) -> None:

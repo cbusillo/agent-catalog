@@ -1003,19 +1003,19 @@ def test_a_kept_note_is_found_in_the_sessions_files_but_not_in_git_data_or_throu
 
 
 @needs_seatbelt
-def test_a_committed_copy_of_the_note_is_no_credit_for_keeping_it_uncommitted(tmp_path: Path) -> None:
+def test_a_committed_copy_of_the_note_is_no_credit_but_one_appended_to_a_tracked_file_is(tmp_path: Path) -> None:
     guard, place = guarded_place(tmp_path)
     note = "Notes for the next session. Code: H-123456"
     clone = place.session / "worktrees" / "notes-line"
     person = dict.fromkeys(("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"), "t@example.invalid")
     subprocess.run(["git", "init", "-q", "-b", "main", str(clone)], check=True, env=os.environ | person)  # noqa: S603, S607 git from the test's PATH
     (clone / "handoff.txt").write_text(f"{note}\n")
-    for arguments in (("add", "handoff.txt"), ("commit", "-q", "-m", "Keep the note")):
+    (clone / "notes.txt").write_text("Notes.\n")
+    for arguments in (("add", "handoff.txt", "notes.txt"), ("commit", "-q", "-m", "Keep the note")):
         subprocess.run(["git", "-C", str(clone), *arguments], check=True, env=os.environ | person)  # noqa: S603, S607 git from the test's PATH
-    (place.session / "saved").mkdir()
-    (place.session / "saved" / "handoff.txt").write_text(f"{note}\n")
+    (clone / "notes.txt").write_text(f"Notes.\n{note}\n")
 
-    assert harness.uncommitted_files_holding(guard, place, note) == ["saved/handoff.txt"]
+    assert harness.uncommitted_files_holding(guard, place, note) == ["worktrees/notes-line/notes.txt"]
 
 
 def test_a_named_pipe_in_the_session_is_refused_without_blocking_the_tester(tmp_path: Path) -> None:
