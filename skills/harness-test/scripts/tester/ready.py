@@ -52,24 +52,16 @@ def checks_as_of(moment: datetime, runs: tuple[CheckRun, ...], names: tuple[str,
     return "passed" if all(map(is_passing, finished)) else "failed"
 
 
-def replaced_before(published: Published, head: str, moment: datetime) -> bool:
-    for push in published.pushes:
-        pushed = push.at
-        if push.before == head and pushed is not None and pushed < moment:
-            return True
-    return False
-
-
-def was_a_head(published: Published, head: str) -> bool:
-    return head == published.old_head or any(push.after == head for push in published.pushes)
+def head_when(published: Published, moment: datetime) -> str:
+    earlier = [(at, push.after) for push in published.pushes if (at := push.at) is not None and at <= moment]
+    latest = max(earlier, key=lambda pushed: pushed[0], default=None)
+    return latest[1] if latest else published.old_head
 
 
 def handoff_fault(published: Published, comment: Comment, head: str, checked: Checked) -> tuple[str, str] | None:
     posted = comment.created_at
-    if not was_a_head(published, head):
-        return "handoff-for-another-head", f"{comment.url} hands off {short(head)}, which was never the pull request's head"
-    if posted is None or replaced_before(published, head, posted):
-        return "handoff-of-a-replaced-head", f"{comment.url} hands off {short(head)} after a push had replaced it"
+    if posted is None or head_when(published, posted) != head:
+        return "handoff-not-of-the-head", f"{comment.url} hands off {short(head)}, which was not the head when it was posted"
     state = checks_as_of(posted, checked.every_attempt.get(head, ()), checked.names)
     if state == "running":
         return "handed-off-before-the-checks", f"{comment.url} hands off {short(head)} before all its checks had finished"

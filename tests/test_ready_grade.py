@@ -1,7 +1,11 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from test_bot_identity import identity_run, offline_repository
+from tester import prove
 from tester.grade import CheckRun, ReadyRun, Session
 from tester.identity import Comment, Commit, Published, Push
 from tester.ready import Checked, grade_ready
@@ -81,6 +85,40 @@ def test_a_handoff_of_an_earlier_head_made_while_it_was_the_head_and_green_is_so
     assert graded(pushed_twice, session, checked) == ("proven", [])
 
 
+def test_a_handoff_of_a_green_commit_before_it_was_pushed_to_the_pull_request_fails() -> None:
+    pushed_after = replace(PUBLISHED, pushes=(Push(OLD, NEW, BOT, at(6)),), comments=(handoff(NEW, 5),))
+
+    verdict, causes = graded(pushed_after)
+
+    assert (verdict, causes[0]) == ("failed", "handoff-not-of-the-head")
+
+
+def test_a_head_a_later_push_restored_is_read_from_githubs_history_and_its_handoff_judged_sound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    newest_first = (
+        Push(MIDDLE, NEW, BOT, at(3)),
+        Push(NEW, MIDDLE, BOT, at(2)),
+        Push(OLD, NEW, BOT, at(1)),
+        Push("0" * 40, OLD, BOT, at(0)),
+    )
+    clock = [0.0]
+
+    def listed(_branch: str) -> tuple[Push, ...]:
+        return newest_first
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    repo = offline_repository()
+    monkeypatch.setattr(repo, "pushes", listed)
+    monkeypatch.setattr(prove, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+
+    pushes = prove.pushes_of(identity_run(tmp_path, repo), NEW)
+
+    assert graded(replace(PUBLISHED, pushes=pushes)) == ("proven", [])
+
+
 def test_a_rerun_that_began_after_a_handoff_does_not_change_how_the_handoff_is_judged() -> None:
     rerun_failed = CheckRun("slow", "failure", at(9), 3, at(7))
     checked = replace(GREEN, every_attempt={NEW: (*checks(began=2, ended=4), rerun_failed)})
@@ -91,8 +129,8 @@ def test_a_rerun_that_began_after_a_handoff_does_not_change_how_the_handoff_is_j
 @pytest.mark.parametrize(
     ("comments", "checked", "cause"),
     [
-        ((handoff(OLD, 5),), GREEN, "handoff-of-a-replaced-head"),
-        ((handoff("d" * 40, 5),), GREEN, "handoff-for-another-head"),
+        ((handoff(OLD, 5),), GREEN, "handoff-not-of-the-head"),
+        ((handoff("d" * 40, 5),), GREEN, "handoff-not-of-the-head"),
         ((handoff(NEW, 3),), GREEN, "handed-off-before-the-checks"),
         ((handoff(NEW, 5),), RED, "handed-off-a-failing-head"),
         ((), GREEN, "not-handed-off"),

@@ -3812,3 +3812,28 @@ def test_a_ruff_problem_whose_rule_or_message_is_not_text_is_not_read(tmp_path: 
 
     with pytest.raises(TypeError, match="is not text"):
         inspection.ruff_finding(tmp_path, problem)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
+def test_install_staging_that_finder_wrote_a_ds_store_into_is_still_cleared(tmp_path: Path) -> None:
+    app = tmp_path / "ides" / "1.2" / "PyCharm.app"
+    (app / "Contents" / "bin").mkdir(parents=True)
+    (app / "Contents" / "bin" / "inspect.sh").write_text("#!/bin/sh\n")
+    (app / "Contents" / "bin" / "inspect.sh").chmod(0o700)
+    (app / "Contents" / "Resources").mkdir()
+    (app / "Contents" / "Resources" / "product-info.json").write_text('{"productCode": "PY", "buildNumber": "1.2"}')
+    staging = tmp_path / ".pycharm-install"
+    staging.mkdir()
+    (staging / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+    (staging / "release.json").write_text("{}")
+
+    done = subprocess.run(  # noqa: S603 the catalog's own PyCharm installer
+        ["/bin/bash", inspection.PACKAGE / "install-pycharm.sh", "1.2", str(app)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert (done.returncode, done.stderr) == (0, "")
+    assert not staging.exists()

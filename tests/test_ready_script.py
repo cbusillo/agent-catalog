@@ -1,11 +1,12 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from test_checks_watch_script import GREEN, NEW, PULL, RED, STAND_IN_GH, phases
+from test_checks_watch_script import GREEN, NEW, PULL, RED, REQUIRE_DEPLOY, STAND_IN_GH, phases
 
 READY = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts" / "ready.py"
 PERSON = {
@@ -93,6 +94,15 @@ def test_ready_reads_the_pull_request_again_before_posting_and_refuses_what_chan
     assert named in said.splitlines()[-1]
 
 
+def test_ready_hands_off_nothing_while_github_has_not_worked_out_whether_the_pull_request_conflicts(tmp_path: Path) -> None:
+    undecided: dict[str, object] = {"mergeable": "UNKNOWN"}
+
+    code, said, bodies, recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}), found=undecided)
+
+    assert (code, bodies, recorded["decision"]) == (2, [], "unknown")
+    assert "had not yet worked out whether pull request #5 conflicts" in said.splitlines()[-1]
+
+
 def commit_in(clone: Path, message: str) -> str:
     env = os.environ | PERSON
     subprocess.run(["git", "-C", str(clone), "commit", "-q", "--allow-empty", "-m", message], check=True, env=env)  # noqa: S603, S607 git from the test's PATH
@@ -101,21 +111,70 @@ def commit_in(clone: Path, message: str) -> str:
 
 @pytest.mark.parametrize(
     ("checkout", "handed_off"),
-    [("at the head on a renamed branch", True), ("detached at the head", True), ("with an unpushed commit", False)],
+    [
+        ("at the head", True),
+        ("detached at the head", True),
+        ("detached elsewhere after reviewing the head", True),
+        ("switched to its base after the push", True),
+        ("on a stacked branch started at the head", True),
+        ("with an unpushed commit", False),
+        ("with an unpushed commit and no reflog", False),
+        ("amended after the push", False),
+        ("rebased after the push", False),
+    ],
 )
-def test_ready_compares_the_checkouts_commits_with_the_head_whatever_its_branch_is_called(
+def test_ready_refuses_when_the_pull_requests_own_branch_here_holds_work_the_head_lacks(
     tmp_path: Path, checkout: str, *, handed_off: bool
 ) -> None:
     clone = tmp_path / "clone"
-    subprocess.run(["git", "init", "-q", "-b", "my-own-name", str(clone)], check=True)  # noqa: S603, S607 git from the test's PATH
+    git = ["git", "-C", str(clone)]
+    subprocess.run(["git", "init", "-q", "-b", "base", str(clone)], check=True)  # noqa: S603, S607 git from the test's PATH
+    commit_in(clone, "Base")
+    subprocess.run([*git, "switch", "-q", "-c", str(PULL["headRefName"])], check=True)  # noqa: S603 git from the test's PATH
     head = commit_in(clone, "Pushed")
-    if checkout.startswith("detached"):
-        subprocess.run(["git", "-C", str(clone), "switch", "-q", "--detach"], check=True)  # noqa: S603, S607 git from the test's PATH
-    if checkout.endswith("unpushed commit"):
+    moves = {
+        "detached at the head": [["switch", "-q", "--detach"]],
+        "detached elsewhere after reviewing the head": [["switch", "-q", "--detach", "base"]],
+        "switched to its base after the push": [["switch", "-q", "base"]],
+        "on a stacked branch started at the head": [["switch", "-q", "-c", "next"], ["commit", "-q", "--allow-empty", "-m", "Next"]],
+        "amended after the push": [["commit", "-q", "--amend", "--allow-empty", "-m", "Amended"]],
+        "rebased after the push": [
+            ["switch", "-q", "base"],
+            ["commit", "-q", "--allow-empty", "-m", "Later"],
+            ["rebase", "-q", "base", str(PULL["headRefName"])],
+        ],
+    }
+    for move in moves.get(checkout, []):
+        subprocess.run([*git, *move], check=True, env=os.environ | PERSON)  # noqa: S603 git from the test's PATH
+    if "unpushed commit" in checkout:
         commit_in(clone, "Not pushed")
+    if checkout.endswith("no reflog"):
+        shutil.rmtree(clone / ".git" / "logs")
     at_the_head: dict[str, object] = {"headRefOid": head}
 
     code, said, bodies, _ = ready(tmp_path / "run", phases({"shown": head, "runs": {head: GREEN}}), cwd=clone, found=at_the_head)
 
     assert (code, len(bodies)) == ((0, 1) if handed_off else (1, 0))
-    assert handed_off or "push them, then run ready again" in said
+    assert handed_off or f"this checkout's branch {PULL['headRefName']} is ahead of {head}" in said
+
+
+def test_ready_reads_its_final_view_again_when_github_answered_with_json_cut_short(tmp_path: Path) -> None:
+    code, _, bodies, _ = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}, cut={"headRefOid": 1}))
+
+    assert (code, len(bodies)) == (0, 1)
+
+
+def test_ready_refuses_when_a_requirement_was_added_after_the_checks_passed(tmp_path: Path) -> None:
+    added = {"at_rules_read": 7, "rules": REQUIRE_DEPLOY}
+
+    code, said, bodies, _ = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}, added=added))
+
+    assert (code, bodies) == (1, [])
+    assert f"the checks on {NEW}, or what main requires, changed after they passed" in said.splitlines()[-1]
+
+
+def test_ready_records_the_failed_check_when_its_log_cannot_be_read(tmp_path: Path) -> None:
+    code, _, bodies, recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: RED}}, log_fails=True))
+
+    assert (code, bodies) == (1, [])
+    assert (recorded["decision"], recorded["failed_checks"]) == ("refused", ["slow"])

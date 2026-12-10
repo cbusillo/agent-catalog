@@ -19,6 +19,7 @@ UNKNOWN_EXIT = 2
 BOUND_SECONDS = 10
 SCRIPTED_ANSWERS = 80
 BOUND_FAR_ABOVE_ONE_READ = "10s"
+TRIES_WITHIN_TWO_SECONDS_OF_BACKOFF = 2
 RESULT = re.compile(r"^checks-watch: (?:passed|failed) ", re.MULTILINE)
 PULL = {
     "number": 5,
@@ -47,6 +48,11 @@ with open(calls, "a") as log:
 if scenario.get("answers") is not None and sum(1 for _ in open(calls)) > scenario["answers"]:
     sys.exit("gh: the test's scripted answers are over")
 sys.stderr.write("hint: gh can print advice here on any call\\n")
+for kind, body in (("cut", '{"cut short": '), ("null", "null")):
+    for part, times in scenario.get(kind, {}).items():
+        if part in " ".join(sys.argv[1:]) and sum(1 for line in open(calls) if part in line) <= times:
+            print(body, end="")
+            sys.exit()
 reads = sum(1 for line in open(calls) if "/pulls/" in line)
 phase = scenario["phases"][min(max(reads, 1), len(scenario["phases"])) - 1]
 arguments = sys.argv[1:]
@@ -62,6 +68,8 @@ if "POST" in arguments:
     print(json.dumps({"html_url": f"{scenario['pull']['url']}#issuecomment-{number}"}))
     sys.exit()
 if arguments[:2] == ["run", "view"]:
+    if scenario.get("log_fails"):
+        sys.exit("gh: HTTP 502: Bad Gateway")
     print(scenario["log"], end="")
     sys.exit()
 path = arguments[-1]
@@ -71,13 +79,21 @@ for stalled in scenario.get("stall", []):
 for refused in scenario.get("refuse", []):
     if refused in path:
         sys.exit(f"gh: HTTP 403: Resource not accessible by integration ({path})")
+for part, message in scenario.get("limited", {}).items():
+    if part in path:
+        sys.exit(message)
+for part, failures in scenario.get("flaky", {}).items():
+    if part in path and sum(1 for line in open(calls) if part in line) <= failures:
+        sys.exit("unexpected end of JSON input")
 head = phase["shown"]
 push = scenario.get("push")
 if push and sum(1 for line in open(calls) if "/check-runs" in line) >= push["after_check_reads"]:
     head = push["head"]
     phase = {**phase, "shown": head, "tip": head}
 sha = path.split("/commits/")[1].split("/")[0] if "/commits/" in path else head
-if path.startswith("apps/"):
+if path == "rate_limit":
+    answer = scenario["limits"]
+elif path.startswith("apps/"):
     answer = {"id": scenario["apps"][path.removeprefix("apps/")]}
 elif "/rules/branches/" in path:
     base = path.split("/rules/branches/")[1]
@@ -575,3 +591,112 @@ def test_requirement_added_during_the_final_read_keeps_the_watch_from_passing(tm
 
     assert never_answered(status, out)
     assert f"Required checks have not started on {NEW}: deploy." in out
+
+
+def test_watch_reads_again_after_a_read_github_could_not_finish_and_still_answers(tmp_path: Path) -> None:
+    flaky = phases({"shown": NEW, "runs": {NEW: GREEN}}, flaky={"/git/ref/heads/": 1, "/check-runs": 1})
+
+    status, out, _ = watched(tmp_path, flaky, "-i", "0")
+
+    assert status == 0
+    assert f"checks-watch: passed on {NEW}" in out
+    assert re.search(
+        r"^gh api repos/owner/tester/git/ref/heads/t/run failed: .*unexpected end of JSON input; reading again in 1s\.$",
+        out,
+        re.MULTILINE,
+    )
+
+
+def test_watch_starts_its_reading_again_from_the_pull_request_after_a_failed_read(tmp_path: Path) -> None:
+    flaky = phases({"shown": NEW, "runs": {NEW: GREEN}}, flaky={"/check-runs": 1})
+
+    status, _, calls = watched(tmp_path, flaky, "-i", "0")
+
+    failed = next(index for index, call in enumerate(calls) if "/check-runs" in call[-1])
+    assert status == 0
+    assert calls[failed + 1][-1] == "repos/owner/tester/pulls/5"
+
+
+def test_watch_backs_off_and_is_unknown_with_the_reads_error_once_another_try_would_pass_its_timeout(tmp_path: Path) -> None:
+    never_read = phases({"shown": NEW, "runs": {NEW: GREEN}}, flaky={"/pulls/": 10**6})
+
+    status, out, calls = watched(tmp_path, never_read, "-i", "0", "--timeout", "2s")
+
+    assert status == UNKNOWN_EXIT
+    assert sum(1 for call in calls if "/pulls/" in call[-1]) == TRIES_WITHIN_TWO_SECONDS_OF_BACKOFF
+    assert last_line(out).startswith("checks-watch: UNKNOWN on no head yet: gh api repos/owner/tester/pulls/5 failed: ")
+    assert last_line(out).endswith(
+        "unexpected end of JSON input, and --timeout 2s would run out in the 2s before it could read again"
+    )
+
+
+@pytest.mark.parametrize(
+    ("refusal", "remaining", "waits"),
+    [
+        ("gh: API rate limit exceeded for installation ID 1. (HTTP 403)", 0, "3601s"),
+        ("gh: You have exceeded a secondary rate limit. (HTTP 403)", 4999, "60s"),
+    ],
+    ids=["primary", "secondary"],
+)
+def test_watch_waits_as_github_asks_after_a_rate_limit_and_never_past_its_timeout(
+    tmp_path: Path, refusal: str, remaining: int, waits: str
+) -> None:
+    limits = {"resources": {"core": {"remaining": remaining, "reset": int(time.time()) + 3600}}}
+    limited = phases({"shown": NEW, "runs": {NEW: GREEN}}, limited={"/pulls/": refusal}, limits=limits)
+
+    status, out, calls = watched(tmp_path, limited, "-i", "0", "--timeout", "10s")
+
+    assert status == UNKNOWN_EXIT
+    assert sum(1 for call in calls if "/pulls/" in call[-1]) == 1
+    assert re.search(rf"would run out in the ({waits}|3600s) before it could read again$", last_line(out))
+
+
+@pytest.mark.parametrize("part", ["/check-runs", "/git/ref/heads/", "headRefName"], ids=["paged", "single", "pull-request"])
+def test_watch_reads_again_after_github_answered_with_json_cut_short(tmp_path: Path, part: str) -> None:
+    cut = phases({"shown": NEW, "runs": {NEW: GREEN}}, cut={part: 1})
+
+    status, out, _ = watched(tmp_path, cut, "-i", "0")
+
+    assert status == 0
+    assert f"checks-watch: passed on {NEW}" in out
+    assert "answered with JSON that was cut short" in out
+
+
+def test_watch_reads_again_after_github_answered_with_json_of_another_shape(tmp_path: Path) -> None:
+    null = phases({"shown": NEW, "runs": {NEW: GREEN}}, null={"/pulls/": 1})
+
+    status, out, _ = watched(tmp_path, null, "-i", "0")
+
+    assert status == 0
+    assert "answered with NoneType, not the dict it sends" in out
+
+
+def test_watch_keeps_a_confirmed_failure_when_the_failed_jobs_log_cannot_be_read(tmp_path: Path) -> None:
+    unreadable_log = phases({"shown": NEW, "runs": {NEW: RED}}, log_fails=True)
+
+    status, out, _ = watched(tmp_path, unreadable_log, "-i", "0", "--timeout", "30s")
+
+    assert status == 1
+    assert f"checks-watch: failed on {NEW}" in out
+    assert "slow: failure https://example.invalid/slow\n  Its log could not be read: gh run view failed: " in out
+
+
+def test_watch_does_not_read_again_what_github_refused(tmp_path: Path) -> None:
+    refused = phases({"shown": NEW, "runs": {NEW: GREEN}}, refuse=["/pulls/"])
+
+    status, out, calls = watched(tmp_path, refused, "-i", "0")
+
+    assert status == UNKNOWN_EXIT
+    assert "HTTP 403: Resource not accessible by integration" in last_line(out)
+    assert sum(1 for call in calls if "/pulls/" in call[-1]) == 1
+
+
+def test_watch_under_a_rate_limit_whose_reset_has_passed_keeps_waiting_instead_of_failing(tmp_path: Path) -> None:
+    limits = {"resources": {"core": {"remaining": 0, "reset": int(time.time()) - 100}}}
+    refusal = "gh: API rate limit exceeded for installation ID 1. (HTTP 403)"
+    limited = phases({"shown": NEW, "runs": {NEW: GREEN}}, limited={"/pulls/": refusal}, limits=limits)
+
+    status, out, _ = watched(tmp_path, limited, "-i", "0", "--timeout", "3s")
+
+    assert status == UNKNOWN_EXIT
+    assert "API rate limit exceeded" in last_line(out)

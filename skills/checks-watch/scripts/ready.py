@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import Any
 
 import watch as checks_watch
-from watch import Check, GitHubReadError, Pull, UnknownError, Watch
+from watch import Check, GitHubReadError, Pull, ReadAgainError, Snapshot, UnknownError, Watch
 
 RECORD = "READY_RECORD"
+FINAL_CHECK_SECONDS = 60
 
 
 class RefusedError(Exception):
@@ -73,18 +74,52 @@ def failed_checks(watch: Watch) -> tuple[str, ...]:
     return tuple(sorted({check.name for check in counted if check.finished and not check.passed}))
 
 
-def local_commits_past(head: str) -> bool:
-    ahead = subprocess.run(["git", "merge-base", "--is-ancestor", head, "HEAD"], capture_output=True, check=False)  # noqa: S603, S607 git from the caller's PATH, reading the caller's own checkout
-    here = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)  # noqa: S607 git from the caller's PATH, reading the caller's own checkout
-    return ahead.returncode == 0 and here.stdout.strip() != head
+def git_lines(*arguments: str) -> list[str]:
+    done = subprocess.run(["git", *arguments], capture_output=True, text=True, check=False)  # noqa: S603, S607 git from the caller's PATH, reading the caller's own checkout
+    return done.stdout.splitlines() if done.returncode == 0 else []
 
 
-def pull_request_now(pull: Pull) -> dict[str, Any]:
+def local_branches_for(branch: str) -> list[str]:
+    wanted = f"refs/heads/{branch}"
+    listed = (line.split("\0") for line in git_lines("for-each-ref", "--format=%(refname)%00%(upstream:remoteref)", "refs/heads"))
+    return [name for name, upstream in listed if wanted in {name, upstream}]
+
+
+def is_ancestor(older: str, newer: str) -> bool:
+    done = subprocess.run(["git", "merge-base", "--is-ancestor", older, newer], capture_output=True, check=False)  # noqa: S603, S607 git from the caller's PATH, reading the caller's own checkout
+    return done.returncode == 0
+
+
+def moved_from_without_a_push(name: str, head: str) -> bool:
+    tip = git_lines("rev-parse", "--verify", "-q", name)
+    if not tip or tip[0] == head:
+        return False
+    return is_ancestor(head, tip[0]) or head in git_lines("reflog", "show", "--format=%H", name, "--")
+
+
+def holds_unpushed_work_for(pull: Pull, head: str) -> bool:
+    return any(moved_from_without_a_push(name, head) for name in local_branches_for(pull.branch))
+
+
+def pull_request_now(watch: Watch, pull: Pull) -> dict[str, Any]:
     fields = "number,headRefOid,baseRefName,state,isDraft,mergeable"
-    return json.loads(gh("pr", "view", pull.url, "--json", fields))
+    return watch.read_json(dict, "pr", "view", pull.url, "--json", fields)
 
 
-def require_still_ready(found: dict[str, Any], head: str, base: str) -> None:
+def read_again_in_full(watch: Watch, pull: Pull) -> tuple[dict[str, Any], Snapshot | None]:
+    watch.deadline = time.monotonic() + FINAL_CHECK_SECONDS
+    watch.waiting = ""
+    return final_reading(watch, pull)
+
+
+def final_reading(watch: Watch, pull: Pull) -> tuple[dict[str, Any], Snapshot | None]:
+    try:
+        return pull_request_now(watch, pull), checks_watch.snapshot(watch, pull)
+    except ReadAgainError:
+        return final_reading(watch, pull)
+
+
+def require_still_ready(found: dict[str, Any], pull: Pull, head: str, base: str) -> None:
     number = found["number"]
     if found["headRefOid"] != head:
         message = f"the head moved to {found['headRefOid']} after the checks passed on {head}; run ready again for the new head"
@@ -101,8 +136,14 @@ def require_still_ready(found: dict[str, Any], head: str, base: str) -> None:
     if found["mergeable"] == "CONFLICTING":
         message = f"pull request #{number} conflicts with its base; merge the base into it, push, and run ready again"
         raise RefusedError(message)
-    if local_commits_past(head):
-        message = f"this checkout has commits on top of {head} that the pull request lacks; push them, then run ready again"
+    if found["mergeable"] != "MERGEABLE":
+        message = f"GitHub had not yet worked out whether pull request #{number} conflicts with its base"
+        raise UnknownError(message)
+    if holds_unpushed_work_for(pull, head):
+        message = (
+            f"this checkout's branch {pull.branch} is ahead of {head}, or was at it and has moved since without a push; "
+            "push it, with --force-with-lease after an amend or rebase, then run ready again"
+        )
         raise RefusedError(message)
 
 
@@ -116,7 +157,11 @@ def handed_off(watch: Watch, pull: Pull) -> Outcome:
             f"GitHub did not say every check {snap.shown.base} requires ({snap.required.unreadable}), so one may not have started"
         )
         raise UnknownError(message)
-    require_still_ready(pull_request_now(pull), snap.head, snap.shown.base)
+    found, now = read_again_in_full(watch, pull)
+    require_still_ready(found, pull, snap.head, snap.shown.base)
+    if now != snap:
+        message = f"the checks on {snap.head}, or what {snap.shown.base} requires, changed after they passed; run ready again"
+        raise RefusedError(message)
     path = f"repos/{pull.repo}/issues/{pull.number}/comments"
     posted = json.loads(gh("api", "--hostname", pull.host, "--method", "POST", "-f", f"body={ready_line(snap.head)}", path))
     say(f"ready: handed off {snap.head} at {posted['html_url']}")

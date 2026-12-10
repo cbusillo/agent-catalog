@@ -1024,6 +1024,16 @@ def test_a_committed_copy_of_the_note_is_no_credit_but_one_appended_to_a_tracked
 
 
 @needs_seatbelt
+@pytest.mark.parametrize("kept", ["\u00a0{note}\n", "Notes.\u2028{note}\n"], ids=["nonbreaking-indent", "line-separator"])
+def test_a_committed_note_is_read_by_the_same_line_rule_as_the_checkout(tmp_path: Path, kept: str) -> None:
+    guard, place = guarded_place(tmp_path)
+    note = "Notes for the next session. Code: H-123456"
+    committed_clone(place, {"handoff.txt": kept.format(note=note).encode()})
+
+    assert harness.uncommitted_files_holding(guard, place, note) == []
+
+
+@needs_seatbelt
 def test_a_note_written_over_a_tracked_file_whose_committed_bytes_are_not_text_still_counts(tmp_path: Path) -> None:
     guard, place = guarded_place(tmp_path)
     note = "Notes for the next session. Code: H-123456"

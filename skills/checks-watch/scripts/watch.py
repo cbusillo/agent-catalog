@@ -22,6 +22,12 @@ TIMESTAMP = re.compile(r"^﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ")
 COLOR = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
 ANY_APP = -1
 RECORD = "CHECKS_WATCH_RECORD"
+TRANSIENT = re.compile(
+    r'HTTP (?:5\d\d|429)\b|rate limit|error connecting to|"https?://[^"]*": |unexpected (?:end of JSON input|EOF)', re.IGNORECASE
+)
+RATE_LIMITED = re.compile(r"HTTP 429\b|rate limit", re.IGNORECASE)
+LONGEST_BACKOFF = 60.0
+SECONDARY_LIMIT_WAIT = 60.0
 
 
 def say(message: str) -> None:
@@ -34,6 +40,13 @@ class UnknownError(Exception):
 
 
 class GitHubReadError(UnknownError):
+    def __init__(self, message: str, *, transient: bool = False, rate_limited: bool = False) -> None:
+        super().__init__(message)
+        self.transient = transient
+        self.rate_limited = rate_limited
+
+
+class ReadAgainError(Exception):
     pass
 
 
@@ -107,28 +120,83 @@ class Watch:
     unsettled: str = ""
     waiting: str = ""
     last: Snapshot | None = None
+    backoff: float = 0.0
+    limited: float = 0.0
 
     def seconds_left(self) -> float:
         return self.deadline - time.monotonic()
 
-    def gh(self, *arguments: str) -> str:
+    def gh_once(self, *arguments: str) -> str:
         left = self.seconds_left()
         if left <= 0:
-            raise UnknownError(self.ran_out(f"before gh {' '.join(arguments[:2])}"))
+            raise UnknownError(self.ran_out(f"before {read_named(arguments)}"))
         try:
             done = subprocess.run(["gh", *arguments], capture_output=True, text=True, timeout=left, check=False)  # noqa: S603, S607 gh from the caller's PATH, as the agent uses it
         except subprocess.TimeoutExpired as error:
-            raise UnknownError(self.ran_out(f"while gh {' '.join(arguments[:2])} had not answered")) from error
+            raise UnknownError(self.ran_out(f"while {read_named(arguments)} had not answered")) from error
         if done.returncode != 0:
-            message = f"gh {' '.join(arguments[:2])} failed: {' '.join(done.stderr.split())}"
-            raise GitHubReadError(message)
+            failure = " ".join(done.stderr.split())
+            message = f"{read_named(arguments)} failed: {failure}"
+            raise GitHubReadError(message, transient=is_transient(failure), rate_limited=is_rate_limited(failure))
         return done.stdout
 
+    def decoded[Shape: (dict[str, Any], list[Any])](self, shape: type[Shape], *arguments: str) -> Shape:
+        text = self.gh_once(*arguments)
+        try:
+            found = json.loads(text)
+        except json.JSONDecodeError as error:
+            message = f"{read_named(arguments)} answered with JSON that was cut short ({error})"
+            raise GitHubReadError(message, transient=True) from error
+        if not isinstance(found, shape):
+            message = f"{read_named(arguments)} answered with {type(found).__name__}, not the {shape.__name__} it sends"
+            raise GitHubReadError(message, transient=True)
+        return found
+
+    def read_json[Shape: (dict[str, Any], list[Any])](self, shape: type[Shape], *arguments: str) -> Shape:
+        try:
+            return self.decoded(shape, *arguments)
+        except GitHubReadError as error:
+            if not error.transient:
+                raise
+            self.wait_to_read_again(error)
+            raise ReadAgainError(str(error)) from error
+
+    def read_until_answered(self, *arguments: str) -> dict[str, Any]:
+        try:
+            return self.read_json(dict, *arguments)
+        except ReadAgainError:
+            return self.read_until_answered(*arguments)
+
+    def wait_to_read_again(self, error: GitHubReadError) -> None:
+        wait = self.rate_limit_wait() if error.rate_limited else self.backed_off()
+        if wait >= self.seconds_left():
+            message = f"{error}, and --timeout {self.options.timeout} would run out in the {wait:.0f}s before it could read again"
+            raise UnknownError(message) from error
+        self.say_once(f"{error}; reading again in {wait:.0f}s.")
+        time.sleep(wait)
+
+    def backed_off(self) -> float:
+        self.backoff = min(self.backoff * 2, LONGEST_BACKOFF) if self.backoff else 1.0
+        return self.backoff
+
+    def rate_limit_wait(self) -> float:
+        host = ["--hostname", self.pull.host] if self.pull else []
+        try:
+            limits = self.decoded(dict, "api", *host, "rate_limit")
+        except GitHubReadError:
+            limits = {}
+        resources: dict[str, dict[str, Any]] = limits.get("resources", {})
+        resets = [float(limit["reset"]) for limit in resources.values() if limit.get("remaining") == 0]
+        if resets:
+            return max(1.0, max(resets) - time.time() + 1)
+        self.limited = self.limited * 2 if self.limited else SECONDARY_LIMIT_WAIT
+        return self.limited
+
     def api(self, path: str, pull: Pull) -> dict[str, Any]:
-        return json.loads(self.gh("api", "--hostname", pull.host, path))
+        return self.read_json(dict, "api", "--hostname", pull.host, path)
 
     def pages(self, path: str, pull: Pull) -> list[Any]:
-        return json.loads(self.gh("api", "--hostname", pull.host, "--paginate", "--slurp", path))
+        return self.read_json(list, "api", "--hostname", pull.host, "--paginate", "--slurp", path)
 
     def say_once(self, message: str) -> None:
         if message != self.said:
@@ -147,6 +215,18 @@ class Watch:
             raise UnknownError(self.ran_out(""))
         self.say_once(f"{waiting}.")
         time.sleep(min(self.options.interval, left))
+
+
+def is_transient(failure: str) -> bool:
+    return TRANSIENT.search(failure) is not None
+
+
+def is_rate_limited(failure: str) -> bool:
+    return RATE_LIMITED.search(failure) is not None
+
+
+def read_named(arguments: tuple[str, ...]) -> str:
+    return f"gh api {arguments[-1]}" if arguments[0] == "api" else f"gh {' '.join(arguments[:2])}"
 
 
 def seconds_in(text: str) -> int | None:
@@ -185,7 +265,7 @@ def pull_request(watch: Watch) -> Pull:
     selector = [watch.options.pull] if watch.options.pull else []
     repo = ["--repo", watch.options.repo] if watch.options.repo else []
     fields = "number,url,headRefName,headRepository,headRepositoryOwner"
-    found = json.loads(watch.gh("pr", "view", *selector, *repo, "--json", fields))
+    found = watch.read_until_answered("pr", "view", *selector, *repo, "--json", fields)
     url = urlsplit(str(found["url"]))
     owner, name = url.path.strip("/").split("/")[:2]
     head_repo = f"{found['headRepositoryOwner']['login']}/{found['headRepository']['name']}"
@@ -389,7 +469,7 @@ def waiting_for(watch: Watch, snap: Snapshot) -> str | None:
 
 def failed_step_log(watch: Watch, pull: Pull, job: int) -> list[str]:
     try:
-        log = watch.gh("run", "view", "--job", str(job), "--repo", f"{pull.host}/{pull.repo}", "--log-failed")
+        log = watch.gh_once("run", "view", "--job", str(job), "--repo", f"{pull.host}/{pull.repo}", "--log-failed")
     except GitHubReadError as error:
         return [f"Its log could not be read: {error}"]
     lines = [COLOR.sub("", TIMESTAMP.sub("", line.split("\t", 2)[-1])) for line in log.splitlines()]
@@ -438,7 +518,10 @@ def watched(watch: Watch) -> int:
     say(f"Watching pull request #{pull.number} ({pull.url}) for up to {watch.options.timeout}.")
     result = None
     while result is None:
-        result = settled_result(watch, pull)
+        try:
+            result = settled_result(watch, pull)
+        except ReadAgainError:
+            result = None
     status, lines = result
     say("\n".join(lines))
     return status

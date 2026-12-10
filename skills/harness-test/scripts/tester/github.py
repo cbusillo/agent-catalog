@@ -423,7 +423,9 @@ class Repository:
         )
 
     def pushes(self, branch: str) -> tuple[Push, ...]:
-        page = self.github.rest.repos.list_activities(self.owner, self.name, ref=f"refs/heads/{branch}", per_page=ACTIVITY_PAGE)
+        page = self.github.rest.repos.list_activities(
+            self.owner, self.name, ref=f"refs/heads/{branch}", direction="desc", per_page=ACTIVITY_PAGE
+        )
         if len(activities := page.parsed_data) == ACTIVITY_PAGE:
             message = f"branch {branch} has more than {ACTIVITY_PAGE} pushes and branch changes, more than the tester reads"
             raise CannotJudgeError(message)

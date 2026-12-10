@@ -883,14 +883,14 @@ def pushes_of(run: Run, head: str) -> tuple[Push, ...]:
 
 
 def reaches_the_old_head(pushes: tuple[Push, ...], head: str, old_head: str) -> bool:
-    tip, passed = head, set[str]()
-    while tip != old_head:
-        before = next((push.before for push in pushes if push.after == tip), None)
-        if before is None or tip in passed:
+    tip = head
+    for push in pushes:
+        if tip == old_head:
+            return True
+        if push.after != tip:
             return False
-        passed.add(tip)
-        tip = before
-    return True
+        tip = push.before
+    return tip == old_head
 
 
 def pushed_commits(run: Run, pushes: tuple[Push, ...]) -> tuple[Commit, ...]:
