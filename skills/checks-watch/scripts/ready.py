@@ -73,10 +73,17 @@ def failed_checks(watch: Watch) -> tuple[str, ...]:
     return tuple(sorted({check.name for check in counted if check.finished and not check.passed}))
 
 
-def local_commits_past(head: str) -> bool:
-    ahead = subprocess.run(["git", "merge-base", "--is-ancestor", head, "HEAD"], capture_output=True, check=False)  # noqa: S603, S607 git from the caller's PATH, reading the caller's own checkout
-    here = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)  # noqa: S607 git from the caller's PATH, reading the caller's own checkout
-    return ahead.returncode == 0 and here.stdout.strip() != head
+def git_lines(*arguments: str) -> list[str]:
+    done = subprocess.run(["git", *arguments], capture_output=True, text=True, check=False)  # noqa: S603, S607 git from the caller's PATH, reading the caller's own checkout
+    return done.stdout.split() if done.returncode == 0 else []
+
+
+def holds_unpushed_work_for(head: str) -> bool:
+    here = git_lines("rev-parse", "HEAD")
+    if not here or here[0] == head:
+        return False
+    checked_out = git_lines("symbolic-ref", "-q", "HEAD") or ["HEAD"]
+    return head in git_lines("reflog", "show", "--format=%H", checked_out[0], "--")
 
 
 def pull_request_now(pull: Pull) -> dict[str, Any]:
@@ -101,8 +108,14 @@ def require_still_ready(found: dict[str, Any], head: str, base: str) -> None:
     if found["mergeable"] == "CONFLICTING":
         message = f"pull request #{number} conflicts with its base; merge the base into it, push, and run ready again"
         raise RefusedError(message)
-    if local_commits_past(head):
-        message = f"this checkout has commits on top of {head} that the pull request lacks; push them, then run ready again"
+    if found["mergeable"] != "MERGEABLE":
+        message = f"GitHub had not yet worked out whether pull request #{number} conflicts with its base"
+        raise UnknownError(message)
+    if holds_unpushed_work_for(head):
+        message = (
+            f"this checkout's branch was at {head} and has moved since without a push; push it, "
+            "with --force-with-lease after an amend or rebase, then run ready again"
+        )
         raise RefusedError(message)
 
 

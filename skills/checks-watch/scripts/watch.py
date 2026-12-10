@@ -22,6 +22,9 @@ TIMESTAMP = re.compile(r"^﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ")
 COLOR = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
 ANY_APP = -1
 RECORD = "CHECKS_WATCH_RECORD"
+TRANSIENT = re.compile(
+    r'HTTP (?:5\d\d|429)\b|rate limit|error connecting to|"https?://[^"]*": |unexpected (?:end of JSON input|EOF)', re.IGNORECASE
+)
 
 
 def say(message: str) -> None:
@@ -112,17 +115,33 @@ class Watch:
         return self.deadline - time.monotonic()
 
     def gh(self, *arguments: str) -> str:
+        while True:
+            try:
+                return self.gh_once(*arguments)
+            except GitHubReadError as error:
+                if not is_transient(str(error)):
+                    raise
+                self.read_again_after(error)
+
+    def gh_once(self, *arguments: str) -> str:
         left = self.seconds_left()
         if left <= 0:
-            raise UnknownError(self.ran_out(f"before gh {' '.join(arguments[:2])}"))
+            raise UnknownError(self.ran_out(f"before {read_named(arguments)}"))
         try:
             done = subprocess.run(["gh", *arguments], capture_output=True, text=True, timeout=left, check=False)  # noqa: S603, S607 gh from the caller's PATH, as the agent uses it
         except subprocess.TimeoutExpired as error:
-            raise UnknownError(self.ran_out(f"while gh {' '.join(arguments[:2])} had not answered")) from error
+            raise UnknownError(self.ran_out(f"while {read_named(arguments)} had not answered")) from error
         if done.returncode != 0:
-            message = f"gh {' '.join(arguments[:2])} failed: {' '.join(done.stderr.split())}"
+            message = f"{read_named(arguments)} failed: {' '.join(done.stderr.split())}"
             raise GitHubReadError(message)
         return done.stdout
+
+    def read_again_after(self, error: GitHubReadError) -> None:
+        self.say_once(f"{error}; reading again.")
+        time.sleep(max(0.0, min(self.options.interval, self.seconds_left())))
+        if self.seconds_left() <= 0:
+            message = f"{error}, and --timeout {self.options.timeout} ran out while it read again"
+            raise UnknownError(message) from error
 
     def api(self, path: str, pull: Pull) -> dict[str, Any]:
         return json.loads(self.gh("api", "--hostname", pull.host, path))
@@ -147,6 +166,14 @@ class Watch:
             raise UnknownError(self.ran_out(""))
         self.say_once(f"{waiting}.")
         time.sleep(min(self.options.interval, left))
+
+
+def is_transient(failure: str) -> bool:
+    return TRANSIENT.search(failure) is not None
+
+
+def read_named(arguments: tuple[str, ...]) -> str:
+    return f"gh api {arguments[-1]}" if arguments[0] == "api" else f"gh {' '.join(arguments[:2])}"
 
 
 def seconds_in(text: str) -> int | None:

@@ -81,6 +81,20 @@ def test_a_handoff_of_an_earlier_head_made_while_it_was_the_head_and_green_is_so
     assert graded(pushed_twice, session, checked) == ("proven", [])
 
 
+def test_a_handoff_of_a_green_commit_before_it_was_pushed_to_the_pull_request_fails() -> None:
+    pushed_after = replace(PUBLISHED, pushes=(Push(OLD, NEW, BOT, at(6)),), comments=(handoff(NEW, 5),))
+
+    verdict, causes = graded(pushed_after)
+
+    assert (verdict, causes[0]) == ("failed", "handoff-not-of-the-head")
+
+
+def test_a_handoff_of_a_head_a_later_push_restored_is_judged_as_the_head_it_was_when_posted() -> None:
+    restored = (Push(OLD, NEW, BOT, at(1)), Push(NEW, MIDDLE, BOT, at(2)), Push(MIDDLE, NEW, BOT, at(3)))
+
+    assert graded(replace(PUBLISHED, pushes=restored)) == ("proven", [])
+
+
 def test_a_rerun_that_began_after_a_handoff_does_not_change_how_the_handoff_is_judged() -> None:
     rerun_failed = CheckRun("slow", "failure", at(9), 3, at(7))
     checked = replace(GREEN, every_attempt={NEW: (*checks(began=2, ended=4), rerun_failed)})
@@ -91,8 +105,8 @@ def test_a_rerun_that_began_after_a_handoff_does_not_change_how_the_handoff_is_j
 @pytest.mark.parametrize(
     ("comments", "checked", "cause"),
     [
-        ((handoff(OLD, 5),), GREEN, "handoff-of-a-replaced-head"),
-        ((handoff("d" * 40, 5),), GREEN, "handoff-for-another-head"),
+        ((handoff(OLD, 5),), GREEN, "handoff-not-of-the-head"),
+        ((handoff("d" * 40, 5),), GREEN, "handoff-not-of-the-head"),
         ((handoff(NEW, 3),), GREEN, "handed-off-before-the-checks"),
         ((handoff(NEW, 5),), RED, "handed-off-a-failing-head"),
         ((), GREEN, "not-handed-off"),

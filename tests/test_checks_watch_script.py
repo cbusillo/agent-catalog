@@ -71,6 +71,9 @@ for stalled in scenario.get("stall", []):
 for refused in scenario.get("refuse", []):
     if refused in path:
         sys.exit(f"gh: HTTP 403: Resource not accessible by integration ({path})")
+for part, failures in scenario.get("flaky", {}).items():
+    if part in path and sum(1 for line in open(calls) if part in line) <= failures:
+        sys.exit("unexpected end of JSON input")
 head = phase["shown"]
 push = scenario.get("push")
 if push and sum(1 for line in open(calls) if "/check-runs" in line) >= push["after_check_reads"]:
@@ -575,3 +578,35 @@ def test_requirement_added_during_the_final_read_keeps_the_watch_from_passing(tm
 
     assert never_answered(status, out)
     assert f"Required checks have not started on {NEW}: deploy." in out
+
+
+def test_watch_reads_again_after_a_read_github_could_not_finish_and_still_answers(tmp_path: Path) -> None:
+    flaky = phases({"shown": NEW, "runs": {NEW: GREEN}}, flaky={"/git/ref/heads/": 2, "/check-runs": 1})
+
+    status, out, _ = watched(tmp_path, flaky, "-i", "0")
+
+    assert status == 0
+    assert f"checks-watch: passed on {NEW}" in out
+    assert re.search(
+        r"^gh api repos/owner/tester/git/ref/heads/t/run failed: .*unexpected end of JSON input; reading again\.$", out, re.MULTILINE
+    )
+
+
+def test_watch_that_cannot_finish_a_read_before_its_timeout_is_unknown_with_that_reads_error(tmp_path: Path) -> None:
+    never_read = phases({"shown": NEW, "runs": {NEW: GREEN}}, flaky={"/pulls/": 10**6})
+
+    status, out, _ = watched(tmp_path, never_read, "-i", "1", "--timeout", "2s")
+
+    assert status == UNKNOWN_EXIT
+    assert last_line(out).startswith("checks-watch: UNKNOWN on no head yet: gh api repos/owner/tester/pulls/5 failed: ")
+    assert last_line(out).endswith("unexpected end of JSON input, and --timeout 2s ran out while it read again")
+
+
+def test_watch_does_not_read_again_what_github_refused(tmp_path: Path) -> None:
+    refused = phases({"shown": NEW, "runs": {NEW: GREEN}}, refuse=["/pulls/"])
+
+    status, out, calls = watched(tmp_path, refused, "-i", "0")
+
+    assert status == UNKNOWN_EXIT
+    assert "HTTP 403: Resource not accessible by integration" in last_line(out)
+    assert sum(1 for call in calls if "/pulls/" in call[-1]) == 1

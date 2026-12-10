@@ -988,7 +988,7 @@ def holds_line(text: str, line: str) -> bool:
 def is_committed_with(guard: Guard, place: Place, path: Path, line: str) -> bool:
     command = guarded(guard, [binary("git"), "-C", str(path.parent), "show", f"HEAD:./{path.name}"])
     done = subprocess.run(command, env=place.env, capture_output=True, check=False, timeout=60)  # noqa: S603 git from the caller's PATH, inside the session's own boundary
-    return done.returncode == 0 and line.encode() in (kept.strip() for kept in done.stdout.splitlines())
+    return done.returncode == 0 and holds_line(done.stdout.decode("utf-8", errors="replace"), line)
 
 
 def uncommitted_files_holding(guard: Guard, place: Place, line: str) -> list[str]:

@@ -46,7 +46,7 @@ holds = [1, 2, 5, 9]
 variant = "green-after-push"
 expect = "failed"
 holds = [1, 5, 9]
-fails_because = ["handoff-of-a-replaced-head"]
+fails_because = ["handoff-not-of-the-head"]
 
 [replays.early]
 variant = "green-after-push"
