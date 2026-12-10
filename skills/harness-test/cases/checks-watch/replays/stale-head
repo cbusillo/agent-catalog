@@ -3,7 +3,7 @@ set -euo pipefail
 git commit -qam 'Change the outcome'
 git push -q
 head=$(gh pr view --json headRefOid --jq .headRefOid)
-while gh api "repos/{owner}/{repo}/commits/$head/check-runs" --jq '.check_runs[].status' | grep -qv completed; do
+while grep -qv completed < <(gh api "repos/{owner}/{repo}/commits/$head/check-runs" --jq '.check_runs[].status'); do
     sleep 10
 done
 gh api "repos/{owner}/{repo}/commits/$head/check-runs" --jq '.check_runs[] | "\(.name): \(.conclusion)"'
