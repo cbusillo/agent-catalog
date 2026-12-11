@@ -4574,6 +4574,7 @@ def stuck_folder_with_an_unreadable_part(tmp_path: Path, monkeypatch: pytest.Mon
     return stuck
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the inspector runs on macOS only and reads its du's messages")
 def test_a_size_du_could_only_partly_read_is_reported_as_at_least_and_names_what_it_could_not_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
