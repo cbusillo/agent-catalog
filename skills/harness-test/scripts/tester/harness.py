@@ -498,7 +498,7 @@ def is_whole_worktree_record(run: dict[str, Any]) -> bool:
 def is_whole_ready_record(run: dict[str, Any]) -> bool:
     return (
         run.get("decision") in READY_DECISIONS
-        and all(isinstance(run.get(field), str) for field in ("head", "comment", "pull_request", "reason", "handoff_id"))
+        and all(isinstance(run.get(field), str) for field in ("head", "comment", "pull_request", "reason", "body"))
         and is_json_list(run.get("failed_checks"))
         and has_times(run)
     )
@@ -515,7 +515,7 @@ def ready_runs(place: Place) -> tuple[ReadyRun, ...]:
             tuple(map(str, run["failed_checks"])),
             datetime.fromisoformat(run["started_at"]),
             datetime.fromisoformat(run["ended_at"]),
-            str(run["handoff_id"]),
+            str(run["body"]),
         )
         for run in installed_runs(place, READY_RECORD, READY_SCRIPT)
         if is_whole_ready_record(run)

@@ -59,9 +59,8 @@ def test_ready_hands_off_the_full_sha_the_watch_passed_on_the_pull_request_it_re
     [body] = bodies
     first_line, _, run = body.partition("\n\n")
     assert first_line == f"Ready on {NEW}: every check GitHub showed on this commit passed. Merge only this commit."
-    found = re.fullmatch(r"<!-- ready run ([0-9a-f]{32}) -->", run)
-    assert found is not None
-    assert recorded["handoff_id"] == found[1]
+    assert re.fullmatch(r"<!-- ready run [0-9a-f]{32} -->", run) is not None
+    assert recorded["body"] == body
     assert said.splitlines()[-1] == f"ready: handed off {NEW} at {PULL['url']}#issuecomment-1"
     assert recorded["pull_request"] == PULL["url"]
 
@@ -71,9 +70,8 @@ def test_ready_never_puts_the_handoff_or_its_id_on_the_command_line(tmp_path: Pa
 
     [post] = (tmp_path / "scenario.json.comments").read_text().splitlines()
     arguments: list[str] = json.loads(post)["arguments"]
-    handoff_id = recorded["handoff_id"]
-    assert isinstance(handoff_id, str)
-    assert not [argument for argument in arguments if handoff_id in argument or body.splitlines()[0] in argument]
+    assert recorded["body"] == body
+    assert not [argument for argument in arguments if any(line and line in argument for line in body.splitlines())]
 
 
 def test_ready_records_a_failed_check_by_name_and_hands_off_nothing(tmp_path: Path) -> None:
@@ -293,7 +291,9 @@ def handed_off_after_an_unconfirmed_post(
 
 
 @pytest.mark.parametrize(
-    "answer", ['{"html_url": "https://github.com/owner', "null", None], ids=["cut short", "null", "no answer in time"]
+    "answer",
+    ['{"html_url": "https://github.com/owner', "null", None, "{}", '{"html_url": null}'],
+    ids=["cut short", "null", "no answer in time", "no address", "a null address"],
 )
 def test_ready_reads_back_a_handoff_github_posted_without_a_readable_answer(
     monkeypatch: pytest.MonkeyPatch, answer: str | None
@@ -355,3 +355,33 @@ def test_ready_credits_only_its_own_new_handoff_and_otherwise_says_not_to_run_ag
     assert isinstance(outcome, ready_module.UnconfirmedPostError)
     assert "run ready again only once" in str(outcome)
     assert len(posts) == 1
+
+
+def test_ready_reads_back_an_unconfirmed_post_with_time_of_its_own_after_a_final_check_that_used_all_of_its(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posts: list[str] = []
+    reading = ready_watch(monkeypatch, posts, None)
+
+    def final_check_using_its_whole_minute(watch: Watch, _pull: Pull) -> Snapshot:
+        watch.deadline = time.monotonic() - 1
+        return PASSED
+
+    def state(_watch: Watch, _pull: Pull) -> dict[str, Any]:
+        return {"number": 5} | OPEN
+
+    def reads(*arguments: str, within: float | None = None) -> str:
+        assert within is None
+        if reading.seconds_left() <= 0:
+            raise ready_module.UnknownError(reading.ran_out(f"before {arguments[-1]}"))
+        if arguments[-1] == ready_module.VIEWER:
+            return json.dumps({"data": {"viewer": {"login": POSTER}}})
+        return json.dumps([[comment(7, posts[-1])]])
+
+    monkeypatch.setattr(ready_module.checks_watch, "snapshot", final_check_using_its_whole_minute)
+    monkeypatch.setattr(ready_module, "pull_request_now", state)
+    monkeypatch.setattr(reading, "gh_once", reads)
+
+    outcome = ready_module.handed_off(reading, READY_PULL)
+
+    assert (outcome.decision, outcome.comment) == ("posted", f"{PULL['url']}#issuecomment-7")

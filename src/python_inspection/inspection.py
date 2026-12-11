@@ -20,6 +20,7 @@ from collections import Counter
 from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 from urllib.parse import urlencode
@@ -832,11 +833,10 @@ def require_home_apart_from(repository: Path) -> None:
             raise InspectionUnknownError(message)
 
 
-def run_installer(locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+def run_installer(staging: Path, locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
     # The installer handles stalled downloads and unmounts the disk image on exit.
-    return subprocess.run(  # noqa: S603 the packaged installer manages the build in this home
-        ["/bin/bash", PACKAGE / "install-pycharm.sh", PYCHARM_BUILD, PYCHARM, MADE_MARKER],
-        cwd=INSPECTOR_HOME,
+    return subprocess.run(  # noqa: S603 the packaged installer downloads into the staging folder made for it
+        ["/bin/bash", PACKAGE / "install-pycharm.sh", PYCHARM_BUILD, staging],
         pass_fds=locks,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -848,15 +848,35 @@ def run_installer(locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
 def install_pinned_inspector(install_lock: int) -> None:
     if os.environ.get("INSPECT_PYTHON_PYCHARM"):
         return
-    if not PYCHARM.exists():
+    if not os.path.lexists(PYCHARM):
         say(f"downloading PyCharm build {PYCHARM_BUILD}")
-    result = run_installer((install_lock,))
-    if result.returncode:
-        message = f"Could not prepare PyCharm build {PYCHARM_BUILD}: {result.stderr.strip()}"
+        install_in_fresh_staging(install_lock)
+    if not is_pycharm_build(PYCHARM, PYCHARM_BUILD):
+        message = f"Could not use PyCharm build {PYCHARM_BUILD}: {PYCHARM} is not an inspectable PyCharm build {PYCHARM_BUILD}."
         raise InspectionUnknownError(message)
-    if result.stderr.strip():
-        say(result.stderr.strip())
     say(f"using PyCharm build {PYCHARM_BUILD}")
+
+
+def install_in_fresh_staging(install_lock: int) -> None:
+    staging = made_run_folder("install.")
+    try:
+        result = run_installer(staging, (install_lock,))
+        if result.returncode:
+            message = f"Could not prepare PyCharm build {PYCHARM_BUILD}: {result.stderr.strip()}"
+            raise InspectionUnknownError(message)
+        if result.stderr.strip():
+            say(result.stderr.strip())
+        move_into_place(staging / "PyCharm.app")
+    finally:
+        sweep_after_a_run(staging)
+
+
+def move_into_place(app: Path) -> None:
+    if not is_pycharm_build(app, PYCHARM_BUILD):
+        message = f"Could not prepare PyCharm build {PYCHARM_BUILD}: the download held no inspectable PyCharm build {PYCHARM_BUILD}."
+        raise InspectionUnknownError(message)
+    PYCHARM.parent.mkdir(parents=True, exist_ok=True)
+    app.rename(PYCHARM)
 
 
 def require_inspector_present() -> None:
@@ -1061,8 +1081,7 @@ def require_runs_on_the_homes_file_system(runs: int) -> None:
 def sweep_before_a_run() -> None:
     with opened_runs() as runs:
         made = made_run_folders(runs)
-        for folder in [folder for folder in made if folder.kept_at is None] + beyond_the_cap(made):
-            remove_unless_in_use(runs, folder)
+        remove_each_unless_in_use(runs, [folder for folder in made if folder.kept_at is None] + beyond_the_cap(made))
 
 
 def sweep_after_a_run(own: Path) -> None:
@@ -1072,10 +1091,8 @@ def sweep_after_a_run(own: Path) -> None:
         with opened_runs() as runs:
             made = made_run_folders(runs)
             mine = [folder for folder in made if folder.name == own.name and folder.kept_at is None]
-            if mine and not remove_unless_in_use(runs, mine[0]):
+            if own.name in remove_each_unless_in_use(runs, mine + beyond_the_cap(made)):
                 say(f"A process this run started still holds {own}, so the next inspection removes it.")
-            for folder in beyond_the_cap(made):
-                remove_unless_in_use(runs, folder)
     except (InspectionUnknownError, OSError) as error:
         say(f"Removed nothing in {INSPECTOR_HOME / 'runs'} after the run: {error}")
 
@@ -1118,26 +1135,62 @@ def beyond_the_cap(made: list[RunFolder]) -> list[RunFolder]:
     return kept[: max(0, len(kept) - KEPT_RUNS)]
 
 
-def remove_unless_in_use(runs: int, listed: RunFolder) -> bool:
+class Removal(Enum):
+    REMOVED = "removed"
+    IN_USE = "in use"
+    KEPT = "kept"
+    LEFT = "left"
+
+
+def remove_each_unless_in_use(runs: int, folders: list[RunFolder]) -> list[str]:
+    outcomes = {folder.name: remove_unless_in_use(runs, folder) for folder in folders}
+    left = [name for name, outcome in outcomes.items() if outcome is Removal.LEFT]
+    if left:
+        say_left_in_all(left)
+    return [name for name, outcome in outcomes.items() if outcome is Removal.IN_USE]
+
+
+def say_left_in_all(names: list[str]) -> None:
+    folder = INSPECTOR_HOME / "runs"
+    say(
+        f"{counted(len(names), 'inspection folder')} in {folder} could not be removed{held_in_all(folder, names)}. "
+        "Each is named above; remove them by hand."
+    )
+
+
+def held_in_all(folder: Path, names: list[str]) -> str:
+    try:
+        said = run_quietly(["/usr/bin/du", "-skxc", "--", *names], folder).stdout.splitlines()
+    except InspectionUnknownError:
+        return ""
+    total = said[-1].split() if said else []
+    return f", holding {int(total[0]) // 1024} MB in all" if total[1:] == ["total"] and total[0].isdigit() else ""
+
+
+def remove_unless_in_use(runs: int, listed: RunFolder) -> Removal:
     folder = INSPECTOR_HOME / "runs" / listed.name
     try:
         descriptor = os.open(listed.name, OPEN_FOLDER, dir_fd=runs)
     except OSError as error:
         say(f"Could not open the inspection folder {folder} to remove it: {error.strerror}")
-        return True
+        return Removal.LEFT
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return False
+            return Removal.IN_USE
+        except OSError as error:
+            say(f"Could not lock the inspection folder {folder} to remove it: {error.strerror}")
+            return Removal.LEFT
         if marker_time(descriptor, KEPT_MARKER) != listed.kept_at:
-            return True
+            return Removal.KEPT
         left = removed_run_folder(runs, descriptor, folder)
     finally:
         os.close(descriptor)
     if left:
         say(f"Could not remove the inspection folder {folder}, so it stays until removed by hand: {'; '.join(left)}")
-    return True
+        return Removal.LEFT
+    return Removal.REMOVED
 
 
 def removed_run_folder(runs: int, descriptor: int, folder: Path) -> list[str]:
@@ -1239,20 +1292,22 @@ def retire_unused_builds() -> None:
     if not is_this_homes_pinned_build(ides):
         say("Leaving earlier PyCharm builds in place because the selected build is not this inspection home's own.")
         return
-    with exclusive_setup(), ExitStack() as retiring:
-        earlier = [build for build in sorted(ides.iterdir()) if is_earlier_build(build)]
-        try:
-            for build in earlier:
-                retiring.enter_context(locked(build, fcntl.LOCK_EX | fcntl.LOCK_NB))
-        except BlockingIOError:
-            say("Keeping earlier PyCharm builds while another inspection uses one.")
-            return
-        try:
-            with opened_runs() as runs:
-                for build in earlier:
-                    retire_build(build, runs)
-        except (InspectionUnknownError, OSError) as error:
-            say(f"Could not finish removing old PyCharm builds: {error}")
+    try:
+        with exclusive_setup(), opened_runs() as runs:
+            for build in [build for build in sorted(ides.iterdir()) if is_earlier_build(build)]:
+                retire_unless_in_use(build, runs)
+    except (InspectionUnknownError, OSError) as error:
+        say(f"Could not finish removing old PyCharm builds: {error}")
+
+
+def retire_unless_in_use(build: Path, runs: int) -> None:
+    try:
+        with locked(build, fcntl.LOCK_EX | fcntl.LOCK_NB):
+            retire_build(build, runs)
+    except BlockingIOError:
+        say(f"Keeping PyCharm build {build.name} while another inspection uses it.")
+    except OSError as error:
+        say(f"Could not remove PyCharm build {build.name}: {error}")
 
 
 def is_this_homes_pinned_build(ides: Path) -> bool:
@@ -1286,9 +1341,9 @@ def retire_build(build: Path, runs: int) -> None:
         (build / "PyCharm.app").rename(retired / "PyCharm.app")
     except OSError as error:
         say(f"Could not move PyCharm build {build.name} out of {build} to remove it: {error.strerror}")
-        remove_unless_in_use(runs, RunFolder(retired.name, None))
+        remove_each_unless_in_use(runs, [RunFolder(retired.name, None)])
         return
-    remove_unless_in_use(runs, RunFolder(retired.name, None))
+    remove_each_unless_in_use(runs, [RunFolder(retired.name, None)])
     remove_emptied_build_folder(build)
     say(f"retired PyCharm build {build.name}")
 

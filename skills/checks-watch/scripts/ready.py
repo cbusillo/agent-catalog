@@ -18,6 +18,7 @@ from watch import Check, GitHubReadError, Pull, ReadAgainError, Snapshot, Unknow
 RECORD: Final = "READY_RECORD"
 FINAL_CHECK_SECONDS: Final = 60
 POST_SECONDS: Final = 30
+RECOVERY_SECONDS: Final = 60
 # GitHub stamps a comment in whole seconds, and this machine's clock may differ a little from GitHub's.
 CLOCK_ALLOWANCE: Final = timedelta(seconds=5)
 VIEWER: Final = "query=query { viewer { login } }"
@@ -39,7 +40,7 @@ class Outcome:
     comment: str = ""
     reason: str = ""
     failed_checks: tuple[str, ...] = ()
-    handoff_id: str = ""
+    body: str = ""
 
 
 def say(message: str) -> None:
@@ -125,9 +126,13 @@ def pull_request_now(watch: Watch, pull: Pull) -> dict[str, Any]:
 
 
 def read_again_in_full(watch: Watch, pull: Pull) -> tuple[dict[str, Any], Snapshot | None]:
-    watch.deadline = time.monotonic() + FINAL_CHECK_SECONDS
-    watch.waiting = ""
+    give_its_own_time(watch, FINAL_CHECK_SECONDS)
     return final_reading(watch, pull)
+
+
+def give_its_own_time(watch: Watch, seconds: float) -> None:
+    watch.deadline = time.monotonic() + seconds
+    watch.waiting = ""
 
 
 def final_reading(watch: Watch, pull: Pull) -> tuple[dict[str, Any], Snapshot | None]:
@@ -185,22 +190,22 @@ def handed_off(watch: Watch, pull: Pull) -> Outcome:
     if now != snap:
         message = f"the checks on {snap.head}, or what {snap.shown.base} requires, changed after they passed; run ready again"
         raise RefusedError(message)
-    handoff_id = secrets.token_hex(16)
-    posted = handoff_posted(watch, pull, snap.head, handoff_id)
+    body = handoff_body(snap.head, secrets.token_hex(16))
+    posted = handoff_posted(watch, pull, snap.head, body)
     say(f"ready: handed off {snap.head} at {posted}")
-    return Outcome("posted", snap.head, pull.url, posted, handoff_id=handoff_id)
+    return Outcome("posted", snap.head, pull.url, posted, body=body)
 
 
-def handoff_posted(watch: Watch, pull: Pull, head: str, handoff_id: str) -> str:
+def handoff_posted(watch: Watch, pull: Pull, head: str, body: str) -> str:
     path = f"repos/{pull.repo}/issues/{pull.number}/comments"
     began = datetime.now(UTC)
-    body = handoff_body(head, handoff_id)
     try:
         request = json.dumps({"body": body})
         posted = gh("api", "--hostname", pull.host, "--method", "POST", path, "--input", "-", timeout=POST_SECONDS, stdin=request)
-        return str(json.loads(posted)["html_url"])
+        return comment_url(json.loads(posted))
     except (GitHubReadError, ValueError, KeyError, TypeError) as error:
         failure = error
+    give_its_own_time(watch, RECOVERY_SECONDS)
     try:
         shown = handoffs_shown(watch, pull, body, began - CLOCK_ALLOWANCE)
     except UnknownError as error:
@@ -218,6 +223,14 @@ def handoff_posted(watch: Watch, pull: Pull, head: str, handoff_id: str) -> str:
     if len(shown) > 1:
         say(f"ready: {len(shown)} comments by this login carry this run's handoff; taking the earliest, {shown[0]}")
     return shown[0]
+
+
+def comment_url(answer: dict[str, Any]) -> str:
+    url = answer["html_url"]
+    if not isinstance(url, str) or not url.startswith("https://"):
+        message = f"GitHub's answer named no comment address (html_url {url!r})"
+        raise TypeError(message)
+    return url
 
 
 def handoffs_shown(watch: Watch, pull: Pull, body: str, since: datetime) -> list[str]:
@@ -309,7 +322,7 @@ def record(outcome: Outcome, started_at: datetime) -> None:
         "comment": outcome.comment,
         "reason": outcome.reason,
         "failed_checks": list(outcome.failed_checks),
-        "handoff_id": outcome.handoff_id,
+        "body": outcome.body,
         "started_at": started_at.isoformat(),
         "ended_at": datetime.now(UTC).isoformat(),
     }

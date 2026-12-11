@@ -1,4 +1,6 @@
+import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -37,6 +39,7 @@ from python_inspection.inspection import (
     Finding,
     Inspection,
     InspectionUnknownError,
+    Removal,
     Run,
     RunFolder,
     read_findings,
@@ -1901,7 +1904,7 @@ def test_a_folder_put_in_place_of_a_swept_one_after_the_listing_is_left_unless_i
     finished = made_run_folder(runs, "finished")
     remove = inspection.remove_unless_in_use
 
-    def swapped_before_removal(descriptor: int, listed: RunFolder) -> bool:
+    def swapped_before_removal(descriptor: int, listed: RunFolder) -> Removal:
         finished.rename(tmp_path / "moved-aside")
         (finished / "someone-elses").mkdir(parents=True)
         return remove(descriptor, listed)
@@ -1957,12 +1960,84 @@ def test_a_folder_that_fails_to_be_removed_is_named_and_the_sweep_goes_on_to_the
     assert f"Could not remove the inspection folder {stuck}" in capsys.readouterr().err
 
 
+def test_a_lock_error_other_than_in_use_leaves_only_that_folder_and_the_sweep_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    runs = inspection.INSPECTOR_HOME / "runs"
+    unlockable, finished = made_run_folder(runs, "unlockable"), made_run_folder(runs, "finished")
+    lock = fcntl.flock
+
+    def no_locks_there(descriptor: int, operation: int) -> None:
+        if os.fstat(descriptor).st_ino == unlockable.stat().st_ino:
+            raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+        lock(descriptor, operation)
+
+    monkeypatch.setattr(inspection.fcntl, "flock", no_locks_there)
+    inspection.sweep_before_a_run()
+
+    assert not finished.exists()
+    assert (unlockable / inspection.MADE_MARKER).is_file()
+    assert f"Could not lock the inspection folder {unlockable} to remove it" in capsys.readouterr().err
+
+
+def test_folders_that_cannot_be_removed_are_totalled_by_every_sweep_so_they_never_grow_unseen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    runs = inspection.INSPECTOR_HOME / "runs"
+    stuck = [made_run_folder(runs, name) for name in ("stuck-1", "stuck-2")]
+    for folder in stuck:
+        (folder / "sealed").mkdir()
+        (folder / "sealed" / "data").write_bytes(bytes(2 * 1024 * 1024))
+        (folder / "sealed").chmod(0o555)
+
+    def refused(_descriptor: int, _mode: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(inspection.os, "fchmod", refused)
+    try:
+        inspection.sweep_before_a_run()
+        first = capsys.readouterr().err
+        inspection.sweep_before_a_run()
+        second = capsys.readouterr().err
+    finally:
+        for folder in stuck:
+            (folder / "sealed").chmod(0o755)
+
+    total = f"2 inspection folders in {runs} could not be removed, holding 4 MB in all."
+    assert total in first
+    assert total in second
+
+
+def test_each_earlier_build_is_retired_on_its_own_whatever_happens_to_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch, pinned=True)
+    ides = inspection.INSPECTOR_HOME / "ides"
+    (inspection.INSPECTOR_HOME / "runs").mkdir()
+    unreadable, in_use, unused = (copy_build(ides, build) for build in ("1.0", "1.1", "1.2"))
+    unreadable.parent.chmod(0o300)
+    try:
+        with inspection.locked(in_use.parent, fcntl.LOCK_SH):
+            inspection.retire_unused_builds()
+    finally:
+        unreadable.parent.chmod(0o755)
+
+    said = capsys.readouterr().err
+    assert not unused.exists()
+    assert (in_use / "Contents" / "bin" / "inspect.sh").is_file()
+    assert (unreadable / "Contents" / "bin" / "inspect.sh").is_file()
+    assert "Keeping PyCharm build 1.1 while another inspection uses it." in said
+    assert "Could not remove PyCharm build 1.0" in said
+
+
 def test_a_run_kept_after_the_sweep_listed_it_is_left_for_its_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     finishing = made_run_folder(inspection.INSPECTOR_HOME / "runs", "finishing")
     remove = inspection.remove_unless_in_use
 
-    def kept_before_the_lock(runs: int, listed: RunFolder) -> bool:
+    def kept_before_the_lock(runs: int, listed: RunFolder) -> Removal:
         (finishing / inspection.KEPT_MARKER).touch()
         return remove(runs, listed)
 
@@ -2019,8 +2094,8 @@ def test_a_retirement_interrupted_after_its_move_is_swept_by_the_next_start(tmp_
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
     remove = inspection.remove_unless_in_use
 
-    def interrupted_after_the_move(runs: int, listed: RunFolder) -> bool:
-        return listed.name.startswith("retired.") or remove(runs, listed)
+    def interrupted_after_the_move(runs: int, listed: RunFolder) -> Removal:
+        return Removal.LEFT if listed.name.startswith("retired.") else remove(runs, listed)
 
     monkeypatch.setattr(inspection, "remove_unless_in_use", interrupted_after_the_move)
     inspection.inspect_repository(repository)
@@ -4315,49 +4390,90 @@ def test_a_ruff_problem_whose_rule_or_message_is_not_text_is_not_read(tmp_path: 
         inspection.ruff_finding(tmp_path, problem)
 
 
-def installed_app(home: Path) -> Path:
-    app = home / "ides" / "1.2" / "PyCharm.app"
-    (app / "Contents" / "bin").mkdir(parents=True)
-    (app / "Contents" / "bin" / "inspect.sh").write_text("#!/bin/sh\n")
-    (app / "Contents" / "bin" / "inspect.sh").chmod(0o700)
-    (app / "Contents" / "Resources").mkdir()
-    (app / "Contents" / "Resources" / "product-info.json").write_text('{"productCode": "PY", "buildNumber": "1.2"}')
-    return app
+FAKE_DOWNLOADS = """#!/bin/bash
+# Stands in for curl: writes what JetBrains would answer for each address, or fails as an unreachable host does.
+[[ -e {failing} ]] && {{ echo "curl: (6) Could not resolve host" >&2; exit 6; }}
+while [[ $# -gt 0 ]]; do case $1 in -o) out=$2; shift 2 ;; https://*) url=$1; shift ;; *) shift ;; esac; done
+case $url in
+    *products/releases*) printf '%s' '{release}' >"$out" ;;
+    *checksum*) printf '%s  PyCharm.dmg\\n' {checksum} >"$out" ;;
+    *) printf 'disk image' >"$out" ;;
+esac
+"""
+FAKE_DISK_IMAGES = """#!/bin/bash
+# Stands in for hdiutil: attaching copies the prepared app into the mount point; nothing is mounted, so nothing detaches.
+[[ $1 == attach ]] && ditto {app} "${{@: -2:1}}/PyCharm.app"
+"""
 
 
-def run_the_installer(home: Path, app: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 the catalog's own PyCharm installer
-        ["/bin/bash", inspection.PACKAGE / "install-pycharm.sh", "1.2", str(app), inspection.MADE_MARKER],
-        cwd=home,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def downloadable_pycharm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home, tools, prepared = tmp_path / "inspector-home", tmp_path / "tools", tmp_path / "prepared" / "PyCharm.app"
+    (home / "runs").mkdir(parents=True)
+    write_build(prepared, inspection.PYCHARM_BUILD)
+    (prepared / "Contents" / "bin").mkdir()
+    (prepared / "Contents" / "bin" / "inspect.sh").write_text("#!/bin/sh\n")
+    (prepared / "Contents" / "bin" / "inspect.sh").chmod(0o755)
+    link = {"link": "https://download.invalid/PyCharm.dmg", "checksumLink": "https://download.invalid/checksum"}
+    release = json.dumps({"PCP": [{"build": inspection.PYCHARM_BUILD, "downloads": {"macM1": link, "mac": link}}]})
+    tools.mkdir()
+    fakes = {
+        "curl": FAKE_DOWNLOADS.format(
+            failing=shlex.quote(str(tmp_path / "offline")),
+            release=release,
+            checksum=hashlib.sha256(b"disk image").hexdigest(),
+        ),
+        "hdiutil": FAKE_DISK_IMAGES.format(app=shlex.quote(str(prepared))),
+    }
+    for name, script in fakes.items():
+        (tools / name).write_text(script)
+        (tools / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.delenv("INSPECT_PYTHON_PYCHARM", raising=False)
+    monkeypatch.setattr(inspection, "INSPECTOR_HOME", home)
+    monkeypatch.setattr(inspection, "PYCHARM", home / "ides" / inspection.PYCHARM_BUILD / "PyCharm.app")
+    return home
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
-def test_install_staging_that_finder_wrote_a_ds_store_into_is_still_cleared(tmp_path: Path) -> None:
-    app = installed_app(tmp_path)
-    staging = tmp_path / ".pycharm-install"
+def staging_left_by_the_previous_installer(home: Path) -> Path:
+    staging = home / ".pycharm-install"
     staging.mkdir()
-    (staging / inspection.MADE_MARKER).touch()
     (staging / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
-    (staging / "release.json").write_text("{}")
-
-    done = run_the_installer(tmp_path, app)
-
-    assert (done.returncode, done.stderr) == (0, "")
-    assert not staging.exists()
+    (staging / "PyCharm.dmg").write_bytes(b"cut short")
+    return staging
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
-def test_a_staging_folder_the_installer_did_not_mark_is_named_and_left(tmp_path: Path) -> None:
-    app = installed_app(tmp_path)
-    staging = tmp_path / ".pycharm-install"
-    shutil.copytree(app, staging / "PyCharm.app")
+def test_staging_an_earlier_installer_left_unmarked_neither_blocks_a_new_build_nor_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = downloadable_pycharm(tmp_path, monkeypatch)
+    staging = staging_left_by_the_previous_installer(home)
 
-    done = run_the_installer(tmp_path, app)
+    with inspection.exclusive_setup() as install_lock:
+        inspection.install_pinned_inspector(install_lock)
 
-    assert done.returncode == 0
-    assert f"Leaving {staging} in place: it carries no inspector mark" in done.stderr
-    assert (staging / "PyCharm.app" / "Contents" / "bin" / "inspect.sh").is_file()
+    assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
+    assert sorted(path.name for path in staging.iterdir()) == [".DS_Store", "PyCharm.dmg"]
+    assert list((home / "runs").iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
+def test_a_failed_download_answers_unknown_and_leaves_no_staging_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = downloadable_pycharm(tmp_path, monkeypatch)
+    (tmp_path / "offline").touch()
+
+    with inspection.exclusive_setup() as install_lock, pytest.raises(InspectionUnknownError, match="Could not resolve host"):
+        inspection.install_pinned_inspector(install_lock)
+
+    assert not os.path.lexists(inspection.PYCHARM)
+    assert list((home / "runs").iterdir()) == []
+
+
+def test_an_app_at_the_pinned_path_that_is_not_the_pinned_build_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloadable_pycharm(tmp_path, monkeypatch)
+    write_build(inspection.PYCHARM, "1.2")
+
+    with inspection.exclusive_setup() as install_lock, pytest.raises(InspectionUnknownError, match="not an inspectable"):
+        inspection.install_pinned_inspector(install_lock)

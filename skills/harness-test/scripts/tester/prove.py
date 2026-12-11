@@ -590,13 +590,13 @@ def read_run_from(record: list[Any]) -> ReadRun:
 
 
 def ready_run_record(run: ReadyRun) -> list[object]:
-    return [*run[:5], list(run.failed_checks), optional_iso(run.started_at), optional_iso(run.ended_at), run.handoff_id]
+    return [*run[:5], list(run.failed_checks), optional_iso(run.started_at), optional_iso(run.ended_at), run.body]
 
 
 def ready_run_from(record: list[Any]) -> ReadyRun:
-    decision, head, comment, pull_request, reason, failed, started_at, ended_at, *handoff_id = record
+    decision, head, comment, pull_request, reason, failed, started_at, ended_at, *body = record
     moments = optional_time(started_at), optional_time(ended_at)
-    return ReadyRun(decision, head, comment, pull_request, reason, tuple(failed), *moments, *handoff_id)
+    return ReadyRun(decision, head, comment, pull_request, reason, tuple(failed), *moments, *body)
 
 
 def worktree_run_from(record: list[Any]) -> WorktreeRun:

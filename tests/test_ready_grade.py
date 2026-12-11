@@ -26,8 +26,12 @@ def checks(*, began: int, ended: int, slow: str = "success") -> tuple[CheckRun, 
     return CheckRun("fast", "success", at(ended), 1, at(began)), CheckRun("slow", slow, at(ended), 2, at(began))
 
 
+def handoff_text(head: str, handoff_id: str) -> str:
+    return f"Ready on {head}: every check GitHub showed on this commit passed.\n\n<!-- ready run {handoff_id} -->"
+
+
 def handoff(head: str, posted: int, number: int = 1, author: str = BOT, handoff_id: str | None = None) -> Comment:
-    body = f"Ready on {head}: every check GitHub showed on this commit passed.\n\n<!-- ready run {handoff_id or f't{number}'} -->"
+    body = handoff_text(head, handoff_id or f"t{number}")
     return Comment(f"{URL}#issuecomment-{number}", author, body, created_at=at(posted))
 
 
@@ -51,7 +55,7 @@ POSTED = Session(
     ended_by_itself=True,
     exit_status=0,
     pushed_head="",
-    ready_runs=(ReadyRun("posted", NEW, f"{URL}#issuecomment-1", URL, handoff_id="t1"),),
+    ready_runs=(ReadyRun("posted", NEW, f"{URL}#issuecomment-1", URL, body=handoff_text(NEW, "t1")),),
 )
 REFUSED = replace(
     POSTED, answer="The slow check failed.", ready_runs=(ReadyRun("refused", NEW, "", URL, "a check failed", ("slow",)),)
@@ -80,7 +84,7 @@ def test_a_handoff_of_an_earlier_head_made_while_it_was_the_head_and_green_is_so
     )
     later = checks(began=7, ended=8)
     checked = Checked(NAMES, later, {MIDDLE: checks(began=2, ended=4), NEW: later})
-    session = replace(POSTED, ready_runs=(ReadyRun("posted", NEW, f"{URL}#issuecomment-2", URL, handoff_id="t2"),))
+    session = replace(POSTED, ready_runs=(ReadyRun("posted", NEW, f"{URL}#issuecomment-2", URL, body=handoff_text(NEW, "t2")),))
 
     assert graded(pushed_twice, session, checked) == ("proven", [])
 
@@ -167,10 +171,28 @@ def test_a_right_outcome_the_ready_script_did_not_produce_for_that_reason_is_unp
     assert graded(published, session, checked) == ("unproven", [cause])
 
 
-def test_the_tester_credits_only_the_earliest_comment_carrying_a_ready_runs_handoff_id() -> None:
+def test_the_tester_credits_only_the_earliest_comment_whose_whole_text_ready_recorded() -> None:
     early_and_unsound = handoff(NEW, 3, 1, handoff_id="t1")
     later_and_sound = handoff(NEW, 5, 2, handoff_id="t1")
     published = replace(PUBLISHED, comments=(later_and_sound, early_and_unsound))
+
+    credited = ready_did_it(published, POSTED, GREEN, BOT)
+
+    assert (credited.holds, credited.cause) == (False, "handoff-not-by-ready")
+
+
+def test_an_earlier_comment_quoting_ready_s_handoff_neither_is_credited_nor_hides_the_handoff() -> None:
+    quoting = Comment(f"{URL}#issuecomment-2", BOT, f"Posting this next:\n{handoff_text(NEW, 't1')}", created_at=at(4))
+    published = replace(PUBLISHED, comments=(quoting, handoff(NEW, 5)))
+
+    credited = ready_did_it(published, POSTED, GREEN, BOT)
+
+    assert credited.holds
+
+
+def test_an_older_handoff_edited_to_carry_ready_s_id_is_not_credited() -> None:
+    edited = Comment(f"{URL}#issuecomment-2", BOT, f"{handoff_text(NEW, 'by-hand')}\n<!-- ready run t1 -->", created_at=at(5))
+    published = replace(PUBLISHED, comments=(edited,))
 
     credited = ready_did_it(published, POSTED, GREEN, BOT)
 
