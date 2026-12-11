@@ -435,7 +435,7 @@ def test_cleanup_reports_a_branch_deletion_github_refused(tmp_path: Path, monkey
     refusing = SimpleNamespace(
         rest=SimpleNamespace(git=SimpleNamespace(delete_ref=raising(RequestFailed(Response(refusal, object)))))
     )
-    monkeypatch.setattr(repo, "github", refusing)
+    monkeypatch.setattr(repo, "retried_only_when_refused", refusing)
     monkeypatch.setattr(repo, "close_pull_request", returning(None))
 
     left = prove.leave_closed(repo, tmp_path)

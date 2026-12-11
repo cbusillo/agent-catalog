@@ -1,6 +1,8 @@
 import fcntl
 import json
 import os
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -52,6 +54,85 @@ def offline_repository(monkeypatch: pytest.MonkeyPatch, log: Path, sent: list[ht
 
     monkeypatch.setattr(github_module, "GitHub", offline)
     return Repository("owner/tester", INSTALLATION, "main", log)
+
+
+def repository_answering(
+    monkeypatch: pytest.MonkeyPatch, log: Path, answer: Callable[[httpx.Request], httpx.Response]
+) -> Repository:
+    def offline(token: str, *, auto_retry: RetryDecisionFunc | bool = True) -> GitHub[TokenAuthStrategy]:
+        return GitHub(TokenAuthStrategy(token), auto_retry=auto_retry, http_cache=False, transport=httpx.MockTransport(answer))
+
+    def no_wait(_seconds: float) -> None:
+        pass
+
+    monkeypatch.setattr(github_module, "GitHub", offline)
+    monkeypatch.setattr(time, "sleep", no_wait)
+    return Repository("owner/tester", INSTALLATION, "main", log)
+
+
+def dropped_first(
+    sent: list[httpx.Request], then: Callable[[httpx.Request], httpx.Response]
+) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if len(sent) == 1:
+            message = "Server disconnected without sending a response."
+            raise httpx.RemoteProtocolError(message, request=request)
+        return then(request)
+
+    return answer
+
+
+def a_branch_at(sha: str) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        ref = {"ref": "refs/heads/t/run", "node_id": "n", "url": "https://example.invalid/ref"}
+        target = {"type": "commit", "sha": sha, "url": "https://example.invalid/commit"}
+        return httpx.Response(200, json=ref | {"object": target}, request=request)
+
+    return answer
+
+
+def not_found(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(404, json={"message": "Not Found"}, request=request)
+
+
+def test_a_read_github_drops_the_connection_on_is_read_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[httpx.Request] = []
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", dropped_first(sent, a_branch_at(BASE)))
+
+    assert repo.branch_head("t/run") == BASE
+    assert [request.method for request in sent] == ["GET", "GET"]
+
+
+def test_a_write_github_drops_the_connection_on_is_never_sent_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[httpx.Request] = []
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", dropped_first(sent, not_found))
+
+    with pytest.raises(GitHubException):
+        repo.comment(3, "A comment.")
+    assert [request.method for request in sent] == ["POST"]
+
+
+def test_a_branch_delete_with_no_answer_is_read_back_and_done_once_the_branch_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[httpx.Request] = []
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", dropped_first(sent, not_found))
+
+    repo.delete_branch("t/run")
+
+    assert [request.method for request in sent] == ["DELETE", "GET"]
+
+
+def test_a_branch_delete_with_no_answer_still_fails_when_the_branch_is_still_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[httpx.Request] = []
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", dropped_first(sent, a_branch_at(BASE)))
+
+    with pytest.raises(GitHubException):
+        repo.delete_branch("t/run")
+    assert [request.method for request in sent] == ["DELETE", "GET"]
 
 
 def test_a_write_past_the_budget_is_refused_before_it_is_sent_but_cleanup_still_goes_out(
@@ -587,3 +668,129 @@ def test_runs_on_two_tester_repositories_count_against_one_write_budget_and_keep
 
     assert prove.write_log() == log
     assert prove.branch_folder("t/checks-watch/run") != records
+
+
+def github_answering(monkeypatch: pytest.MonkeyPatch, answer: Callable[[httpx.Request], httpx.Response]) -> None:
+    def offline(_auth: object, *, auto_retry: RetryDecisionFunc | bool = True) -> GitHub[TokenAuthStrategy]:
+        transport = httpx.MockTransport(answer)
+        return GitHub(TokenAuthStrategy("not-a-real-token"), auto_retry=auto_retry, http_cache=False, transport=transport)
+
+    def no_wait(_seconds: float) -> None:
+        pass
+
+    monkeypatch.setattr(github_module, "GitHub", offline)
+    monkeypatch.setattr(time, "sleep", no_wait)
+
+
+def server_error(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(502, json={"message": "Bad Gateway"}, request=request)
+
+
+def test_a_token_request_github_failed_on_is_never_sent_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = tmp_path / "not-a-key.pem"
+    key.write_text("not a key\n")
+    app_env = tmp_path / "app.env"
+    app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={key}\n")
+    sent: list[httpx.Request] = []
+
+    def failing(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return server_error(request)
+
+    github_answering(monkeypatch, failing)
+
+    with pytest.raises(GitHubException), github_module.minted(app_env, "owner/tester", github_module.SESSION_PERMISSIONS):
+        pass
+    assert [request.method for request in sent] == ["POST"]
+
+
+@pytest.mark.parametrize(("status", "revoked"), [(401, True), (200, False)], ids=["token refused", "token still works"])
+def test_a_revocation_github_failed_on_is_read_back_never_sent_again(
+    monkeypatch: pytest.MonkeyPatch, status: int, *, revoked: bool
+) -> None:
+    sent: list[httpx.Request] = []
+
+    def failing_then_reading(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if request.method == "DELETE":
+            return server_error(request)
+        return httpx.Response(status, json={"total_count": 0, "repositories": []}, request=request)
+
+    github_answering(monkeypatch, failing_then_reading)
+
+    if revoked:
+        github_module.revoke("not-a-real-token")
+    else:
+        with pytest.raises(GitHubException):
+            github_module.revoke("not-a-real-token")
+    assert [request.method for request in sent] == ["DELETE", "GET"]
+
+
+USER_FIELDS: dict[str, object] = (
+    dict[str, object]()
+    | {
+        "login": "tester-app[bot]",
+        "id": 7,
+        "node_id": "n",
+        "gravatar_id": "",
+        "type": "Bot",
+        "site_admin": False,
+    }
+    | dict.fromkeys(
+        (
+            "avatar_url",
+            "url",
+            "html_url",
+            "followers_url",
+            "following_url",
+            "gists_url",
+            "starred_url",
+            "subscriptions_url",
+            "organizations_url",
+            "repos_url",
+            "events_url",
+            "received_events_url",
+        ),
+        "https://example.invalid",
+    )
+)
+PUBLIC_USER: dict[str, object] = (
+    USER_FIELDS
+    | dict.fromkeys(("name", "company", "blog", "location", "email", "hireable", "bio"))
+    | dict.fromkeys(("public_repos", "public_gists", "followers", "following"), 0)
+    | {"created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}
+)
+INTEGRATION: dict[str, object] = {
+    "id": 1,
+    "slug": "tester-app",
+    "node_id": "n",
+    "owner": USER_FIELDS,
+    "name": "Tester App",
+    "description": None,
+    "external_url": "https://example.invalid",
+    "html_url": "https://example.invalid",
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z",
+    "permissions": {},
+    "events": [],
+}
+
+
+def test_the_apps_name_and_its_bot_are_read_again_after_github_drops_the_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[httpx.Request] = []
+
+    def dropping_each_read_once(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if sum(1 for earlier in sent if earlier.url.path == request.url.path) == 1:
+            message = "Server disconnected without sending a response."
+            raise httpx.RemoteProtocolError(message, request=request)
+        body = INTEGRATION if request.url.path == "/app" else PUBLIC_USER
+        return httpx.Response(200, json=body, request=request)
+
+    github_answering(monkeypatch, dropping_each_read_once)
+
+    assert github_module.bot_identity("1", "not a key", "not-a-real-token") == (
+        "tester-app[bot]",
+        "7+tester-app[bot]@users.noreply.github.com",
+    )
+    assert [request.url.path for request in sent] == ["/app", "/app", "/users/tester-app[bot]", "/users/tester-app[bot]"]

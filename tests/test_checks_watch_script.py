@@ -1,14 +1,18 @@
+import argparse
 import hashlib
 import json
 import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import watch as watch_module
 from tester.grade import CheckRun, conclusion
+from watch import GitHubReadError, Pull, Watch
 
 WATCH = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts" / "watch.py"
 OLD = "a" * 40
@@ -20,6 +24,7 @@ BOUND_SECONDS = 10
 SCRIPTED_ANSWERS = 80
 BOUND_FAR_ABOVE_ONE_READ = "10s"
 TRIES_WITHIN_TWO_SECONDS_OF_BACKOFF = 2
+LOG_BUDGET_SECONDS = 10
 RESULT = re.compile(r"^checks-watch: (?:passed|failed) ", re.MULTILINE)
 PULL = {
     "number": 5,
@@ -700,3 +705,109 @@ def test_watch_under_a_rate_limit_whose_reset_has_passed_keeps_waiting_instead_o
 
     assert status == UNKNOWN_EXIT
     assert "API rate limit exceeded" in last_line(out)
+
+
+def watch_reading(monkeypatch: pytest.MonkeyPatch, answer: Callable[[list[str], float], subprocess.CompletedProcess[str]]) -> Watch:
+    def gh(command: list[str], *, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
+        return answer(command[1:], timeout)
+
+    def no_wait(_seconds: float) -> None:
+        pass
+
+    monkeypatch.setattr(watch_module.subprocess, "run", gh)
+    monkeypatch.setattr(watch_module.time, "sleep", no_wait)
+    options = argparse.Namespace(timeout="24h", interval=0, fail_fast=False, required=False)
+    return Watch(options, watch_module.time.monotonic() + 24 * 3600)
+
+
+def answered(arguments: list[str], stdout: str = "", stderr: str = "", status: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(["gh", *arguments], status, stdout, stderr)
+
+
+def test_a_failed_jobs_log_that_never_arrives_leaves_the_red_verdict_and_half_the_time_for_the_final_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waited: list[float] = []
+
+    def hung(arguments: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        waited.append(timeout)
+        raise subprocess.TimeoutExpired(["gh", *arguments], timeout)
+
+    reading = watch_reading(monkeypatch, hung)
+    pull = Pull(5, "github.com", "owner/tester", "owner/tester", "t/run", str(PULL["url"]))
+
+    shown = watch_module.failed_step_log(reading, pull, 12, watch_module.time.monotonic() + LOG_BUDGET_SECONDS)
+
+    assert shown == [f"Its log could not be read: gh run view did not answer within {waited[0]:.0f}s"]
+    assert waited[0] <= LOG_BUDGET_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("read", "refusal", "waits"),
+    [
+        (["pr", "view", "5"], "API rate limit exceeded (HTTP 403)", 3601),
+        (["api", "repos/owner/tester/pulls/5"], "API rate limit exceeded (HTTP 403)", 31),
+        (["api", "repos/owner/tester/pulls/5"], "You have exceeded a secondary rate limit. (HTTP 403)", 60),
+    ],
+    ids=["graphql read waits for graphql", "rest read waits for core alone", "secondary limit waits as github asks"],
+)
+def test_a_rate_limited_read_waits_for_its_own_limit(
+    monkeypatch: pytest.MonkeyPatch, read: list[str], refusal: str, waits: int
+) -> None:
+    now = 1_000_000.0
+    limits = {"core": {"remaining": 0, "reset": now + 30}, "graphql": {"remaining": 0, "reset": now + 3600}}
+    limits |= {"search": {"remaining": 0, "reset": now - 100}} if "secondary" in refusal else {}
+
+    def limited(arguments: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        if arguments[-1] == "rate_limit":
+            return answered(arguments, json.dumps({"resources": limits}))
+        return answered(arguments, stderr=f"gh: {refusal}", status=1)
+
+    reading = watch_reading(monkeypatch, limited)
+    monkeypatch.setattr(watch_module.time, "time", lambda: now)
+    with pytest.raises(GitHubReadError) as refused:
+        reading.gh_once(*read)
+
+    assert reading.rate_limit_wait(refused.value) == waits
+
+
+def test_discovery_keeps_reading_through_more_failures_than_python_has_stack_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    failures = sys.getrecursionlimit() + 100
+    calls: list[list[str]] = []
+
+    def failing_then_found(arguments: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        calls.append(arguments)
+        if len(calls) <= failures:
+            return answered(arguments, stderr="gh: HTTP 502: Bad Gateway", status=1)
+        return answered(arguments, json.dumps({"number": 5}))
+
+    reading = watch_reading(monkeypatch, failing_then_found)
+
+    assert reading.read_until_answered("pr", "view", "--json", "number") == {"number": 5}
+
+
+def test_failed_jobs_logs_share_one_budget_and_the_red_verdict_stands_once_it_runs_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [1000.0]
+    asked: list[list[str]] = []
+
+    def hung(arguments: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        asked.append(arguments)
+        clock[0] += timeout
+        raise subprocess.TimeoutExpired(["gh", *arguments], timeout)
+
+    reading = watch_reading(monkeypatch, hung)
+    monkeypatch.setattr(watch_module.time, "monotonic", lambda: clock[0])
+    reading.deadline = clock[0] + 60
+    pull = Pull(5, "github.com", "owner/tester", "owner/tester", "t/run", str(PULL["url"]))
+    failed = tuple(
+        watch_module.Check(name, finished=True, conclusion="failure", job=job) for name, job in (("fast", 11), ("slow", 12))
+    )
+    snap = watch_module.Snapshot(watch_module.Shown(NEW, "main"), watch_module.Required(), failed, combined_pending=False, queued=())
+
+    status, lines = watch_module.result_lines(reading, pull, snap)
+
+    assert status == 1
+    assert lines[0] == f"checks-watch: failed on {NEW}"
+    assert len(asked) == 1
+    assert "  Its log was not read: the time for failed jobs' logs had run out." in lines
+    assert reading.seconds_left() >= 60 / 2

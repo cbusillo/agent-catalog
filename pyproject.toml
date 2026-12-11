@@ -37,7 +37,7 @@ extraPaths = ["src", "skills/harness-test/scripts", "skills/checks-watch/scripts
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["skills/harness-test/scripts"]
+pythonpath = ["skills/harness-test/scripts", "skills/checks-watch/scripts"]
 
 [tool.uv.build-backend]
 module-name = "python_inspection"

@@ -17,7 +17,7 @@ import tomllib
 import urllib.request
 import zipfile
 from collections import Counter
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -30,7 +30,7 @@ PACKAGE: Final = Path(__file__).resolve().parent
 # Wrong arguments exit with the same status, as argparse does.
 UNKNOWN_EXIT: Final = 2
 PYCHARM_BUILD: Final = "263.8311.32"
-INSPECTOR_HOME: Final = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).resolve()
+INSPECTOR_HOME: Final = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).absolute()
 PYCHARM: Final = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
 INSPECTOR: Final = PYCHARM / "Contents" / "bin" / "inspect.sh"
 USERS_JETBRAINS_CONFIG: Final = Path.home() / "Library" / "Application Support" / "JetBrains"
@@ -87,6 +87,12 @@ WHOLE_COPY_BUT_ENVIRONMENT: Final = ("-scope", "!file:.venv//*")
 DEFAULT_BASE: Final = "origin/HEAD"
 SANDBOX_EXEC: Final = Path("/usr/bin/sandbox-exec")
 SYSTEM_LIBRARY: Final = "/usr/lib/libSystem.B.dylib"
+# A few UNKNOWN or --keep runs keep their folders for their logs; the oldest go first.
+KEPT_RUNS: Final = 3
+# A sweep removes only folders holding the first; the second keeps one within KEPT_RUNS.
+MADE_MARKER: Final = ".inspect-python-made"
+KEPT_MARKER: Final = ".inspect-python-kept"
+OPEN_FOLDER: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DOCKER_CONFIG_PARTS: Final = ("config.json", "contexts", "cli-plugins", "buildx")
 PROCESS_GROUP_GRACE_SECONDS: Final = 10
 PROCESS_LISTING: Final = ("/bin/ps", "-A", "-o", "pgid=,stat=")
@@ -889,32 +895,92 @@ def exclusive_setup() -> Generator[int]:
 
 
 @contextmanager
-def private_run(adoption: Adoption) -> Generator[Run]:
+def private_run(adoption: Adoption, evidence: Path | None = None, *, keep: bool = False) -> Generator[Run]:
     with ExitStack() as in_use:
         try:
             run = claim_run(in_use, adoption)
         except OSError as error:
             message = f"Could not prepare a private inspection folder in {INSPECTOR_HOME}: {error}"
             raise InspectionUnknownError(message) from error
-        yield run
+        try:
+            yield run
+        except InspectionUnknownError as error:
+            copied = f" {logs_copied_to(run.folder, evidence)}" if evidence is not None else ""
+            said = kept_for_its_logs(run.folder)
+            in_use.close()
+            sweep_after_a_run(run.folder)
+            message = f"{error}{copied} {said}"
+            raise InspectionUnknownError(message) from error
+        if keep:
+            say(kept_for_its_logs(run.folder))
+        in_use.close()
+        sweep_after_a_run(run.folder)
+
+
+def kept_for_its_logs(folder: Path) -> str:
+    try:
+        (folder / KEPT_MARKER).touch()
+    except OSError as error:
+        return f"Could not keep {folder} for its logs: {error.strerror}."
+    return f"The run's folder stays in {folder} until {KEPT_RUNS} newer runs are kept."
+
+
+def logs_copied_to(folder: Path, evidence: Path) -> str:
+    logs = evidence / f"inspect-python-{folder.name}"
+    try:
+        # Only an empty folder goes; a link, a file or a folder holding anything stays, and nothing is merged into it.
+        logs.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        return f"Did not copy PyCharm's logs: {logs} already exists and is not an empty folder ({error.strerror})."
+    try:
+        shutil.copytree(folder / "inspection-log", logs, symlinks=True)
+    except (OSError, shutil.Error) as failure:
+        return f"Could not copy PyCharm's logs into {logs}: {failure}"
+    return f"PyCharm's logs are copied to {logs}."
 
 
 def claim_run(in_use: ExitStack, adoption: Adoption) -> Run:
+    require_home_without_links()
     runs = INSPECTOR_HOME / "runs"
     runs.mkdir(parents=True, exist_ok=True)
     with exclusive_setup() as install_lock:
-        remove_finished_runs(runs)
+        sweep_before_a_run()
         folder = Path(tempfile.mkdtemp(dir=runs))
+        (folder / MADE_MARKER).touch()
         locks = [in_use.enter_context(locked(folder, fcntl.LOCK_SH))]
-        (folder / "home").mkdir()
-        install_pinned_inspector(install_lock)
-        require_inspector_present()
-        locks.append(in_use.enter_context(locked(PYCHARM.parent, fcntl.LOCK_SH)))
-        require_inspector_present()
-        plugins = adopted_plugins(adoption)
-        install_adopted_plugins(adoption, plugins, folder / "plugins")
-        locks.append(in_use.enter_context(locked(plugins, fcntl.LOCK_SH)))
+        try:
+            (folder / "home").mkdir()
+            plugins = installed_for(adoption, folder, install_lock, in_use, locks)
+        except InspectionUnknownError as error:
+            message = f"{error} {kept_for_its_logs(folder)}"
+            raise InspectionUnknownError(message) from error
+        except OSError:
+            kept_for_its_logs(folder)
+            raise
     return Run(folder, plugins, tuple(locks), adoption)
+
+
+def installed_for(adoption: Adoption, folder: Path, install_lock: int, in_use: ExitStack, locks: list[int]) -> Path:
+    install_pinned_inspector(install_lock)
+    require_inspector_present()
+    locks.append(in_use.enter_context(locked(PYCHARM.parent, fcntl.LOCK_SH)))
+    require_inspector_present()
+    plugins = adopted_plugins(adoption)
+    install_adopted_plugins(adoption, plugins, folder / "plugins")
+    locks.append(in_use.enter_context(locked(plugins, fcntl.LOCK_SH)))
+    return plugins
+
+
+def require_home_without_links() -> None:
+    for part in (INSPECTOR_HOME / "runs", INSPECTOR_HOME, *INSPECTOR_HOME.parents):
+        if part.is_symlink():
+            message = (
+                f"{part}, on the path of the inspection home {INSPECTOR_HOME}, is a link, so the inspector removes nothing "
+                "there. Set INSPECT_PYTHON_HOME to a path without links, then inspect again."
+            )
+            raise InspectionUnknownError(message)
 
 
 @contextmanager
@@ -948,17 +1014,137 @@ def users_license() -> Path | None:
         return None
 
 
-def remove_finished_runs(runs: Path) -> None:
-    for finished in runs.iterdir():
-        if not finished.is_dir():
-            continue
+@dataclass(frozen=True)
+class RunFolder:
+    name: str
+    kept_at: float | None
+
+
+@contextmanager
+def opened_runs() -> Generator[int]:
+    require_home_without_links()
+    descriptor = os.open(INSPECTOR_HOME / "runs", OPEN_FOLDER)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def sweep_before_a_run() -> None:
+    with opened_runs() as runs:
+        made, unmarked = run_folders(runs)
+        if unmarked:
+            message = (
+                f"The inspection home's runs folder holds {', '.join(unmarked)}, which the inspector did not make, so it "
+                f"removes nothing there. Move them out of {INSPECTOR_HOME / 'runs'}, or set INSPECT_PYTHON_HOME to a "
+                "folder of its own, then inspect again."
+            )
+            raise InspectionUnknownError(message)
+        for folder in [folder for folder in made if folder.kept_at is None] + beyond_the_cap(made):
+            remove_unless_in_use(runs, folder.name)
+
+
+def sweep_after_a_run(own: Path) -> None:
+    # Without the home's lock, so a run that just claimed its folder may not hold it yet: only kept folders and this
+    # run's own are removed here.
+    try:
+        with opened_runs() as runs:
+            made, _ = run_folders(runs)
+            mine = [folder for folder in made if folder.name == own.name and folder.kept_at is None]
+            if mine and not remove_unless_in_use(runs, own.name):
+                say(f"A process this run started still holds {own}, so the next inspection removes it.")
+            for folder in beyond_the_cap(made):
+                remove_unless_in_use(runs, folder.name)
+    except (InspectionUnknownError, OSError) as error:
+        say(f"Removed nothing in {INSPECTOR_HOME / 'runs'} after the run: {error}")
+
+
+def run_folders(runs: int) -> tuple[list[RunFolder], list[str]]:
+    made: list[RunFolder] = []
+    unmarked: list[str] = []
+    with os.scandir(runs) as entries:
+        for entry in entries:
+            if entry.is_symlink() or (entry.is_dir(follow_symlinks=False) and marker_time(runs, entry.name, MADE_MARKER) is None):
+                unmarked.append(entry.name)
+            elif entry.is_dir(follow_symlinks=False):
+                made.append(RunFolder(entry.name, marker_time(runs, entry.name, KEPT_MARKER)))
+    return made, unmarked
+
+
+def marker_time(runs: int, name: str, marker: str) -> float | None:
+    try:
+        found = os.stat(f"{name}/{marker}", dir_fd=runs, follow_symlinks=False)
+    except OSError:
+        return None
+    return found.st_mtime if stat.S_ISREG(found.st_mode) else None
+
+
+def beyond_the_cap(made: list[RunFolder]) -> list[RunFolder]:
+    kept = sorted((folder for folder in made if folder.kept_at is not None), key=lambda folder: folder.kept_at or 0.0)
+    return kept[: max(0, len(kept) - KEPT_RUNS)]
+
+
+def remove_unless_in_use(runs: int, name: str) -> bool:
+    folder = INSPECTOR_HOME / "runs" / name
+    try:
+        descriptor = os.open(name, OPEN_FOLDER, dir_fd=runs)
+    except OSError as error:
+        say(f"Could not open the inspection folder {folder} to remove it: {error.strerror}")
+        return True
+    try:
         try:
-            with locked(finished, fcntl.LOCK_EX | fcntl.LOCK_NB):
-                shutil.rmtree(finished)
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            continue
-        except OSError as error:
-            say(f"Could not remove the finished inspection folder {finished}, so it stays on disk: {error}")
+            return False
+        left = removed_contents(descriptor, os.fstat(runs).st_dev, folder)
+        if not left:
+            left = removed(os.rmdir, name, runs, folder.parent, loosen=False)
+    finally:
+        os.close(descriptor)
+    if left:
+        say(f"Could not remove the inspection folder {folder}, so it stays until removed by hand: {'; '.join(left)}")
+    return True
+
+
+def removed_contents(folder: int, device: int, path: Path) -> list[str]:
+    left: list[str] = []
+    with os.scandir(folder) as entries:
+        listed = list(entries)
+    for entry in listed:
+        if entry.is_dir(follow_symlinks=False):
+            left += removed_folder(folder, entry.name, device, path)
+        else:
+            left += removed(os.unlink, entry.name, folder, path, loosen=True)
+    return left
+
+
+def removed_folder(parent: int, name: str, device: int, path: Path) -> list[str]:
+    try:
+        descriptor = os.open(name, OPEN_FOLDER, dir_fd=parent)
+    except OSError as error:
+        return [f"{path / name}: {error.strerror}"]
+    try:
+        if os.fstat(descriptor).st_dev != device:
+            return [f"{path / name}: another file system is mounted there"]
+        left = removed_contents(descriptor, device, path / name)
+    finally:
+        os.close(descriptor)
+    return left or removed(os.rmdir, name, parent, path, loosen=True)
+
+
+def removed(remove: Callable[..., None], name: str, folder: int, path: Path, *, loosen: bool) -> list[str]:
+    try:
+        remove(name, dir_fd=folder)
+    except PermissionError as error:
+        if not loosen:
+            return [f"{path / name}: {error.strerror}"]
+        # Only a folder inside the tree being removed is loosened, through its descriptor: a clone keeps an
+        # environment's read-only folder read-only.
+        os.fchmod(folder, stat.S_IRWXU)
+        return removed(remove, name, folder, path, loosen=False)
+    except OSError as error:
+        return [f"{path / name}: {error.strerror}"]
+    return []
 
 
 def adopted_plugins(adoption: Adoption) -> Path:
@@ -990,7 +1176,7 @@ def retire_unused_builds() -> None:
         except BlockingIOError:
             say("Keeping earlier PyCharm builds while another inspection uses one.")
             return
-        cleanup = run_installer((install_lock, *locks), "--retire-others")
+        cleanup = run_installer((install_lock, *locks), "--retire-others", MADE_MARKER)
     if cleanup.stdout:
         say(cleanup.stdout.strip())
     if cleanup.returncode:
@@ -1010,8 +1196,12 @@ def require_planted_folder_free(files: list[str]) -> None:
 def copy_environment(source: Path, destination: Path) -> None:
     destination.mkdir(mode=0o700)
     for part in source.iterdir():
-        # Preserve interpreter launchers; installed package files must be private even when uv linked them.
-        part.resolve().copy(destination / part.name, follow_symlinks=part.name != "bin")
+        resolved = part.resolve()
+        if resolved.is_dir():
+            # Preserve interpreter launchers; installed package files must be private even when uv linked them.
+            shutil.copytree(resolved, destination / part.name, symlinks=part.name == "bin", copy_function=clone_or_copy)
+        else:
+            clone_or_copy(resolved, destination / part.name)
     for copied in destination.rglob("*"):
         if copied.is_file(follow_symlinks=False) and os.access(source / copied.relative_to(destination), os.X_OK):
             copied.chmod(0o700)
@@ -1204,7 +1394,9 @@ def preparation_environment(repository: Path, run: Run) -> tuple[dict[str, str],
     }
     for folder in folders.values():
         folder.mkdir(parents=True, exist_ok=True)
-    environment = isolated_environment(run.home) | {name: str(folder) for name, folder in folders.items()} | {"UV_LINK_MODE": "copy"}
+    environment = (
+        isolated_environment(run.home) | {name: str(folder) for name, folder in folders.items()} | {"UV_LINK_MODE": "clone"}
+    )
     return environment, [run.project, run.home, *folders.values()]
 
 
@@ -1488,7 +1680,24 @@ def launch_scope(project: Path, prepared: Prepared | None) -> tuple[str, ...]:
 def copy_files(source: Path, files: list[str], destination: Path) -> None:
     for file in files:
         (destination / file).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source / file, destination / file)
+        clone_or_copy(source / file, destination / file)
+
+
+def clone_or_copy(source: str | Path, destination: str | Path) -> None:
+    # A clone is a file of its own that shares unchanged blocks, so it costs no space until one side changes.
+    if clonefile(source, destination):
+        return
+    shutil.copy2(source, destination)
+
+
+def clonefile(source: str | Path, destination: str | Path) -> bool:
+    try:
+        clone = ctypes.CDLL(SYSTEM_LIBRARY).clonefile
+    except OSError, AttributeError:
+        return False
+    clone.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+    clone.restype = ctypes.c_int
+    return clone(os.fsencode(source), os.fsencode(destination), 0) == 0
 
 
 def write_run_settings(version: str, run: Run, exceptions: list[ScopedException]) -> tuple[Path, dict[str, str]]:
@@ -2245,7 +2454,14 @@ def require_environment_or_preparation(repository: Path, files: list[str]) -> No
         require_repository_interpreter(repository)
 
 
-def inspect_repository(repository: Path, selected: Sequence[str] | None = None, snapshot: Snapshot | None = None) -> Inspection:
+def inspect_repository(
+    repository: Path,
+    selected: Sequence[str] | None = None,
+    snapshot: Snapshot | None = None,
+    evidence: Path | None = None,
+    *,
+    keep: bool = False,
+) -> Inspection:
     repository = repository.resolve()
     require_home_apart_from(repository)
     require_interpreter_unless_declared(repository)
@@ -2260,7 +2476,7 @@ def inspect_repository(repository: Path, selected: Sequence[str] | None = None, 
     adoption = adoption_for(files)
     if adoption.odoo:
         say(f"{repository.name} holds an Odoo add-on {ODOO_MANIFEST}, so Odoo IDE and its proofs are added")
-    with private_run(adoption) as run:
+    with private_run(adoption, evidence, keep=keep) as run:
         asked = f"{len(files)} files" if selected is None else f"{len(selected)} of {len(files)} files"
         planted = f"{len(adoption.proofs)} planted mistakes and {len(ADVISORY_PROOFS)} planted prose mistakes"
         say(f"inspecting {asked} of {repository.name} with {planted} in {run.folder}")
@@ -2296,6 +2512,8 @@ class Request:
     changed: bool = False
     backlog: bool = False
     base: str = DEFAULT_BASE
+    evidence: Path | None = None
+    keep: bool = False
 
 
 def parse_request(arguments: Sequence[str]) -> Request:
@@ -2314,17 +2532,24 @@ def parse_request(arguments: Sequence[str]) -> Request:
         help="inspect the whole project; only findings in files that differ from the merge base with --base fail the run",
     )
     parser.add_argument("--base", default=DEFAULT_BASE, help=f"the branch to compare with (default {DEFAULT_BASE})")
+    parser.add_argument(
+        "--evidence", type=Path, help="the caller's task evidence folder, where an UNKNOWN run copies PyCharm's logs"
+    )
+    parser.add_argument(
+        "--keep", action="store_true", help="keep this run's folder in the inspection home's kept folder whatever the answer"
+    )
     parsed = parser.parse_args(arguments)
     if parsed.paths and (parsed.changed or parsed.backlog):
         parser.error("name paths, or use --changed or --backlog, not both")
     if parsed.base != DEFAULT_BASE and not (parsed.changed or parsed.backlog):
         parser.error("--base goes with --changed or --backlog")
-    return Request(tuple(parsed.paths), parsed.changed, parsed.backlog, parsed.base)
+    evidence = parsed.evidence.resolve() if parsed.evidence else None
+    return Request(tuple(parsed.paths), parsed.changed, parsed.backlog, parsed.base, evidence, keep=parsed.keep)
 
 
 def answer(repository: Path, request: Request) -> int:
     if not (request.paths or request.changed or request.backlog):
-        inspected = inspect_repository(repository)
+        inspected = inspect_repository(repository, evidence=request.evidence, keep=request.keep)
         findings = inspected.findings
         sys.stdout.writelines(f"{finding}\n" for finding in findings)
         sys.stdout.write(f"{len(findings)} findings\n" if findings else f"clean: {repository.name}\n")
@@ -2336,13 +2561,13 @@ def answer(repository: Path, request: Request) -> int:
         snapshot = take_snapshot(repository)
         require_environment_or_preparation(repository, snapshot.files)
         selected = named_files(repository, snapshot.files, request.paths)
-        return answer_for_files(repository, selected, counted(len(selected), "named file"), snapshot)
+        return answer_for_files(repository, selected, counted(len(selected), "named file"), snapshot, request)
     files = repository_files(repository)
     changes = changed_files(repository, files, request.base)
     snapshot = Snapshot(files, changes, request.base)
     require_environment_or_preparation(repository, files)
     if request.backlog:
-        return answer_with_backlog(repository, set(changes.files), snapshot)
+        return answer_with_backlog(repository, set(changes.files), snapshot, request)
     if not changes.files:
         compared = f"{changes.merge_base[:12]}, its merge base with {request.base}"
         sys.stdout.write(
@@ -2352,11 +2577,11 @@ def answer(repository: Path, request: Request) -> int:
             else f"nothing to inspect: no file of {repository.name} differs from {compared}\n"
         )
         return 0
-    return answer_for_files(repository, changes.files, counted(len(changes.files), "changed file"), snapshot)
+    return answer_for_files(repository, changes.files, counted(len(changes.files), "changed file"), snapshot, request)
 
 
-def answer_for_files(repository: Path, selected: list[str], described: str, snapshot: Snapshot) -> int:
-    inspected = inspect_repository(repository, selected, snapshot)
+def answer_for_files(repository: Path, selected: list[str], described: str, snapshot: Snapshot, request: Request) -> int:
+    inspected = inspect_repository(repository, selected, snapshot, request.evidence, keep=request.keep)
     findings = inspected.findings
     sys.stdout.writelines(f"{finding}\n" for finding in findings)
     verdict = f"{counted(len(findings), 'finding')} in {described}" if findings else f"clean: {described}"
@@ -2365,8 +2590,8 @@ def answer_for_files(repository: Path, selected: list[str], described: str, snap
     return 1 if findings else 0
 
 
-def answer_with_backlog(repository: Path, touched: set[str], snapshot: Snapshot) -> int:
-    inspected = inspect_repository(repository, None, snapshot)
+def answer_with_backlog(repository: Path, touched: set[str], snapshot: Snapshot, request: Request) -> int:
+    inspected = inspect_repository(repository, None, snapshot, request.evidence, keep=request.keep)
     findings = inspected.findings
     blocking = [finding for finding in findings if finding.file in touched]
     backlog = [finding for finding in findings if finding.file not in touched]
