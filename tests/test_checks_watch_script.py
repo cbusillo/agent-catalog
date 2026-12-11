@@ -67,8 +67,9 @@ if arguments[:2] == ["pr", "view"]:
     print(json.dumps(scenario["pull"]))
     sys.exit()
 if "POST" in arguments:
+    request = sys.stdin.read() if "--input" in arguments else ""
     with open(os.environ["SCENARIO"] + ".comments", "a") as posted:
-        posted.write(json.dumps(arguments) + "\\n")
+        posted.write(json.dumps({"arguments": arguments, "input": request}) + "\\n")
     number = sum(1 for _ in open(os.environ["SCENARIO"] + ".comments"))
     print(json.dumps({"html_url": f"{scenario['pull']['url']}#issuecomment-{number}"}))
     sys.exit()

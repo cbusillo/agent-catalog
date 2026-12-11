@@ -38,6 +38,7 @@ from python_inspection.inspection import (
     Inspection,
     InspectionUnknownError,
     Run,
+    RunFolder,
     read_findings,
     require_proofs_caught,
     require_setup_finished_before_analysis,
@@ -1900,10 +1901,10 @@ def test_a_folder_put_in_place_of_a_swept_one_after_the_listing_is_left_unless_i
     finished = made_run_folder(runs, "finished")
     remove = inspection.remove_unless_in_use
 
-    def swapped_before_removal(descriptor: int, name: str) -> bool:
+    def swapped_before_removal(descriptor: int, listed: RunFolder) -> bool:
         finished.rename(tmp_path / "moved-aside")
         (finished / "someone-elses").mkdir(parents=True)
-        return remove(descriptor, name)
+        return remove(descriptor, listed)
 
     monkeypatch.setattr(inspection, "remove_unless_in_use", swapped_before_removal)
     inspection.sweep_before_a_run()
@@ -1912,7 +1913,7 @@ def test_a_folder_put_in_place_of_a_swept_one_after_the_listing_is_left_unless_i
     assert f"{finished}: it no longer carries the inspector's mark" in capsys.readouterr().err
 
 
-def test_removal_never_loosens_the_runs_folder_and_names_what_it_could_not_remove(
+def test_removal_never_loosens_the_runs_folder_and_names_what_it_could_not_remove_keeping_its_mark(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
@@ -1927,8 +1928,48 @@ def test_removal_never_loosens_the_runs_folder_and_names_what_it_could_not_remov
         runs.chmod(0o755)
 
     assert mode == read_only
-    assert finished.is_dir()
+    assert (finished / inspection.MADE_MARKER).is_file()
     assert f"Could not remove the inspection folder {finished}" in capsys.readouterr().err
+    inspection.sweep_before_a_run()
+    assert not finished.exists()
+
+
+def test_a_folder_that_fails_to_be_removed_is_named_and_the_sweep_goes_on_to_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    runs = inspection.INSPECTOR_HOME / "runs"
+    stuck, finished = made_run_folder(runs, "stuck"), made_run_folder(runs, "finished")
+    (stuck / "sealed" / "data").mkdir(parents=True)
+    (stuck / "sealed").chmod(0o555)
+
+    def refused(_descriptor: int, _mode: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(inspection.os, "fchmod", refused)
+    try:
+        inspection.sweep_before_a_run()
+    finally:
+        (stuck / "sealed").chmod(0o755)
+
+    assert not finished.exists()
+    assert (stuck / inspection.MADE_MARKER).is_file()
+    assert f"Could not remove the inspection folder {stuck}" in capsys.readouterr().err
+
+
+def test_a_run_kept_after_the_sweep_listed_it_is_left_for_its_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    finishing = made_run_folder(inspection.INSPECTOR_HOME / "runs", "finishing")
+    remove = inspection.remove_unless_in_use
+
+    def kept_before_the_lock(runs: int, listed: RunFolder) -> bool:
+        (finishing / inspection.KEPT_MARKER).touch()
+        return remove(runs, listed)
+
+    monkeypatch.setattr(inspection, "remove_unless_in_use", kept_before_the_lock)
+    inspection.sweep_before_a_run()
+
+    assert (finishing / inspection.KEPT_MARKER).is_file()
 
 
 def test_logs_are_never_copied_through_a_link_at_their_root(tmp_path: Path) -> None:
@@ -1978,8 +2019,8 @@ def test_a_retirement_interrupted_after_its_move_is_swept_by_the_next_start(tmp_
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
     remove = inspection.remove_unless_in_use
 
-    def interrupted_after_the_move(runs: int, name: str) -> bool:
-        return name.startswith("retired.") or remove(runs, name)
+    def interrupted_after_the_move(runs: int, listed: RunFolder) -> bool:
+        return listed.name.startswith("retired.") or remove(runs, listed)
 
     monkeypatch.setattr(inspection, "remove_unless_in_use", interrupted_after_the_move)
     inspection.inspect_repository(repository)
@@ -4274,26 +4315,49 @@ def test_a_ruff_problem_whose_rule_or_message_is_not_text_is_not_read(tmp_path: 
         inspection.ruff_finding(tmp_path, problem)
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
-def test_install_staging_that_finder_wrote_a_ds_store_into_is_still_cleared(tmp_path: Path) -> None:
-    app = tmp_path / "ides" / "1.2" / "PyCharm.app"
+def installed_app(home: Path) -> Path:
+    app = home / "ides" / "1.2" / "PyCharm.app"
     (app / "Contents" / "bin").mkdir(parents=True)
     (app / "Contents" / "bin" / "inspect.sh").write_text("#!/bin/sh\n")
     (app / "Contents" / "bin" / "inspect.sh").chmod(0o700)
     (app / "Contents" / "Resources").mkdir()
     (app / "Contents" / "Resources" / "product-info.json").write_text('{"productCode": "PY", "buildNumber": "1.2"}')
-    staging = tmp_path / ".pycharm-install"
-    staging.mkdir()
-    (staging / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
-    (staging / "release.json").write_text("{}")
+    return app
 
-    done = subprocess.run(  # noqa: S603 the catalog's own PyCharm installer
-        ["/bin/bash", inspection.PACKAGE / "install-pycharm.sh", "1.2", str(app)],
-        cwd=tmp_path,
+
+def run_the_installer(home: Path, app: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 the catalog's own PyCharm installer
+        ["/bin/bash", inspection.PACKAGE / "install-pycharm.sh", "1.2", str(app), inspection.MADE_MARKER],
+        cwd=home,
         capture_output=True,
         text=True,
         check=False,
     )
 
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
+def test_install_staging_that_finder_wrote_a_ds_store_into_is_still_cleared(tmp_path: Path) -> None:
+    app = installed_app(tmp_path)
+    staging = tmp_path / ".pycharm-install"
+    staging.mkdir()
+    (staging / inspection.MADE_MARKER).touch()
+    (staging / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+    (staging / "release.json").write_text("{}")
+
+    done = run_the_installer(tmp_path, app)
+
     assert (done.returncode, done.stderr) == (0, "")
     assert not staging.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
+def test_a_staging_folder_the_installer_did_not_mark_is_named_and_left(tmp_path: Path) -> None:
+    app = installed_app(tmp_path)
+    staging = tmp_path / ".pycharm-install"
+    shutil.copytree(app, staging / "PyCharm.app")
+
+    done = run_the_installer(tmp_path, app)
+
+    assert done.returncode == 0
+    assert f"Leaving {staging} in place: it carries no inspector mark" in done.stderr
+    assert (staging / "PyCharm.app" / "Contents" / "bin" / "inspect.sh").is_file()

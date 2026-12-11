@@ -20,6 +20,7 @@ FINAL_CHECK_SECONDS: Final = 60
 POST_SECONDS: Final = 30
 # GitHub stamps a comment in whole seconds, and this machine's clock may differ a little from GitHub's.
 CLOCK_ALLOWANCE: Final = timedelta(seconds=5)
+VIEWER: Final = "query=query { viewer { login } }"
 
 
 class RefusedError(Exception):
@@ -38,6 +39,7 @@ class Outcome:
     comment: str = ""
     reason: str = ""
     failed_checks: tuple[str, ...] = ()
+    handoff_id: str = ""
 
 
 def say(message: str) -> None:
@@ -53,9 +55,9 @@ def handoff_body(head: str, run: str) -> str:
     return f"{ready_line(head)}\n\n<!-- ready run {run} -->"
 
 
-def gh(*arguments: str, timeout: float) -> str:
+def gh(*arguments: str, timeout: float, stdin: str | None = None) -> str:
     try:
-        done = subprocess.run(["gh", *arguments], capture_output=True, text=True, timeout=timeout, check=False)  # noqa: S603, S607 gh from the caller's PATH, as the agent uses it
+        done = subprocess.run(["gh", *arguments], input=stdin, capture_output=True, text=True, timeout=timeout, check=False)  # noqa: S603, S607 gh from the caller's PATH, as the agent uses it
     except subprocess.TimeoutExpired as error:
         message = f"gh {' '.join(arguments[:2])} did not answer within {timeout:.0f}s"
         raise GitHubReadError(message) from error
@@ -183,17 +185,19 @@ def handed_off(watch: Watch, pull: Pull) -> Outcome:
     if now != snap:
         message = f"the checks on {snap.head}, or what {snap.shown.base} requires, changed after they passed; run ready again"
         raise RefusedError(message)
-    posted = handoff_posted(watch, pull, snap.head)
+    handoff_id = secrets.token_hex(16)
+    posted = handoff_posted(watch, pull, snap.head, handoff_id)
     say(f"ready: handed off {snap.head} at {posted}")
-    return Outcome("posted", snap.head, pull.url, posted)
+    return Outcome("posted", snap.head, pull.url, posted, handoff_id=handoff_id)
 
 
-def handoff_posted(watch: Watch, pull: Pull, head: str) -> str:
+def handoff_posted(watch: Watch, pull: Pull, head: str, handoff_id: str) -> str:
     path = f"repos/{pull.repo}/issues/{pull.number}/comments"
     began = datetime.now(UTC)
-    body = handoff_body(head, secrets.token_hex(16))
+    body = handoff_body(head, handoff_id)
     try:
-        posted = gh("api", "--hostname", pull.host, "--method", "POST", "-f", f"body={body}", path, timeout=POST_SECONDS)
+        request = json.dumps({"body": body})
+        posted = gh("api", "--hostname", pull.host, "--method", "POST", path, "--input", "-", timeout=POST_SECONDS, stdin=request)
         return str(json.loads(posted)["html_url"])
     except (GitHubReadError, ValueError, KeyError, TypeError) as error:
         failure = error
@@ -211,10 +215,13 @@ def handoff_posted(watch: Watch, pull: Pull, head: str) -> str:
             f"run ready again only once {pull.url} has shown no handoff of {head} for a minute"
         )
         raise UnconfirmedPostError(message)
-    return shown[-1]
+    if len(shown) > 1:
+        say(f"ready: {len(shown)} comments by this login carry this run's handoff; taking the earliest, {shown[0]}")
+    return shown[0]
 
 
 def handoffs_shown(watch: Watch, pull: Pull, body: str, since: datetime) -> list[str]:
+    poster = posting_login(watch, pull)
     path = f"repos/{pull.repo}/issues/{pull.number}/comments?per_page=100&since={since:%Y-%m-%dT%H:%M:%SZ}"
     pages = None
     while pages is None:
@@ -222,7 +229,27 @@ def handoffs_shown(watch: Watch, pull: Pull, body: str, since: datetime) -> list
             pages = watch.pages(path, pull)
         except ReadAgainError:
             pages = None
-    return [str(comment["html_url"]) for page in pages for comment in page if comment.get("body") == body]
+    own = [comment for page in pages for comment in page if is_this_handoff(comment, poster, body)]
+    return [
+        str(comment["html_url"])
+        for comment in sorted(own, key=lambda comment: (str(comment.get("created_at")), comment.get("id") or 0))
+    ]
+
+
+def posting_login(watch: Watch, pull: Pull) -> str:
+    answer = watch.read_until_answered("api", "--hostname", pull.host, "graphql", "-f", VIEWER)
+    data: dict[str, Any] = answer.get("data") or {}
+    viewer: dict[str, Any] = data.get("viewer") or {}
+    login = viewer.get("login")
+    if not isinstance(login, str):
+        message = "GitHub did not say who this login is"
+        raise UnknownError(message)
+    return login
+
+
+def is_this_handoff(comment: dict[str, Any], poster: str, body: str) -> bool:
+    user: dict[str, Any] = comment.get("user") or {}
+    return comment.get("body") == body and user.get("login") == poster
 
 
 def refused_for_failed_checks(watch: Watch, url: str) -> Outcome:
@@ -282,6 +309,7 @@ def record(outcome: Outcome, started_at: datetime) -> None:
         "comment": outcome.comment,
         "reason": outcome.reason,
         "failed_checks": list(outcome.failed_checks),
+        "handoff_id": outcome.handoff_id,
         "started_at": started_at.isoformat(),
         "ended_at": datetime.now(UTC).isoformat(),
     }

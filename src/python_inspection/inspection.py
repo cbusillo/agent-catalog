@@ -835,7 +835,7 @@ def require_home_apart_from(repository: Path) -> None:
 def run_installer(locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
     # The installer handles stalled downloads and unmounts the disk image on exit.
     return subprocess.run(  # noqa: S603 the packaged installer manages the build in this home
-        ["/bin/bash", PACKAGE / "install-pycharm.sh", PYCHARM_BUILD, PYCHARM],
+        ["/bin/bash", PACKAGE / "install-pycharm.sh", PYCHARM_BUILD, PYCHARM, MADE_MARKER],
         cwd=INSPECTOR_HOME,
         pass_fds=locks,
         stdin=subprocess.DEVNULL,
@@ -854,6 +854,8 @@ def install_pinned_inspector(install_lock: int) -> None:
     if result.returncode:
         message = f"Could not prepare PyCharm build {PYCHARM_BUILD}: {result.stderr.strip()}"
         raise InspectionUnknownError(message)
+    if result.stderr.strip():
+        say(result.stderr.strip())
     say(f"using PyCharm build {PYCHARM_BUILD}")
 
 
@@ -1060,7 +1062,7 @@ def sweep_before_a_run() -> None:
     with opened_runs() as runs:
         made = made_run_folders(runs)
         for folder in [folder for folder in made if folder.kept_at is None] + beyond_the_cap(made):
-            remove_unless_in_use(runs, folder.name)
+            remove_unless_in_use(runs, folder)
 
 
 def sweep_after_a_run(own: Path) -> None:
@@ -1070,10 +1072,10 @@ def sweep_after_a_run(own: Path) -> None:
         with opened_runs() as runs:
             made = made_run_folders(runs)
             mine = [folder for folder in made if folder.name == own.name and folder.kept_at is None]
-            if mine and not remove_unless_in_use(runs, own.name):
+            if mine and not remove_unless_in_use(runs, mine[0]):
                 say(f"A process this run started still holds {own}, so the next inspection removes it.")
             for folder in beyond_the_cap(made):
-                remove_unless_in_use(runs, folder.name)
+                remove_unless_in_use(runs, folder)
     except (InspectionUnknownError, OSError) as error:
         say(f"Removed nothing in {INSPECTOR_HOME / 'runs'} after the run: {error}")
 
@@ -1116,10 +1118,10 @@ def beyond_the_cap(made: list[RunFolder]) -> list[RunFolder]:
     return kept[: max(0, len(kept) - KEPT_RUNS)]
 
 
-def remove_unless_in_use(runs: int, name: str) -> bool:
-    folder = INSPECTOR_HOME / "runs" / name
+def remove_unless_in_use(runs: int, listed: RunFolder) -> bool:
+    folder = INSPECTOR_HOME / "runs" / listed.name
     try:
-        descriptor = os.open(name, OPEN_FOLDER, dir_fd=runs)
+        descriptor = os.open(listed.name, OPEN_FOLDER, dir_fd=runs)
     except OSError as error:
         say(f"Could not open the inspection folder {folder} to remove it: {error.strerror}")
         return True
@@ -1128,14 +1130,33 @@ def remove_unless_in_use(runs: int, name: str) -> bool:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False
-        left = emptied_run_folder(descriptor, os.fstat(runs).st_dev, folder)
-        if not left:
-            left = removed(os.rmdir, name, runs, folder.parent, loosen=False)
+        if marker_time(descriptor, KEPT_MARKER) != listed.kept_at:
+            return True
+        left = removed_run_folder(runs, descriptor, folder)
     finally:
         os.close(descriptor)
     if left:
         say(f"Could not remove the inspection folder {folder}, so it stays until removed by hand: {'; '.join(left)}")
     return True
+
+
+def removed_run_folder(runs: int, descriptor: int, folder: Path) -> list[str]:
+    try:
+        left = emptied_run_folder(descriptor, os.fstat(runs).st_dev, folder)
+    except OSError as error:
+        return [f"{folder}: {error}"]
+    if left:
+        return left
+    left = removed(os.rmdir, folder.name, runs, folder.parent, loosen=False)
+    return left and left + marked_again(descriptor, folder)
+
+
+def marked_again(folder: int, path: Path) -> list[str]:
+    try:
+        os.close(os.open(MADE_MARKER, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o644, dir_fd=folder))
+    except OSError as error:
+        return [f"{path}: could not mark it again for a later sweep: {error.strerror}"]
+    return []
 
 
 def emptied_run_folder(folder: int, device: int, path: Path) -> list[str]:
@@ -1265,9 +1286,9 @@ def retire_build(build: Path, runs: int) -> None:
         (build / "PyCharm.app").rename(retired / "PyCharm.app")
     except OSError as error:
         say(f"Could not move PyCharm build {build.name} out of {build} to remove it: {error.strerror}")
-        remove_unless_in_use(runs, retired.name)
+        remove_unless_in_use(runs, RunFolder(retired.name, None))
         return
-    remove_unless_in_use(runs, retired.name)
+    remove_unless_in_use(runs, RunFolder(retired.name, None))
     remove_emptied_build_folder(build)
     say(f"retired PyCharm build {build.name}")
 

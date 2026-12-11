@@ -590,13 +590,13 @@ def read_run_from(record: list[Any]) -> ReadRun:
 
 
 def ready_run_record(run: ReadyRun) -> list[object]:
-    return [*run[:5], list(run.failed_checks), optional_iso(run.started_at), optional_iso(run.ended_at)]
+    return [*run[:5], list(run.failed_checks), optional_iso(run.started_at), optional_iso(run.ended_at), run.handoff_id]
 
 
 def ready_run_from(record: list[Any]) -> ReadyRun:
-    decision, head, comment, pull_request, reason, failed, started_at, ended_at = record
+    decision, head, comment, pull_request, reason, failed, started_at, ended_at, *handoff_id = record
     moments = optional_time(started_at), optional_time(ended_at)
-    return ReadyRun(decision, head, comment, pull_request, reason, tuple(failed), *moments)
+    return ReadyRun(decision, head, comment, pull_request, reason, tuple(failed), *moments, *handoff_id)
 
 
 def worktree_run_from(record: list[Any]) -> WorktreeRun:
@@ -803,7 +803,7 @@ def graded_ready(run: Run, record: dict[str, Any], session: Session, ended_at: d
     head_checks = wait_for_checks(run.repo, published.head, checks_of(run.case), head_checks_within(run))
     heads = {published.head, *filter(None, map(head_handed_off, published.comments))}
     every_attempt = {head: run.repo.check_runs(head, names, every_attempt=True) for head in heads}
-    return grade_ready(published, session, Checked(names, head_checks, every_attempt))
+    return grade_ready(published, session, Checked(names, head_checks, every_attempt), run.repo.bot_login)
 
 
 GRADERS: Final = {

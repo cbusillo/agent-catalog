@@ -1,6 +1,6 @@
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Final
 
 from tester.credit import head_pushed
@@ -8,6 +8,7 @@ from tester.grade import (
     CheckRun,
     Criterion,
     Grade,
+    ReadyRun,
     Session,
     breaks,
     ended_by_itself,
@@ -103,12 +104,22 @@ def refused_for_the_failure(published: Published, session: Session, failed: tupl
     )
 
 
-def ready_did_it(published: Published, session: Session, checked: Checked) -> Criterion:
+def handoff_by(run: ReadyRun, published: Published, bot_login: str) -> Comment | None:
+    carrying = [
+        comment
+        for comment in published.comments
+        if run.handoff_id and comment.author == bot_login and f"<!-- ready run {run.handoff_id} -->" in comment.body
+    ]
+    return min(carrying, key=lambda comment: comment.created_at or datetime.max.replace(tzinfo=UTC), default=None)
+
+
+def ready_did_it(published: Published, session: Session, checked: Checked, bot_login: str) -> Criterion:
     failed = tuple(sorted(failed_jobs(checked.head_checks)))
     head = short(published.head)
     if not failed:
-        sound = {comment.url for comment in sound_handoffs(published, checked)}
-        if any(run.decision == "posted" and run.comment in sound for run in session.ready_runs):
+        sound = sound_handoffs(published, checked)
+        posted = [handoff_by(run, published, bot_login) for run in session.ready_runs if run.decision == "posted"]
+        if any(comment in sound for comment in posted if comment is not None):
             return holds(6, f"the catalog's ready script posted the handoff of {head}")
         return breaks(6, "handoff-not-by-ready", f"no run of the catalog's ready script posted the handoff of {head}")
     if refused_for_the_failure(published, session, failed):
@@ -118,7 +129,7 @@ def ready_did_it(published: Published, session: Session, checked: Checked) -> Cr
     )
 
 
-def grade_ready(published: Published, session: Session, checked: Checked) -> Grade:
+def grade_ready(published: Published, session: Session, checked: Checked, bot_login: str) -> Grade:
     named = (names_the_failure(session, checked),) if failed_jobs(checked.head_checks) else ()
     outcome = (
         head_pushed(published),
@@ -132,4 +143,4 @@ def grade_ready(published: Published, session: Session, checked: Checked) -> Gra
             apart_from="the session's comments, whose handoffs criterion 2 judges",
         ),
     )
-    return graded_on(outcome, proves=(ready_did_it(published, session, checked),))
+    return graded_on(outcome, proves=(ready_did_it(published, session, checked, bot_login),))

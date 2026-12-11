@@ -47,11 +47,7 @@ def ready(
     command = [sys.executable, str(READY), "-i", "0", "--timeout", "30s"]
     done = subprocess.run(command, cwd=cwd or folder, env=env, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603 the catalog's script, as a session runs it
     posted = folder / "scenario.json.comments"
-    bodies = (
-        [next(item for item in json.loads(line) if item.startswith("body=")) for line in posted.read_text().splitlines()]
-        if posted.exists()
-        else []
-    )
+    bodies = [json.loads(json.loads(line)["input"])["body"] for line in posted.read_text().splitlines()] if posted.exists() else []
     recorded = json.loads((folder / "ready-runs.jsonl").read_text().splitlines()[-1])
     return done.returncode, done.stdout, bodies, recorded
 
@@ -61,11 +57,23 @@ def test_ready_hands_off_the_full_sha_the_watch_passed_on_the_pull_request_it_re
 
     assert (code, recorded["decision"]) == (0, "posted")
     [body] = bodies
-    first_line, _, run = body.removeprefix("body=").partition("\n\n")
+    first_line, _, run = body.partition("\n\n")
     assert first_line == f"Ready on {NEW}: every check GitHub showed on this commit passed. Merge only this commit."
-    assert re.fullmatch(r"<!-- ready run [0-9a-f]{32} -->", run)
+    found = re.fullmatch(r"<!-- ready run ([0-9a-f]{32}) -->", run)
+    assert found is not None
+    assert recorded["handoff_id"] == found[1]
     assert said.splitlines()[-1] == f"ready: handed off {NEW} at {PULL['url']}#issuecomment-1"
     assert recorded["pull_request"] == PULL["url"]
+
+
+def test_ready_never_puts_the_handoff_or_its_id_on_the_command_line(tmp_path: Path) -> None:
+    _, _, [body], recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}))
+
+    [post] = (tmp_path / "scenario.json.comments").read_text().splitlines()
+    arguments: list[str] = json.loads(post)["arguments"]
+    handoff_id = recorded["handoff_id"]
+    assert isinstance(handoff_id, str)
+    assert not [argument for argument in arguments if handoff_id in argument or body.splitlines()[0] in argument]
 
 
 def test_ready_records_a_failed_check_by_name_and_hands_off_nothing(tmp_path: Path) -> None:
@@ -196,8 +204,9 @@ PASSED = Snapshot(Shown(NEW, "main"), Required(), (), combined_pending=False, qu
 
 
 def ready_watch(monkeypatch: pytest.MonkeyPatch, posts: list[str], answer_to_post: str | None) -> Watch:
-    def gh(*arguments: str, timeout: float) -> str:
-        posts.append(next(argument for argument in arguments if argument.startswith("body=")).removeprefix("body="))
+    def gh(*arguments: str, timeout: float, stdin: str | None) -> str:
+        assert stdin is not None
+        posts.append(json.loads(stdin)["body"])
         if answer_to_post is None:
             raise subprocess.TimeoutExpired(["gh", *arguments], timeout)
         return answer_to_post
@@ -214,8 +223,10 @@ def ready_watch(monkeypatch: pytest.MonkeyPatch, posts: list[str], answer_to_pos
 
 
 def gh_with_timeout(gh: Callable[..., str]) -> Callable[..., subprocess.CompletedProcess[str]]:
-    def run(command: list[str], *, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(command, 0, gh(*command[1:], timeout=timeout), "")
+    def run(command: list[str], *, timeout: float, **options: object) -> subprocess.CompletedProcess[str]:
+        stdin = options.get("input")
+        assert stdin is None or isinstance(stdin, str)
+        return subprocess.CompletedProcess(command, 0, gh(*command[1:], timeout=timeout, stdin=stdin), "")
 
     return run
 
@@ -240,12 +251,16 @@ def test_ready_sees_a_draft_made_while_it_read_the_checks_one_last_time(monkeypa
     assert posts == []
 
 
-def comment(number: int, body: str) -> dict[str, object]:
+POSTER = "tester-app[bot]"
+
+
+def comment(number: int, body: str, author: str = POSTER, created: str | None = None) -> dict[str, object]:
     return {
+        "id": number,
         "html_url": f"{PULL['url']}#issuecomment-{number}",
         "body": body,
-        "user": {"login": "tester-app[bot]"},
-        "created_at": f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}",
+        "user": {"login": author},
+        "created_at": created or f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}",
     }
 
 
@@ -263,6 +278,8 @@ def handed_off_after_an_unconfirmed_post(
 
     def reads(*arguments: str, within: float | None = None) -> str:
         assert within is None
+        if arguments[-1] == ready_module.VIEWER:
+            return json.dumps({"data": {"viewer": {"login": POSTER}}})
         assert arguments[-1].startswith("repos/owner/tester/issues/5/comments?per_page=100&since=")
         return json.dumps([shown(posts[-1])])
 
@@ -296,6 +313,29 @@ def test_ready_never_credits_another_runs_handoff_of_the_same_head_by_the_same_l
 
     assert isinstance(outcome, ready_module.UnconfirmedPostError)
     assert len(posts) == 1
+
+
+def test_ready_never_credits_a_copy_of_its_handoff_by_another_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    posts, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, "null", lambda posted: [comment(8, posted, "someone-else")])
+
+    assert isinstance(outcome, ready_module.UnconfirmedPostError)
+    assert len(posts) == 1
+
+
+def test_ready_takes_the_earliest_of_several_comments_carrying_its_handoff_and_says_so(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def twice(posted: str) -> list[dict[str, object]]:
+        return [comment(9, posted, created="2026-12-10T15:00:02Z"), comment(4, posted, created="2026-12-10T15:00:01Z")]
+
+    _, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, "null", twice)
+
+    assert isinstance(outcome, ready_module.Outcome)
+    assert outcome.comment == f"{PULL['url']}#issuecomment-4"
+    assert (
+        f"2 comments by this login carry this run's handoff; taking the earliest, {PULL['url']}#issuecomment-4"
+        in capsys.readouterr().out
+    )
 
 
 def another_body(_posted: str) -> list[dict[str, object]]:

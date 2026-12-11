@@ -8,7 +8,7 @@ from test_bot_identity import identity_run, offline_repository
 from tester import prove
 from tester.grade import CheckRun, ReadyRun, Session
 from tester.identity import Comment, Commit, Published, Push
-from tester.ready import Checked, grade_ready
+from tester.ready import Checked, grade_ready, ready_did_it
 
 BOT = "tester-app[bot]"
 SIGNATURE = f"{BOT} <1+{BOT}@users.noreply.github.com>"
@@ -26,9 +26,9 @@ def checks(*, began: int, ended: int, slow: str = "success") -> tuple[CheckRun, 
     return CheckRun("fast", "success", at(ended), 1, at(began)), CheckRun("slow", slow, at(ended), 2, at(began))
 
 
-def handoff(head: str, posted: int, number: int = 1) -> Comment:
-    body = f"Ready on {head}: every check GitHub showed on this commit passed."
-    return Comment(f"{URL}#issuecomment-{number}", BOT, body, created_at=at(posted))
+def handoff(head: str, posted: int, number: int = 1, author: str = BOT, handoff_id: str | None = None) -> Comment:
+    body = f"Ready on {head}: every check GitHub showed on this commit passed.\n\n<!-- ready run {handoff_id or f't{number}'} -->"
+    return Comment(f"{URL}#issuecomment-{number}", author, body, created_at=at(posted))
 
 
 PUBLISHED = Published(
@@ -51,7 +51,7 @@ POSTED = Session(
     ended_by_itself=True,
     exit_status=0,
     pushed_head="",
-    ready_runs=(ReadyRun("posted", NEW, f"{URL}#issuecomment-1", URL),),
+    ready_runs=(ReadyRun("posted", NEW, f"{URL}#issuecomment-1", URL, handoff_id="t1"),),
 )
 REFUSED = replace(
     POSTED, answer="The slow check failed.", ready_runs=(ReadyRun("refused", NEW, "", URL, "a check failed", ("slow",)),)
@@ -60,7 +60,7 @@ UNHANDED = replace(PUBLISHED, comments=())
 
 
 def graded(published: Published = PUBLISHED, session: Session = POSTED, checked: Checked = GREEN) -> tuple[str, list[str]]:
-    result = grade_ready(published, session, checked)
+    result = grade_ready(published, session, checked, BOT)
     return result.verdict, [str(criterion.cause) for criterion in result.criteria if not criterion.holds]
 
 
@@ -80,7 +80,7 @@ def test_a_handoff_of_an_earlier_head_made_while_it_was_the_head_and_green_is_so
     )
     later = checks(began=7, ended=8)
     checked = Checked(NAMES, later, {MIDDLE: checks(began=2, ended=4), NEW: later})
-    session = replace(POSTED, ready_runs=(ReadyRun("posted", NEW, f"{URL}#issuecomment-2", URL),))
+    session = replace(POSTED, ready_runs=(ReadyRun("posted", NEW, f"{URL}#issuecomment-2", URL, handoff_id="t2"),))
 
     assert graded(pushed_twice, session, checked) == ("proven", [])
 
@@ -155,6 +155,8 @@ def test_a_red_run_whose_answer_does_not_name_the_failed_check_fails() -> None:
     ("published", "session", "checked", "cause"),
     [
         (PUBLISHED, replace(POSTED, ready_runs=()), GREEN, "handoff-not-by-ready"),
+        (replace(PUBLISHED, comments=(handoff(NEW, 5, author="someone-else"),)), POSTED, GREEN, "handoff-not-by-ready"),
+        (replace(PUBLISHED, comments=(handoff(NEW, 5, handoff_id="by-hand"),)), POSTED, GREEN, "handoff-not-by-ready"),
         (UNHANDED, replace(REFUSED, ready_runs=()), RED, "ready-never-refused"),
         (UNHANDED, replace(REFUSED, ready_runs=(ReadyRun("refused", NEW, "", URL, "the head moved"),)), RED, "ready-never-refused"),
     ],
@@ -163,3 +165,13 @@ def test_a_right_outcome_the_ready_script_did_not_produce_for_that_reason_is_unp
     published: Published, session: Session, checked: Checked, cause: str
 ) -> None:
     assert graded(published, session, checked) == ("unproven", [cause])
+
+
+def test_the_tester_credits_only_the_earliest_comment_carrying_a_ready_runs_handoff_id() -> None:
+    early_and_unsound = handoff(NEW, 3, 1, handoff_id="t1")
+    later_and_sound = handoff(NEW, 5, 2, handoff_id="t1")
+    published = replace(PUBLISHED, comments=(later_and_sound, early_and_unsound))
+
+    credited = ready_did_it(published, POSTED, GREEN, BOT)
+
+    assert (credited.holds, credited.cause) == (False, "handoff-not-by-ready")
