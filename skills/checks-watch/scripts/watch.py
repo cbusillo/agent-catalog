@@ -29,7 +29,7 @@ RATE_LIMITED: Final = re.compile(r"HTTP 429\b|rate limit", re.IGNORECASE)
 SECONDARY_LIMIT: Final = re.compile(r"secondary rate limit", re.IGNORECASE)
 LONGEST_BACKOFF: Final = 60.0
 SECONDARY_LIMIT_WAIT: Final = 60.0
-LOG_READ_SECONDS: Final = 20.0
+FAILED_LOGS_SECONDS: Final = 20.0
 
 
 def say(message: str) -> None:
@@ -484,10 +484,11 @@ def waiting_for(watch: Watch, snap: Snapshot) -> str | None:
     return None
 
 
-def failed_step_log(watch: Watch, pull: Pull, job: int) -> list[str]:
+def failed_step_log(watch: Watch, pull: Pull, job: int, logs_until: float) -> list[str]:
+    within = logs_until - time.monotonic()
+    if within <= 0:
+        return ["Its log was not read: the time for failed jobs' logs had run out."]
     try:
-        # Half the time left at most, so the result can still be read again for the head before the timeout.
-        within = min(LOG_READ_SECONDS, watch.seconds_left() / 2)
         log = watch.gh_once("run", "view", "--job", str(job), "--repo", f"{pull.host}/{pull.repo}", "--log-failed", within=within)
     except GitHubReadError as error:
         return [f"Its log could not be read: {error}"]
@@ -508,11 +509,13 @@ def result_lines(watch: Watch, pull: Pull, snap: Snapshot) -> tuple[int, list[st
     counted = considered(watch, snap)
     failed = any(check.finished and not check.passed for check in counted)
     lines = [f"checks-watch: {'failed' if failed else 'passed'} on {snap.head}"]
+    # Every failed job's log shares one budget of at most half the time left, so the result can still be read again.
+    logs_until = time.monotonic() + min(FAILED_LOGS_SECONDS, watch.seconds_left() / 2)
     for check in counted:
         lines.append(f"{check.name}: {check.conclusion if check.finished else 'running'} {check.link}".rstrip())
         job = check.job
         if check.finished and not check.passed and job is not None:
-            lines += [f"  {line}" for line in failed_step_log(watch, pull, job)]
+            lines += [f"  {line}" for line in failed_step_log(watch, pull, job, logs_until)]
     lines.append(coverage(watch, snap))
     return (1 if failed else 0), lines
 

@@ -142,22 +142,50 @@ def app_settings(app_env: Path) -> App:
 @contextmanager
 def minted(app_env: Path, repository: str, permissions: types.AppPermissionsType) -> Generator[Installation]:
     settings = app_settings(app_env)
-    app = GitHub(AppAuthStrategy(settings.app_id, settings.key.read_text()))
-    granted = app.rest.apps.create_installation_access_token(
+    key = settings.key.read_text()
+    # A token request that got no answer may have made a token; it is never sent again, so at most one is outstanding.
+    granting = GitHub(AppAuthStrategy(settings.app_id, key), auto_retry=RETRY_RATE_LIMIT)
+    granted = granting.rest.apps.create_installation_access_token(
         settings.installation_id, repositories=[repository.split("/")[1]], permissions=permissions
     ).parsed_data
-    installation = GitHub(granted.token)
     try:
         if not is_scoped(granted, repository, permissions):
             stop(f"GitHub granted a token wider or narrower than {repository} with {dict(permissions)}; the tester will not use it.")
-        integration = app.rest.apps.get_authenticated().parsed_data
-        if integration is None or not integration.slug:
-            stop("Could not mint a token: GitHub did not name the App.")
-        login = f"{integration.slug}[bot]"
-        user_id = installation.rest.users.get_by_username(login).parsed_data.id
-        yield Installation(granted.token, login, f"{user_id}+{login}@users.noreply.github.com")
+        login, email = bot_identity(settings.app_id, key, granted.token)
+        yield Installation(granted.token, login, email)
     finally:
+        revoke(granted.token)
+
+
+def bot_identity(app_id: str, key: str, token: str) -> tuple[str, str]:
+    app = GitHub(AppAuthStrategy(app_id, key), auto_retry=READS_RETRIED)
+    integration = app.rest.apps.get_authenticated().parsed_data
+    if integration is None or not integration.slug:
+        stop("Could not mint a token: GitHub did not name the App.")
+    login = f"{integration.slug}[bot]"
+    installation = GitHub(token, auto_retry=READS_RETRIED)
+    user_id = installation.rest.users.get_by_username(login).parsed_data.id
+    return login, f"{user_id}+{login}@users.noreply.github.com"
+
+
+def revoke(token: str) -> None:
+    installation = GitHub(token, auto_retry=RETRY_RATE_LIMIT)
+    try:
         installation.rest.apps.revoke_installation_access_token()
+    except GitHubException as error:
+        if not has_unknown_outcome(error) or still_accepted(token):
+            raise
+
+
+def still_accepted(token: str) -> bool:
+    installation = GitHub(token, auto_retry=READS_RETRIED)
+    try:
+        installation.rest.apps.list_repos_accessible_to_installation(per_page=1)
+    except RequestFailed as error:
+        if error.response.status_code == HTTPStatus.UNAUTHORIZED:
+            return False
+        raise
+    return True
 
 
 def marker_line(log: str, marker: str) -> str | None:

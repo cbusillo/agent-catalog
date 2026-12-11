@@ -30,7 +30,7 @@ PACKAGE: Final = Path(__file__).resolve().parent
 # Wrong arguments exit with the same status, as argparse does.
 UNKNOWN_EXIT: Final = 2
 PYCHARM_BUILD: Final = "263.8311.32"
-INSPECTOR_HOME: Final = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).resolve()
+INSPECTOR_HOME: Final = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).absolute()
 PYCHARM: Final = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
 INSPECTOR: Final = PYCHARM / "Contents" / "bin" / "inspect.sh"
 USERS_JETBRAINS_CONFIG: Final = Path.home() / "Library" / "Application Support" / "JetBrains"
@@ -89,6 +89,10 @@ SANDBOX_EXEC: Final = Path("/usr/bin/sandbox-exec")
 SYSTEM_LIBRARY: Final = "/usr/lib/libSystem.B.dylib"
 # A few UNKNOWN or --keep runs keep their folders for their logs; the oldest go first.
 KEPT_RUNS: Final = 3
+# A sweep removes only folders holding the first; the second keeps one within KEPT_RUNS.
+MADE_MARKER: Final = ".inspect-python-made"
+KEPT_MARKER: Final = ".inspect-python-kept"
+OPEN_FOLDER: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DOCKER_CONFIG_PARTS: Final = ("config.json", "contexts", "cli-plugins", "buildx")
 PROCESS_GROUP_GRACE_SECONDS: Final = 10
 PROCESS_LISTING: Final = ("/bin/ps", "-A", "-o", "pgid=,stat=")
@@ -902,67 +906,81 @@ def private_run(adoption: Adoption, evidence: Path | None = None, *, keep: bool 
             yield run
         except InspectionUnknownError as error:
             copied = f" {logs_copied_to(run.folder, evidence)}" if evidence is not None else ""
-            # A start sweep holds the home's lock, so it cannot take the folder between its release and its move.
-            with exclusive_setup():
-                in_use.close()
-                kept, said = where_kept(run.folder)
-            message = f"{error}{copied} {said}"
-            if kept is not None:
-                message = message.replace(str(run.folder), str(kept))
-            raise InspectionUnknownError(message) from error
-        with exclusive_setup():
+            said = kept_for_its_logs(run.folder)
             in_use.close()
-            if keep:
-                say(where_kept(run.folder)[1])
-            else:
-                remove_unless_in_use(run.folder)
+            sweep_after_a_run(run.folder)
+            message = f"{error}{copied} {said}"
+            raise InspectionUnknownError(message) from error
+        if keep:
+            say(kept_for_its_logs(run.folder))
+        in_use.close()
+        sweep_after_a_run(run.folder)
 
 
-def where_kept(folder: Path) -> tuple[Path | None, str]:
+def kept_for_its_logs(folder: Path) -> str:
     try:
-        kept = moved_to_kept(folder)
-    except BlockingIOError:
-        return None, f"A process this run started still holds {folder}, so it stays there."
-    except OSError as failure:
-        return None, f"Could not keep {folder}: {failure}"
-    return kept, f"The run's folder is kept in {kept} until {KEPT_RUNS} newer ones are."
-
-
-def moved_to_kept(folder: Path) -> Path:
-    kept = INSPECTOR_HOME / "kept" / folder.name
-    with locked(folder, fcntl.LOCK_EX | fcntl.LOCK_NB):
-        kept.parent.mkdir(exist_ok=True)
-        folder.rename(kept)
-    os.utime(kept)
-    return kept
+        (folder / KEPT_MARKER).touch()
+    except OSError as error:
+        return f"Could not keep {folder} for its logs: {error.strerror}."
+    return f"The run's folder stays in {folder} until {KEPT_RUNS} newer runs are kept."
 
 
 def logs_copied_to(folder: Path, evidence: Path) -> str:
     logs = evidence / f"inspect-python-{folder.name}"
     try:
-        shutil.copytree(folder / "inspection-log", logs, dirs_exist_ok=True)
+        # Only an empty folder goes; a link, a file or a folder holding anything stays, and nothing is merged into it.
+        logs.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        return f"Did not copy PyCharm's logs: {logs} already exists and is not an empty folder ({error.strerror})."
+    try:
+        shutil.copytree(folder / "inspection-log", logs, symlinks=True)
     except (OSError, shutil.Error) as failure:
         return f"Could not copy PyCharm's logs into {logs}: {failure}"
     return f"PyCharm's logs are copied to {logs}."
 
 
 def claim_run(in_use: ExitStack, adoption: Adoption) -> Run:
+    require_home_without_links()
     runs = INSPECTOR_HOME / "runs"
     runs.mkdir(parents=True, exist_ok=True)
     with exclusive_setup() as install_lock:
-        remove_finished_runs(runs)
-        remove_oldest_kept_runs(KEPT_RUNS)
+        sweep_before_a_run()
         folder = Path(tempfile.mkdtemp(dir=runs))
+        (folder / MADE_MARKER).touch()
         locks = [in_use.enter_context(locked(folder, fcntl.LOCK_SH))]
-        (folder / "home").mkdir()
-        install_pinned_inspector(install_lock)
-        require_inspector_present()
-        locks.append(in_use.enter_context(locked(PYCHARM.parent, fcntl.LOCK_SH)))
-        require_inspector_present()
-        plugins = adopted_plugins(adoption)
-        install_adopted_plugins(adoption, plugins, folder / "plugins")
-        locks.append(in_use.enter_context(locked(plugins, fcntl.LOCK_SH)))
+        try:
+            (folder / "home").mkdir()
+            plugins = installed_for(adoption, folder, install_lock, in_use, locks)
+        except InspectionUnknownError as error:
+            message = f"{error} {kept_for_its_logs(folder)}"
+            raise InspectionUnknownError(message) from error
+        except OSError:
+            kept_for_its_logs(folder)
+            raise
     return Run(folder, plugins, tuple(locks), adoption)
+
+
+def installed_for(adoption: Adoption, folder: Path, install_lock: int, in_use: ExitStack, locks: list[int]) -> Path:
+    install_pinned_inspector(install_lock)
+    require_inspector_present()
+    locks.append(in_use.enter_context(locked(PYCHARM.parent, fcntl.LOCK_SH)))
+    require_inspector_present()
+    plugins = adopted_plugins(adoption)
+    install_adopted_plugins(adoption, plugins, folder / "plugins")
+    locks.append(in_use.enter_context(locked(plugins, fcntl.LOCK_SH)))
+    return plugins
+
+
+def require_home_without_links() -> None:
+    for part in (INSPECTOR_HOME / "runs", INSPECTOR_HOME, *INSPECTOR_HOME.parents):
+        if part.is_symlink():
+            message = (
+                f"{part}, on the path of the inspection home {INSPECTOR_HOME}, is a link, so the inspector removes nothing "
+                "there. Set INSPECT_PYTHON_HOME to a path without links, then inspect again."
+            )
+            raise InspectionUnknownError(message)
 
 
 @contextmanager
@@ -996,39 +1014,137 @@ def users_license() -> Path | None:
         return None
 
 
-def remove_finished_runs(runs: Path) -> None:
-    for finished in runs.iterdir():
-        if finished.is_dir():
-            remove_unless_in_use(finished)
+@dataclass(frozen=True)
+class RunFolder:
+    name: str
+    kept_at: float | None
 
 
-def remove_oldest_kept_runs(keeping: int) -> None:
-    kept = INSPECTOR_HOME / "kept"
-    folders = (
-        sorted((folder for folder in kept.iterdir() if folder.is_dir()), key=lambda folder: folder.stat().st_mtime)
-        if kept.is_dir()
-        else []
-    )
-    for oldest in folders[: max(0, len(folders) - keeping)]:
-        remove_unless_in_use(oldest)
-
-
-def remove_unless_in_use(folder: Path) -> None:
+@contextmanager
+def opened_runs() -> Generator[int]:
+    require_home_without_links()
+    descriptor = os.open(INSPECTOR_HOME / "runs", OPEN_FOLDER)
     try:
-        with locked(folder, fcntl.LOCK_EX | fcntl.LOCK_NB):
-            shutil.rmtree(folder, onexc=open_folder_and_retry)
-    except BlockingIOError:
-        say(f"A process an inspection started still holds {folder}, so the next inspection removes it.")
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def sweep_before_a_run() -> None:
+    with opened_runs() as runs:
+        made, unmarked = run_folders(runs)
+        if unmarked:
+            message = (
+                f"The inspection home's runs folder holds {', '.join(unmarked)}, which the inspector did not make, so it "
+                f"removes nothing there. Move them out of {INSPECTOR_HOME / 'runs'}, or set INSPECT_PYTHON_HOME to a "
+                "folder of its own, then inspect again."
+            )
+            raise InspectionUnknownError(message)
+        for folder in [folder for folder in made if folder.kept_at is None] + beyond_the_cap(made):
+            remove_unless_in_use(runs, folder.name)
+
+
+def sweep_after_a_run(own: Path) -> None:
+    # Without the home's lock, so a run that just claimed its folder may not hold it yet: only kept folders and this
+    # run's own are removed here.
+    try:
+        with opened_runs() as runs:
+            made, _ = run_folders(runs)
+            mine = [folder for folder in made if folder.name == own.name and folder.kept_at is None]
+            if mine and not remove_unless_in_use(runs, own.name):
+                say(f"A process this run started still holds {own}, so the next inspection removes it.")
+            for folder in beyond_the_cap(made):
+                remove_unless_in_use(runs, folder.name)
+    except (InspectionUnknownError, OSError) as error:
+        say(f"Removed nothing in {INSPECTOR_HOME / 'runs'} after the run: {error}")
+
+
+def run_folders(runs: int) -> tuple[list[RunFolder], list[str]]:
+    made: list[RunFolder] = []
+    unmarked: list[str] = []
+    with os.scandir(runs) as entries:
+        for entry in entries:
+            if entry.is_symlink() or (entry.is_dir(follow_symlinks=False) and marker_time(runs, entry.name, MADE_MARKER) is None):
+                unmarked.append(entry.name)
+            elif entry.is_dir(follow_symlinks=False):
+                made.append(RunFolder(entry.name, marker_time(runs, entry.name, KEPT_MARKER)))
+    return made, unmarked
+
+
+def marker_time(runs: int, name: str, marker: str) -> float | None:
+    try:
+        found = os.stat(f"{name}/{marker}", dir_fd=runs, follow_symlinks=False)
+    except OSError:
+        return None
+    return found.st_mtime if stat.S_ISREG(found.st_mode) else None
+
+
+def beyond_the_cap(made: list[RunFolder]) -> list[RunFolder]:
+    kept = sorted((folder for folder in made if folder.kept_at is not None), key=lambda folder: folder.kept_at or 0.0)
+    return kept[: max(0, len(kept) - KEPT_RUNS)]
+
+
+def remove_unless_in_use(runs: int, name: str) -> bool:
+    folder = INSPECTOR_HOME / "runs" / name
+    try:
+        descriptor = os.open(name, OPEN_FOLDER, dir_fd=runs)
     except OSError as error:
-        say(f"Could not remove the inspection folder {folder}, so it stays on disk: {error}")
+        say(f"Could not open the inspection folder {folder} to remove it: {error.strerror}")
+        return True
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        left = removed_contents(descriptor, os.fstat(runs).st_dev, folder)
+        if not left:
+            left = removed(os.rmdir, name, runs, folder.parent, loosen=False)
+    finally:
+        os.close(descriptor)
+    if left:
+        say(f"Could not remove the inspection folder {folder}, so it stays until removed by hand: {'; '.join(left)}")
+    return True
 
 
-def open_folder_and_retry(remove: Callable[[str], object], path: str, error: BaseException) -> None:
-    # A clone keeps a read-only folder of the environment read-only, which would keep its files.
-    if not isinstance(error, PermissionError):
-        raise error
-    Path(path).parent.chmod(stat.S_IRWXU)
-    remove(path)
+def removed_contents(folder: int, device: int, path: Path) -> list[str]:
+    left: list[str] = []
+    with os.scandir(folder) as entries:
+        listed = list(entries)
+    for entry in listed:
+        if entry.is_dir(follow_symlinks=False):
+            left += removed_folder(folder, entry.name, device, path)
+        else:
+            left += removed(os.unlink, entry.name, folder, path, loosen=True)
+    return left
+
+
+def removed_folder(parent: int, name: str, device: int, path: Path) -> list[str]:
+    try:
+        descriptor = os.open(name, OPEN_FOLDER, dir_fd=parent)
+    except OSError as error:
+        return [f"{path / name}: {error.strerror}"]
+    try:
+        if os.fstat(descriptor).st_dev != device:
+            return [f"{path / name}: another file system is mounted there"]
+        left = removed_contents(descriptor, device, path / name)
+    finally:
+        os.close(descriptor)
+    return left or removed(os.rmdir, name, parent, path, loosen=True)
+
+
+def removed(remove: Callable[..., None], name: str, folder: int, path: Path, *, loosen: bool) -> list[str]:
+    try:
+        remove(name, dir_fd=folder)
+    except PermissionError as error:
+        if not loosen:
+            return [f"{path / name}: {error.strerror}"]
+        # Only a folder inside the tree being removed is loosened, through its descriptor: a clone keeps an
+        # environment's read-only folder read-only.
+        os.fchmod(folder, stat.S_IRWXU)
+        return removed(remove, name, folder, path, loosen=False)
+    except OSError as error:
+        return [f"{path / name}: {error.strerror}"]
+    return []
 
 
 def adopted_plugins(adoption: Adoption) -> Path:
@@ -1060,7 +1176,7 @@ def retire_unused_builds() -> None:
         except BlockingIOError:
             say("Keeping earlier PyCharm builds while another inspection uses one.")
             return
-        cleanup = run_installer((install_lock, *locks), "--retire-others")
+        cleanup = run_installer((install_lock, *locks), "--retire-others", MADE_MARKER)
     if cleanup.stdout:
         say(cleanup.stdout.strip())
     if cleanup.returncode:

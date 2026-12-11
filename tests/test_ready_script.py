@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -189,20 +191,29 @@ READY_PULL = Pull(5, "github.com", "owner/tester", "owner/tester", "t/run", str(
 PASSED = Snapshot(Shown(NEW, "main"), Required(), (), combined_pending=False, queued=())
 
 
-def ready_watch(monkeypatch: pytest.MonkeyPatch, posts: list[str], answer_to_post: str) -> Watch:
-    def gh(*arguments: str) -> str:
+def ready_watch(monkeypatch: pytest.MonkeyPatch, posts: list[str], answer_to_post: str | None) -> Watch:
+    def gh(*arguments: str, timeout: float) -> str:
         posts.append(arguments[-1])
+        if answer_to_post is None:
+            raise subprocess.TimeoutExpired(["gh", *arguments], timeout)
         return answer_to_post
 
     def no_unpushed_work(_pull: Pull, _head: str) -> bool:
         return False
 
-    monkeypatch.setattr(ready_module, "gh", gh)
+    monkeypatch.setattr(ready_module.subprocess, "run", gh_with_timeout(gh))
     monkeypatch.setattr(ready_module, "holds_unpushed_work_for", no_unpushed_work)
     options = argparse.Namespace(timeout="30s", interval=0, fail_fast=False, required=False)
     reading = Watch(options, time.monotonic() + 30)
     reading.last = PASSED
     return reading
+
+
+def gh_with_timeout(gh: Callable[..., str]) -> Callable[..., subprocess.CompletedProcess[str]]:
+    def run(command: list[str], *, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(command, 0, gh(*command[1:], timeout=timeout), "")
+
+    return run
 
 
 def test_ready_sees_a_draft_made_while_it_read_the_checks_one_last_time(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -225,12 +236,24 @@ def test_ready_sees_a_draft_made_while_it_read_the_checks_one_last_time(monkeypa
     assert posts == []
 
 
-@pytest.mark.parametrize("answer", ['{"html_url": "https://github.com/owner', "null"], ids=["cut short", "null"])
-def test_ready_reads_back_a_handoff_github_posted_without_a_readable_answer(monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
+POSTER = "tester-app[bot]"
+
+
+def comment(number: int, author: str, seconds_from_now: float, body: str | None = None) -> dict[str, object]:
+    created = datetime.now(UTC) + timedelta(seconds=seconds_from_now)
+    return {
+        "html_url": f"{PULL['url']}#issuecomment-{number}",
+        "body": ready_module.ready_line(NEW) if body is None else body,
+        "user": {"login": author},
+        "created_at": f"{created:%Y-%m-%dT%H:%M:%SZ}",
+    }
+
+
+def handed_off_after_an_unconfirmed_post(
+    monkeypatch: pytest.MonkeyPatch, answer_to_post: str | None, comments: list[dict[str, object]]
+) -> tuple[list[str], ready_module.Outcome | Exception]:
     posts: list[str] = []
-    reading = ready_watch(monkeypatch, posts, answer)
-    posted = f"{PULL['url']}#issuecomment-7"
-    comments = [[{"html_url": posted, "body": ready_module.ready_line(NEW)}]]
+    reading = ready_watch(monkeypatch, posts, answer_to_post)
 
     def still_passed(_watch: Watch, _pull: Pull) -> Snapshot:
         return PASSED
@@ -238,15 +261,49 @@ def test_ready_reads_back_a_handoff_github_posted_without_a_readable_answer(monk
     def state(_watch: Watch, _pull: Pull) -> dict[str, Any]:
         return {"number": 5} | OPEN
 
-    def comment_pages(*arguments: str, within: float | None = None) -> str:
-        assert arguments[-1].startswith("repos/owner/tester/issues/5/comments")
+    def reads(*arguments: str, within: float | None = None) -> str:
         assert within is None
-        return json.dumps(comments)
+        if arguments[-1] == ready_module.VIEWER:
+            return json.dumps({"data": {"viewer": {"login": POSTER}}})
+        assert arguments[-1].startswith("repos/owner/tester/issues/5/comments?per_page=100&since=")
+        return json.dumps([comments])
 
     monkeypatch.setattr(ready_module.checks_watch, "snapshot", still_passed)
     monkeypatch.setattr(ready_module, "pull_request_now", state)
-    monkeypatch.setattr(reading, "gh_once", comment_pages)
+    monkeypatch.setattr(reading, "gh_once", reads)
+    try:
+        return posts, ready_module.handed_off(reading, READY_PULL)
+    except ready_module.UnknownError as error:
+        return posts, error
 
-    outcome = ready_module.handed_off(reading, READY_PULL)
 
-    assert (outcome.decision, outcome.comment, len(posts)) == ("posted", posted, 1)
+@pytest.mark.parametrize(
+    "answer", ['{"html_url": "https://github.com/owner', "null", None], ids=["cut short", "null", "no answer in time"]
+)
+def test_ready_reads_back_a_handoff_github_posted_without_a_readable_answer(
+    monkeypatch: pytest.MonkeyPatch, answer: str | None
+) -> None:
+    posts, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, answer, [comment(7, POSTER, 0)])
+
+    assert isinstance(outcome, ready_module.Outcome)
+    assert (outcome.decision, outcome.comment, len(posts)) == ("posted", f"{PULL['url']}#issuecomment-7", 1)
+
+
+@pytest.mark.parametrize(
+    "shown",
+    [
+        [comment(3, POSTER, -600)],
+        [comment(4, "someone-else", 0)],
+        [comment(5, POSTER, 0, body="Ready on something else.")],
+        [],
+    ],
+    ids=["an earlier handoff", "another author", "another body", "not shown yet"],
+)
+def test_ready_credits_only_its_own_new_handoff_and_otherwise_says_not_to_run_again_yet(
+    monkeypatch: pytest.MonkeyPatch, shown: list[dict[str, object]]
+) -> None:
+    posts, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, "null", shown)
+
+    assert isinstance(outcome, ready_module.UnconfirmedPostError)
+    assert "run ready again only once" in str(outcome)
+    assert len(posts) == 1

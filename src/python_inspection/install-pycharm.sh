@@ -30,6 +30,8 @@ if [[ ${3:-} == --retire-others ]]; then
         # A later inspection removes unlocked folders in runs even if removal is interrupted after the rename.
         mkdir -p runs
         retired=$(mktemp -d "$PWD/runs/retired.XXXXXX")
+        # The marker the inspector names lets a later sweep remove the folder if this removal is interrupted.
+        touch "$retired/${4:?Expected the folder marker of the inspector}"
         mv "$previous" "$retired/"
         rm -r "$retired"
         # Finder leaves .DS_Store in a folder it has shown, which would keep the emptied build folder.

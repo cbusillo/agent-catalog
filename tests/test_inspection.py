@@ -5,6 +5,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -259,26 +260,25 @@ def own_license(users_jetbrains_config: Path) -> Path:
     return owned
 
 
-def only_run_folder() -> Path:
-    [folder] = (inspection.INSPECTOR_HOME / "runs").iterdir()
-    return folder
-
-
-def only_kept_folder() -> Path:
-    [folder] = (inspection.INSPECTOR_HOME / "kept").iterdir()
-    return folder
-
-
 def run_folders(home: Path) -> list[Path]:
     return [folder for folder in (home / "runs").iterdir() if folder.is_dir()]
 
 
-@pytest.fixture
-def finished_runs_stay(monkeypatch: pytest.MonkeyPatch) -> None:
-    def keep(_folder: Path) -> None:
-        pass
+def only_run_folder() -> Path:
+    [folder] = run_folders(inspection.INSPECTOR_HOME)
+    return folder
 
-    monkeypatch.setattr(inspection, "remove_unless_in_use", keep)
+
+def only_kept_folder() -> Path:
+    folder = only_run_folder()
+    assert (folder / inspection.KEPT_MARKER).is_file()
+    return folder
+
+
+def made_run_folder(runs: Path, name: str) -> Path:
+    (runs / name).mkdir(parents=True)
+    (runs / name / inspection.MADE_MARKER).touch()
+    return runs / name
 
 
 def run_in(folder: Path) -> Run:
@@ -375,7 +375,6 @@ def test_an_unignored_environment_is_not_source_but_a_tracked_environment_file_i
     assert not calls.exists()
 
 
-@pytest.mark.usefixtures("finished_runs_stay")
 def test_shared_module_settings_reach_the_ide_and_keep_their_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     module = "packages/store/store.iml"
@@ -401,12 +400,14 @@ def test_shared_module_settings_reach_the_ide_and_keep_their_findings(tmp_path: 
     )
     set_reports(tmp_path, [*planted_reports(), (module, 1, "ExampleInspection", None)])
 
-    assert inspection.inspect_repository(repo).findings == [Finding(module, 1, 1, "ExampleInspection", "ExampleInspection")]
+    assert inspection.inspect_repository(repo, keep=True).findings == [
+        Finding(module, 1, 1, "ExampleInspection", "ExampleInspection")
+    ]
     assert (only_run_folder() / "project" / module).read_text() == content
     (repo / ".idea" / "data.xml").write_text("<application-data />")
     assert inspection.run_quietly(["git", "add", "-f", ".idea/data.xml"], repo).returncode == 0
     with pytest.raises(InspectionUnknownError, match=r"\.idea/data\.xml"):
-        inspection.inspect_repository(repo)
+        inspection.inspect_repository(repo, keep=True)
 
 
 def test_one_launch_inspects_the_repository_and_the_planted_mistakes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -452,7 +453,6 @@ def test_a_run_that_answers_leaves_no_folder_in_the_inspection_home(
     assert len(inspection.inspect_repository(repository).findings) == len(found)
 
     assert run_folders(inspection.INSPECTOR_HOME) == []
-    assert not (inspection.INSPECTOR_HOME / "kept").exists()
 
 
 def test_the_users_license_reaches_pycharm_readable_only_by_them_and_leaves_with_the_run_folder(
@@ -521,7 +521,6 @@ def test_a_report_at_a_path_the_tool_did_not_ask_about_answers_unknown(tmp_path:
         inspection.inspect_repository(repository)
 
 
-@pytest.mark.usefixtures("finished_runs_stay")
 @pytest.mark.parametrize("linked_venv", [False, True])
 def test_the_inspector_uses_a_private_copy_of_the_installed_dependency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, linked_venv: bool
@@ -567,7 +566,7 @@ def test_the_inspector_uses_a_private_copy_of_the_installed_dependency(
     environment_before = tree(env)
 
     for _ in range(2):
-        inspection.inspect_repository(repository)
+        inspection.inspect_repository(repository, keep=True)
 
     inspected = Path(receipt.read_text())
     assert inspected.is_relative_to(inspection.INSPECTOR_HOME)
@@ -780,7 +779,6 @@ def test_a_launch_that_switched_the_project_to_another_interpreter_answers_unkno
         inspection.require_private_interpreter_read(run)
 
 
-@pytest.mark.usefixtures("finished_runs_stay")
 def test_a_plain_projects_interpreter_is_registered_and_selected_before_the_launch_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -794,7 +792,7 @@ def test_a_plain_projects_interpreter_is_registered_and_selected_before_the_laun
     inspection.INSPECTOR.chmod(0o755)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
 
-    inspection.inspect_repository(repository)
+    inspection.inspect_repository(repository, keep=True)
 
     environment = only_run_folder() / "project" / ".venv"
     table = parse(seen / "jdk.table.xml")  # noqa: S314 written by the code under test
@@ -888,7 +886,6 @@ def test_a_module_file_that_is_not_readable_xml_reaches_pycharm_as_the_repositor
     assert (tmp_path / "store.iml").read_text() == unreadable
 
 
-@pytest.mark.usefixtures("finished_runs_stay")
 def test_the_inspected_copy_of_a_pinned_module_inherits_the_private_interpreter_and_the_repository_keeps_its_pin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -897,7 +894,7 @@ def test_the_inspected_copy_of_a_pinned_module_inherits_the_private_interpreter_
     repository = make_repository(tmp_path / "repo", {".idea/store.iml": pinned, "app.py": "x = 1\n"})
     assert inspection.run_quietly(["git", "add", "-f", ".idea/store.iml"], repository).returncode == 0
 
-    inspection.inspect_repository(repository)
+    inspection.inspect_repository(repository, keep=True)
 
     assert '<orderEntry type="inheritedJdk"' in (only_run_folder() / "project" / ".idea" / "store.iml").read_text()
     assert (repository / ".idea" / "store.iml").read_text() == pinned
@@ -1302,11 +1299,11 @@ def test_a_pycharm_that_outlives_its_killed_inspection_keeps_its_folder_and_buil
 
         assert inspection.is_in_use(orphaned)
         assert inspection.is_in_use(inspection.PYCHARM.parent)
-        inspection.remove_finished_runs(orphaned.parent)
+        inspection.sweep_before_a_run()
         assert (orphaned / "project").is_dir()
 
     wait_until_unused(orphaned)
-    inspection.remove_finished_runs(orphaned.parent)
+    inspection.sweep_before_a_run()
     assert not orphaned.exists()
 
 
@@ -1380,7 +1377,7 @@ def test_a_launch_that_times_out_says_where_pycharms_shared_pool_waits(tmp_path:
         "2 in code outside the Python plugin. 14 of them wait for the project's declared packages and none is idle, which "
         f"matches {inspection.DECLARED_PACKAGES_STALL}: PyCharm reads them with the package manager and hands its exit back on "
         f"this same pool, so no worker may be left to finish the read. Its threads at the limit are in {dump}. "
-        f"The run's folder is kept in {kept} until {inspection.KEPT_RUNS} newer ones are."
+        f"The run's folder stays in {kept} until {inspection.KEPT_RUNS} newer runs are kept."
     )
     assert dump.read_text() == DECLARED_PACKAGES_STALL_THREADS.read_text()
 
@@ -1603,14 +1600,19 @@ def test_inspections_started_together_each_answer_in_their_own_folder(
     assert calls.read_text().split() == ["project"] * 3
 
 
+def leave_finder_file(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+
+
 def test_a_later_inspection_removes_finished_run_folders_and_keeps_running_ones(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     runs = inspection.INSPECTOR_HOME / "runs"
-    finished, running = runs / "finished", runs / "running"
+    finished, running = made_run_folder(runs, "finished"), made_run_folder(runs, "running")
     for folder in (finished, running):
-        (folder / "system").mkdir(parents=True)
+        (folder / "system").mkdir()
 
     with inspection.locked(running, fcntl.LOCK_SH):
         assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})).findings == []
@@ -1619,17 +1621,13 @@ def test_a_later_inspection_removes_finished_run_folders_and_keeps_running_ones(
     assert (running / "system").is_dir()
 
 
-def leave_finder_file(folder: Path) -> None:
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
-
-
 def test_an_unknown_run_keeps_its_folder_out_of_the_sweep_and_copies_pycharms_logs_into_the_callers_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     set_reports(tmp_path, [report for report in planted_reports() if report[2] != "ShellCheck"])
-    monkeypatch.chdir(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    monkeypatch.chdir(repository)
     evidence = tmp_path / "task-evidence"
 
     assert inspection.main(["--evidence", str(evidence)]) == inspection.UNKNOWN_EXIT
@@ -1638,12 +1636,14 @@ def test_an_unknown_run_keeps_its_folder_out_of_the_sweep_and_copies_pycharms_lo
     copied = evidence / f"inspect-python-{kept.name}"
     answer = capsys.readouterr().err
     assert f"PyCharm's logs are copied to {copied}." in answer
-    assert f"The run's folder is kept in {kept} until {inspection.KEPT_RUNS} newer ones are." in answer
+    assert f"The run's folder stays in {kept} until {inspection.KEPT_RUNS} newer runs are kept." in answer
     assert (copied / "idea.log").read_text() == (kept / "inspection-log" / "idea.log").read_text()
-    assert run_folders(inspection.INSPECTOR_HOME) == []
+    set_reports(tmp_path, planted_reports())
+    assert inspection.inspect_repository(repository).findings == []
+    assert run_folders(inspection.INSPECTOR_HOME) == [kept]
 
 
-def test_a_run_asked_to_keep_its_folder_keeps_its_copy_after_a_clean_answer(
+def test_a_kept_run_stays_where_it_ran_so_paths_inside_its_copy_still_lead_into_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
@@ -1652,28 +1652,216 @@ def test_a_run_asked_to_keep_its_folder_keeps_its_copy_after_a_clean_answer(
     assert inspection.main(["--keep"]) == 0
 
     kept = only_kept_folder()
+    answer = capsys.readouterr().err
+    assert f"planted prose mistakes in {kept}\n" in answer
     assert (kept / "project" / "app.py").read_text() == "x = 1\n"
-    assert f"The run's folder is kept in {kept}" in capsys.readouterr().err
-    assert run_folders(inspection.INSPECTOR_HOME) == []
+    assert f"The run's folder stays in {kept} until {inspection.KEPT_RUNS} newer runs are kept." in answer
 
 
-def test_each_start_keeps_only_the_newest_unknown_run_folders_whatever_finder_left_in_the_home(
+def kept_runs(runs: Path, count: int) -> list[Path]:
+    oldest_first: list[Path] = []
+    for age in range(count):
+        folder = made_run_folder(runs, f"kept-{age}")
+        (folder / inspection.KEPT_MARKER).touch()
+        os.utime(folder / inspection.KEPT_MARKER, (1_000_000 + age, 1_000_000 + age))
+        oldest_first.append(folder)
+    return oldest_first
+
+
+def test_each_start_keeps_only_the_newest_kept_run_folders_whatever_finder_left_in_the_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     home = inspection.INSPECTOR_HOME
-    kept = home / "kept"
-    newest_first = [f"kept-{age}" for age in range(inspection.KEPT_RUNS + 2)]
-    for age, name in enumerate(newest_first):
-        (kept / name / "inspection-log").mkdir(parents=True)
-        os.utime(kept / name, (1_000_000 - age, 1_000_000 - age))
-    for folder in (home, home / "runs", kept, home / "runs" / "killed"):
+    oldest_first = kept_runs(home / "runs", inspection.KEPT_RUNS + 2)
+    for folder in (home, home / "runs", oldest_first[0]):
         leave_finder_file(folder)
 
     assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})).findings == []
 
-    assert sorted(folder.name for folder in kept.iterdir() if folder.is_dir()) == newest_first[: inspection.KEPT_RUNS]
-    assert run_folders(home) == []
+    assert sorted(run_folders(home)) == oldest_first[-inspection.KEPT_RUNS :]
+
+
+def test_a_run_that_keeps_its_folder_removes_the_oldest_kept_one_as_it_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    oldest_first = kept_runs(inspection.INSPECTOR_HOME / "runs", inspection.KEPT_RUNS)
+
+    inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}), keep=True)
+
+    left = run_folders(inspection.INSPECTOR_HOME)
+    assert len(left) == inspection.KEPT_RUNS
+    assert oldest_first[0] not in left
+
+
+def test_a_setup_that_fails_after_the_run_folder_exists_keeps_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+
+    def failed_download(_adoption: object, _plugins: Path, partial: Path) -> None:
+        (partial / "half-unpacked").mkdir(parents=True)
+        message = "Could not install the PyCharm plugin under test"
+        raise InspectionUnknownError(message)
+
+    install = inspection.install_adopted_plugins
+    monkeypatch.setattr(inspection, "install_adopted_plugins", failed_download)
+    with pytest.raises(InspectionUnknownError, match="Could not install the PyCharm plugin under test"):
+        inspection.inspect_repository(repository)
+    monkeypatch.setattr(inspection, "install_adopted_plugins", install)
+
+    kept = only_kept_folder()
+    assert inspection.inspect_repository(repository).findings == []
+    assert (kept / "plugins" / "half-unpacked").is_dir()
+
+
+def test_an_unknown_run_whose_folder_a_process_still_holds_is_kept_rather_than_swept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    holding: list[int] = []
+
+    def left_running(_command: list[str | Path], run: Run, _settings: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        holding.append(os.open(run.folder, os.O_RDONLY))
+        fcntl.flock(holding[0], fcntl.LOCK_SH)
+        message = "PyCharm under test stopped"
+        raise InspectionUnknownError(message)
+
+    launch = inspection.run_pycharm
+    monkeypatch.setattr(inspection, "run_pycharm", left_running)
+    with pytest.raises(InspectionUnknownError, match="PyCharm under test stopped"):
+        inspection.inspect_repository(repository)
+    os.close(holding[0])
+    monkeypatch.setattr(inspection, "run_pycharm", launch)
+
+    kept = only_kept_folder()
+    assert inspection.inspect_repository(repository).findings == []
+    assert run_folders(inspection.INSPECTOR_HOME) == [kept]
+
+
+@pytest.mark.parametrize("linked", ["runs", "home's parent"])
+def test_a_link_on_the_homes_path_answers_unknown_naming_it_and_removes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: str
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    elsewhere = made_run_folder(tmp_path / "elsewhere", "finished-looking")
+    if linked == "runs":
+        link = inspection.INSPECTOR_HOME / "runs"
+        link.symlink_to(elsewhere.parent, target_is_directory=True)
+    else:
+        link = tmp_path / "linked-parent"
+        link.symlink_to(tmp_path, target_is_directory=True)
+        (tmp_path / "inspector-home" / "runs").mkdir()
+        elsewhere = made_run_folder(tmp_path / "inspector-home" / "runs", "finished-looking")
+        monkeypatch.setattr(inspection, "INSPECTOR_HOME", link / "inspector-home")
+
+    with pytest.raises(InspectionUnknownError, match=re.escape(f"{link}, on the path of the inspection home")):
+        inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
+    assert elsewhere.is_dir()
+
+
+def test_a_folder_the_inspector_did_not_make_answers_unknown_naming_it_and_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    foreign = inspection.INSPECTOR_HOME / "runs" / "someone-elses"
+    (foreign / "work").mkdir(parents=True)
+
+    with pytest.raises(InspectionUnknownError, match="holds someone-elses, which the inspector did not make"):
+        inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
+    assert (foreign / "work").is_dir()
+
+
+def test_a_sweep_never_enters_another_file_system_mounted_in_a_run_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    mounted = made_run_folder(inspection.INSPECTOR_HOME / "runs", "finished") / "mounted"
+    (mounted / "data").mkdir(parents=True)
+    mounted_inode = mounted.stat().st_ino
+    real_fstat = os.fstat
+
+    def another_device_at_the_mount(descriptor: int) -> os.stat_result:
+        found = real_fstat(descriptor)
+        if found.st_ino != mounted_inode:
+            return found
+        fields = list(found)
+        fields[2] += 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(inspection.os, "fstat", another_device_at_the_mount)
+    inspection.sweep_before_a_run()
+
+    assert (mounted / "data").is_dir()
+    assert f"{mounted}: another file system is mounted there" in capsys.readouterr().err
+
+
+def test_removal_never_loosens_the_runs_folder_and_names_what_it_could_not_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    runs = inspection.INSPECTOR_HOME / "runs"
+    finished = made_run_folder(runs, "finished")
+    read_only = 0o555
+    runs.chmod(read_only)
+    try:
+        inspection.sweep_before_a_run()
+        mode = stat.S_IMODE(runs.stat().st_mode)
+    finally:
+        runs.chmod(0o755)
+
+    assert mode == read_only
+    assert finished.is_dir()
+    assert f"Could not remove the inspection folder {finished}" in capsys.readouterr().err
+
+
+def test_logs_reach_the_callers_evidence_as_links_never_through_one_and_never_merged(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    (run / "inspection-log").mkdir(parents=True)
+    (run / "inspection-log" / "idea.log").write_text("logged\n")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("not a log\n")
+    (run / "inspection-log" / "leads-out").symlink_to(secret)
+    evidence = tmp_path / "evidence"
+    target = tmp_path / "linked-target"
+    target.mkdir()
+    (evidence / "inspect-python-linked").parent.mkdir()
+    (evidence / "inspect-python-linked").symlink_to(target, target_is_directory=True)
+    (evidence / "inspect-python-merged").mkdir()
+    (evidence / "inspect-python-merged" / "earlier.log").write_text("earlier\n")
+
+    copied = inspection.logs_copied_to(run, evidence)
+    linked = inspection.logs_copied_to(run.rename(tmp_path / "linked"), evidence)
+    merged = inspection.logs_copied_to((tmp_path / "linked").rename(tmp_path / "merged"), evidence)
+
+    assert copied == f"PyCharm's logs are copied to {evidence / 'inspect-python-run'}."
+    assert (evidence / "inspect-python-run" / "leads-out").is_symlink()
+    assert (evidence / "inspect-python-run" / "leads-out").resolve() == secret.resolve()
+    assert "already exists and is not an empty folder" in linked
+    assert "already exists and is not an empty folder" in merged
+    assert list(target.iterdir()) == []
+    assert sorted(path.name for path in (evidence / "inspect-python-merged").iterdir()) == ["earlier.log"]
+
+
+def test_a_retirement_interrupted_after_its_move_is_swept_by_the_next_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch, pinned=True)
+    previous = copy_build(inspection.INSPECTOR_HOME / "ides", "1.0")
+    failing = tmp_path / "failing-rm"
+    failing.mkdir()
+    (failing / "rm").write_text("#!/bin/sh\nexit 1\n")
+    (failing / "rm").chmod(0o755)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    monkeypatch.setenv("PATH", f"{failing}:{os.environ['PATH']}")
+
+    inspection.inspect_repository(repository)
+    interrupted = [folder for folder in run_folders(inspection.INSPECTOR_HOME) if folder.name.startswith("retired.")]
+    monkeypatch.setenv("PATH", os.environ["PATH"].removeprefix(f"{failing}:"))
+    inspection.inspect_repository(repository)
+
+    assert len(interrupted) == 1
+    assert not previous.exists()
+    assert run_folders(inspection.INSPECTOR_HOME) == []
 
 
 def test_a_retired_builds_folder_goes_even_when_finder_left_a_ds_store_in_it(
@@ -3238,7 +3426,6 @@ def test_each_planted_prose_mistake_sits_on_its_proof_line() -> None:
     }
 
 
-@pytest.mark.usefixtures("finished_runs_stay")
 def test_a_tracked_dictionary_reaches_the_copy_as_a_project_setting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -3251,7 +3438,7 @@ def test_a_tracked_dictionary_reaches_the_copy_as_a_project_setting(
     (repository / dictionary).write_text(words)
     git(repository, "add", dictionary.as_posix())
 
-    assert inspection.inspect_repository(repository).findings == []
+    assert inspection.inspect_repository(repository, keep=True).findings == []
 
     assert "copied as project settings: .idea/dictionaries/project.xml" in capsys.readouterr().err
     [copied] = (tmp_path / "inspector-home" / "runs").glob(f"*/project/{dictionary}")
@@ -3651,7 +3838,6 @@ def test_a_python_declaration_the_tool_cannot_read_answers_unknown(tmp_path: Pat
         inspection.ruff_target_version(tmp_path, "3.15")
 
 
-@pytest.mark.usefixtures("finished_runs_stay")
 @pytest.mark.parametrize(
     ("settings", "target"), [({"pyproject.toml": '[project]\nrequires-python = ">=3.10"\n'}, "py310"), ({}, "py315")]
 )
@@ -3661,7 +3847,7 @@ def test_an_inspection_runs_ruff_for_the_lowest_python_the_repository_supports(
     install_fake_pycharm(tmp_path, monkeypatch)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n", **settings})
 
-    assert inspection.inspect_repository(repository).findings == []
+    assert inspection.inspect_repository(repository, keep=True).findings == []
 
     assert (only_run_folder() / "ruff.toml").read_text().startswith(f'target-version = "{target}"\n')
 
@@ -3687,7 +3873,6 @@ def test_ruff_reports_an_annotation_python_3_9_cannot_run_only_when_the_reposito
     assert ("app.py", "FA102") not in checked_by_ruff(tmp_path / "newer", files, version="3.10")
 
 
-@pytest.mark.usefixtures("finished_runs_stay")
 def test_ruff_findings_are_counted_with_pycharms_in_named_files_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -3695,14 +3880,13 @@ def test_ruff_findings_are_counted_with_pycharms_in_named_files_alone(
     repository = make_repository(tmp_path / "repo", {"app.py": "print(1)\n", "other.py": "print(2)\n", "notes.txt": "x\n"})
     monkeypatch.chdir(repository)
 
-    assert inspection.main(["app.py"]) == 1
+    assert inspection.main(["--keep", "app.py"]) == 1
 
     assert capsys.readouterr().out == "app.py:1:1: `print` found [Ruff T201]\n1 finding in 1 named file of repo\n"
     (run,) = (tmp_path / "inspector-home" / "runs").iterdir()
     assert ruff_checked(run) == ["app.py", f"{PLANTED_FOLDER}/{RUFF_PROOF[0]}"]
 
 
-@pytest.mark.usefixtures("finished_runs_stay")
 def test_a_file_ruffs_formatter_would_change_is_a_finding_in_named_files_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -3710,7 +3894,7 @@ def test_a_file_ruffs_formatter_would_change_is_a_finding_in_named_files_alone(
     files = {"app.py": "x = 1\nVALUE = [1,2]\n", "other.py": "VALUE = [3,4]\n", "pyproject.toml": "[tool.x]\nv = [1,2]\n"}
     monkeypatch.chdir(make_repository(tmp_path / "repo", files))
 
-    assert inspection.main(["app.py", "pyproject.toml"]) == 1
+    assert inspection.main(["--keep", "app.py", "pyproject.toml"]) == 1
 
     assert capsys.readouterr().out == (
         "app.py:2:1: File would be reformatted [Ruff unformatted]\n1 finding in 2 named files of repo\n"

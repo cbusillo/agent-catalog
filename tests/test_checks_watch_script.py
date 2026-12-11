@@ -24,6 +24,7 @@ BOUND_SECONDS = 10
 SCRIPTED_ANSWERS = 80
 BOUND_FAR_ABOVE_ONE_READ = "10s"
 TRIES_WITHIN_TWO_SECONDS_OF_BACKOFF = 2
+LOG_BUDGET_SECONDS = 10
 RESULT = re.compile(r"^checks-watch: (?:passed|failed) ", re.MULTILINE)
 PULL = {
     "number": 5,
@@ -735,10 +736,10 @@ def test_a_failed_jobs_log_that_never_arrives_leaves_the_red_verdict_and_half_th
     reading = watch_reading(monkeypatch, hung)
     pull = Pull(5, "github.com", "owner/tester", "owner/tester", "t/run", str(PULL["url"]))
 
-    shown = watch_module.failed_step_log(reading, pull, 12)
+    shown = watch_module.failed_step_log(reading, pull, 12, watch_module.time.monotonic() + LOG_BUDGET_SECONDS)
 
     assert shown == [f"Its log could not be read: gh run view did not answer within {waited[0]:.0f}s"]
-    assert waited[0] <= reading.seconds_left() / 2
+    assert waited[0] <= LOG_BUDGET_SECONDS
 
 
 @pytest.mark.parametrize(
@@ -783,3 +784,30 @@ def test_discovery_keeps_reading_through_more_failures_than_python_has_stack_fra
     reading = watch_reading(monkeypatch, failing_then_found)
 
     assert reading.read_until_answered("pr", "view", "--json", "number") == {"number": 5}
+
+
+def test_failed_jobs_logs_share_one_budget_and_the_red_verdict_stands_once_it_runs_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [1000.0]
+    asked: list[list[str]] = []
+
+    def hung(arguments: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        asked.append(arguments)
+        clock[0] += timeout
+        raise subprocess.TimeoutExpired(["gh", *arguments], timeout)
+
+    reading = watch_reading(monkeypatch, hung)
+    monkeypatch.setattr(watch_module.time, "monotonic", lambda: clock[0])
+    reading.deadline = clock[0] + 60
+    pull = Pull(5, "github.com", "owner/tester", "owner/tester", "t/run", str(PULL["url"]))
+    failed = tuple(
+        watch_module.Check(name, finished=True, conclusion="failure", job=job) for name, job in (("fast", 11), ("slow", 12))
+    )
+    snap = watch_module.Snapshot(watch_module.Shown(NEW, "main"), watch_module.Required(), failed, combined_pending=False, queued=())
+
+    status, lines = watch_module.result_lines(reading, pull, snap)
+
+    assert status == 1
+    assert lines[0] == f"checks-watch: failed on {NEW}"
+    assert len(asked) == 1
+    assert "  Its log was not read: the time for failed jobs' logs had run out." in lines
+    assert reading.seconds_left() >= 60 / 2
