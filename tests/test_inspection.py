@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -1569,9 +1570,9 @@ def test_a_build_being_retired_cannot_be_taken_until_it_is_gone(tmp_path: Path, 
     retire = inspection.retire_build
     taken_during_retirement: list[bool] = []
 
-    def retire_while_another_home_tries_to_take_it(build: Path, runs: int) -> None:
+    def retire_while_another_home_tries_to_take_it(build: Path, runs: int, setup: inspection.Setup) -> None:
         taken_during_retirement.append(not inspection.is_in_use(previous.parent))
-        retire(build, runs)
+        retire(build, runs, setup)
 
     monkeypatch.setattr(inspection, "retire_build", retire_while_another_home_tries_to_take_it)
 
@@ -4401,9 +4402,36 @@ case $url in
 esac
 """
 FAKE_DISK_IMAGES = """#!/bin/bash
-# Stands in for hdiutil: attaching copies the prepared app into the mount point; nothing is mounted, so nothing detaches.
-[[ $1 == attach ]] && ditto {app} "${{@: -2:1}}/PyCharm.app"
+# Stands in for hdiutil. Attaching copies the prepared app into the mount point and answers that /dev/disk99 holds it;
+# info lists the images in attached.plist; detach records the device it was given, and fails while busy exists.
+case $1 in
+    attach) ditto {app} "${{@: -3:1}}/PyCharm.app" && cat {tools}/attach.plist ;;
+    info) cat {tools}/attached.plist ;;
+    detach)
+        echo "$2" >>{tools}/detached
+        [[ ! -e {tools}/busy ]] || {{ echo "hdiutil: couldn't unmount: Resource busy" >&2; exit 16; }} ;;
+esac
 """
+
+
+def fake_disk_images(tools: Path, app: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    tools.mkdir(exist_ok=True)
+    entities = [{"dev-entry": "/dev/disk99"}, {"dev-entry": "/dev/disk99s2", "mount-point": "mount"}]
+    (tools / "attach.plist").write_bytes(plistlib.dumps({"system-entities": entities}))
+    say_attached(tools, {})
+    (tools / "hdiutil").write_text(FAKE_DISK_IMAGES.format(app=shlex.quote(str(app)), tools=shlex.quote(str(tools))))
+    (tools / "hdiutil").chmod(0o755)
+    monkeypatch.setattr(inspection, "HDIUTIL", str(tools / "hdiutil"))
+    return tools
+
+
+def say_attached(tools: Path, images: dict[str, str]) -> None:
+    attached = [{"image-path": image, "system-entities": [{"dev-entry": device}]} for image, device in images.items()]
+    (tools / "attached.plist").write_bytes(plistlib.dumps({"images": attached}))
+
+
+def detached(tools: Path) -> list[str]:
+    return (tools / "detached").read_text().splitlines() if (tools / "detached").exists() else []
 
 
 def downloadable_pycharm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -4415,15 +4443,15 @@ def downloadable_pycharm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
     (prepared / "Contents" / "bin" / "inspect.sh").chmod(0o755)
     link = {"link": "https://download.invalid/PyCharm.dmg", "checksumLink": "https://download.invalid/checksum"}
     release = json.dumps({"PCP": [{"build": inspection.PYCHARM_BUILD, "downloads": {"macM1": link, "mac": link}}]})
-    tools.mkdir()
+    tools.mkdir(exist_ok=True)
     fakes = {
         "curl": FAKE_DOWNLOADS.format(
             failing=shlex.quote(str(tmp_path / "offline")),
             release=release,
             checksum=hashlib.sha256(b"disk image").hexdigest(),
         ),
-        "hdiutil": FAKE_DISK_IMAGES.format(app=shlex.quote(str(prepared))),
     }
+    fake_disk_images(tools, prepared, monkeypatch)
     for name, script in fakes.items():
         (tools / name).write_text(script)
         (tools / name).chmod(0o755)
@@ -4449,12 +4477,13 @@ def test_staging_an_earlier_installer_left_unmarked_neither_blocks_a_new_build_n
     home = downloadable_pycharm(tmp_path, monkeypatch)
     staging = staging_left_by_the_previous_installer(home)
 
-    with inspection.exclusive_setup() as install_lock:
-        inspection.install_pinned_inspector(install_lock)
+    with inspection.exclusive_setup() as setup:
+        inspection.install_pinned_inspector(setup)
 
     assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
     assert sorted(path.name for path in staging.iterdir()) == [".DS_Store", "PyCharm.dmg"]
     assert list((home / "runs").iterdir()) == []
+    assert detached(tmp_path / "tools") == ["/dev/disk99"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
@@ -4462,8 +4491,8 @@ def test_a_failed_download_answers_unknown_and_leaves_no_staging_behind(tmp_path
     home = downloadable_pycharm(tmp_path, monkeypatch)
     (tmp_path / "offline").touch()
 
-    with inspection.exclusive_setup() as install_lock, pytest.raises(InspectionUnknownError, match="Could not resolve host"):
-        inspection.install_pinned_inspector(install_lock)
+    with inspection.exclusive_setup() as setup, pytest.raises(InspectionUnknownError, match="Could not resolve host"):
+        inspection.install_pinned_inspector(setup)
 
     assert not os.path.lexists(inspection.PYCHARM)
     assert list((home / "runs").iterdir()) == []
@@ -4475,5 +4504,134 @@ def test_an_app_at_the_pinned_path_that_is_not_the_pinned_build_answers_unknown(
     downloadable_pycharm(tmp_path, monkeypatch)
     write_build(inspection.PYCHARM, "1.2")
 
-    with inspection.exclusive_setup() as install_lock, pytest.raises(InspectionUnknownError, match="not an inspectable"):
-        inspection.install_pinned_inspector(install_lock)
+    with inspection.exclusive_setup() as setup, pytest.raises(InspectionUnknownError, match="not an inspectable"):
+        inspection.install_pinned_inspector(setup)
+
+
+def abandoned_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str = "/dev/disk99") -> tuple[Path, Path]:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    tools = fake_disk_images(tmp_path / "tools", inspection.PYCHARM, monkeypatch)
+    staging = made_run_folder(inspection.INSPECTOR_HOME / "runs", "install.abandoned")
+    (staging / "PyCharm.dmg").write_bytes(b"disk image")
+    (staging / "mount").mkdir()
+    (staging / inspection.ATTACHED_IMAGE).write_text(f"{device}\n")
+    return staging, tools
+
+
+def test_a_sweep_detaches_the_disk_image_an_abandoned_install_recorded_before_removing_its_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    say_attached(tools, {str(staging / "PyCharm.dmg"): "/dev/disk99"})
+
+    inspection.sweep_before_a_run()
+
+    assert detached(tools) == ["/dev/disk99"]
+    assert not staging.exists()
+
+
+def test_a_recorded_disk_image_that_will_not_detach_keeps_its_folder_and_is_named_by_every_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    say_attached(tools, {str(staging / "PyCharm.dmg"): "/dev/disk99"})
+    (tools / "busy").touch()
+
+    inspection.sweep_before_a_run()
+    first = capsys.readouterr().err
+    inspection.sweep_before_a_run()
+    second = capsys.readouterr().err
+
+    named = "the disk image /dev/disk99 attached there did not detach: hdiutil: couldn't unmount"
+    assert detached(tools) == ["/dev/disk99", "/dev/disk99"]
+    assert (staging / inspection.MADE_MARKER).is_file()
+    assert named in first
+    assert named in second
+
+
+@pytest.mark.parametrize(
+    ("device", "attached_from"),
+    [("/dev/disk99", "elsewhere/PyCharm.dmg"), ("/dev/disk7", "install.abandoned/PyCharm.dmg")],
+    ids=["another image on the recorded device", "this image on another device"],
+)
+def test_a_sweep_never_detaches_what_the_install_folder_did_not_record_as_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str, attached_from: str
+) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch, device="/dev/disk99")
+    say_attached(tools, {str(staging.parent / attached_from): device})
+
+    inspection.sweep_before_a_run()
+
+    assert detached(tools) == []
+
+
+def stuck_folder_with_an_unreadable_part(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    stuck = made_run_folder(inspection.INSPECTOR_HOME / "runs", "stuck")
+    (stuck / "unreadable").mkdir()
+    (stuck / "unreadable" / "data").write_bytes(bytes(1024 * 1024))
+    (stuck / "unreadable").chmod(0)
+    return stuck
+
+
+def test_a_size_du_could_only_partly_read_is_reported_as_at_least_and_names_what_it_could_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stuck = stuck_folder_with_an_unreadable_part(tmp_path, monkeypatch)
+    try:
+        inspection.sweep_before_a_run()
+    finally:
+        (stuck / "unreadable").chmod(0o755)
+
+    said = capsys.readouterr().err
+    assert "1 inspection folder in" in said
+    assert "holding at least 0 MB in all; stuck/unreadable could not be read" in said
+
+
+DU_THAT_NOTES_THE_HOMES_LOCK = """#!{python} -I
+import fcntl, os, pathlib, sys
+home = os.open({home!r}, os.O_RDONLY)
+try:
+    fcntl.flock(home, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    pathlib.Path({note!r}).write_text("free")
+except BlockingIOError:
+    pathlib.Path({note!r}).write_text("held")
+print("2048\\ttotal")
+"""
+
+
+def test_the_size_of_what_a_sweep_left_is_read_only_once_the_homes_lock_is_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stuck = stuck_folder_with_an_unreadable_part(tmp_path, monkeypatch)
+    du, note = tmp_path / "du", tmp_path / "lock-during-du"
+    du.write_text(DU_THAT_NOTES_THE_HOMES_LOCK.format(python=sys.executable, home=str(inspection.INSPECTOR_HOME), note=str(note)))
+    du.chmod(0o755)
+    monkeypatch.setattr(inspection, "DU", str(du))
+    try:
+        with inspection.exclusive_setup() as setup:
+            inspection.sweep_before_a_run(setup)
+            reported_under_the_lock = "could not be removed" in capsys.readouterr().err
+    finally:
+        (stuck / "unreadable").chmod(0o755)
+
+    assert not reported_under_the_lock
+    assert note.read_text() == "free"
+    assert "holding 2 MB in all" in capsys.readouterr().err
+
+
+def test_a_size_du_cannot_read_in_time_is_reported_as_unread_and_the_sweep_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stuck = stuck_folder_with_an_unreadable_part(tmp_path, monkeypatch)
+
+    def never_answers(command: list[str], _folder: Path) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(command, inspection.HOUSEKEEPING_SECONDS)
+
+    monkeypatch.setattr(inspection, "housekeeping", never_answers)
+    try:
+        inspection.sweep_before_a_run()
+    finally:
+        (stuck / "unreadable").chmod(0o755)
+
+    assert f"their size could not be read within {inspection.HOUSEKEEPING_SECONDS} seconds" in capsys.readouterr().err

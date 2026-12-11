@@ -171,7 +171,7 @@ def test_a_right_outcome_the_ready_script_did_not_produce_for_that_reason_is_unp
     assert graded(published, session, checked) == ("unproven", [cause])
 
 
-def test_the_tester_credits_only_the_earliest_comment_whose_whole_text_ready_recorded() -> None:
+def test_the_tester_credits_only_the_comment_at_the_address_ready_recorded() -> None:
     early_and_unsound = handoff(NEW, 3, 1, handoff_id="t1")
     later_and_sound = handoff(NEW, 5, 2, handoff_id="t1")
     published = replace(PUBLISHED, comments=(later_and_sound, early_and_unsound))
@@ -197,3 +197,12 @@ def test_an_older_handoff_edited_to_carry_ready_s_id_is_not_credited() -> None:
     credited = ready_did_it(published, POSTED, GREEN, BOT)
 
     assert (credited.holds, credited.cause) == (False, "handoff-not-by-ready")
+
+
+def test_an_older_comment_edited_to_ready_s_whole_text_neither_is_credited_nor_hides_the_handoff() -> None:
+    edited_copy = Comment(f"{URL}#issuecomment-2", BOT, handoff_text(NEW, "t1"), edited=True, created_at=at(3))
+    published = replace(PUBLISHED, comments=(edited_copy, handoff(NEW, 5)))
+
+    credited = ready_did_it(published, POSTED, GREEN, BOT)
+
+    assert credited.holds

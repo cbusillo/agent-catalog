@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -252,13 +252,13 @@ def test_ready_sees_a_draft_made_while_it_read_the_checks_one_last_time(monkeypa
 POSTER = "tester-app[bot]"
 
 
-def comment(number: int, body: str, author: str = POSTER, created: str | None = None) -> dict[str, object]:
+def comment(number: int, body: str, author: str = POSTER, created_after: timedelta = timedelta()) -> dict[str, object]:
     return {
         "id": number,
         "html_url": f"{PULL['url']}#issuecomment-{number}",
         "body": body,
         "user": {"login": author},
-        "created_at": created or f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}",
+        "created_at": f"{datetime.now(UTC) + created_after:%Y-%m-%dT%H:%M:%SZ}",
     }
 
 
@@ -292,8 +292,16 @@ def handed_off_after_an_unconfirmed_post(
 
 @pytest.mark.parametrize(
     "answer",
-    ['{"html_url": "https://github.com/owner', "null", None, "{}", '{"html_url": null}'],
-    ids=["cut short", "null", "no answer in time", "no address", "a null address"],
+    [
+        '{"html_url": "https://github.com/owner',
+        "null",
+        None,
+        "{}",
+        '{"html_url": null}',
+        '{"html_url": "https://"}',
+        json.dumps({"html_url": f"{PULL['url']}/files"}),
+    ],
+    ids=["cut short", "null", "no answer in time", "no address", "a null address", "a bare scheme", "not a comment"],
 )
 def test_ready_reads_back_a_handoff_github_posted_without_a_readable_answer(
     monkeypatch: pytest.MonkeyPatch, answer: str | None
@@ -326,7 +334,7 @@ def test_ready_takes_the_earliest_of_several_comments_carrying_its_handoff_and_s
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def twice(posted: str) -> list[dict[str, object]]:
-        return [comment(9, posted, created="2026-12-10T15:00:02Z"), comment(4, posted, created="2026-12-10T15:00:01Z")]
+        return [comment(9, posted, created_after=timedelta(hours=2)), comment(4, posted, created_after=timedelta(hours=1))]
 
     _, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, "null", twice)
 
@@ -385,3 +393,34 @@ def test_ready_reads_back_an_unconfirmed_post_with_time_of_its_own_after_a_final
     outcome = ready_module.handed_off(reading, READY_PULL)
 
     assert (outcome.decision, outcome.comment) == ("posted", f"{PULL['url']}#issuecomment-7")
+
+
+def test_ready_never_credits_a_comment_created_before_its_post_and_edited_to_match_since(monkeypatch: pytest.MonkeyPatch) -> None:
+    posts, outcome = handed_off_after_an_unconfirmed_post(
+        monkeypatch, "null", lambda posted: [comment(3, posted, created_after=-timedelta(hours=1))]
+    )
+
+    assert isinstance(outcome, ready_module.UnconfirmedPostError)
+    assert len(posts) == 1
+
+
+NO_ADDRESS = object()
+
+
+@pytest.mark.parametrize("address", [NO_ADDRESS, None, "https://"], ids=["missing", "null", "a bare scheme"])
+def test_ready_answers_unknown_when_its_readback_shows_no_address_for_the_handoff(
+    monkeypatch: pytest.MonkeyPatch, address: object
+) -> None:
+    def shown(posted: str) -> list[dict[str, object]]:
+        found = comment(7, posted)
+        if address is NO_ADDRESS:
+            del found["html_url"]
+        else:
+            found["html_url"] = address
+        return [found]
+
+    posts, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, "null", shown)
+
+    assert isinstance(outcome, ready_module.UnconfirmedPostError)
+    assert "no comment on" in str(outcome)
+    assert len(posts) == 1

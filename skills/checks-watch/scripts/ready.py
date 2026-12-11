@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -202,7 +203,7 @@ def handoff_posted(watch: Watch, pull: Pull, head: str, body: str) -> str:
     try:
         request = json.dumps({"body": body})
         posted = gh("api", "--hostname", pull.host, "--method", "POST", path, "--input", "-", timeout=POST_SECONDS, stdin=request)
-        return comment_url(json.loads(posted))
+        return comment_url(json.loads(posted)["html_url"], pull)
     except (GitHubReadError, ValueError, KeyError, TypeError) as error:
         failure = error
     give_its_own_time(watch, RECOVERY_SECONDS)
@@ -225,12 +226,15 @@ def handoff_posted(watch: Watch, pull: Pull, head: str, body: str) -> str:
     return shown[0]
 
 
-def comment_url(answer: dict[str, Any]) -> str:
-    url = answer["html_url"]
-    if not isinstance(url, str) or not url.startswith("https://"):
-        message = f"GitHub's answer named no comment address (html_url {url!r})"
-        raise TypeError(message)
-    return url
+def comment_url(url: object, pull: Pull) -> str:
+    if isinstance(url, str) and is_comment_on(pull, url):
+        return url
+    message = f"GitHub's answer named no comment on {pull.url} (html_url {json.dumps(url)})"
+    raise TypeError(message)
+
+
+def is_comment_on(pull: Pull, url: str) -> bool:
+    return re.fullmatch(f"{re.escape(pull.url)}#issuecomment-[0-9]+", url) is not None
 
 
 def handoffs_shown(watch: Watch, pull: Pull, body: str, since: datetime) -> list[str]:
@@ -242,11 +246,14 @@ def handoffs_shown(watch: Watch, pull: Pull, body: str, since: datetime) -> list
             pages = watch.pages(path, pull)
         except ReadAgainError:
             pages = None
-    own = [comment for page in pages for comment in page if is_this_handoff(comment, poster, body)]
-    return [
-        str(comment["html_url"])
-        for comment in sorted(own, key=lambda comment: (str(comment.get("created_at")), comment.get("id") or 0))
-    ]
+    own = [comment for page in pages for comment in page if is_this_handoff(comment, poster, body, since)]
+    try:
+        return [
+            comment_url(comment.get("html_url"), pull)
+            for comment in sorted(own, key=lambda comment: (str(comment.get("created_at")), comment.get("id") or 0))
+        ]
+    except TypeError as error:
+        raise UnknownError(str(error)) from error
 
 
 def posting_login(watch: Watch, pull: Pull) -> str:
@@ -260,9 +267,17 @@ def posting_login(watch: Watch, pull: Pull) -> str:
     return login
 
 
-def is_this_handoff(comment: dict[str, Any], poster: str, body: str) -> bool:
+def is_this_handoff(comment: dict[str, Any], poster: str, body: str, since: datetime) -> bool:
     user: dict[str, Any] = comment.get("user") or {}
-    return comment.get("body") == body and user.get("login") == poster
+    return comment.get("body") == body and user.get("login") == poster and was_created_since(comment, since)
+
+
+def was_created_since(comment: dict[str, Any], since: datetime) -> bool:
+    created = comment.get("created_at")
+    try:
+        return isinstance(created, str) and datetime.fromisoformat(created) >= since
+    except ValueError:
+        return False
 
 
 def refused_for_failed_checks(watch: Watch, url: str) -> Outcome:
