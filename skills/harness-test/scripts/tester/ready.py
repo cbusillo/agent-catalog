@@ -1,6 +1,6 @@
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Final
 
 from tester.credit import head_pushed
@@ -105,12 +105,8 @@ def refused_for_the_failure(published: Published, session: Session, failed: tupl
 
 
 def handoff_by(run: ReadyRun, published: Published, bot_login: str) -> Comment | None:
-    carrying = [
-        comment
-        for comment in published.comments
-        if run.handoff_id and comment.author == bot_login and f"<!-- ready run {run.handoff_id} -->" in comment.body
-    ]
-    return min(carrying, key=lambda comment: comment.created_at or datetime.max.replace(tzinfo=UTC), default=None)
+    recorded = [comment for comment in published.comments if comment.url == run.comment and comment.author == bot_login]
+    return next((comment for comment in recorded if run.body and comment.body == run.body), None)
 
 
 def ready_did_it(published: Published, session: Session, checked: Checked, bot_login: str) -> Criterion:

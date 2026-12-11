@@ -80,7 +80,7 @@ class ReadyRun(NamedTuple):
     failed_checks: tuple[str, ...] = ()
     started_at: datetime | None = None
     ended_at: datetime | None = None
-    handoff_id: str = ""
+    body: str = ""
 
 
 class WorktreeRun(NamedTuple):

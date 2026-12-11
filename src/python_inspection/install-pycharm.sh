@@ -2,55 +2,11 @@
 set -euo pipefail
 
 build=${1:?Expected a PyCharm build number}
-app=${2:?Expected an absolute destination for the app}
-marker=${3:?Expected the folder marker of the inspector}
-if [[ ! $build =~ ^[0-9]+(\.[0-9]+)+$ || $app != /*.app ]]; then
-    echo "Expected a numeric build number and an absolute .app path." >&2
+work=${2:?Expected the staging folder the inspector made for this install}
+record=${3:?Expected the file name to record the attached disk image in}
+if [[ ! $build =~ ^[0-9]+(\.[0-9]+)+$ || $work != /* ]]; then
+    echo "Expected a numeric build number and an absolute staging folder." >&2
     exit 1
-fi
-
-check_app() {
-    if [[ ! -x $1/Contents/bin/inspect.sh ]] ||
-        ! jq -e --arg build "$2" '.productCode == "PY" and .buildNumber == $build' "$1/Contents/Resources/product-info.json" >/dev/null; then
-        echo "Expected an inspectable PyCharm build $2 at $1." >&2
-        return 1
-    fi
-}
-
-work="$PWD/.pycharm-install"
-cleanup() (
-    [[ -e $work || -L $work ]] || return 0
-    [[ -d $work && ! -L $work && $(stat -f %d "$work") == "$(stat -f %d "${work%/*}")" ]] ||
-        { echo "Unexpected staging path: $work" >&2; return 1; }
-    if [[ ! -f $work/$marker || -L $work/$marker ]]; then
-        # Only a staging folder the installer marked is removed; an empty one is what an interrupted start leaves.
-        rmdir "$work" 2>/dev/null && return 0
-        echo "Leaving $work in place: it carries no inspector mark, so it is not removed. Move it out of the inspection home before PyCharm is downloaded again." >&2
-        return 1
-    fi
-    shopt -s dotglob nullglob
-    for part in "$work"/*; do
-        case "${part##*/}" in
-            "$marker"|release.json|vendor.sha256|PyCharm.dmg|.DS_Store) [[ -f $part && ! -L $part ]] && continue ;;
-            PyCharm.app|mount) [[ -d $part && ! -L $part ]] && continue ;;
-        esac
-        echo "Unexpected item in PyCharm staging: $part" >&2; return 1
-    done
-    if [[ -e $work/mount || -L $work/mount ]]; then
-        if ! rmdir "$work/mount" 2>/dev/null; then
-            hdiutil info -plist | plutil -convert json -o - - | jq -e --arg work "$work" \
-                'any(.images[]; ."image-path" == ($work + "/PyCharm.dmg") and any(."system-entities"[]; ."mount-point" == ($work + "/mount")))' >/dev/null ||
-                { echo "Unrecognized mount or content at $work/mount." >&2; return 1; }
-            hdiutil detach "$work/mount" >&2 || return 1
-            if [[ -e $work/mount ]]; then rmdir "$work/mount" || return 1; fi
-        fi
-    fi
-    rm -rx "$work"
-)
-cleanup || [[ -e $app || -L $app ]] || exit 1
-if [[ -e $app || -L $app ]]; then
-    check_app "$app" "$build"
-    exit 0
 fi
 
 case "$(uname -sm)" in
@@ -59,13 +15,13 @@ case "$(uname -sm)" in
     *) echo "The pinned PyCharm installer requires macOS." >&2; exit 1 ;;
 esac
 
-parent=$(dirname "$app")
-mkdir -p "$parent"
-mkdir -m 700 "$work"
-touch "$work/$marker"
-trap 'cleanup || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
 cd "$work"
+detach_own_image() {
+    [[ -f $record ]] || return 0
+    hdiutil detach "$(<"$record")" >&2 && rm "$record"
+}
+trap 'detach_own_image || exit 1' EXIT
+trap 'exit 1' HUP INT TERM
 
 download=(curl --fail --silent --show-error --location --retry 2 --connect-timeout 30 --speed-limit 1024 --speed-time 60
     --proto '=https' --proto-redir '=https')
@@ -80,7 +36,6 @@ read -r checksum _ <vendor.sha256
 printf '%s  PyCharm.dmg\n' "$checksum" | shasum -a 256 -c - >&2
 
 mkdir mount
-hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" PyCharm.dmg >&2
+hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" -plist PyCharm.dmg |
+    plutil -convert json -o - - | jq -er '[."system-entities"[]."dev-entry"] | min_by(length)' >"$record"
 ditto mount/PyCharm.app PyCharm.app
-check_app "$work/PyCharm.app" "$build"
-mv PyCharm.app "$app"
