@@ -17,7 +17,7 @@ import tomllib
 import urllib.request
 import zipfile
 from collections import Counter
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -87,6 +87,8 @@ WHOLE_COPY_BUT_ENVIRONMENT: Final = ("-scope", "!file:.venv//*")
 DEFAULT_BASE: Final = "origin/HEAD"
 SANDBOX_EXEC: Final = Path("/usr/bin/sandbox-exec")
 SYSTEM_LIBRARY: Final = "/usr/lib/libSystem.B.dylib"
+# A few UNKNOWN or --keep runs keep their folders for their logs; the oldest go first.
+KEPT_RUNS: Final = 3
 DOCKER_CONFIG_PARTS: Final = ("config.json", "contexts", "cli-plugins", "buildx")
 PROCESS_GROUP_GRACE_SECONDS: Final = 10
 PROCESS_LISTING: Final = ("/bin/ps", "-A", "-o", "pgid=,stat=")
@@ -889,14 +891,59 @@ def exclusive_setup() -> Generator[int]:
 
 
 @contextmanager
-def private_run(adoption: Adoption) -> Generator[Run]:
+def private_run(adoption: Adoption, evidence: Path | None = None, *, keep: bool = False) -> Generator[Run]:
     with ExitStack() as in_use:
         try:
             run = claim_run(in_use, adoption)
         except OSError as error:
             message = f"Could not prepare a private inspection folder in {INSPECTOR_HOME}: {error}"
             raise InspectionUnknownError(message) from error
-        yield run
+        try:
+            yield run
+        except InspectionUnknownError as error:
+            copied = f" {logs_copied_to(run.folder, evidence)}" if evidence is not None else ""
+            # A start sweep holds the home's lock, so it cannot take the folder between its release and its move.
+            with exclusive_setup():
+                in_use.close()
+                kept, said = where_kept(run.folder)
+            message = f"{error}{copied} {said}"
+            if kept is not None:
+                message = message.replace(str(run.folder), str(kept))
+            raise InspectionUnknownError(message) from error
+        with exclusive_setup():
+            in_use.close()
+            if keep:
+                say(where_kept(run.folder)[1])
+            else:
+                remove_unless_in_use(run.folder)
+
+
+def where_kept(folder: Path) -> tuple[Path | None, str]:
+    try:
+        kept = moved_to_kept(folder)
+    except BlockingIOError:
+        return None, f"A process this run started still holds {folder}, so it stays there."
+    except OSError as failure:
+        return None, f"Could not keep {folder}: {failure}"
+    return kept, f"The run's folder is kept in {kept} until {KEPT_RUNS} newer ones are."
+
+
+def moved_to_kept(folder: Path) -> Path:
+    kept = INSPECTOR_HOME / "kept" / folder.name
+    with locked(folder, fcntl.LOCK_EX | fcntl.LOCK_NB):
+        kept.parent.mkdir(exist_ok=True)
+        folder.rename(kept)
+    os.utime(kept)
+    return kept
+
+
+def logs_copied_to(folder: Path, evidence: Path) -> str:
+    logs = evidence / f"inspect-python-{folder.name}"
+    try:
+        shutil.copytree(folder / "inspection-log", logs, dirs_exist_ok=True)
+    except (OSError, shutil.Error) as failure:
+        return f"Could not copy PyCharm's logs into {logs}: {failure}"
+    return f"PyCharm's logs are copied to {logs}."
 
 
 def claim_run(in_use: ExitStack, adoption: Adoption) -> Run:
@@ -904,6 +951,7 @@ def claim_run(in_use: ExitStack, adoption: Adoption) -> Run:
     runs.mkdir(parents=True, exist_ok=True)
     with exclusive_setup() as install_lock:
         remove_finished_runs(runs)
+        remove_oldest_kept_runs(KEPT_RUNS)
         folder = Path(tempfile.mkdtemp(dir=runs))
         locks = [in_use.enter_context(locked(folder, fcntl.LOCK_SH))]
         (folder / "home").mkdir()
@@ -950,15 +998,37 @@ def users_license() -> Path | None:
 
 def remove_finished_runs(runs: Path) -> None:
     for finished in runs.iterdir():
-        if not finished.is_dir():
-            continue
-        try:
-            with locked(finished, fcntl.LOCK_EX | fcntl.LOCK_NB):
-                shutil.rmtree(finished)
-        except BlockingIOError:
-            continue
-        except OSError as error:
-            say(f"Could not remove the finished inspection folder {finished}, so it stays on disk: {error}")
+        if finished.is_dir():
+            remove_unless_in_use(finished)
+
+
+def remove_oldest_kept_runs(keeping: int) -> None:
+    kept = INSPECTOR_HOME / "kept"
+    folders = (
+        sorted((folder for folder in kept.iterdir() if folder.is_dir()), key=lambda folder: folder.stat().st_mtime)
+        if kept.is_dir()
+        else []
+    )
+    for oldest in folders[: max(0, len(folders) - keeping)]:
+        remove_unless_in_use(oldest)
+
+
+def remove_unless_in_use(folder: Path) -> None:
+    try:
+        with locked(folder, fcntl.LOCK_EX | fcntl.LOCK_NB):
+            shutil.rmtree(folder, onexc=open_folder_and_retry)
+    except BlockingIOError:
+        say(f"A process an inspection started still holds {folder}, so the next inspection removes it.")
+    except OSError as error:
+        say(f"Could not remove the inspection folder {folder}, so it stays on disk: {error}")
+
+
+def open_folder_and_retry(remove: Callable[[str], object], path: str, error: BaseException) -> None:
+    # A clone keeps a read-only folder of the environment read-only, which would keep its files.
+    if not isinstance(error, PermissionError):
+        raise error
+    Path(path).parent.chmod(stat.S_IRWXU)
+    remove(path)
 
 
 def adopted_plugins(adoption: Adoption) -> Path:
@@ -1010,8 +1080,12 @@ def require_planted_folder_free(files: list[str]) -> None:
 def copy_environment(source: Path, destination: Path) -> None:
     destination.mkdir(mode=0o700)
     for part in source.iterdir():
-        # Preserve interpreter launchers; installed package files must be private even when uv linked them.
-        part.resolve().copy(destination / part.name, follow_symlinks=part.name != "bin")
+        resolved = part.resolve()
+        if resolved.is_dir():
+            # Preserve interpreter launchers; installed package files must be private even when uv linked them.
+            shutil.copytree(resolved, destination / part.name, symlinks=part.name == "bin", copy_function=clone_or_copy)
+        else:
+            clone_or_copy(resolved, destination / part.name)
     for copied in destination.rglob("*"):
         if copied.is_file(follow_symlinks=False) and os.access(source / copied.relative_to(destination), os.X_OK):
             copied.chmod(0o700)
@@ -1204,7 +1278,9 @@ def preparation_environment(repository: Path, run: Run) -> tuple[dict[str, str],
     }
     for folder in folders.values():
         folder.mkdir(parents=True, exist_ok=True)
-    environment = isolated_environment(run.home) | {name: str(folder) for name, folder in folders.items()} | {"UV_LINK_MODE": "copy"}
+    environment = (
+        isolated_environment(run.home) | {name: str(folder) for name, folder in folders.items()} | {"UV_LINK_MODE": "clone"}
+    )
     return environment, [run.project, run.home, *folders.values()]
 
 
@@ -1488,7 +1564,24 @@ def launch_scope(project: Path, prepared: Prepared | None) -> tuple[str, ...]:
 def copy_files(source: Path, files: list[str], destination: Path) -> None:
     for file in files:
         (destination / file).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source / file, destination / file)
+        clone_or_copy(source / file, destination / file)
+
+
+def clone_or_copy(source: str | Path, destination: str | Path) -> None:
+    # A clone is a file of its own that shares unchanged blocks, so it costs no space until one side changes.
+    if clonefile(source, destination):
+        return
+    shutil.copy2(source, destination)
+
+
+def clonefile(source: str | Path, destination: str | Path) -> bool:
+    try:
+        clone = ctypes.CDLL(SYSTEM_LIBRARY).clonefile
+    except OSError, AttributeError:
+        return False
+    clone.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+    clone.restype = ctypes.c_int
+    return clone(os.fsencode(source), os.fsencode(destination), 0) == 0
 
 
 def write_run_settings(version: str, run: Run, exceptions: list[ScopedException]) -> tuple[Path, dict[str, str]]:
@@ -2245,7 +2338,14 @@ def require_environment_or_preparation(repository: Path, files: list[str]) -> No
         require_repository_interpreter(repository)
 
 
-def inspect_repository(repository: Path, selected: Sequence[str] | None = None, snapshot: Snapshot | None = None) -> Inspection:
+def inspect_repository(
+    repository: Path,
+    selected: Sequence[str] | None = None,
+    snapshot: Snapshot | None = None,
+    evidence: Path | None = None,
+    *,
+    keep: bool = False,
+) -> Inspection:
     repository = repository.resolve()
     require_home_apart_from(repository)
     require_interpreter_unless_declared(repository)
@@ -2260,7 +2360,7 @@ def inspect_repository(repository: Path, selected: Sequence[str] | None = None, 
     adoption = adoption_for(files)
     if adoption.odoo:
         say(f"{repository.name} holds an Odoo add-on {ODOO_MANIFEST}, so Odoo IDE and its proofs are added")
-    with private_run(adoption) as run:
+    with private_run(adoption, evidence, keep=keep) as run:
         asked = f"{len(files)} files" if selected is None else f"{len(selected)} of {len(files)} files"
         planted = f"{len(adoption.proofs)} planted mistakes and {len(ADVISORY_PROOFS)} planted prose mistakes"
         say(f"inspecting {asked} of {repository.name} with {planted} in {run.folder}")
@@ -2296,6 +2396,8 @@ class Request:
     changed: bool = False
     backlog: bool = False
     base: str = DEFAULT_BASE
+    evidence: Path | None = None
+    keep: bool = False
 
 
 def parse_request(arguments: Sequence[str]) -> Request:
@@ -2314,17 +2416,24 @@ def parse_request(arguments: Sequence[str]) -> Request:
         help="inspect the whole project; only findings in files that differ from the merge base with --base fail the run",
     )
     parser.add_argument("--base", default=DEFAULT_BASE, help=f"the branch to compare with (default {DEFAULT_BASE})")
+    parser.add_argument(
+        "--evidence", type=Path, help="the caller's task evidence folder, where an UNKNOWN run copies PyCharm's logs"
+    )
+    parser.add_argument(
+        "--keep", action="store_true", help="keep this run's folder in the inspection home's kept folder whatever the answer"
+    )
     parsed = parser.parse_args(arguments)
     if parsed.paths and (parsed.changed or parsed.backlog):
         parser.error("name paths, or use --changed or --backlog, not both")
     if parsed.base != DEFAULT_BASE and not (parsed.changed or parsed.backlog):
         parser.error("--base goes with --changed or --backlog")
-    return Request(tuple(parsed.paths), parsed.changed, parsed.backlog, parsed.base)
+    evidence = parsed.evidence.resolve() if parsed.evidence else None
+    return Request(tuple(parsed.paths), parsed.changed, parsed.backlog, parsed.base, evidence, keep=parsed.keep)
 
 
 def answer(repository: Path, request: Request) -> int:
     if not (request.paths or request.changed or request.backlog):
-        inspected = inspect_repository(repository)
+        inspected = inspect_repository(repository, evidence=request.evidence, keep=request.keep)
         findings = inspected.findings
         sys.stdout.writelines(f"{finding}\n" for finding in findings)
         sys.stdout.write(f"{len(findings)} findings\n" if findings else f"clean: {repository.name}\n")
@@ -2336,13 +2445,13 @@ def answer(repository: Path, request: Request) -> int:
         snapshot = take_snapshot(repository)
         require_environment_or_preparation(repository, snapshot.files)
         selected = named_files(repository, snapshot.files, request.paths)
-        return answer_for_files(repository, selected, counted(len(selected), "named file"), snapshot)
+        return answer_for_files(repository, selected, counted(len(selected), "named file"), snapshot, request)
     files = repository_files(repository)
     changes = changed_files(repository, files, request.base)
     snapshot = Snapshot(files, changes, request.base)
     require_environment_or_preparation(repository, files)
     if request.backlog:
-        return answer_with_backlog(repository, set(changes.files), snapshot)
+        return answer_with_backlog(repository, set(changes.files), snapshot, request)
     if not changes.files:
         compared = f"{changes.merge_base[:12]}, its merge base with {request.base}"
         sys.stdout.write(
@@ -2352,11 +2461,11 @@ def answer(repository: Path, request: Request) -> int:
             else f"nothing to inspect: no file of {repository.name} differs from {compared}\n"
         )
         return 0
-    return answer_for_files(repository, changes.files, counted(len(changes.files), "changed file"), snapshot)
+    return answer_for_files(repository, changes.files, counted(len(changes.files), "changed file"), snapshot, request)
 
 
-def answer_for_files(repository: Path, selected: list[str], described: str, snapshot: Snapshot) -> int:
-    inspected = inspect_repository(repository, selected, snapshot)
+def answer_for_files(repository: Path, selected: list[str], described: str, snapshot: Snapshot, request: Request) -> int:
+    inspected = inspect_repository(repository, selected, snapshot, request.evidence, keep=request.keep)
     findings = inspected.findings
     sys.stdout.writelines(f"{finding}\n" for finding in findings)
     verdict = f"{counted(len(findings), 'finding')} in {described}" if findings else f"clean: {described}"
@@ -2365,8 +2474,8 @@ def answer_for_files(repository: Path, selected: list[str], described: str, snap
     return 1 if findings else 0
 
 
-def answer_with_backlog(repository: Path, touched: set[str], snapshot: Snapshot) -> int:
-    inspected = inspect_repository(repository, None, snapshot)
+def answer_with_backlog(repository: Path, touched: set[str], snapshot: Snapshot, request: Request) -> int:
+    inspected = inspect_repository(repository, None, snapshot, request.evidence, keep=request.keep)
     findings = inspected.findings
     blocking = [finding for finding in findings if finding.file in touched]
     backlog = [finding for finding in findings if finding.file not in touched]

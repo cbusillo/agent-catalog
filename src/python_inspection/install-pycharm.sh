@@ -32,6 +32,8 @@ if [[ ${3:-} == --retire-others ]]; then
         retired=$(mktemp -d "$PWD/runs/retired.XXXXXX")
         mv "$previous" "$retired/"
         rm -r "$retired"
+        # Finder leaves .DS_Store in a folder it has shown, which would keep the emptied build folder.
+        if [[ -f $directory/.DS_Store && ! -L $directory/.DS_Store ]]; then rm "$directory/.DS_Store"; fi
         rmdir "$directory" 2>/dev/null || true
         echo "retired PyCharm build $number"
     done

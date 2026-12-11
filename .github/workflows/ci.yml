@@ -56,8 +56,8 @@ jobs:
           PY
           uv add docker
           git add src pyproject.toml uv.lock
-          "$GITHUB_WORKSPACE/.venv/bin/inspect-python"
-          projects=("$INSPECT_PYTHON_HOME"/runs/*/project)
+          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --keep
+          projects=("$INSPECT_PYTHON_HOME"/kept/*/project)
           test "${#projects[@]}" = 1
           project=${projects[0]}
           cd "$project"
@@ -112,22 +112,23 @@ jobs:
           printf '{"qualityGate": {"inspection": {"prepare": "sh prepare.sh"}}}\n' > .github/github.json
           git add .gitignore app.py prepare.sh ide .github/github.json
           status=0
-          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" > "$RUNNER_TEMP/prepared.log" 2> "$RUNNER_TEMP/prepared.err" || status=$?
+          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --keep > "$RUNNER_TEMP/prepared.log" 2> "$RUNNER_TEMP/prepared.err" || status=$?
           cat "$RUNNER_TEMP/prepared.err" "$RUNNER_TEMP/prepared.log"
           test "$status" = 0
           grep -q 'preparing the copy' "$RUNNER_TEMP/prepared.err"
           # The answer comes before the advisory section, which lists prose notes and never changes it.
           test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/prepared.log")" = "clean: prepared-project"
-          grep -q 'ci-attached' "$INSPECT_PYTHON_HOME"/runs/*/project/.idea/prepared.iml
+          grep -q 'ci-attached' "$INSPECT_PYTHON_HOME"/kept/*/project/.idea/prepared.iml
           test ! -e .venv
           status=0
-          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" app.py > "$RUNNER_TEMP/prepared-named.log" 2> "$RUNNER_TEMP/prepared-named.err" || status=$?
+          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --keep app.py > "$RUNNER_TEMP/prepared-named.log" 2> "$RUNNER_TEMP/prepared-named.err" || status=$?
           cat "$RUNNER_TEMP/prepared-named.err" "$RUNNER_TEMP/prepared-named.log"
           test "$status" = 0
           test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/prepared-named.log")" = "clean: 1 named file of prepared-project"
           grep -Eq 'dropped [0-9]+ findings? in attached files .*ci-attached/app\.py$' "$RUNNER_TEMP/prepared-named.err"
           # PyCharm names the copy's file after '…/' and the attached twin by its absolute path, which coverage relies on.
-          grep -hF 'Analyzing code in ' "$INSPECT_PYTHON_HOME"/runs/*/inspection-log/idea.log > "$RUNNER_TEMP/prepared-analysed.txt"
+          named_run=$(ls -td "$INSPECT_PYTHON_HOME"/kept/*/ | head -n 1)
+          grep -hF 'Analyzing code in ' "$named_run"/inspection-log/idea.log > "$RUNNER_TEMP/prepared-analysed.txt"
           grep -qF 'Analyzing code in …/app.py' "$RUNNER_TEMP/prepared-analysed.txt"
           grep -qF "Analyzing code in $INSPECT_PYTHON_HOME/prepared/ci-attached/app.py" "$RUNNER_TEMP/prepared-analysed.txt"
       - name: Inspect named and changed files, then the whole project with a backlog in an untouched file

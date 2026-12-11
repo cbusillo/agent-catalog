@@ -9,16 +9,20 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import watch as checks_watch
 from watch import Check, GitHubReadError, Pull, ReadAgainError, Snapshot, UnknownError, Watch
 
-RECORD = "READY_RECORD"
-FINAL_CHECK_SECONDS = 60
+RECORD: Final = "READY_RECORD"
+FINAL_CHECK_SECONDS: Final = 60
 
 
 class RefusedError(Exception):
+    pass
+
+
+class UnconfirmedPostError(UnknownError):
     pass
 
 
@@ -113,10 +117,15 @@ def read_again_in_full(watch: Watch, pull: Pull) -> tuple[dict[str, Any], Snapsh
 
 
 def final_reading(watch: Watch, pull: Pull) -> tuple[dict[str, Any], Snapshot | None]:
-    try:
-        return pull_request_now(watch, pull), checks_watch.snapshot(watch, pull)
-    except ReadAgainError:
-        return final_reading(watch, pull)
+    reading = None
+    while reading is None:
+        try:
+            # The state is read last, nearest the post, so a draft, close or conflict during the checks' reading is seen.
+            now = checks_watch.snapshot(watch, pull)
+            reading = pull_request_now(watch, pull), now
+        except ReadAgainError:
+            reading = None
+    return reading
 
 
 def require_still_ready(found: dict[str, Any], pull: Pull, head: str, base: str) -> None:
@@ -162,10 +171,41 @@ def handed_off(watch: Watch, pull: Pull) -> Outcome:
     if now != snap:
         message = f"the checks on {snap.head}, or what {snap.shown.base} requires, changed after they passed; run ready again"
         raise RefusedError(message)
+    posted = handoff_posted(watch, pull, snap.head)
+    say(f"ready: handed off {snap.head} at {posted}")
+    return Outcome("posted", snap.head, pull.url, posted)
+
+
+def handoff_posted(watch: Watch, pull: Pull, head: str) -> str:
     path = f"repos/{pull.repo}/issues/{pull.number}/comments"
-    posted = json.loads(gh("api", "--hostname", pull.host, "--method", "POST", "-f", f"body={ready_line(snap.head)}", path))
-    say(f"ready: handed off {snap.head} at {posted['html_url']}")
-    return Outcome("posted", snap.head, pull.url, posted["html_url"])
+    try:
+        return str(
+            json.loads(gh("api", "--hostname", pull.host, "--method", "POST", "-f", f"body={ready_line(head)}", path))["html_url"]
+        )
+    except (GitHubReadError, ValueError, KeyError, TypeError) as error:
+        failure = error
+    try:
+        shown = handoffs_shown(watch, pull, head)
+    except UnknownError as error:
+        message = (
+            f"GitHub did not confirm the handoff ({failure}), and its comments could not be read ({error}). "
+            f"Look for a handoff of {head} on {pull.url} before running ready again"
+        )
+        raise UnconfirmedPostError(message) from error
+    if not shown:
+        message = f"posting the handoff failed ({failure}), and the pull request's comments do not show it"
+        raise UnknownError(message)
+    return shown[-1]
+
+
+def handoffs_shown(watch: Watch, pull: Pull, head: str) -> list[str]:
+    pages = None
+    while pages is None:
+        try:
+            pages = watch.pages(f"repos/{pull.repo}/issues/{pull.number}/comments?per_page=100", pull)
+        except ReadAgainError:
+            pages = None
+    return [str(comment["html_url"]) for page in pages for comment in page if comment.get("body") == ready_line(head)]
 
 
 def refused_for_failed_checks(watch: Watch, url: str) -> Outcome:
@@ -191,7 +231,8 @@ def checked_and_handed_off(watch: Watch) -> Outcome:
 
 
 def unknown(head: str, url: str, error: UnknownError) -> Outcome:
-    say(f"ready: UNKNOWN on {head}: {error}. Nothing was handed off by this run; run ready again.")
+    after = "." if isinstance(error, UnconfirmedPostError) else ". Nothing was handed off by this run; run ready again."
+    say(f"ready: UNKNOWN on {head}: {error}{after}")
     return Outcome("unknown", head, url, reason=str(error))
 
 

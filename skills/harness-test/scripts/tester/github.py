@@ -11,10 +11,12 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Final, NamedTuple
 
+import httpx2 as httpx
 from dotenv import dotenv_values
 from githubkit import AppAuthStrategy, GitHub, Response
-from githubkit.exception import GitHubException, RequestFailed
-from githubkit.retry import RETRY_RATE_LIMIT
+from githubkit.exception import GitHubException, RequestError, RequestFailed
+from githubkit.retry import RETRY_RATE_LIMIT, RETRY_SERVER_ERROR, RetryChainDecision
+from githubkit.typing import RetryOption
 from githubkit.utils import UNSET
 from githubkit_schemas.latest import models, types  # pyright: ignore[reportMissingTypeStubs] a namespace package, so pyright skips its py.typed; the inline types resolve
 
@@ -38,6 +40,7 @@ ACTIVITY_PAGE: Final = 100
 COMPARED: Final = 250
 HOUR: Final = timedelta(hours=1)
 LAST_EDITED: Final = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on Comment { lastEditedAt } } }"
+DROPPED_CONNECTION_RETRIES: Final = 3
 
 
 class Item(NamedTuple):
@@ -67,13 +70,32 @@ def is_missing(error: RequestFailed) -> bool:
     return error.response.status_code == HTTPStatus.NOT_FOUND
 
 
+def is_dropped_connection(error: GitHubException) -> bool:
+    return isinstance(error, RequestError) and isinstance(error.__cause__, httpx.TransportError)
+
+
+def has_unknown_outcome(error: GitHubException) -> bool:
+    if isinstance(error, RequestFailed):
+        return error.response.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR
+    return is_dropped_connection(error)
+
+
+def retry_dropped_connection(error: GitHubException, retry_count: int) -> RetryOption:
+    if retry_count < DROPPED_CONNECTION_RETRIES and is_dropped_connection(error):
+        return RetryOption(do_retry=True, retry_after=timedelta(seconds=(retry_count + 1) ** 2))
+    return RetryOption(do_retry=False)
+
+
+READS_RETRIED: Final = RetryChainDecision(RETRY_RATE_LIMIT, RETRY_SERVER_ERROR, retry_dropped_connection)
+
+
 def decoded(content: models.ContentFile) -> str:
     return base64.b64decode(content.content).decode()
 
 
 def marked_default_branch(full_name: str) -> str:
     owner, name = full_name.split("/")
-    public = GitHub()
+    public = GitHub(auto_retry=READS_RETRIED)
     refusal = f"{full_name} is not a tester repository, so the tester refuses it: its default branch must hold a file "
     refusal += f"{TESTER_MARKER} whose only line is {full_name}, readable without signing in."
     try:
@@ -250,7 +272,7 @@ class Repository:
         self.owner, self.name = full_name.split("/")
         self.base = base
         self.bot_login = installation.bot_login
-        self.github = GitHub(installation.token)
+        self.github = GitHub(installation.token, auto_retry=READS_RETRIED)
         self.retried_only_when_refused = GitHub(installation.token, auto_retry=RETRY_RATE_LIMIT)
         self.reservation: Reservation | None = None
 
@@ -440,14 +462,20 @@ class Repository:
 
     def close_pull_request(self, number: int) -> None:
         self.count_writes(1, f"close #{number}", cleanup=True)
-        self.github.rest.pulls.update(self.owner, self.name, number, state="closed")
+        try:
+            self.retried_only_when_refused.rest.pulls.update(self.owner, self.name, number, state="closed")
+        except GitHubException as error:
+            if not has_unknown_outcome(error) or self.state(number)[0]:
+                raise
 
     def delete_branch(self, branch: str) -> None:
         self.count_writes(1, f"delete branch {branch}", cleanup=True)
         try:
-            self.github.rest.git.delete_ref(self.owner, self.name, f"heads/{branch}")
-        except RequestFailed as error:
-            if not is_missing(error):
+            self.retried_only_when_refused.rest.git.delete_ref(self.owner, self.name, f"heads/{branch}")
+        except GitHubException as error:
+            if isinstance(error, RequestFailed) and is_missing(error):
+                return
+            if not has_unknown_outcome(error) or self.branch_head(branch) is not None:
                 raise
 
     def closed_at(self, number: int) -> datetime | None:

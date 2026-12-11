@@ -1,12 +1,17 @@
+import argparse
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
+import ready as ready_module
 from test_checks_watch_script import GREEN, NEW, PULL, RED, REQUIRE_DEPLOY, STAND_IN_GH, phases
+from watch import Pull, Required, Shown, Snapshot, Watch
 
 READY = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts" / "ready.py"
 PERSON = {
@@ -178,3 +183,70 @@ def test_ready_records_the_failed_check_when_its_log_cannot_be_read(tmp_path: Pa
 
     assert (code, bodies) == (1, [])
     assert (recorded["decision"], recorded["failed_checks"]) == ("refused", ["slow"])
+
+
+READY_PULL = Pull(5, "github.com", "owner/tester", "owner/tester", "t/run", str(PULL["url"]))
+PASSED = Snapshot(Shown(NEW, "main"), Required(), (), combined_pending=False, queued=())
+
+
+def ready_watch(monkeypatch: pytest.MonkeyPatch, posts: list[str], answer_to_post: str) -> Watch:
+    def gh(*arguments: str) -> str:
+        posts.append(arguments[-1])
+        return answer_to_post
+
+    def no_unpushed_work(_pull: Pull, _head: str) -> bool:
+        return False
+
+    monkeypatch.setattr(ready_module, "gh", gh)
+    monkeypatch.setattr(ready_module, "holds_unpushed_work_for", no_unpushed_work)
+    options = argparse.Namespace(timeout="30s", interval=0, fail_fast=False, required=False)
+    reading = Watch(options, time.monotonic() + 30)
+    reading.last = PASSED
+    return reading
+
+
+def test_ready_sees_a_draft_made_while_it_read_the_checks_one_last_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    posts: list[str] = []
+    reading = ready_watch(monkeypatch, posts, json.dumps({"html_url": f"{PULL['url']}#issuecomment-1"}))
+    drafted: list[bool] = []
+
+    def checks_read_while_drafted(_watch: Watch, _pull: Pull) -> Snapshot:
+        drafted.append(True)
+        return PASSED
+
+    def state(_watch: Watch, _pull: Pull) -> dict[str, Any]:
+        return {"number": 5} | OPEN | {"isDraft": bool(drafted)}
+
+    monkeypatch.setattr(ready_module.checks_watch, "snapshot", checks_read_while_drafted)
+    monkeypatch.setattr(ready_module, "pull_request_now", state)
+
+    with pytest.raises(ready_module.RefusedError, match="is a draft"):
+        ready_module.handed_off(reading, READY_PULL)
+    assert posts == []
+
+
+@pytest.mark.parametrize("answer", ['{"html_url": "https://github.com/owner', "null"], ids=["cut short", "null"])
+def test_ready_reads_back_a_handoff_github_posted_without_a_readable_answer(monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
+    posts: list[str] = []
+    reading = ready_watch(monkeypatch, posts, answer)
+    posted = f"{PULL['url']}#issuecomment-7"
+    comments = [[{"html_url": posted, "body": ready_module.ready_line(NEW)}]]
+
+    def still_passed(_watch: Watch, _pull: Pull) -> Snapshot:
+        return PASSED
+
+    def state(_watch: Watch, _pull: Pull) -> dict[str, Any]:
+        return {"number": 5} | OPEN
+
+    def comment_pages(*arguments: str, within: float | None = None) -> str:
+        assert arguments[-1].startswith("repos/owner/tester/issues/5/comments")
+        assert within is None
+        return json.dumps(comments)
+
+    monkeypatch.setattr(ready_module.checks_watch, "snapshot", still_passed)
+    monkeypatch.setattr(ready_module, "pull_request_now", state)
+    monkeypatch.setattr(reading, "gh_once", comment_pages)
+
+    outcome = ready_module.handed_off(reading, READY_PULL)
+
+    assert (outcome.decision, outcome.comment, len(posts)) == ("posted", posted, 1)

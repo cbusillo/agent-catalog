@@ -11,28 +11,28 @@ import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, Final, TypeGuard
 
 import tree_sitter_bash
 from tree_sitter import Language, Node, Parser
 
-RECORD = "CHECKS_WATCH_BLOCKER_RECORD"
-PARSER = Parser(Language(tree_sitter_bash.language()))
-SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
-FETCHERS = frozenset({"curl", "wget", "http", "https"})
-WRAPPERS = frozenset({"timeout", "env", "nohup", "nice", "time", "command", "exec", "xargs", "stdbuf", "watch"})
-PROGRAMS = WRAPPERS | SHELLS | FETCHERS | {"gh", "sleep", "eval"}
-LOOPS = frozenset({"while_statement", "for_statement", "c_style_for_statement"})
-PULL_REQUEST_READS = frozenset({"view", "checks", "status", "list"})
-HELP = frozenset({"--help", "-h", "help"})
-PULL_REQUEST_ENDPOINT = re.compile(
+RECORD: Final = "CHECKS_WATCH_BLOCKER_RECORD"
+PARSER: Final = Parser(Language(tree_sitter_bash.language()))
+SHELLS: Final = frozenset({"bash", "sh", "zsh", "dash"})
+FETCHERS: Final = frozenset({"curl", "wget", "http", "https"})
+WRAPPERS: Final = frozenset({"timeout", "env", "nohup", "nice", "time", "command", "exec", "xargs", "stdbuf", "watch"})
+PROGRAMS: Final = WRAPPERS | SHELLS | FETCHERS | {"gh", "sleep", "eval"}
+LOOPS: Final = frozenset({"while_statement", "for_statement", "c_style_for_statement"})
+PULL_REQUEST_READS: Final = frozenset({"view", "checks", "status", "list"})
+HELP: Final = frozenset({"--help", "-h", "help"})
+PULL_REQUEST_ENDPOINT: Final = re.compile(
     r"(?:^|/)repos/[^/?#]+/[^/?#]+/"
     r"(?:pulls|check-runs|check-suites|statuses|commits/[^/?#]+/(?:check-runs|check-suites|status|statuses))(?:[/?#]|$)"
 )
-READ_OPTIONS_WITH_A_VALUE = frozenset("adinNptu")
-EXCLUSIVE_ARMS = frozenset({"elif_clause", "else_clause"})
-GRAPHQL_READ = re.compile(r"pullRequest|statusCheckRollup|checkSuites|checkRuns")
-SHELL_SCRIPT_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
+READ_OPTIONS_WITH_A_VALUE: Final = frozenset("adinNptu")
+EXCLUSIVE_ARMS: Final = frozenset({"elif_clause", "else_clause"})
+GRAPHQL_READ: Final = re.compile(r"pullRequest|statusCheckRollup|checkSuites|checkRuns")
+SHELL_SCRIPT_FLAG: Final = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 
 
 @dataclass(frozen=True)

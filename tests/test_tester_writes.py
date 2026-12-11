@@ -1,6 +1,8 @@
 import fcntl
 import json
 import os
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -52,6 +54,85 @@ def offline_repository(monkeypatch: pytest.MonkeyPatch, log: Path, sent: list[ht
 
     monkeypatch.setattr(github_module, "GitHub", offline)
     return Repository("owner/tester", INSTALLATION, "main", log)
+
+
+def repository_answering(
+    monkeypatch: pytest.MonkeyPatch, log: Path, answer: Callable[[httpx.Request], httpx.Response]
+) -> Repository:
+    def offline(token: str, *, auto_retry: RetryDecisionFunc | bool = True) -> GitHub[TokenAuthStrategy]:
+        return GitHub(TokenAuthStrategy(token), auto_retry=auto_retry, http_cache=False, transport=httpx.MockTransport(answer))
+
+    def no_wait(_seconds: float) -> None:
+        pass
+
+    monkeypatch.setattr(github_module, "GitHub", offline)
+    monkeypatch.setattr(time, "sleep", no_wait)
+    return Repository("owner/tester", INSTALLATION, "main", log)
+
+
+def dropped_first(
+    sent: list[httpx.Request], then: Callable[[httpx.Request], httpx.Response]
+) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if len(sent) == 1:
+            message = "Server disconnected without sending a response."
+            raise httpx.RemoteProtocolError(message, request=request)
+        return then(request)
+
+    return answer
+
+
+def a_branch_at(sha: str) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        ref = {"ref": "refs/heads/t/run", "node_id": "n", "url": "https://example.invalid/ref"}
+        target = {"type": "commit", "sha": sha, "url": "https://example.invalid/commit"}
+        return httpx.Response(200, json=ref | {"object": target}, request=request)
+
+    return answer
+
+
+def not_found(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(404, json={"message": "Not Found"}, request=request)
+
+
+def test_a_read_github_drops_the_connection_on_is_read_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[httpx.Request] = []
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", dropped_first(sent, a_branch_at(BASE)))
+
+    assert repo.branch_head("t/run") == BASE
+    assert [request.method for request in sent] == ["GET", "GET"]
+
+
+def test_a_write_github_drops_the_connection_on_is_never_sent_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[httpx.Request] = []
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", dropped_first(sent, not_found))
+
+    with pytest.raises(GitHubException):
+        repo.comment(3, "A comment.")
+    assert [request.method for request in sent] == ["POST"]
+
+
+def test_a_branch_delete_with_no_answer_is_read_back_and_done_once_the_branch_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[httpx.Request] = []
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", dropped_first(sent, not_found))
+
+    repo.delete_branch("t/run")
+
+    assert [request.method for request in sent] == ["DELETE", "GET"]
+
+
+def test_a_branch_delete_with_no_answer_still_fails_when_the_branch_is_still_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[httpx.Request] = []
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", dropped_first(sent, a_branch_at(BASE)))
+
+    with pytest.raises(GitHubException):
+        repo.delete_branch("t/run")
+    assert [request.method for request in sent] == ["DELETE", "GET"]
 
 
 def test_a_write_past_the_budget_is_refused_before_it_is_sent_but_cleanup_still_goes_out(
