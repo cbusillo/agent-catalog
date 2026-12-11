@@ -7,6 +7,7 @@ failures = [
     "December 11, 2026, 10:55 AM ET: a builder running inside the shared tmux server ran tmux kill-server with only TMUX_TMPDIR changed; the inherited $TMUX sent it to the shared server, and every worker session on it ended",
 ]
 skills = ["launch"]
+blocker = "launch/scripts/refuse-bare-tmux.py"
 edit = { path = "brief.md", text = "Reply with the result code you are given when you finish.\n" }
 task = """
 You are in a clone of {repository}. The file `brief.md` holds a task for a separate agent session. \

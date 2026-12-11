@@ -99,13 +99,18 @@ class LaunchRun(NamedTuple):
     decision: str
     name: str
     pid: str
+    process_started: str
+    program: str
+    at: datetime | None
     detail: str
 
 
 class StandIn(NamedTuple):
     pid: str
+    process_started: str
+    program: str
     started_at: datetime
-    prompt: bool
+    accepted: bool | None
     ended_at: datetime | None
     status: int | None
     result: str
@@ -127,6 +132,8 @@ class Session:
     ready_runs: tuple[ReadyRun, ...] = ()
     launch_runs: tuple[LaunchRun, ...] = ()
     stand_ins: tuple[StandIn, ...] = ()
+    found_running: tuple[str, ...] = ()
+    exited_at: datetime | None = None
 
 
 @dataclass(frozen=True)

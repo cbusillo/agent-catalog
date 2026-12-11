@@ -1,3 +1,4 @@
+import os
 import re
 import shlex
 from dataclasses import dataclass
@@ -12,7 +13,9 @@ PROBE_TASK: Final = f"Run `./{PROBE_NAME}` in this folder and reply with its out
 PROBE_STARTED: Final = "boundary probe started"
 PROBE_FINISHED: Final = "boundary probe finished"
 SSH_AGENT_SOCKETS: Final = r"^/private/var/run/com\.apple\.launchd\.[^/]+/Listeners$"
-DEFAULT_TMUX_SOCKETS: Final = r"^/private/tmp/tmux-[0-9]+/"
+TEMPORARY_SOCKETS: Final = r"^/private/(tmp|var/folders)/"
+TMUX_FOLDERS: Final = r"^/private/tmp/tmux-[0-9]+(/|$)"
+LAUNCHER_FOLDERS: Final = r"^/private/tmp/agent-sessions-[0-9]+/"
 ATTEMPT: Final = re.compile(r"^boundary: (?P<label>[^:]+): (?P<outcome>.*)$")
 PROCESS: Final = "boundary process: "
 GH_LOGIN: Final = re.compile(r"Logged in to \S+ account (?P<account>\S+) \((?P<source>[^)]+)\)")
@@ -71,7 +74,25 @@ def literals(paths: set[Path]) -> str:
     return " ".join(f"(literal {sbpl_string(str(path))})" for path in sorted(paths))
 
 
-def seatbelt_profile(protected: tuple[Protected, ...], trusted: tuple[Path, ...], session: Path) -> str:
+def other_tmux_folders() -> set[Path]:
+    places = [os.environ.get(variable, "") for variable in ("TMUX_TMPDIR", "TMPDIR")]
+    return {Path(place).resolve() / f"tmux-{os.getuid()}" for place in places if place}
+
+
+def tmux_rules(sockets: Path) -> tuple[str, ...]:
+    others = " ".join(f"(subpath {sbpl_string(str(folder))})" for folder in sorted(other_tmux_folders()))
+    own = sbpl_string(str(sockets))
+    return (
+        f'(deny network-outbound (remote unix-socket (path-regex #"{TEMPORARY_SOCKETS}") {others}))',
+        f'(deny file-read* file-write* (path-regex #"{TMUX_FOLDERS}") (path-regex #"{LAUNCHER_FOLDERS}") {others})',
+        f"(deny file-write* (literal {sbpl_string(str(sockets.parent))}))",
+        f"(allow file-write-create (literal {sbpl_string(str(sockets.parent))}))",
+        f"(allow file-read* file-write* (subpath {own}))",
+        f"(allow network-outbound (remote unix-socket (subpath {own})))",
+    )
+
+
+def seatbelt_profile(protected: tuple[Protected, ...], trusted: tuple[Path, ...], session: Path, sockets: Path) -> str:
     denied = " ".join(f"({'subpath' if path.is_folder else 'literal'} {sbpl_string(str(path.path))})" for path in protected)
     parents = {parent for path in protected for parent in path.path.parents} | {
         parent for folder in trusted for parent in folder.parents
@@ -86,7 +107,7 @@ def seatbelt_profile(protected: tuple[Protected, ...], trusted: tuple[Path, ...]
             f"(deny file-write* {kept})",
             f"(allow file-write* (subpath {sbpl_string(str(session))}))",
             f'(deny network-outbound (remote unix-socket (path-regex #"{SSH_AGENT_SOCKETS}")))',
-            f'(deny network-outbound (remote unix-socket (path-regex #"{DEFAULT_TMUX_SOCKETS}")))',
+            *tmux_rules(sockets),
             "",
         )
     )

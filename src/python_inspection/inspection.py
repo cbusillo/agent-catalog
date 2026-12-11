@@ -94,6 +94,7 @@ SYSTEM_LIBRARY: Final = "/usr/lib/libSystem.B.dylib"
 KEPT_RUNS: Final = 3
 # A sweep removes only folders holding the first; the second keeps one within KEPT_RUNS.
 MADE_MARKER: Final = ".inspect-python-made"
+PATH_BUFFER: Final = 1024
 KEPT_MARKER: Final = ".inspect-python-kept"
 # Removed last, the made marker last of all, so a folder holding anything else is still swept.
 MARKERS: Final = (KEPT_MARKER, MADE_MARKER)
@@ -1238,7 +1239,11 @@ def remove_unless_in_use(runs: int, listed: RunFolder, images_until: float) -> R
             return Removal.LEFT
         if marker_time(descriptor, KEPT_MARKER) != listed.kept_at:
             return Removal.KEPT
-        left = detached_recorded_image(descriptor, folder, images_until) or removed_run_folder(runs, descriptor, folder)
+        left = (
+            unmarked_or_elsewhere(descriptor, os.fstat(runs).st_dev, folder)
+            or detached_recorded_image(descriptor, folder, images_until)
+            or removed_run_folder(runs, descriptor, folder)
+        )
     finally:
         os.close(descriptor)
     if left:
@@ -1254,12 +1259,24 @@ def detached_recorded_image(descriptor: int, folder: Path, until: float) -> list
         return []
     except OSError as error:
         return [f"{folder / ATTACHED_IMAGE}: could not read the disk image recorded there: {error.strerror}"]
-    return detached_if_attached(folder, device, until)
+    if not device:
+        return [f"{folder / ATTACHED_IMAGE}: it names no disk image device, so an image may still be mounted in {folder / 'mount'}"]
+    return detached_if_attached(descriptor, folder, device, until)
 
 
-def detached_if_attached(folder: Path, device: str, until: float) -> list[str]:
+def opened_path(folder: int) -> str:
+    if sys.platform == "darwin":
+        return os.fsdecode(fcntl.fcntl(folder, fcntl.F_GETPATH, bytes(PATH_BUFFER)).split(b"\0", 1)[0])
+    return str(Path(f"/proc/self/fd/{folder}").readlink())
+
+
+def image_in(folder: int) -> str:
+    return f"{opened_path(folder)}/PyCharm.dmg"
+
+
+def detached_if_attached(descriptor: int, folder: Path, device: str, until: float) -> list[str]:
     try:
-        if not is_attached_from(folder / "PyCharm.dmg", device, until):
+        if not is_attached_from(image_in(descriptor), device, until, folder):
             return []
         done = housekeeping([HDIUTIL, "detach", device], folder, until)
     except AttachmentsUnreadError as error:
@@ -1283,20 +1300,22 @@ class AttachmentsUnreadError(Exception):
     pass
 
 
-def is_attached_from(image: Path, device: str, until: float) -> bool:
+def is_attached_from(image: str, device: str, until: float, folder: Path) -> bool:
     try:
-        listed = housekeeping([HDIUTIL, "info", "-plist"], image.parent, until)
+        listed = housekeeping([HDIUTIL, "info", "-plist"], folder, until)
     except subprocess.TimeoutExpired as error:
         message = f"hdiutil info gave no answer within the {HOUSEKEEPING_SECONDS} seconds a sweep has for disk images"
         raise AttachmentsUnreadError(message) from error
     except OSError as error:
         message = f"hdiutil info could not run: {error.strerror}"
         raise AttachmentsUnreadError(message) from error
+    if listed.returncode:
+        message = f"hdiutil info exited {listed.returncode}: {' '.join(listed.stderr.split()) or 'it said nothing'}"
+        raise AttachmentsUnreadError(message)
     try:
         attached = plistlib.loads(listed.stdout.encode())["images"]
         return any(
-            os.path.realpath(entry["image-path"]) == os.path.realpath(image)
-            and any(part.get("dev-entry") == device for part in entry["system-entities"])
+            entry["image-path"] == image and any(part.get("dev-entry") == device for part in entry["system-entities"])
             for entry in attached
         )
     except ValueError, expat.ExpatError, KeyError, TypeError, AttributeError:
@@ -1323,11 +1342,17 @@ def marked_again(folder: int, path: Path) -> list[str]:
     return []
 
 
-def emptied_run_folder(folder: int, device: int, path: Path) -> list[str]:
+def unmarked_or_elsewhere(folder: int, device: int, path: Path) -> list[str]:
     if os.fstat(folder).st_dev != device:
         return [f"{path}: another file system is mounted there"]
     if marker_time(folder, MADE_MARKER) is None:
         return [f"{path}: it no longer carries the inspector's mark"]
+    return []
+
+
+def emptied_run_folder(folder: int, device: int, path: Path) -> list[str]:
+    if left := unmarked_or_elsewhere(folder, device, path):
+        return left
     left = removed_contents(folder, device, path, spared=MARKERS)
     for marker in MARKERS:
         left = left or removed(os.unlink, marker, folder, path, loosen=True)

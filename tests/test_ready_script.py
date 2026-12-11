@@ -201,7 +201,7 @@ READY_PULL = Pull(5, "github.com", "owner/tester", "owner/tester", "t/run", str(
 PASSED = Snapshot(Shown(NEW, "main"), Required(), (), combined_pending=False, queued=())
 
 
-def ready_watch(monkeypatch: pytest.MonkeyPatch, posts: list[str], answer_to_post: str | None) -> Watch:
+def ready_watch(monkeypatch: pytest.MonkeyPatch, posts: list[str], answer_to_post: str | None, interval: int = 0) -> Watch:
     def gh(*arguments: str, timeout: float, stdin: str | None) -> str:
         assert stdin is not None
         posts.append(json.loads(stdin)["body"])
@@ -214,7 +214,7 @@ def ready_watch(monkeypatch: pytest.MonkeyPatch, posts: list[str], answer_to_pos
 
     monkeypatch.setattr(ready_module.subprocess, "run", gh_with_timeout(gh))
     monkeypatch.setattr(ready_module, "holds_unpushed_work_for", no_unpushed_work)
-    options = argparse.Namespace(timeout="30s", interval=0, fail_fast=False, required=False)
+    options = argparse.Namespace(timeout="30s", interval=interval, fail_fast=False, required=False)
     reading = Watch(options, time.monotonic() + 30)
     reading.last = PASSED
     return reading
@@ -270,9 +270,11 @@ def handed_off_after_an_unconfirmed_post(
     answer_to_post: str | None,
     shown: Callable[[str], list[dict[str, object]]],
     shown_from_read: int = 0,
+    interval: int = 0,
 ) -> tuple[list[str], ready_module.Outcome | Exception]:
     posts: list[str] = []
-    reading = ready_watch(monkeypatch, posts, answer_to_post)
+    reading = ready_watch(monkeypatch, posts, answer_to_post, interval)
+    monkeypatch.setattr(ready_module, "LISTING_RETRY_SECONDS", 0)
     listings: list[str] = []
 
     def still_passed(_watch: Watch, _pull: Pull) -> Snapshot:
@@ -419,11 +421,16 @@ def test_ready_credits_its_handoff_whatever_time_github_stamped_on_it(monkeypatc
     assert (outcome.comment, len(posts)) == (f"{PULL['url']}#issuecomment-3", 1)
 
 
+@pytest.mark.parametrize("interval", [0, 60], ids=["no interval", "a minute's interval"])
 def test_ready_reads_the_comments_again_within_its_minute_while_github_has_not_listed_its_handoff_yet(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, interval: int
 ) -> None:
     posts, outcome = handed_off_after_an_unconfirmed_post(
-        monkeypatch, "null", lambda posted: [comment(7, posted)], shown_from_read=READS_IN_THE_READBACKS_MINUTE - 1
+        monkeypatch,
+        "null",
+        lambda posted: [comment(7, posted)],
+        shown_from_read=READS_IN_THE_READBACKS_MINUTE - 1,
+        interval=interval,
     )
 
     assert isinstance(outcome, ready_module.Outcome)

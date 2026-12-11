@@ -4402,11 +4402,18 @@ case $url in
 esac
 """
 FAKE_DISK_IMAGES = """#!/bin/bash
-# Stands in for hdiutil. Attaching copies the prepared app into the mount point and answers that /dev/disk99 holds it;
-# info lists the images in attached.plist; detach records the device it was given, and fails while busy exists.
+# Stands in for hdiutil. Attaching copies the prepared app into the mount point, lists the image as attached at its real path
+# and answers that /dev/disk99 holds it; info lists the images in attached.plist; detach records the device it was given,
+# and fails while busy exists. With unlisted, an attach is not listed; with info-fails, info lists and then exits 1.
 case $1 in
-    attach) ditto {app} "${{@: -3:1}}/PyCharm.app" && cat {tools}/attach.plist ;;
-    info) cat {tools}/attached.plist ;;
+    attach)
+        ditto {app} "${{@: -3:1}}/PyCharm.app" && cat {tools}/attach.plist
+        [[ -e {tools}/unlisted ]] && exit 0
+        image="<key>image-path</key><string>$(pwd -P)/${{@: -1}}</string>"
+        entity='<key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk99</string></dict></array>'
+        printf '<plist version="1.0"><dict><key>images</key><array><dict>%s%s</dict></array></dict></plist>' "$image" "$entity" \
+            >{tools}/attached.plist ;;
+    info) cat {tools}/attached.plist && [[ ! -e {tools}/info-fails ]] ;;
     detach)
         echo "$2" >>{tools}/detached
         [[ ! -e {tools}/busy ]] || {{ echo "hdiutil: couldn't unmount: Resource busy" >&2; exit 16; }} ;;
@@ -4487,6 +4494,18 @@ def test_staging_an_earlier_installer_left_unmarked_neither_blocks_a_new_build_n
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
+def test_the_installer_detaches_only_a_disk_image_hdiutil_lists_as_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    downloadable_pycharm(tmp_path, monkeypatch)
+    (tmp_path / "tools" / "unlisted").touch()
+
+    with inspection.exclusive_setup() as setup:
+        inspection.install_pinned_inspector(setup)
+
+    assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
+    assert detached(tmp_path / "tools") == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
 def test_a_failed_download_answers_unknown_and_leaves_no_staging_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = downloadable_pycharm(tmp_path, monkeypatch)
     (tmp_path / "offline").touch()
@@ -4528,6 +4547,58 @@ def test_a_sweep_detaches_the_disk_image_an_abandoned_install_recorded_before_re
 
     assert detached(tools) == ["/dev/disk99"]
     assert not staging.exists()
+
+
+def test_a_failed_hdiutil_info_never_reads_as_no_image_attached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    (tools / "info-fails").touch()
+
+    inspection.sweep_before_a_run()
+
+    assert detached(tools) == []
+    assert (staging / inspection.ATTACHED_IMAGE).is_file()
+
+
+def test_an_empty_disk_image_record_is_never_acted_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch, device="")
+    say_attached(tools, {str(staging / "PyCharm.dmg"): ""})
+
+    inspection.sweep_before_a_run()
+
+    assert detached(tools) == []
+    assert (staging / inspection.ATTACHED_IMAGE).is_file()
+
+
+def test_a_folder_that_lost_the_inspectors_mark_after_the_listing_detaches_no_image_it_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    say_attached(tools, {str(staging / "PyCharm.dmg"): "/dev/disk99"})
+    read_marker = inspection.marker_time
+
+    def mark_lost_once_opened(folder: int, marker: str) -> float | None:
+        if marker == inspection.KEPT_MARKER and (staging / inspection.MADE_MARKER).exists():
+            (staging / inspection.MADE_MARKER).unlink()
+        return read_marker(folder, marker)
+
+    monkeypatch.setattr(inspection, "marker_time", mark_lost_once_opened)
+    inspection.sweep_before_a_run()
+
+    assert detached(tools) == []
+    assert staging.is_dir()
+
+
+def test_a_disk_image_reached_through_a_link_in_the_folder_is_not_detached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    elsewhere = tmp_path / "elsewhere.dmg"
+    elsewhere.write_bytes(b"another disk image")
+    (staging / "PyCharm.dmg").unlink()
+    (staging / "PyCharm.dmg").symlink_to(elsewhere)
+    say_attached(tools, {str(elsewhere.resolve()): "/dev/disk99"})
+
+    inspection.sweep_before_a_run()
+
+    assert detached(tools) == []
 
 
 def test_a_recorded_disk_image_that_will_not_detach_keeps_its_folder_and_is_named_by_every_sweep(

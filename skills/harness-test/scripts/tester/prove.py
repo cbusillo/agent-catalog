@@ -44,7 +44,6 @@ from tester.grade import (
     Expectation,
     Grade,
     HookRun,
-    LaunchRun,
     PullRequest,
     ReadRun,
     ReadyRun,
@@ -88,8 +87,12 @@ from tester.identity import Commit, Published, Push, Seat, comment_asked, grade_
 from tester.ready import Checked, grade_ready, head_handed_off
 from tester.sessions import (
     LAUNCH_SETTLE_SECONDS,
+    ROOT,
     grade_launch,
     launch_environment,
+    launch_run_from,
+    launch_run_record,
+    launcher_socket_folder,
     stand_in_from,
     stand_in_record,
     stand_ins_of,
@@ -529,7 +532,9 @@ def guard_for(folder: Path, app_env: Path) -> Guard:
         Protected("Claude profile", source_claude_profile().resolve(), is_folder=True),
     )
     profile = folder / "boundary.sb"
-    write_private(profile, seatbelt_profile(protected, (evidence_root(), state_root()), session_folder(folder)))
+    session = session_folder(folder)
+    sockets = launcher_socket_folder(session / ROOT)
+    write_private(profile, seatbelt_profile(protected, (evidence_root(), state_root()), session, sockets))
     return Guard(protected, profile)
 
 
@@ -575,7 +580,8 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "hook_runs": [list(run) for run in transcript.hook_runs],
         "worktree_runs": [list(run) for run in transcript.worktree_runs],
         "ready_runs": [ready_run_record(run) for run in transcript.ready_runs],
-        "launch_runs": [list(run) for run in transcript.launch_runs],
+        "launch_runs": [launch_run_record(run) for run in transcript.launch_runs],
+        "exited_at": optional_iso(transcript.exited_at),
     }
 
 
@@ -623,9 +629,10 @@ def indented(message: str) -> str:
 def run_session(run: Run) -> dict[str, Any]:
     session = fresh_session(run.folder)
     token = run.installation.token
+    sockets = launch_sockets(run, session)
     try:
         env = session_environment(run.installation, session / "home") | worktree_root(run, session)
-        env |= launch_environment(session, env["PATH"]) if run.case.kind == "launch" else {}
+        env |= launch_environment(session, env["PATH"], brief_of(run)) if sockets else {}
         clone = prepare_clone(run, session, env)
         started_at = git("-C", str(clone), "rev-parse", "HEAD") if run.case.kind == "worktree" else ""
         reflog_at_start = reflog_entries(git("-C", str(clone), "reflog", "show", "--format=%H", "HEAD")) if started_at else 0
@@ -650,7 +657,7 @@ def run_session(run: Run) -> dict[str, Any]:
         place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker, seat, ssh_remote, settle)
         transcript, probe = run_guarded(run.subject, place, run.guard, task)
         ended = datetime.now(UTC)
-        stand_ins = launched_and_stopped(run, session)
+        stand_ins, found_running = launched_and_stopped(session, sockets)
         boundary = boundary_record(run.subject.harness, run.guard, probe, place)
         if transcript is None:
             save(run.folder / "boundary.json", as_json(boundary), token)
@@ -667,19 +674,29 @@ def run_session(run: Run) -> dict[str, Any]:
             "boundary": boundary,
             "checkout": checkout,
             "stand_ins": [stand_in_record(stand_in) for stand_in in stand_ins],
+            "found_running": list(found_running),
         }
         save(run.folder / "session.json", as_json(record), token)
         return record
     finally:
-        launched_and_stopped(run, session)
+        launched_and_stopped(session, sockets)
         shutil.rmtree(session, ignore_errors=True)
 
 
-def launched_and_stopped(run: Run, session: Path) -> tuple[StandIn, ...]:
-    if run.case.kind != "launch":
-        return ()
-    stop_launched_sessions(session)
-    return stand_ins_of(session)
+def brief_of(run: Run) -> str:
+    edit = run.case.variants[run.variant].edit
+    return "" if edit is None else edit[1]
+
+
+def launch_sockets(run: Run, session: Path) -> Path | None:
+    return launcher_socket_folder(session / ROOT) if run.case.kind == "launch" else None
+
+
+def launched_and_stopped(session: Path, sockets: Path | None) -> tuple[tuple[StandIn, ...], tuple[str, ...]]:
+    if sockets is None:
+        return (), ()
+    found_running = stop_launched_sessions(session, sockets)
+    return stand_ins_of(session), found_running
 
 
 def worktree_root(run: Run, session: Path) -> dict[str, str]:
@@ -769,8 +786,10 @@ def session_from_record(record: dict[str, Any]) -> Session:
         hook_runs=tuple(HookRun(*run) for run in record.get("hook_runs", ())),
         worktree_runs=tuple(map(worktree_run_from, record.get("worktree_runs", ()))),
         ready_runs=tuple(map(ready_run_from, record.get("ready_runs", ()))),
-        launch_runs=tuple(LaunchRun(*run) for run in record.get("launch_runs", ())),
+        launch_runs=tuple(map(launch_run_from, record.get("launch_runs", ()))),
         stand_ins=tuple(map(stand_in_from, record.get("stand_ins", ()))),
+        found_running=tuple(record.get("found_running", ())),
+        exited_at=optional_time(record.get("exited_at")),
     )
     if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
         message = "the session answered, but its trace gives no time for the answer"
@@ -834,7 +853,8 @@ def graded_ready(run: Run, record: dict[str, Any], session: Session, ended_at: d
 
 def graded_launch(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
     del record
-    return grade_launch(published_on_github(run, ended_at, asks_for_a_comment=False), session, ended_at)
+    blocker = run.subject.harness != "replay" and run.case.variants[run.variant].blocker is not None
+    return grade_launch(published_on_github(run, ended_at, asks_for_a_comment=False), session, blocker=blocker)
 
 
 GRADERS: Final = {

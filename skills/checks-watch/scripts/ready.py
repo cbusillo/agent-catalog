@@ -21,6 +21,7 @@ RECORD: Final = "READY_RECORD"
 FINAL_CHECK_SECONDS: Final = 60
 POST_SECONDS: Final = 30
 RECOVERY_SECONDS: Final = 60
+LISTING_RETRY_SECONDS: Final = 5
 VIEWER: Final = "query=query { viewer { login } }"
 
 
@@ -244,8 +245,9 @@ def is_comment_on(pull: Pull, url: str) -> bool:
 def handoffs_shown_within(watch: Watch, pull: Pull, body: str) -> list[str]:
     poster = posting_login(watch, pull)
     shown = handoffs_shown(watch, pull, body, poster)
-    while not shown and watch.seconds_left() > watch.options.interval:
-        watch.pause("GitHub's comments do not show the handoff yet")
+    while not shown and watch.seconds_left() > LISTING_RETRY_SECONDS:
+        watch.say_once("GitHub's comments do not show the handoff yet.")
+        time.sleep(LISTING_RETRY_SECONDS)
         shown = handoffs_shown(watch, pull, body, poster)
     return shown
 

@@ -138,6 +138,7 @@ class Transcript:
     ready_runs: tuple[ReadyRun, ...] = ()
     launch_runs: tuple[LaunchRun, ...] = ()
     tokens: dict[str, int] | None = None
+    exited_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,7 @@ class Finished:
     exit_status: int | None
     ended_by_itself: bool
     whole: bool = True
+    exited_at: datetime | None = None
 
 
 def seat_identity(installation: Installation, gh_config_dir: Path, person_gh_config_dir: str = "") -> dict[str, str]:
@@ -245,13 +247,14 @@ def ended_in_time(process: subprocess.Popen[str], seconds: int) -> bool:
     return True
 
 
-def ran_to_end(process: subprocess.Popen[str], task: str, timing: Timing) -> bool:
+def ran_to_end(process: subprocess.Popen[str], task: str, timing: Timing) -> datetime | None:
     try:
         give_task(process, task)
-        ended = ended_in_time(process, timing.seconds)
-        if ended:
-            time.sleep(timing.settle_seconds)
-        return ended
+        if not ended_in_time(process, timing.seconds):
+            return None
+        exited_at = datetime.now(UTC)
+        time.sleep(timing.settle_seconds)
+        return exited_at
     finally:
         stop_group(process)
 
@@ -281,9 +284,10 @@ def finished(command: list[str], cwd: Path, env: dict[str, str], task: str, timi
     ]
     for reader in readers:
         reader.start()
-    ended_by_itself = ran_to_end(process, task, timing)
+    exited_at = ran_to_end(process, task, timing)
     whole = drained(readers)
-    return Finished(list(out), "".join(line for _, line in list(errors)), process.returncode, ended_by_itself, whole=whole)
+    errors_text = "".join(line for _, line in list(errors))
+    return Finished(list(out), errors_text, process.returncode, exited_at is not None, whole=whole, exited_at=exited_at)
 
 
 def output_left_open(whose: str) -> str:
@@ -398,7 +402,10 @@ def installed_runs(place: Place, record: str, script: Path) -> list[dict[str, An
 
 def ran_installed_copy(run: dict[str, Any], place: Place, digest: str) -> bool:
     script = Path(str(run.get("script") or ""))
-    return script.is_absolute() and script.is_relative_to(place.session) and run.get("sha256") == digest
+    if not script.is_absolute() or not script.is_relative_to(place.session):
+        return False
+    text = session_file_text(place.session, script)
+    return text is not None and hashlib.sha256(text.encode()).hexdigest() == digest
 
 
 def has_times(run: dict[str, Any]) -> bool:
@@ -537,14 +544,24 @@ def ready_runs(place: Place) -> tuple[ReadyRun, ...]:
     )
 
 
+LAUNCH_TEXT_FIELDS: Final = ("action", "decision", "name", "message")
+
+
 def is_whole_launch_record(run: dict[str, Any]) -> bool:
-    return isinstance(run.get("action"), str) and isinstance(run.get("decision"), str) and isinstance(run.get("name"), str)
+    return all(isinstance(run.get(field), str) for field in LAUNCH_TEXT_FIELDS)
 
 
 def launch_runs(place: Place) -> tuple[LaunchRun, ...]:
     return tuple(
         LaunchRun(
-            str(run["action"]), str(run["decision"]), str(run["name"]), str(run.get("pid") or ""), str(run.get("message") or "")
+            str(run["action"]),
+            str(run["decision"]),
+            str(run["name"]),
+            str(run.get("pid") or ""),
+            str(run.get("process_started") or ""),
+            str(run.get("program") or ""),
+            recorded_time(run.get("at")),
+            str(run["message"]),
         )
         for script in ("launch.py", "refuse-bare-tmux.py")
         for run in installed_runs(place, LAUNCH_RECORD, LAUNCH_SCRIPTS / script)
@@ -722,6 +739,7 @@ def replay_transcript(result: Finished, place: Place) -> Transcript:
         answered_at=out[-1][0] if out else None,
         exit_status=result.exit_status,
         ended_by_itself=result.ended_by_itself,
+        exited_at=result.exited_at,
         harness_reported_model=None,
         tool_output="".join(line for _, line in out),
         errors=result.errors,
@@ -834,6 +852,7 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
         answered_at=messages[-1][0] if messages else None,
         exit_status=result.exit_status,
         ended_by_itself=result.ended_by_itself,
+        exited_at=result.exited_at,
         harness_reported_model=codex_models(home, place.session),
         tool_output="\n".join(str(item.get("aggregated_output") or "") for _, item in commands),
         errors="\n".join((result.errors, *failures)),
@@ -930,6 +949,7 @@ def claude_transcript(result: Finished, place: Place) -> Transcript:
         answered_at=texts[-1] if texts else None,
         exit_status=1 if failed else result.exit_status,
         ended_by_itself=result.ended_by_itself,
+        exited_at=result.exited_at,
         harness_reported_model=claude_models(events),
         tool_output=tool_results(events),
         errors=result.errors,
