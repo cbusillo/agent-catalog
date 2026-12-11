@@ -1562,15 +1562,14 @@ def test_a_build_another_home_inspects_with_is_kept_until_that_inspection_ends(
 def test_a_build_being_retired_cannot_be_taken_until_it_is_gone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_pycharm(tmp_path, monkeypatch, pinned=True)
     previous = copy_build(inspection.INSPECTOR_HOME / "ides", "1.0")
-    install = inspection.run_installer
+    retire = inspection.retire_build
     taken_during_retirement: list[bool] = []
 
-    def retire_while_another_home_tries_to_take_it(locks: tuple[int, ...], *options: str) -> subprocess.CompletedProcess[str]:
-        if options:
-            taken_during_retirement.append(not inspection.is_in_use(previous.parent))
-        return install(locks, *options)
+    def retire_while_another_home_tries_to_take_it(build: Path, runs: int) -> None:
+        taken_during_retirement.append(not inspection.is_in_use(previous.parent))
+        retire(build, runs)
 
-    monkeypatch.setattr(inspection, "run_installer", retire_while_another_home_tries_to_take_it)
+    monkeypatch.setattr(inspection, "retire_build", retire_while_another_home_tries_to_take_it)
 
     assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})).findings == []
     assert taken_during_retirement == [False]
@@ -1695,6 +1694,23 @@ def test_a_run_that_keeps_its_folder_removes_the_oldest_kept_one_as_it_finishes(
     assert oldest_first[0] not in left
 
 
+def test_a_setup_that_fails_keeps_no_more_than_the_capped_kept_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    oldest_first = kept_runs(inspection.INSPECTOR_HOME / "runs", inspection.KEPT_RUNS)
+
+    def failed_download(_adoption: object, _plugins: Path, _partial: Path) -> None:
+        message = "Could not install the PyCharm plugin under test"
+        raise InspectionUnknownError(message)
+
+    monkeypatch.setattr(inspection, "install_adopted_plugins", failed_download)
+    with pytest.raises(InspectionUnknownError, match="Could not install the PyCharm plugin under test"):
+        inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
+
+    left = run_folders(inspection.INSPECTOR_HOME)
+    assert len(left) == inspection.KEPT_RUNS
+    assert oldest_first[0] not in left
+
+
 def test_a_setup_that_fails_after_the_run_folder_exists_keeps_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
@@ -1761,40 +1777,139 @@ def test_a_link_on_the_homes_path_answers_unknown_naming_it_and_removes_nothing(
     assert elsewhere.is_dir()
 
 
-def test_a_folder_the_inspector_did_not_make_answers_unknown_naming_it_and_stays(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    install_fake_pycharm(tmp_path, monkeypatch)
-    foreign = inspection.INSPECTOR_HOME / "runs" / "someone-elses"
-    (foreign / "work").mkdir(parents=True)
-
-    with pytest.raises(InspectionUnknownError, match="holds someone-elses, which the inspector did not make"):
-        inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
-    assert (foreign / "work").is_dir()
-
-
-def test_a_sweep_never_enters_another_file_system_mounted_in_a_run_folder(
+def test_folders_from_before_the_mark_are_named_and_left_by_every_sweep_without_refusing_the_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
-    mounted = made_run_folder(inspection.INSPECTOR_HOME / "runs", "finished") / "mounted"
-    (mounted / "data").mkdir(parents=True)
-    mounted_inode = mounted.stat().st_ino
-    real_fstat = os.fstat
+    runs = inspection.INSPECTOR_HOME / "runs"
+    before_the_mark = runs / "tmp-from-an-older-version"
+    (before_the_mark / "project").mkdir(parents=True)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
 
-    def another_device_at_the_mount(descriptor: int) -> os.stat_result:
-        found = real_fstat(descriptor)
+    lint = inspection.ruff_findings
+
+    def unmarked_folder_appears_during_the_run(run: Run, settings: Path, checked: list[str]) -> list[Finding]:
+        (runs / "appeared-during-the-run").mkdir()
+        return lint(run, settings, checked)
+
+    monkeypatch.setattr(inspection, "ruff_findings", unmarked_folder_appears_during_the_run)
+
+    assert inspection.inspect_repository(repository).findings == []
+
+    said = [line for line in capsys.readouterr().err.splitlines() if "carry no inspector mark" in line]
+    assert [line.split(" in ")[0] for line in said] == [
+        "inspect-python: Leaving tmp-from-an-older-version",
+        "inspect-python: Leaving appeared-during-the-run, tmp-from-an-older-version",
+    ]
+    assert (before_the_mark / "project").is_dir()
+    assert (runs / "appeared-during-the-run").is_dir()
+
+
+def mount_another_device_at(mounted: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mounted_inode = mounted.stat().st_ino
+
+    def on_another_device(found: os.stat_result) -> os.stat_result:
         if found.st_ino != mounted_inode:
             return found
         fields = list(found)
         fields[2] += 1
         return os.stat_result(fields)
 
-    monkeypatch.setattr(inspection.os, "fstat", another_device_at_the_mount)
-    inspection.sweep_before_a_run()
+    real_fstat, real_lstat = os.fstat, os.lstat
+
+    def fstat(descriptor: int) -> os.stat_result:
+        return on_another_device(real_fstat(descriptor))
+
+    def lstat(path: str | Path, *, dir_fd: int | None = None) -> os.stat_result:
+        return on_another_device(real_lstat(path, dir_fd=dir_fd))
+
+    monkeypatch.setattr(inspection.os, "fstat", fstat)
+    monkeypatch.setattr(inspection.os, "lstat", lstat)
+
+
+def test_a_run_folder_whose_leftover_cannot_be_removed_keeps_its_mark_and_is_named_by_every_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    finished = made_run_folder(inspection.INSPECTOR_HOME / "runs", "finished")
+    (finished / inspection.KEPT_MARKER).touch()
+    mounted = finished / "mounted"
+    (mounted / "data").mkdir(parents=True)
+    mount_another_device_at(mounted, monkeypatch)
+    oldest_first = kept_runs(inspection.INSPECTOR_HOME / "runs", inspection.KEPT_RUNS)
+    os.utime(finished / inspection.KEPT_MARKER, (1, 1))
+
+    for _ in range(2):
+        inspection.sweep_before_a_run()
+        assert f"{mounted}: another file system is mounted there" in capsys.readouterr().err
 
     assert (mounted / "data").is_dir()
+    assert (finished / inspection.MADE_MARKER).is_file()
+    assert (finished / inspection.KEPT_MARKER).is_file()
+    assert sorted(run_folders(inspection.INSPECTOR_HOME)) == sorted([finished, *oldest_first])
+
+
+def test_a_sweep_never_acts_on_another_file_system_mounted_at_a_run_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    mounted = made_run_folder(inspection.INSPECTOR_HOME / "runs", "finished")
+    (mounted / "data").mkdir()
+    mount_another_device_at(mounted, monkeypatch)
+
+    inspection.sweep_before_a_run()
+
+    assert sorted(path.name for path in mounted.iterdir()) == [inspection.MADE_MARKER, "data"]
     assert f"{mounted}: another file system is mounted there" in capsys.readouterr().err
+
+
+def test_another_file_system_mounted_at_runs_answers_unknown_and_nothing_on_it_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    runs = inspection.INSPECTOR_HOME / "runs"
+    finished = made_run_folder(runs, "finished")
+    mount_another_device_at(runs, monkeypatch)
+
+    with pytest.raises(InspectionUnknownError, match=re.escape(f"{runs} is another file system mounted in the inspection home")):
+        inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
+    assert finished.is_dir()
+
+
+def test_a_build_with_another_file_system_mounted_inside_it_stays_in_place_and_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch, pinned=True)
+    previous = copy_build(inspection.INSPECTOR_HOME / "ides", "1.0")
+    mounted = previous / "Contents" / "mounted"
+    (mounted / "data").mkdir(parents=True)
+    mount_another_device_at(mounted, monkeypatch)
+
+    inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
+
+    assert (mounted / "data").is_dir()
+    assert run_folders(inspection.INSPECTOR_HOME) == []
+    assert f"Leaving PyCharm build 1.0 in place: another file system is mounted at {mounted}." in capsys.readouterr().err
+
+
+def test_a_folder_put_in_place_of_a_swept_one_after_the_listing_is_left_unless_it_carries_the_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    runs = inspection.INSPECTOR_HOME / "runs"
+    finished = made_run_folder(runs, "finished")
+    remove = inspection.remove_unless_in_use
+
+    def swapped_before_removal(descriptor: int, name: str) -> bool:
+        finished.rename(tmp_path / "moved-aside")
+        (finished / "someone-elses").mkdir(parents=True)
+        return remove(descriptor, name)
+
+    monkeypatch.setattr(inspection, "remove_unless_in_use", swapped_before_removal)
+    inspection.sweep_before_a_run()
+
+    assert (finished / "someone-elses").is_dir()
+    assert f"{finished}: it no longer carries the inspector's mark" in capsys.readouterr().err
 
 
 def test_removal_never_loosens_the_runs_folder_and_names_what_it_could_not_remove(
@@ -1814,6 +1929,19 @@ def test_removal_never_loosens_the_runs_folder_and_names_what_it_could_not_remov
     assert mode == read_only
     assert finished.is_dir()
     assert f"Could not remove the inspection folder {finished}" in capsys.readouterr().err
+
+
+def test_logs_are_never_copied_through_a_link_at_their_root(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "secret.txt").write_text("not a log\n")
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "inspection-log").symlink_to(elsewhere, target_is_directory=True)
+
+    said = inspection.logs_copied_to(tmp_path / "run", tmp_path / "evidence")
+
+    assert said == f"Did not copy PyCharm's logs: {tmp_path / 'run' / 'inspection-log'} is a link, and the copy never follows one."
+    assert not (tmp_path / "evidence").exists()
 
 
 def test_logs_reach_the_callers_evidence_as_links_never_through_one_and_never_merged(tmp_path: Path) -> None:
@@ -1847,16 +1975,16 @@ def test_logs_reach_the_callers_evidence_as_links_never_through_one_and_never_me
 def test_a_retirement_interrupted_after_its_move_is_swept_by_the_next_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_pycharm(tmp_path, monkeypatch, pinned=True)
     previous = copy_build(inspection.INSPECTOR_HOME / "ides", "1.0")
-    failing = tmp_path / "failing-rm"
-    failing.mkdir()
-    (failing / "rm").write_text("#!/bin/sh\nexit 1\n")
-    (failing / "rm").chmod(0o755)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
-    monkeypatch.setenv("PATH", f"{failing}:{os.environ['PATH']}")
+    remove = inspection.remove_unless_in_use
 
+    def interrupted_after_the_move(runs: int, name: str) -> bool:
+        return name.startswith("retired.") or remove(runs, name)
+
+    monkeypatch.setattr(inspection, "remove_unless_in_use", interrupted_after_the_move)
     inspection.inspect_repository(repository)
     interrupted = [folder for folder in run_folders(inspection.INSPECTOR_HOME) if folder.name.startswith("retired.")]
-    monkeypatch.setenv("PATH", os.environ["PATH"].removeprefix(f"{failing}:"))
+    monkeypatch.setattr(inspection, "remove_unless_in_use", remove)
     inspection.inspect_repository(repository)
 
     assert len(interrupted) == 1

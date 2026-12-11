@@ -16,32 +16,6 @@ check_app() {
     fi
 }
 
-if [[ ${3:-} == --retire-others ]]; then
-    if [[ ! $app -ef "$PWD/ides/$build/PyCharm.app" || -L $PWD/ides || -L ${app%/*} || -L $app || -L $PWD/runs ]]; then
-        echo "Leaving earlier builds in place because the selected cache paths are not local to this inspection home."
-        exit 0
-    fi
-    check_app "$app" "$build"
-    for previous in "$PWD"/ides/*/PyCharm.app; do
-        directory=${previous%/*}
-        number=${directory##*/}
-        [[ $number != "$build" && $number =~ ^[0-9]+(\.[0-9]+)+$ && ! -L $directory && ! -L $previous ]] || continue
-        check_app "$previous" "$number" 2>/dev/null || continue
-        # A later inspection removes unlocked folders in runs even if removal is interrupted after the rename.
-        mkdir -p runs
-        retired=$(mktemp -d "$PWD/runs/retired.XXXXXX")
-        # The marker the inspector names lets a later sweep remove the folder if this removal is interrupted.
-        touch "$retired/${4:?Expected the folder marker of the inspector}"
-        mv "$previous" "$retired/"
-        rm -r "$retired"
-        # Finder leaves .DS_Store in a folder it has shown, which would keep the emptied build folder.
-        if [[ -f $directory/.DS_Store && ! -L $directory/.DS_Store ]]; then rm "$directory/.DS_Store"; fi
-        rmdir "$directory" 2>/dev/null || true
-        echo "retired PyCharm build $number"
-    done
-    exit 0
-fi
-
 work="$PWD/.pycharm-install"
 cleanup() (
     [[ -e $work || -L $work ]] || return 0
