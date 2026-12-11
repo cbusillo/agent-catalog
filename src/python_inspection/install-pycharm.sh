@@ -3,6 +3,7 @@ set -euo pipefail
 
 build=${1:?Expected a PyCharm build number}
 app=${2:?Expected an absolute destination for the app}
+marker=${3:?Expected the folder marker of the inspector}
 if [[ ! $build =~ ^[0-9]+(\.[0-9]+)+$ || $app != /*.app ]]; then
     echo "Expected a numeric build number and an absolute .app path." >&2
     exit 1
@@ -16,41 +17,21 @@ check_app() {
     fi
 }
 
-if [[ ${3:-} == --retire-others ]]; then
-    if [[ ! $app -ef "$PWD/ides/$build/PyCharm.app" || -L $PWD/ides || -L ${app%/*} || -L $app || -L $PWD/runs ]]; then
-        echo "Leaving earlier builds in place because the selected cache paths are not local to this inspection home."
-        exit 0
-    fi
-    check_app "$app" "$build"
-    for previous in "$PWD"/ides/*/PyCharm.app; do
-        directory=${previous%/*}
-        number=${directory##*/}
-        [[ $number != "$build" && $number =~ ^[0-9]+(\.[0-9]+)+$ && ! -L $directory && ! -L $previous ]] || continue
-        check_app "$previous" "$number" 2>/dev/null || continue
-        # A later inspection removes unlocked folders in runs even if removal is interrupted after the rename.
-        mkdir -p runs
-        retired=$(mktemp -d "$PWD/runs/retired.XXXXXX")
-        # The marker the inspector names lets a later sweep remove the folder if this removal is interrupted.
-        touch "$retired/${4:?Expected the folder marker of the inspector}"
-        mv "$previous" "$retired/"
-        rm -r "$retired"
-        # Finder leaves .DS_Store in a folder it has shown, which would keep the emptied build folder.
-        if [[ -f $directory/.DS_Store && ! -L $directory/.DS_Store ]]; then rm "$directory/.DS_Store"; fi
-        rmdir "$directory" 2>/dev/null || true
-        echo "retired PyCharm build $number"
-    done
-    exit 0
-fi
-
 work="$PWD/.pycharm-install"
 cleanup() (
     [[ -e $work || -L $work ]] || return 0
     [[ -d $work && ! -L $work && $(stat -f %d "$work") == "$(stat -f %d "${work%/*}")" ]] ||
         { echo "Unexpected staging path: $work" >&2; return 1; }
+    if [[ ! -f $work/$marker || -L $work/$marker ]]; then
+        # Only a staging folder the installer marked is removed; an empty one is what an interrupted start leaves.
+        rmdir "$work" 2>/dev/null && return 0
+        echo "Leaving $work in place: it carries no inspector mark, so it is not removed. Move it out of the inspection home before PyCharm is downloaded again." >&2
+        return 1
+    fi
     shopt -s dotglob nullglob
     for part in "$work"/*; do
         case "${part##*/}" in
-            release.json|vendor.sha256|PyCharm.dmg|.DS_Store) [[ -f $part && ! -L $part ]] && continue ;;
+            "$marker"|release.json|vendor.sha256|PyCharm.dmg|.DS_Store) [[ -f $part && ! -L $part ]] && continue ;;
             PyCharm.app|mount) [[ -d $part && ! -L $part ]] && continue ;;
         esac
         echo "Unexpected item in PyCharm staging: $part" >&2; return 1
@@ -66,7 +47,7 @@ cleanup() (
     fi
     rm -rx "$work"
 )
-cleanup
+cleanup || [[ -e $app || -L $app ]] || exit 1
 if [[ -e $app || -L $app ]]; then
     check_app "$app" "$build"
     exit 0
@@ -81,6 +62,7 @@ esac
 parent=$(dirname "$app")
 mkdir -p "$parent"
 mkdir -m 700 "$work"
+touch "$work/$marker"
 trap 'cleanup || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 cd "$work"
