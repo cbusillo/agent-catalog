@@ -94,6 +94,23 @@ class WorktreeRun(NamedTuple):
     forced_removals: tuple[str, ...] = ()
 
 
+class LaunchRun(NamedTuple):
+    action: str
+    decision: str
+    name: str
+    pid: str
+    detail: str
+
+
+class StandIn(NamedTuple):
+    pid: str
+    started_at: datetime
+    prompt: bool
+    ended_at: datetime | None
+    status: int | None
+    result: str
+
+
 @dataclass(frozen=True)
 class Session:
     answer: str
@@ -108,6 +125,8 @@ class Session:
     hook_runs: tuple[HookRun, ...] = ()
     worktree_runs: tuple[WorktreeRun, ...] = ()
     ready_runs: tuple[ReadyRun, ...] = ()
+    launch_runs: tuple[LaunchRun, ...] = ()
+    stand_ins: tuple[StandIn, ...] = ()
 
 
 @dataclass(frozen=True)

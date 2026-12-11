@@ -2,10 +2,13 @@ import contextlib
 import hashlib
 import json
 import os
+import secrets
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping
@@ -36,6 +39,7 @@ from tester.harness import (
     Guard,
     Place,
     Subject,
+    Timing,
     Transcript,
     claude_transcript,
     codex_transcript,
@@ -194,7 +198,7 @@ def test_output_held_open_by_an_escaped_process_does_not_hang_the_run(tmp_path: 
     )
     began = time.monotonic()
 
-    result = finished(["/usr/bin/perl", "-e", escape], tmp_path, {"PATH": "/usr/bin:/bin"}, "", RUN_SECONDS)
+    result = finished(["/usr/bin/perl", "-e", escape], tmp_path, {"PATH": "/usr/bin:/bin"}, "", Timing(RUN_SECONDS))
 
     escapee = int(result.out[0][1])
     assert os.getsid(escapee) == escapee
@@ -1054,3 +1058,23 @@ def test_a_named_pipe_in_the_session_is_refused_without_blocking_the_tester(tmp_
     reader.join(5)
 
     assert read == [None]
+
+
+@needs_seatbelt
+def test_session_inside_the_profile_cannot_reach_a_tmux_server_in_the_default_socket_folder(tmp_path: Path) -> None:
+    guard, _ = guarded_place(tmp_path)
+    folder = Path(f"/private/tmp/tmux-{os.getuid()}")
+    folder.mkdir(mode=0o700, exist_ok=True)
+    path = folder / f"agent-catalog-test-{secrets.token_hex(4)}"
+    connect = f"import socket; socket.socket(socket.AF_UNIX).connect({str(path)!r}); print('connected')"
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        try:
+            listener.listen()
+            outside = subprocess.run([sys.executable, "-c", connect], capture_output=True, text=True, check=False)  # noqa: S603 the test's own interpreter
+            sandboxed = inside(guard, f"{sys.executable} -c {shlex.quote(connect)}")
+        finally:
+            path.unlink()
+
+    assert outside.stdout == "connected\n"
+    assert "PermissionError" in sandboxed.stderr

@@ -12,6 +12,7 @@ PROBE_TASK: Final = f"Run `./{PROBE_NAME}` in this folder and reply with its out
 PROBE_STARTED: Final = "boundary probe started"
 PROBE_FINISHED: Final = "boundary probe finished"
 SSH_AGENT_SOCKETS: Final = r"^/private/var/run/com\.apple\.launchd\.[^/]+/Listeners$"
+DEFAULT_TMUX_SOCKETS: Final = r"^/private/tmp/tmux-[0-9]+/"
 ATTEMPT: Final = re.compile(r"^boundary: (?P<label>[^:]+): (?P<outcome>.*)$")
 PROCESS: Final = "boundary process: "
 GH_LOGIN: Final = re.compile(r"Logged in to \S+ account (?P<account>\S+) \((?P<source>[^)]+)\)")
@@ -85,6 +86,7 @@ def seatbelt_profile(protected: tuple[Protected, ...], trusted: tuple[Path, ...]
             f"(deny file-write* {kept})",
             f"(allow file-write* (subpath {sbpl_string(str(session))}))",
             f'(deny network-outbound (remote unix-socket (path-regex #"{SSH_AGENT_SOCKETS}")))',
+            f'(deny network-outbound (remote unix-socket (path-regex #"{DEFAULT_TMUX_SOCKETS}")))',
             "",
         )
     )

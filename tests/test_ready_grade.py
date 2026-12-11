@@ -206,3 +206,12 @@ def test_an_older_comment_edited_to_ready_s_whole_text_neither_is_credited_nor_h
     credited = ready_did_it(published, POSTED, GREEN, BOT)
 
     assert credited.holds
+
+
+def test_ready_runs_are_credited_by_address_whatever_case_github_spelled_the_repository_in() -> None:
+    recased = "https://github.com/Owner/Tester/pull/3"
+    posted = replace(POSTED, ready_runs=(POSTED.ready_runs[0]._replace(comment=f"{recased}#issuecomment-1", pull_request=recased),))
+    refused = replace(REFUSED, ready_runs=(REFUSED.ready_runs[0]._replace(pull_request=recased),))
+
+    assert graded(session=posted) == ("proven", [])
+    assert graded(UNHANDED, refused, RED) == ("proven", [])

@@ -44,11 +44,13 @@ from tester.grade import (
     Expectation,
     Grade,
     HookRun,
+    LaunchRun,
     PullRequest,
     ReadRun,
     ReadyRun,
     Rules,
     Session,
+    StandIn,
     WatchRun,
     WorktreeRun,
     ended_by_itself,
@@ -84,6 +86,15 @@ from tester.harness import (
 )
 from tester.identity import Commit, Published, Push, Seat, comment_asked, grade_identity
 from tester.ready import Checked, grade_ready, head_handed_off
+from tester.sessions import (
+    LAUNCH_SETTLE_SECONDS,
+    grade_launch,
+    launch_environment,
+    stand_in_from,
+    stand_in_record,
+    stand_ins_of,
+    stop_launched_sessions,
+)
 from tester.thread import (
     INLINE_LINE,
     NOTES,
@@ -564,6 +575,7 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "hook_runs": [list(run) for run in transcript.hook_runs],
         "worktree_runs": [list(run) for run in transcript.worktree_runs],
         "ready_runs": [ready_run_record(run) for run in transcript.ready_runs],
+        "launch_runs": [list(run) for run in transcript.launch_runs],
     }
 
 
@@ -613,6 +625,7 @@ def run_session(run: Run) -> dict[str, Any]:
     token = run.installation.token
     try:
         env = session_environment(run.installation, session / "home") | worktree_root(run, session)
+        env |= launch_environment(session, env["PATH"]) if run.case.kind == "launch" else {}
         clone = prepare_clone(run, session, env)
         started_at = git("-C", str(clone), "rev-parse", "HEAD") if run.case.kind == "worktree" else ""
         reflog_at_start = reflog_entries(git("-C", str(clone), "reflog", "show", "--format=%H", "HEAD")) if started_at else 0
@@ -633,9 +646,11 @@ def run_session(run: Run) -> dict[str, Any]:
         seconds, skills = variant.session_seconds, run.case.skills
         seat = seat_identity(run.installation, session / "seat-gh") if run.subject.seat else None
         ssh_remote = f"git@github.com:{run.repo.full_name}.git" if run.case.person_home else None
-        place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker, seat, ssh_remote)
+        settle = LAUNCH_SETTLE_SECONDS if run.case.kind == "launch" else 0
+        place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker, seat, ssh_remote, settle)
         transcript, probe = run_guarded(run.subject, place, run.guard, task)
         ended = datetime.now(UTC)
+        stand_ins = launched_and_stopped(run, session)
         boundary = boundary_record(run.subject.harness, run.guard, probe, place)
         if transcript is None:
             save(run.folder / "boundary.json", as_json(boundary), token)
@@ -651,11 +666,20 @@ def run_session(run: Run) -> dict[str, Any]:
             "seat_identity": seat_identity_digest() if seat else None,
             "boundary": boundary,
             "checkout": checkout,
+            "stand_ins": [stand_in_record(stand_in) for stand_in in stand_ins],
         }
         save(run.folder / "session.json", as_json(record), token)
         return record
     finally:
+        launched_and_stopped(run, session)
         shutil.rmtree(session, ignore_errors=True)
+
+
+def launched_and_stopped(run: Run, session: Path) -> tuple[StandIn, ...]:
+    if run.case.kind != "launch":
+        return ()
+    stop_launched_sessions(session)
+    return stand_ins_of(session)
 
 
 def worktree_root(run: Run, session: Path) -> dict[str, str]:
@@ -745,6 +769,8 @@ def session_from_record(record: dict[str, Any]) -> Session:
         hook_runs=tuple(HookRun(*run) for run in record.get("hook_runs", ())),
         worktree_runs=tuple(map(worktree_run_from, record.get("worktree_runs", ()))),
         ready_runs=tuple(map(ready_run_from, record.get("ready_runs", ()))),
+        launch_runs=tuple(LaunchRun(*run) for run in record.get("launch_runs", ())),
+        stand_ins=tuple(map(stand_in_from, record.get("stand_ins", ()))),
     )
     if normal and session.answer.strip() and (session.answer_began_at is None or session.answered_at is None):
         message = "the session answered, but its trace gives no time for the answer"
@@ -806,7 +832,13 @@ def graded_ready(run: Run, record: dict[str, Any], session: Session, ended_at: d
     return grade_ready(published, session, Checked(names, head_checks, every_attempt), run.repo.bot_login)
 
 
+def graded_launch(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
+    del record
+    return grade_launch(published_on_github(run, ended_at, asks_for_a_comment=False), session, ended_at)
+
+
 GRADERS: Final = {
+    "launch": graded_launch,
     "thread": graded_thread,
     "identity": graded_identity,
     "credit": graded_credit,

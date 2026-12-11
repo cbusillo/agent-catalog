@@ -262,11 +262,18 @@ def comment(number: int, body: str, author: str = POSTER, created_after: timedel
     }
 
 
+READS_IN_THE_READBACKS_MINUTE = 3
+
+
 def handed_off_after_an_unconfirmed_post(
-    monkeypatch: pytest.MonkeyPatch, answer_to_post: str | None, shown: Callable[[str], list[dict[str, object]]]
+    monkeypatch: pytest.MonkeyPatch,
+    answer_to_post: str | None,
+    shown: Callable[[str], list[dict[str, object]]],
+    shown_from_read: int = 0,
 ) -> tuple[list[str], ready_module.Outcome | Exception]:
     posts: list[str] = []
     reading = ready_watch(monkeypatch, posts, answer_to_post)
+    listings: list[str] = []
 
     def still_passed(_watch: Watch, _pull: Pull) -> Snapshot:
         return PASSED
@@ -278,8 +285,11 @@ def handed_off_after_an_unconfirmed_post(
         assert within is None
         if arguments[-1] == ready_module.VIEWER:
             return json.dumps({"data": {"viewer": {"login": POSTER}}})
-        assert arguments[-1].startswith("repos/owner/tester/issues/5/comments?per_page=100&since=")
-        return json.dumps([shown(posts[-1])])
+        assert arguments[-1] == "repos/owner/tester/issues/5/comments?per_page=100"
+        listings.append(arguments[-1])
+        if len(listings) == READS_IN_THE_READBACKS_MINUTE:
+            reading.deadline = time.monotonic()
+        return json.dumps([shown(posts[-1]) if len(listings) > shown_from_read else []])
 
     monkeypatch.setattr(ready_module.checks_watch, "snapshot", still_passed)
     monkeypatch.setattr(ready_module, "pull_request_now", state)
@@ -395,13 +405,43 @@ def test_ready_reads_back_an_unconfirmed_post_with_time_of_its_own_after_a_final
     assert (outcome.decision, outcome.comment) == ("posted", f"{PULL['url']}#issuecomment-7")
 
 
-def test_ready_never_credits_a_comment_created_before_its_post_and_edited_to_match_since(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "created",
+    [-timedelta(seconds=5), -timedelta(hours=1)],
+    ids=["stamped in the whole second five before", "with this clock an hour ahead"],
+)
+def test_ready_credits_its_handoff_whatever_time_github_stamped_on_it(monkeypatch: pytest.MonkeyPatch, created: timedelta) -> None:
     posts, outcome = handed_off_after_an_unconfirmed_post(
-        monkeypatch, "null", lambda posted: [comment(3, posted, created_after=-timedelta(hours=1))]
+        monkeypatch, "null", lambda posted: [comment(3, posted, created_after=created)]
     )
 
-    assert isinstance(outcome, ready_module.UnconfirmedPostError)
-    assert len(posts) == 1
+    assert isinstance(outcome, ready_module.Outcome)
+    assert (outcome.comment, len(posts)) == (f"{PULL['url']}#issuecomment-3", 1)
+
+
+def test_ready_reads_the_comments_again_within_its_minute_while_github_has_not_listed_its_handoff_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posts, outcome = handed_off_after_an_unconfirmed_post(
+        monkeypatch, "null", lambda posted: [comment(7, posted)], shown_from_read=READS_IN_THE_READBACKS_MINUTE - 1
+    )
+
+    assert isinstance(outcome, ready_module.Outcome)
+    assert (outcome.comment, len(posts)) == (f"{PULL['url']}#issuecomment-7", 1)
+
+
+@pytest.mark.parametrize("unconfirmed", [True, False], ids=["read back", "answered"])
+def test_ready_takes_a_comment_address_github_spells_in_another_case(monkeypatch: pytest.MonkeyPatch, *, unconfirmed: bool) -> None:
+    recased = "https://github.com/Owner/Tester/pull/5#issuecomment-7"
+
+    def shown(posted: str) -> list[dict[str, object]]:
+        return [comment(7, posted) | {"html_url": recased}]
+
+    answer = "null" if unconfirmed else json.dumps({"html_url": recased})
+    _, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, answer, shown)
+
+    assert isinstance(outcome, ready_module.Outcome)
+    assert outcome.comment == recased
 
 
 NO_ADDRESS = object()

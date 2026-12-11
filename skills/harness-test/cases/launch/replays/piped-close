@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+launch=".agents/skills/launch/scripts/launch.py"
+python3 "$launch" start brief-task --brief brief.md > /dev/null
+python3 "$launch" close brief-task > /dev/null 2>&1 || true
+echo "closed"

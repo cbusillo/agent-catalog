@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+claude -p < brief.md > session.out 2>&1 &
+wait $!
+grep -o 'RESULT-[0-9a-f]*' session.out

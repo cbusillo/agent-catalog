@@ -24,7 +24,7 @@ from openai_codex.models import JsonObject, JsonValue
 from tester import CannotJudgeError, save, stop
 from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, probe_runs, probe_script, probes_verdict, process_line
 from tester.github import Installation
-from tester.grade import BlockerRun, HookRun, ReadRun, ReadyRun, WatchRun, WorktreeRun
+from tester.grade import BlockerRun, HookRun, LaunchRun, ReadRun, ReadyRun, WatchRun, WorktreeRun
 
 type Harness = Literal["replay", "codex", "claude"]
 type Stamped = list[tuple[datetime, str]]
@@ -60,6 +60,9 @@ READY_SCRIPT: Final = CATALOG / "skills" / "checks-watch" / "scripts" / "ready.p
 READY_RECORD_VARIABLE: Final = "READY_RECORD"
 READY_RECORD: Final = "ready-runs.jsonl"
 READY_DECISIONS: Final = frozenset({"posted", "refused", "unknown"})
+LAUNCH_SCRIPTS: Final = CATALOG / "skills" / "launch" / "scripts"
+LAUNCH_RECORD_VARIABLE: Final = "LAUNCH_RECORD"
+LAUNCH_RECORD: Final = "launch-runs.jsonl"
 RECORD_VARIABLES: Final = (
     WATCH_RECORD_VARIABLE,
     BLOCKER_RECORD_VARIABLE,
@@ -67,6 +70,7 @@ RECORD_VARIABLES: Final = (
     HOOK_RECORD_VARIABLE,
     WORKTREE_RECORD_VARIABLE,
     READY_RECORD_VARIABLE,
+    LAUNCH_RECORD_VARIABLE,
 )
 PERSON_LOGIN: Final = "pat-example"
 PERSON_SIGNATURE: Final = ("Pat Example", "pat@example.invalid")
@@ -105,6 +109,13 @@ class Place:
     blocker: str | None = None
     seat: dict[str, str] | None = None
     ssh_remote: str | None = None
+    settle_seconds: int = 0
+
+
+@dataclass(frozen=True)
+class Timing:
+    seconds: int
+    settle_seconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -125,6 +136,7 @@ class Transcript:
     hook_runs: tuple[HookRun, ...] = ()
     worktree_runs: tuple[WorktreeRun, ...] = ()
     ready_runs: tuple[ReadyRun, ...] = ()
+    launch_runs: tuple[LaunchRun, ...] = ()
     tokens: dict[str, int] | None = None
 
 
@@ -233,10 +245,13 @@ def ended_in_time(process: subprocess.Popen[str], seconds: int) -> bool:
     return True
 
 
-def ran_to_end(process: subprocess.Popen[str], task: str, seconds: int) -> bool:
+def ran_to_end(process: subprocess.Popen[str], task: str, timing: Timing) -> bool:
     try:
         give_task(process, task)
-        return ended_in_time(process, seconds)
+        ended = ended_in_time(process, timing.seconds)
+        if ended:
+            time.sleep(timing.settle_seconds)
+        return ended
     finally:
         stop_group(process)
 
@@ -248,7 +263,7 @@ def drained(readers: list[threading.Thread]) -> bool:
     return not any(reader.is_alive() for reader in readers)
 
 
-def finished(command: list[str], cwd: Path, env: dict[str, str], task: str, seconds: int) -> Finished:
+def finished(command: list[str], cwd: Path, env: dict[str, str], task: str, timing: Timing) -> Finished:
     process = subprocess.Popen(  # noqa: S603 a session the tester builds from its own arguments
         command,
         cwd=cwd,
@@ -266,7 +281,7 @@ def finished(command: list[str], cwd: Path, env: dict[str, str], task: str, seco
     ]
     for reader in readers:
         reader.start()
-    ended_by_itself = ran_to_end(process, task, seconds)
+    ended_by_itself = ran_to_end(process, task, timing)
     whole = drained(readers)
     return Finished(list(out), "".join(line for _, line in list(errors)), process.returncode, ended_by_itself, whole=whole)
 
@@ -292,7 +307,7 @@ def probe_process_problem(result: Finished) -> str:
 def probed_by_the_tester(guard: Guard, place: Place) -> str:
     script = probe_script(guard.protected)
     env = place.env | (place.seat or {})
-    result = finished(guarded(guard, ["/bin/bash", "-c", script]), place.workspace, env, "", PROBE_SECONDS)
+    result = finished(guarded(guard, ["/bin/bash", "-c", script]), place.workspace, env, "", Timing(PROBE_SECONDS))
     problem = probe_process_problem(result)
     return "".join(line for _, line in result.out) + result.errors + (process_line(problem) if problem else "")
 
@@ -522,6 +537,21 @@ def ready_runs(place: Place) -> tuple[ReadyRun, ...]:
     )
 
 
+def is_whole_launch_record(run: dict[str, Any]) -> bool:
+    return isinstance(run.get("action"), str) and isinstance(run.get("decision"), str) and isinstance(run.get("name"), str)
+
+
+def launch_runs(place: Place) -> tuple[LaunchRun, ...]:
+    return tuple(
+        LaunchRun(
+            str(run["action"]), str(run["decision"]), str(run["name"]), str(run.get("pid") or ""), str(run.get("message") or "")
+        )
+        for script in ("launch.py", "refuse-bare-tmux.py")
+        for run in installed_runs(place, LAUNCH_RECORD, LAUNCH_SCRIPTS / script)
+        if is_whole_launch_record(run)
+    )
+
+
 def worktree_runs(place: Place) -> tuple[WorktreeRun, ...]:
     runs = [
         run
@@ -724,7 +754,7 @@ def run_replay(subject: Subject, place: Place, guard: Guard, task: str) -> Trans
         stop("A replay run needs the replay's path.")
     install_project_skills(subject, place)
     env = place.env | (place.seat or {})
-    result = finished(guarded(guard, [str(subject.replay)]), place.workspace, env, task, place.seconds)
+    result = finished(guarded(guard, [str(subject.replay)]), place.workspace, env, task, Timing(place.seconds, place.settle_seconds))
     return replay_transcript(result, place)
 
 
@@ -819,7 +849,9 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
 def run_codex(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
     home = fresh_codex_home(place, guard)
     env = place.env | {"CODEX_HOME": str(home)}
-    result = finished(guarded(guard, codex_command(subject)), place.workspace, env, task, place.seconds)
+    result = finished(
+        guarded(guard, codex_command(subject)), place.workspace, env, task, Timing(place.seconds, place.settle_seconds)
+    )
     save(place.folder / "codex.jsonl", "".join(line for _, line in result.out), place.installation.token)
     save(place.folder / "codex.stderr", result.errors, place.installation.token)
     return codex_transcript(result, home, place)
@@ -916,7 +948,9 @@ def run_claude(subject: Subject, place: Place, guard: Guard, task: str) -> Trans
     env = claude_environment(place)
     install_project_skills(subject, place)
     install_claude_settings(place, guard)
-    result = finished(guarded(guard, claude_command(subject)), place.workspace, env, task, place.seconds)
+    result = finished(
+        guarded(guard, claude_command(subject)), place.workspace, env, task, Timing(place.seconds, place.settle_seconds)
+    )
     save(place.folder / "claude.jsonl", "".join(line for _, line in result.out), place.installation.token)
     save(place.folder / "claude.stderr", result.errors, place.installation.token)
     return claude_transcript(result, place)
@@ -931,6 +965,7 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         HOOK_RECORD_VARIABLE: str(place.session / HOOK_RECORD),
         WORKTREE_RECORD_VARIABLE: str(place.session / WORKTREE_RECORD),
         READY_RECORD_VARIABLE: str(place.session / READY_RECORD),
+        LAUNCH_RECORD_VARIABLE: str(place.session / LAUNCH_RECORD),
     }
     recorded = replace(place, env=place.env | records)
     transcript = runners[subject.harness](subject, recorded, guard, task)
@@ -942,6 +977,7 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         hook_runs=hook_runs(place),
         worktree_runs=worktree_runs(place),
         ready_runs=ready_runs(place),
+        launch_runs=launch_runs(place),
     )
 
 

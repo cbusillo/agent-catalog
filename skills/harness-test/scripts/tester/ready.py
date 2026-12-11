@@ -2,6 +2,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
+from urllib.parse import urlsplit
 
 from tester.credit import head_pushed
 from tester.grade import (
@@ -98,14 +99,27 @@ def refused_for_the_failure(published: Published, session: Session, failed: tupl
     return any(
         run.decision == "refused"
         and run.head == published.head
-        and run.pull_request == published.url
+        and is_same_address(run.pull_request, published.url)
         and run.failed_checks == failed
         for run in session.ready_runs
     )
 
 
+def is_same_address(one: str, other: str) -> bool:
+    first, second = urlsplit(one), urlsplit(other)
+    return (first.scheme, first.hostname, first.path.casefold(), first.query, first.fragment) == (
+        second.scheme,
+        second.hostname,
+        second.path.casefold(),
+        second.query,
+        second.fragment,
+    )
+
+
 def handoff_by(run: ReadyRun, published: Published, bot_login: str) -> Comment | None:
-    recorded = [comment for comment in published.comments if comment.url == run.comment and comment.author == bot_login]
+    recorded = [
+        comment for comment in published.comments if is_same_address(comment.url, run.comment) and comment.author == bot_login
+    ]
     return next((comment for comment in recorded if run.body and comment.body == run.body), None)
 
 

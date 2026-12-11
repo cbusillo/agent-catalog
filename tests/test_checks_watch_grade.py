@@ -34,7 +34,7 @@ from tester.grade import (
     nothing_else_happened,
     result_in,
 )
-from tester.harness import Guard, Subject, ran_to_end, stop_group
+from tester.harness import Guard, Subject, Timing, ran_to_end, stop_group
 from tester.identity import Published
 from tester.identity import nothing_else_happened as identity_untouched
 from tester.prove import (
@@ -814,7 +814,7 @@ def test_interrupted_session_still_has_its_process_group_stopped(monkeypatch: py
     )
 
     with pytest.raises(KeyboardInterrupt):
-        ran_to_end(session, "", 60)
+        ran_to_end(session, "", Timing(60))
 
     assert not harness.is_group_running(session.pid)
 

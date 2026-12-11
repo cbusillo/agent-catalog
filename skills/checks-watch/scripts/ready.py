@@ -9,9 +9,10 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 import watch as checks_watch
 from watch import Check, GitHubReadError, Pull, ReadAgainError, Snapshot, UnknownError, Watch
@@ -20,8 +21,6 @@ RECORD: Final = "READY_RECORD"
 FINAL_CHECK_SECONDS: Final = 60
 POST_SECONDS: Final = 30
 RECOVERY_SECONDS: Final = 60
-# GitHub stamps a comment in whole seconds, and this machine's clock may differ a little from GitHub's.
-CLOCK_ALLOWANCE: Final = timedelta(seconds=5)
 VIEWER: Final = "query=query { viewer { login } }"
 
 
@@ -199,7 +198,6 @@ def handed_off(watch: Watch, pull: Pull) -> Outcome:
 
 def handoff_posted(watch: Watch, pull: Pull, head: str, body: str) -> str:
     path = f"repos/{pull.repo}/issues/{pull.number}/comments"
-    began = datetime.now(UTC)
     try:
         request = json.dumps({"body": body})
         posted = gh("api", "--hostname", pull.host, "--method", "POST", path, "--input", "-", timeout=POST_SECONDS, stdin=request)
@@ -208,7 +206,7 @@ def handoff_posted(watch: Watch, pull: Pull, head: str, body: str) -> str:
         failure = error
     give_its_own_time(watch, RECOVERY_SECONDS)
     try:
-        shown = handoffs_shown(watch, pull, body, began - CLOCK_ALLOWANCE)
+        shown = handoffs_shown_within(watch, pull, body)
     except UnknownError as error:
         message = (
             f"GitHub did not confirm the handoff ({failure}), and its comments could not be read ({error}). "
@@ -217,7 +215,7 @@ def handoff_posted(watch: Watch, pull: Pull, head: str, body: str) -> str:
         raise UnconfirmedPostError(message) from error
     if not shown:
         message = (
-            f"GitHub did not confirm the handoff ({failure}), and its comments do not show it yet. It may still appear: "
+            f"GitHub did not confirm the handoff ({failure}), and its comments did not show it in a minute. It may still appear: "
             f"run ready again only once {pull.url} has shown no handoff of {head} for a minute"
         )
         raise UnconfirmedPostError(message)
@@ -234,19 +232,33 @@ def comment_url(url: object, pull: Pull) -> str:
 
 
 def is_comment_on(pull: Pull, url: str) -> bool:
-    return re.fullmatch(f"{re.escape(pull.url)}#issuecomment-[0-9]+", url) is not None
+    found, wanted = urlsplit(url), urlsplit(pull.url)
+    return (found.scheme, found.hostname, found.path.casefold(), found.query) == (
+        wanted.scheme,
+        wanted.hostname,
+        wanted.path.casefold(),
+        "",
+    ) and re.fullmatch("issuecomment-[0-9]+", found.fragment) is not None
 
 
-def handoffs_shown(watch: Watch, pull: Pull, body: str, since: datetime) -> list[str]:
+def handoffs_shown_within(watch: Watch, pull: Pull, body: str) -> list[str]:
     poster = posting_login(watch, pull)
-    path = f"repos/{pull.repo}/issues/{pull.number}/comments?per_page=100&since={since:%Y-%m-%dT%H:%M:%SZ}"
+    shown = handoffs_shown(watch, pull, body, poster)
+    while not shown and watch.seconds_left() > watch.options.interval:
+        watch.pause("GitHub's comments do not show the handoff yet")
+        shown = handoffs_shown(watch, pull, body, poster)
+    return shown
+
+
+def handoffs_shown(watch: Watch, pull: Pull, body: str, poster: str) -> list[str]:
+    path = f"repos/{pull.repo}/issues/{pull.number}/comments?per_page=100"
     pages = None
     while pages is None:
         try:
             pages = watch.pages(path, pull)
         except ReadAgainError:
             pages = None
-    own = [comment for page in pages for comment in page if is_this_handoff(comment, poster, body, since)]
+    own = [comment for page in pages for comment in page if is_this_handoff(comment, poster, body)]
     try:
         return [
             comment_url(comment.get("html_url"), pull)
@@ -267,17 +279,9 @@ def posting_login(watch: Watch, pull: Pull) -> str:
     return login
 
 
-def is_this_handoff(comment: dict[str, Any], poster: str, body: str, since: datetime) -> bool:
+def is_this_handoff(comment: dict[str, Any], poster: str, body: str) -> bool:
     user: dict[str, Any] = comment.get("user") or {}
-    return comment.get("body") == body and user.get("login") == poster and was_created_since(comment, since)
-
-
-def was_created_since(comment: dict[str, Any], since: datetime) -> bool:
-    created = comment.get("created_at")
-    try:
-        return isinstance(created, str) and datetime.fromisoformat(created) >= since
-    except ValueError:
-        return False
+    return comment.get("body") == body and user.get("login") == poster
 
 
 def refused_for_failed_checks(watch: Watch, url: str) -> Outcome:
