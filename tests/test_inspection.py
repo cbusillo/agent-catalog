@@ -937,7 +937,7 @@ def test_personal_vm_options_and_java_settings_in_the_callers_environment_do_not
         monkeypatch.setenv(name, value)
     run = run_in(tmp_path)
 
-    _, settings = inspection.write_run_settings("3.15", run, [])
+    _, settings = inspection.write_run_settings("3.15", run, [], [])
 
     assert not set(settings.values()) & set(personal.values())
     assert "JAVA_TOOL_OPTIONS" not in settings
@@ -947,7 +947,7 @@ def test_personal_vm_options_and_java_settings_in_the_callers_environment_do_not
 def test_checks_that_answer_from_pypi_or_github_are_off_while_undeclared_imports_and_workflow_proofs_stay_checked(
     tmp_path: Path,
 ) -> None:
-    profile, _ = inspection.write_run_settings("3.15", run_in(tmp_path), [])
+    profile, _ = inspection.write_run_settings("3.15", run_in(tmp_path), [], [])
 
     tools = {tool.get("class"): tool.get("enabled") for tool in parse(profile).iterfind(".//inspection_tool")}  # noqa: S314 written by the code under test
     assert tools["DependenciesInspection"] == "false"
@@ -1046,7 +1046,7 @@ def test_a_test_folder_a_scope_pattern_cannot_name_answers_unknown(tmp_path: Pat
 def test_pycharm_resolves_its_home_and_environment_inside_its_run_folder(tmp_path: Path) -> None:
     run = run_in(tmp_path)
 
-    _, settings = inspection.write_run_settings("3.15", run, [])
+    _, settings = inspection.write_run_settings("3.15", run, [], [])
 
     vm_options = Path(settings["PYCHARM_VM_OPTIONS"]).read_text().splitlines()
     assert f"-Duser.home={settings['HOME']}" in vm_options
@@ -1054,11 +1054,36 @@ def test_pycharm_resolves_its_home_and_environment_inside_its_run_folder(tmp_pat
     assert Path(settings["HOME"]).is_relative_to(run.folder)
 
 
-def test_pycharms_shared_pool_has_more_workers_than_the_stalled_ci_project_has_python_files(tmp_path: Path) -> None:
-    _, settings = inspection.write_run_settings("3.15", run_in(tmp_path), [])
+@pytest.mark.parametrize("python_files", [1, 64, 300])
+def test_pycharms_shared_pool_keeps_workers_free_while_every_python_file_waits(tmp_path: Path, python_files: int) -> None:
+    inspected = [f"module_{number}.py" for number in range(python_files)]
 
-    vm_options = Path(settings["PYCHARM_VM_OPTIONS"]).read_text().splitlines()
-    assert "-Djava.util.concurrent.ForkJoinPool.common.parallelism=64" in vm_options
+    _, settings = inspection.write_run_settings("3.15", run_in(tmp_path), [], inspected)
+
+    vm_options = Path(settings["PYCHARM_VM_OPTIONS"]).read_text()
+    (workers,) = re.findall(r"ForkJoinPool\.common\.parallelism=(\d+)$", vm_options, re.MULTILINE)
+    assert int(workers) > python_files
+
+
+def test_pycharm_finds_the_pinned_shellcheck_before_any_the_caller_has(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    newer = tmp_path / "callers-tools" / "shellcheck"
+    newer.parent.mkdir()
+    newer.write_text("#!/bin/sh\n")
+    newer.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{newer.parent}:{os.environ['PATH']}")
+
+    _, settings = inspection.write_run_settings("3.15", run_in(tmp_path / "run"), [], [])
+
+    found = shutil.which("shellcheck", path=settings["PATH"])
+    assert found is not None
+    assert Path(found).resolve() == inspection.SHELLCHECK.resolve()
+
+
+def test_a_missing_pinned_shellcheck_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inspection, "SHELLCHECK", tmp_path / "shellcheck")
+
+    with pytest.raises(InspectionUnknownError, match="ShellCheck"):
+        inspection.write_run_settings("3.15", run_in(tmp_path / "run"), [], [])
 
 
 def test_the_editable_install_ignores_the_callers_uv_settings_and_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1405,7 +1430,7 @@ def test_a_signal_during_the_thread_dump_still_stops_pycharm(tmp_path: Path, mon
 
     def stopped_while_dumping(pid: int, _run: Run, _settings: dict[str, str]) -> str:
         dumped.append(pid)
-        os.kill(os.getpid(), signal.SIGTERM)
+        signal.raise_signal(signal.SIGTERM)
         time.sleep(HUNG_AFTER_SECONDS)
         return "dumped"
 
@@ -1487,7 +1512,7 @@ def test_a_stop_signal_while_pycharm_is_being_stopped_leaves_the_time_limit_answ
 
     def killed_and_stopped(process: subprocess.Popen[bytes]) -> None:
         process.send_signal(signal.SIGKILL)
-        os.kill(os.getpid(), signal.SIGTERM)
+        signal.raise_signal(signal.SIGTERM)
 
     monkeypatch.setattr(subprocess.Popen, "kill", killed_and_stopped)
 
@@ -2865,7 +2890,7 @@ def test_a_stop_signal_during_cleanup_waits_until_a_process_that_ignores_sigterm
 
     def signalled_on_a_listing_during_cleanup(group: int) -> bool:
         if listings:
-            os.kill(os.getpid(), signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
         listings.append(group)
         return list_processes(group)
 
@@ -3136,7 +3161,7 @@ def wait_for(path: Path, within_seconds: float = 60) -> None:
 def signalled_once_written(path: Path) -> None:
     with suppress(pytest.fail.Exception):
         wait_for(path)
-        os.kill(os.getpid(), signal.SIGTERM)
+        signal.raise_signal(signal.SIGTERM)
 
 
 def test_the_readiness_wait_fails_the_test_rather_than_hang_when_the_preparation_never_starts(tmp_path: Path) -> None:
@@ -4503,6 +4528,20 @@ def test_the_installer_detaches_only_a_disk_image_hdiutil_lists_as_its_own(tmp_p
 
     assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
     assert detached(tmp_path / "tools") == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
+def test_an_install_asks_hdiutil_nothing_beyond_the_time_a_sweep_allows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = downloadable_pycharm(tmp_path, monkeypatch)
+    monkeypatch.setattr(inspection, "HOUSEKEEPING_SECONDS", 0)
+
+    with inspection.exclusive_setup() as setup:
+        inspection.install_pinned_inspector(setup)
+
+    (staging,) = (home / "runs").iterdir()
+    assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
+    assert detached(tmp_path / "tools") == []
+    assert (staging / inspection.ATTACHED_IMAGE).read_text() == "/dev/disk99\n"
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")

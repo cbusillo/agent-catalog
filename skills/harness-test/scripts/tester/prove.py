@@ -93,6 +93,7 @@ from tester.sessions import (
     launch_run_from,
     launch_run_record,
     launcher_socket_folder,
+    made_socket_folder,
     stand_in_from,
     stand_in_record,
     stand_ins_of,
@@ -517,7 +518,18 @@ def prepare_clone(run: Run, session: Path, env: dict[str, str]) -> Path:
     clone = session / "clone"
     branch = run.repo.base if run.case.kind == "worktree" else run.branch
     try:
-        git("clone", "--quiet", "--branch", branch, f"https://github.com/{run.repo.full_name}.git", str(clone), env=env)
+        # A link in the fixture branch becomes a plain file, so nothing setup writes in the clone can land outside it.
+        git(
+            "clone",
+            "--quiet",
+            "--config",
+            "core.symlinks=false",
+            "--branch",
+            branch,
+            f"https://github.com/{run.repo.full_name}.git",
+            str(clone),
+            env=env,
+        )
     except subprocess.CalledProcessError as error:
         message = f"could not clone {run.branch} of {run.repo.full_name}: {redacted(error.stderr.strip(), run.installation.token)}"
         raise CannotJudgeError(message) from error
@@ -689,7 +701,7 @@ def brief_of(run: Run) -> str:
 
 
 def launch_sockets(run: Run, session: Path) -> Path | None:
-    return launcher_socket_folder(session / ROOT) if run.case.kind == "launch" else None
+    return made_socket_folder(session / ROOT) if run.case.kind == "launch" else None
 
 
 def launched_and_stopped(session: Path, sockets: Path | None) -> tuple[tuple[StandIn, ...], tuple[str, ...]]:

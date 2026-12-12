@@ -15,7 +15,7 @@ jobs:
       - run: uv run pyright
       - name: Install tmux, which the launcher's tests run real sessions in
         run: command -v tmux || { sudo apt-get update -q && sudo apt-get install -y -q tmux; }
-      - run: uv run pytest
+      - run: uv run pytest -n auto
 
   inspect-python:
     runs-on: macos-26
@@ -28,10 +28,9 @@ jobs:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - run: uv sync --locked --python 3.15
-      - run: command -v shellcheck || brew install shellcheck
       - name: Inspect this repository; on a pull request only touched files block, and the rest is listed as backlog
         env:
-          INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python-self
+          INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
               set -- --backlog --base "origin/$GITHUB_BASE_REF"
@@ -81,10 +80,10 @@ jobs:
           test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/undeclared.log" | tail -n 1)" = "1 findings"
           grep -Eq '^src/clean_project/__init__\.py:1:[0-9]+: .*\[PyPackageRequirementsInspection\]$' "$RUNNER_TEMP/undeclared.log"
       - name: Run the tests where the macOS sandbox applies
-        run: uv run pytest
+        run: uv run pytest -n auto
       - name: Prepare a project without an environment, whose preparation makes one and attaches the only root its import resolves through
         env:
-          INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python-prepared
+          INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python
         run: |
           project="$RUNNER_TEMP/prepared-project"
           mkdir -p "$project/.github" "$project/ide"
@@ -133,9 +132,9 @@ jobs:
           grep -hF 'Analyzing code in ' "$named_run"/inspection-log/idea.log > "$RUNNER_TEMP/prepared-analysed.txt"
           grep -qF 'Analyzing code in …/app.py' "$RUNNER_TEMP/prepared-analysed.txt"
           grep -qF "Analyzing code in $INSPECT_PYTHON_HOME/prepared/ci-attached/app.py" "$RUNNER_TEMP/prepared-analysed.txt"
-      - name: Inspect named and changed files, then the whole project with a backlog in an untouched file
+      - name: Inspect the whole project with a backlog in an untouched file, then only the changed files
         env:
-          INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python-scoped
+          INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python
         run: |
           project="$RUNNER_TEMP/scoped-project"
           mkdir -p "$project"
@@ -160,12 +159,10 @@ jobs:
               cat "$RUNNER_TEMP/$name.err" "$RUNNER_TEMP/$name.log"
               return "$status"
           }
-          inspect named touched.py
-          test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/named.log")" = "clean: 1 named file of scoped-project"
-          grep -Eqx 'advisory: [0-9]+ grammar or style notes?, never blocking:' "$RUNNER_TEMP/named.log"
-          grep -Eq '^touched\.py:2:[0-9]+: .*\[GrazieStyle\]$' "$RUNNER_TEMP/named.log"
           inspect backlog --backlog --base main
           cat "$RUNNER_TEMP/backlog.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -Eqx 'advisory: [0-9]+ grammar or style notes?, never blocking:' "$RUNNER_TEMP/backlog.log"
+          grep -Eq '^touched\.py:2:[0-9]+: .*\[GrazieStyle\]$' "$RUNNER_TEMP/backlog.log"
           # PyCharm and Ruff each report the missing types, in one answer.
           grep -qx 'backlog: 3 findings in 1 untouched file, not blocking:' "$RUNNER_TEMP/backlog.log"
           grep -Eq '^backlog\.py:1:[0-9]+: .*\[PyMissingTypeHintsInspection\]$' "$RUNNER_TEMP/backlog.log"

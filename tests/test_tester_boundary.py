@@ -1106,11 +1106,14 @@ def socket_places(tmp_path: Path) -> dict[str, Path]:
         "default tmux folder": Path(f"/private/tmp/tmux-{os.getuid()}/{name}"),
         "another seat's launcher folder": Path(f"/private/tmp/agent-sessions-{os.getuid()}/other-{tmp_path.name[-8:]}/{name}"),
         "a TMPDIR folder": Path(tempfile.gettempdir()).resolve() / name,
+        "a folder no tool is known to use": Path(f"/private/var/tmp/{name}/socket"),
     }
 
 
 @needs_seatbelt
-@pytest.mark.parametrize("place", ["default tmux folder", "another seat's launcher folder", "a TMPDIR folder"])
+@pytest.mark.parametrize(
+    "place", ["default tmux folder", "another seat's launcher folder", "a TMPDIR folder", "a folder no tool is known to use"]
+)
 @pytest.mark.parametrize("spelling", ["/private/tmp", "/tmp"])  # noqa: S108 the two spellings of the folder under test
 def test_session_inside_the_profile_cannot_reach_a_socket_outside_its_own_launcher_folder(
     tmp_path: Path, place: str, spelling: str
@@ -1135,23 +1138,73 @@ def test_session_inside_the_profile_reaches_its_own_launcher_socket(tmp_path: Pa
 
 
 @needs_seatbelt
-def test_session_inside_the_profile_can_neither_remove_nor_link_a_socket_outside_its_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    chosen = Path(tempfile.gettempdir()).resolve() / f"chosen-{tmp_path.name[-8:]}"
-    monkeypatch.setenv("TMUX_TMPDIR", str(chosen))
+def test_session_inside_the_profile_can_neither_remove_move_nor_link_a_socket_outside_its_run(tmp_path: Path) -> None:
     guard, _ = guarded_place(tmp_path)
-    places = [*socket_places(tmp_path).values(), chosen / f"tmux-{os.getuid()}" / "default"]
+    own = own_sockets(tmp_path)
+    own.mkdir(mode=0o700, parents=True)
     with contextlib.ExitStack() as stack:
-        paths = [stack.enter_context(listening_at(place)) for place in places[:2] + places[3:]]
-        removed = [inside(guard, f"rm -f {shlex.quote(str(path))}").returncode for path in paths]
-        linked = inside(guard, f"mkdir -p {own_sockets(tmp_path)} && ln {shlex.quote(str(paths[0]))} {own_sockets(tmp_path)}/demo")
+        paths = [stack.enter_context(listening_at(place)) for place in socket_places(tmp_path).values()]
+        commands = ["rm -f {}", f"mv {{}} {own}/demo", f"ln {{}} {own}/demo"]
+        tried = [inside(guard, command.format(shlex.quote(str(path)))).returncode for path in paths for command in commands]
         still = [path.exists() for path in paths]
-    shutil.rmtree(own_sockets(tmp_path), ignore_errors=True)
+    made = list(own.iterdir())
+    shutil.rmtree(own)
 
-    assert all(removed)
+    assert all(tried)
     assert all(still)
-    assert linked.returncode != 0
+    assert made == []
+
+
+@needs_seatbelt
+def test_a_folder_holding_another_seats_socket_gives_no_way_in_when_moved_into_the_runs_own(tmp_path: Path) -> None:
+    guard, _ = guarded_place(tmp_path)
+    own = own_sockets(tmp_path)
+    own.mkdir(mode=0o700, parents=True)
+    holder = Path(f"/private/var/tmp/agent-catalog-{secrets.token_hex(4)}")
+    holder.mkdir(mode=0o700)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(holder / "demo"))
+        listener.listen()
+        replaced = inside(guard, f"rm -rf {own} && mv {holder} {own}")
+        moved = inside(guard, f"mv {holder} {own}/inner")
+        answers = connects(guard, str(own / "demo")), connects(guard, str(own / "inner" / "demo"))
+    shutil.rmtree(own)
+    shutil.rmtree(holder, ignore_errors=True)
+
+    assert replaced.returncode != 0
+    assert moved.returncode == 0
+    assert "connected\n" not in answers
+
+
+@needs_seatbelt
+def test_session_inside_the_profile_can_still_look_up_a_host_name(tmp_path: Path) -> None:
+    guard, _ = guarded_place(tmp_path)
+    connect = "import socket; s = socket.socket(socket.AF_UNIX); s.connect('/private/var/run/mDNSResponder'); print('connected')"
+    assert inside(guard, f"{sys.executable} -c {shlex.quote(connect)}").stdout == "connected\n"
+
+
+def test_setup_writes_its_file_in_the_clone_and_never_where_a_link_in_the_fixture_branch_leads(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.write_text("unchanged\n")
+    origin = tmp_path / "owner" / "tester.git"
+    origin.mkdir(parents=True)
+    (origin / "brief.md").symlink_to(outside)
+    identity = ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid"]
+    for command in (["init", "-q", "-b", "t/x"], ["add", "."], [*identity, "commit", "-qm", "a link"]):
+        subprocess.run(["git", "-C", str(origin), *command], check=True)  # noqa: S603, S607 Git on a repository the test made
+    rewritten = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.{tmp_path}/.insteadOf",
+        "GIT_CONFIG_VALUE_0": "https://github.com/",
+    }
+    case, repo = prove.load_case("launch"), Repository("owner/tester", INSTALLATION, "main", Path(os.devnull))
+    subject, guard = Subject("replay", replay=tmp_path), Guard((), tmp_path)
+    run = prove.Run(case, "hand-off", subject, guard, repo, INSTALLATION, tmp_path, tmp_path, "t/x", 3, "a" * 40)
+
+    clone = prove.prepare_clone(run, tmp_path, os.environ | rewritten)
+
+    assert outside.read_text() == "unchanged\n"
+    assert (clone / "brief.md").read_text() == prove.brief_of(run)
 
 
 def test_the_sessions_exit_is_timed_before_the_tester_waits_for_what_it_left_running(

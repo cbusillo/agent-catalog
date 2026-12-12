@@ -545,6 +545,7 @@ def ready_runs(place: Place) -> tuple[ReadyRun, ...]:
 
 
 LAUNCH_TEXT_FIELDS: Final = ("action", "decision", "name", "message")
+LAUNCH_ACTIONS: Final = {"launch.py": ("start", "status", "close"), "refuse-bare-tmux.py": ("command",)}
 
 
 def is_whole_launch_record(run: dict[str, Any]) -> bool:
@@ -558,14 +559,14 @@ def launch_runs(place: Place) -> tuple[LaunchRun, ...]:
             str(run["decision"]),
             str(run["name"]),
             str(run.get("pid") or ""),
-            str(run.get("process_started") or ""),
             str(run.get("program") or ""),
+            recorded_time(run.get("began_at")),
             recorded_time(run.get("at")),
             str(run["message"]),
         )
-        for script in ("launch.py", "refuse-bare-tmux.py")
+        for script, actions in LAUNCH_ACTIONS.items()
         for run in installed_runs(place, LAUNCH_RECORD, LAUNCH_SCRIPTS / script)
-        if is_whole_launch_record(run)
+        if is_whole_launch_record(run) and run["action"] in actions
     )
 
 

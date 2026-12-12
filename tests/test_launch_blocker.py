@@ -31,6 +31,10 @@ ON_THE_INHERITED_SERVER = [
     "tmux list-panes -a \\; kill-server",
     "tmux display -p x \\; kill-server",
     "TMUX=/tmp/elsewhere tmux kill-server",
+    "tmux list-sessions -F '#(tmux kill-server)'",
+    "tmux list-panes -a -f '#{?#(kill 1),1,0}'",
+    "tmux display -p '#(tmux kill-server)'",
+    "tmux display-message -p -F '#{l:x}#(tmux kill-server)'",
 ]
 ON_A_NAMED_SERVER = [
     "tmux -S /tmp/mine/probe kill-server",
