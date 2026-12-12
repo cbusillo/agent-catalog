@@ -8,12 +8,17 @@ from typing import Any, Final
 
 NOW: Final = 1_800_000_000
 NEVER_ANSWERS: Final = 75
+PASSED: Final = "scripted-seconds-passed"
 # Only ends a run that would never end; no answer waits for it.
 HUNG_SECONDS: Final = 600
 
 
-def on_a_scripted_clock(script: Path, *arguments: str) -> list[str]:
-    return [sys.executable, __file__, str(script), *arguments]
+def on_a_scripted_clock(folder: Path, script: Path, *arguments: str) -> list[str]:
+    return [sys.executable, __file__, str(folder / PASSED), str(script), *arguments]
+
+
+def seconds_passed(folder: Path) -> float:
+    return float((folder / PASSED).read_text())
 
 
 class ScriptedClock:
@@ -31,8 +36,7 @@ class ScriptedClock:
         self.passed += seconds
 
 
-def run_script(script: str, arguments: list[str]) -> None:
-    clock = ScriptedClock()
+def run_script(clock: ScriptedClock, script: str, arguments: list[str]) -> None:
     really_run: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run
 
     def run(command: list[str], *, timeout: float | None = None, **options: object) -> subprocess.CompletedProcess[Any]:
@@ -52,5 +56,14 @@ def run_script(script: str, arguments: list[str]) -> None:
     runpy.run_path(script, run_name="__main__")
 
 
+def main() -> None:
+    passed, script, *arguments = sys.argv[1:]
+    clock = ScriptedClock()
+    try:
+        run_script(clock, script, arguments)
+    finally:
+        Path(passed).write_text(str(clock.passed))
+
+
 if __name__ == "__main__":
-    run_script(sys.argv[1], sys.argv[2:])
+    main()

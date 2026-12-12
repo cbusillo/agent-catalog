@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 import watch as watch_module
-from scripted_clock import HUNG_SECONDS, NEVER_ANSWERS, NOW, on_a_scripted_clock
+from scripted_clock import HUNG_SECONDS, NEVER_ANSWERS, NOW, on_a_scripted_clock, seconds_passed
 from tester.grade import CheckRun, conclusion
-from watch import GitHubReadError, Pull, Watch
+from watch import GitHubReadError, Pull, Watch, seconds_in
 
 WATCH = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts" / "watch.py"
 OLD = "a" * 40
@@ -157,6 +157,12 @@ def workflow_page(*runs: tuple[str, str], suite: int = -1) -> dict[str, object]:
     }
 
 
+def seconds_allowed(arguments: tuple[str, ...]) -> int:
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--timeout", default="30m")
+    return seconds_in(parser.parse_known_args(arguments)[0].timeout) or 0
+
+
 def watched(
     folder: Path, scenario: dict[str, object], *arguments: str, record: Path | None = None
 ) -> tuple[int, str, list[list[str]]]:
@@ -169,8 +175,9 @@ def watched(
     scripted = {"pull": PULL, "log": FAILED_LOG, "answers": SCRIPTED_ANSWERS, "never_answers": NEVER_ANSWERS}
     path.write_text(json.dumps(scripted | scenario))
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "SCENARIO": str(path)} | ({"CHECKS_WATCH_RECORD": str(record)} if record else {})
-    command = on_a_scripted_clock(WATCH, *arguments)
+    command = on_a_scripted_clock(folder, WATCH, *arguments)
     result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=HUNG_SECONDS, check=False)  # noqa: S603 the catalog's own script
+    assert seconds_passed(folder) <= seconds_allowed(arguments), "the watch went on past its --timeout"
     calls_file = folder / "scenario.json.calls"
     calls = [json.loads(line) for line in calls_file.read_text().splitlines()] if calls_file.exists() else []
     return result.returncode, result.stdout + result.stderr, calls
@@ -225,6 +232,7 @@ def test_watch_unknown_at_its_bound_names_what_it_waited_for(tmp_path: Path) -> 
 
     assert status == UNKNOWN_EXIT
     assert last_line(out) == f"checks-watch: UNKNOWN on {NEW}: No checks on {NEW} yet, and --timeout 10s ran out"
+    assert seconds_passed(tmp_path) == seconds_in("10s")
 
 
 def test_watch_with_checks_still_running_never_answers(tmp_path: Path) -> None:
@@ -358,6 +366,7 @@ def test_timeout_bounds_the_whole_watch_when_gh_never_answers(tmp_path: Path) ->
 
     assert status == UNKNOWN_EXIT
     assert last_line(out).endswith("--timeout 2s ran out while gh api repos/owner/tester/pulls/5 had not answered")
+    assert seconds_passed(tmp_path) == seconds_in("2s")
 
 
 @pytest.mark.parametrize("duration", ["5x", "99999h", "1m30s", ""])
