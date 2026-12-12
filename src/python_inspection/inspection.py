@@ -13,6 +13,7 @@ import signal
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import tomllib
@@ -23,6 +24,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
+from importlib.metadata import version as installed_version
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 from urllib.parse import urlencode
@@ -43,9 +45,10 @@ PASSED_ENVIRONMENT: Final = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
 INSPECTOR_TIMEOUT_SECONDS: Final = 900
 INSPECTOR_MAX_HEAP: Final = "6g"
 # PY-93208: inspections waiting for the declared packages can hold every worker of PyCharm's shared pool, the one that would
-# finish the wait. More workers than a project's Python files in flight keep one free. Remove this when the pin moves to a
-# build with JetBrains' fix (merged for build 271.4559).
-SHARED_POOL_WORKERS: Final = 64
+# finish the wait. More workers than Python files in flight keep one free, and each worker beyond that costs processor time.
+# Remove these when the pin moves to a build with JetBrains' fix (merged for build 271.4559).
+FEWEST_SHARED_POOL_WORKERS: Final = 64
+SPARE_SHARED_POOL_WORKERS: Final = 24
 THREAD_DUMP: Final = PYCHARM / "Contents" / "jbr" / "Contents" / "Home" / "bin" / "jstack"
 THREAD_DUMP_TIMEOUT_SECONDS: Final = 60
 THREAD_DUMP_FILE: Final = "threads-at-time-limit.txt"
@@ -61,6 +64,8 @@ STORED_ODOO_PROOFS: Final = PACKAGE / "odoo-proofs.toml"
 RUFF_RULES: Final = PACKAGE / "ruff.toml"
 # The Ruff the package pins, so every repository is checked by one version of the rule set.
 RUFF: Final = (sys.executable, "-m", "ruff")
+# The ShellCheck the package pins, which PyCharm runs from its PATH, so every run answers by one version's checks.
+SHELLCHECK: Final = Path(sysconfig.get_path("scripts")) / "shellcheck"
 RUFF_SUFFIXES: Final = frozenset({".py", ".pyi", ".ipynb"})
 RUFF_SETTINGS_FILE: Final = "pyproject.toml"
 RUFF_PROOF: Final = ("ruff_proof.py", 1, "Ruff T201")
@@ -843,7 +848,7 @@ def require_home_apart_from(repository: Path) -> None:
 
 
 def run_installer(staging: Path, locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
-    # The installer handles stalled downloads and unmounts the disk image on exit.
+    # The installer stops a stalled download itself; the sweep after it detaches the disk image it recorded.
     return subprocess.run(  # noqa: S603 the packaged installer downloads into the staging folder made for it
         ["/bin/bash", PACKAGE / "install-pycharm.sh", PYCHARM_BUILD, staging, ATTACHED_IMAGE],
         pass_fds=locks,
@@ -2022,17 +2027,52 @@ def clonefile(source: str | Path, destination: str | Path) -> bool:
     return clone(os.fsencode(source), os.fsencode(destination), 0) == 0
 
 
-def write_run_settings(version: str, run: Run, exceptions: list[ScopedException]) -> tuple[Path, dict[str, str]]:
+def shared_pool_workers(inspected: Sequence[str]) -> int:
+    python_files = sum(PurePosixPath(file).suffix in {".py", ".pyi"} for file in inspected)
+    return max(python_files + SPARE_SHARED_POOL_WORKERS, FEWEST_SHARED_POOL_WORKERS)
+
+
+def write_run_settings(
+    version: str, run: Run, exceptions: list[ScopedException], inspected: Sequence[str]
+) -> tuple[Path, dict[str, str]]:
     profile, properties, vm_options = (run.folder / name for name in ("profile.xml", "idea.properties", "pycharm.vmoptions"))
     profile.write_text(profile_for(version, exceptions))
     properties.write_text(ide_properties(run))
     vm_options.write_text(
         f"-Xmx{INSPECTOR_MAX_HEAP}\n-Duser.home={run.home}\n-Dij.load.shell.env=false\n"
         "-Dide.inspect.activity.based.inspections.enabled=true\n"
-        f"-Djava.util.concurrent.ForkJoinPool.common.parallelism={SHARED_POOL_WORKERS}\n"
+        f"-Djava.util.concurrent.ForkJoinPool.common.parallelism={shared_pool_workers(inspected)}\n"
         f"-Didea.log.debug.categories={SDK_REFRESH_LOGGER}\n"
     )
-    return profile, isolated_environment(run.home) | {"PYCHARM_PROPERTIES": str(properties), "PYCHARM_VM_OPTIONS": str(vm_options)}
+    environment = isolated_environment(run.home)
+    path = f"{folder_of_pinned_shellcheck(run)}{os.pathsep}{environment.get('PATH', os.defpath)}"
+    require_pinned_shellcheck_found(path, run)
+    return profile, environment | {
+        "PATH": path,
+        "PYCHARM_PROPERTIES": str(properties),
+        "PYCHARM_VM_OPTIONS": str(vm_options),
+    }
+
+
+def folder_of_pinned_shellcheck(run: Run) -> Path:
+    folder = run.folder / "pinned-tools"
+    folder.mkdir()
+    (folder / SHELLCHECK.name).symlink_to(SHELLCHECK)
+    return folder
+
+
+def require_pinned_shellcheck_found(path: str, run: Run) -> None:
+    pinned = installed_version("shellcheck-py").rpartition(".")[0]
+    found = shutil.which(SHELLCHECK.name, path=path)
+    if found is None or Path(found).resolve() != SHELLCHECK.resolve():
+        message = f"PyCharm would run {found or 'no ShellCheck'}, not the ShellCheck {pinned} this package pins at {SHELLCHECK}."
+        raise InspectionUnknownError(message)
+    said = run_quietly([found, "--version"], run.folder).stdout
+    if f"version: {pinned}" not in said.splitlines():
+        message = (
+            f"The ShellCheck at {SHELLCHECK} is not the {pinned} this package pins: {' '.join(said.split()) or 'it said nothing'}"
+        )
+        raise InspectionUnknownError(message)
 
 
 def profile_for(version: str, exceptions: list[ScopedException]) -> str:
@@ -2357,7 +2397,7 @@ def inspect_copy(
     try:
         install_local_editables(repository, interpreter, run)
         version = python_version(interpreter, run.project)
-        profile, settings = write_run_settings(version, run, exceptions)
+        profile, settings = write_run_settings(version, run, exceptions, [*(selected or files), *planted_paths(run.adoption)])
     except OSError as error:
         message = f"Could not prepare PyCharm to inspect {run.project}: {error}"
         raise InspectionUnknownError(message) from error

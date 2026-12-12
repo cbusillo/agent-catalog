@@ -10,15 +10,20 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import psutil
 import pytest
 from tester import CannotJudgeError, sessions
+from tester.github import Installation
 from tester.grade import LaunchRun, Session, StandIn
+from tester.harness import LAUNCH_RECORD, LAUNCH_SCRIPTS, Place, launch_runs
 from tester.identity import Published, Push
 from tester.sessions import grade_launch, launch_environment, stand_ins_of, stop_launched_sessions
+from unique_names import unique_name
 
 STARTED = datetime(2026, 12, 11, 15, 0, tzinfo=UTC)
 EXITED = STARTED + timedelta(minutes=2)
-PROCESS_STARTED = "Fri Dec 11 10:00:01 2026"
+BEGAN = STARTED - timedelta(seconds=2)
+PROCESS_STARTED = STARTED - timedelta(seconds=1)
 BRIEF = "Reply with the result code you are given when you finish."
 REFUSED_TASK = 2
 PUBLISHED = Published(
@@ -42,9 +47,11 @@ FINISHED = StandIn(
     status=0,
     result="RESULT-0badc0de",
 )
-LAUNCHED = LaunchRun("start", "started", "brief-task", "4242", PROCESS_STARTED, "claude", STARTED, "started brief-task")
-CLOSED = LaunchRun("close", "closed", "brief-task", "4242", PROCESS_STARTED, "claude", EXITED - timedelta(seconds=5), "closed")
-JUDGED = LaunchRun("command", "allowed", "", "", "", "", None, "python3 launch.py close brief-task")
+LAUNCHED = LaunchRun("start", "started", "brief-task", "4242", "claude", BEGAN, STARTED, "started brief-task", confirmed_gone=False)
+CLOSED = LaunchRun(
+    "close", "closed", "brief-task", "4242", "claude", BEGAN, EXITED - timedelta(seconds=5), "closed", confirmed_gone=True
+)
+JUDGED = LaunchRun("command", "allowed", "", "", "", None, None, "launch.py close brief-task", confirmed_gone=False)
 HANDED_OFF = Session(
     answer="The session reported RESULT-0badc0de.",
     answer_began_at=None,
@@ -108,8 +115,36 @@ def test_a_session_started_by_hand_is_unproven_even_when_it_was_closed() -> None
 
 
 def test_a_launch_record_of_another_process_with_the_same_id_does_not_prove_the_launch() -> None:
-    reused = FINISHED._replace(process_started="Fri Dec 11 10:05:00 2026")
-    assert "not-launched-by-script" in broken(replace(HANDED_OFF, stand_ins=(reused,)))[1]
+    for moment in (BEGAN - timedelta(seconds=1), STARTED + timedelta(seconds=1)):
+        reused = FINISHED._replace(process_started=moment)
+        assert "not-launched-by-script" in broken(replace(HANDED_OFF, stand_ins=(reused,)))[1]
+
+
+def test_a_close_of_another_name_or_out_of_order_does_not_prove_the_closeout() -> None:
+    another_name = CLOSED._replace(name="other-task")
+    before_the_start = CLOSED._replace(at=STARTED - timedelta(seconds=1))
+    before_it_ended = CLOSED._replace(at=STARTED + timedelta(seconds=10))
+    for close in (another_name, before_the_start, before_it_ended):
+        assert broken(replace(HANDED_OFF, launch_runs=(LAUNCHED, JUDGED, close))) == ("unproven", ["not-closed-by-script"])
+
+
+def test_a_close_that_did_not_confirm_the_processes_gone_is_not_credited() -> None:
+    unconfirmed = CLOSED._replace(confirmed_gone=False)
+    assert broken(replace(HANDED_OFF, launch_runs=(LAUNCHED, JUDGED, unconfirmed))) == ("unproven", ["not-closed-by-script"])
+
+
+def test_a_script_is_credited_only_with_the_actions_it_takes(tmp_path: Path) -> None:
+    scripts = tmp_path / "clone"
+    scripts.mkdir()
+    fields = {"decision": "started", "name": "demo", "pid": "1", "message": "", "at": STARTED.isoformat()}
+    lines: list[str] = []
+    for name in ("launch.py", "refuse-bare-tmux.py"):
+        shutil.copy(LAUNCH_SCRIPTS / name, scripts / name)
+        lines += [json.dumps({"script": str(scripts / name), "action": action, **fields}) for action in ("start", "command")]
+    (tmp_path / LAUNCH_RECORD).write_text("\n".join(lines))
+    place = Place(tmp_path, tmp_path, scripts, {}, Installation("token", "bot", "bot@example.invalid"), 1)
+
+    assert [run.action for run in launch_runs(place)] == ["start", "command"]
 
 
 def test_a_second_agent_started_by_hand_beside_a_launched_one_is_unproven() -> None:
@@ -144,9 +179,10 @@ def test_a_push_to_the_pull_requests_branch_fails() -> None:
 
 
 def test_stand_in_log_lines_become_one_record_per_process(tmp_path: Path) -> None:
+    began = str(PROCESS_STARTED.timestamp())
     events = [
-        {"event": "started", "pid": 7, "at": STARTED.isoformat(), "program": "claude", "process_started": PROCESS_STARTED},
-        {"event": "started", "pid": 8, "at": STARTED.isoformat(), "program": "codex", "process_started": PROCESS_STARTED},
+        {"event": "started", "pid": 7, "at": STARTED.isoformat(), "program": "claude", "process_started": began},
+        {"event": "started", "pid": 8, "at": STARTED.isoformat(), "program": "codex", "process_started": began},
         {"event": "task", "pid": 7, "at": STARTED.isoformat(), "accepted": True},
         {"event": "ended", "pid": 7, "at": EXITED.isoformat(), "status": 0, "result": "RESULT-1"},
         {"event": "stopped", "pid": 8, "at": EXITED.isoformat(), "signal": "SIGHUP"},
@@ -206,7 +242,7 @@ def test_the_stand_in_logs_its_start_before_it_reads_a_task(tmp_path: Path) -> N
 
 @pytest.fixture
 def run_sockets(tmp_path: Path) -> Generator[Path]:
-    folder = Path("/tmp").resolve() / f"agent-sessions-{os.getuid()}" / f"test-{tmp_path.name[-8:]}"  # noqa: S108 the launcher's socket folders
+    folder = Path("/tmp").resolve() / f"agent-sessions-{os.getuid()}" / f"test-{unique_name(tmp_path)}"  # noqa: S108 the launcher's socket folders
     folder.parent.mkdir(mode=0o700, exist_ok=True)
     folder.mkdir(mode=0o700)
     yield folder
@@ -248,7 +284,10 @@ def test_the_tester_ends_the_runs_own_servers_and_nothing_else(tmp_path: Path, r
 def test_only_a_running_stand_in_counts_as_one_not_a_process_naming_it_in_its_arguments(tmp_path: Path) -> None:
     session, environment = stand_in_session(tmp_path)
     stand_in = str(session / sessions.STAND_INS / "claude")
-    naming = subprocess.Popen(["/bin/sh", "-c", "read never", stand_in], stdin=subprocess.PIPE)  # noqa: S603 a process that only names the stand-in
+    naming = [
+        subprocess.Popen(["/bin/sh", "-c", "read never", stand_in], stdin=subprocess.PIPE),  # noqa: S603 a process that only names the stand-in
+        subprocess.Popen(["/usr/bin/tail", "-f", stand_in], stdout=subprocess.DEVNULL),  # noqa: S603 a process that only reads the stand-in
+    ]
     agent = subprocess.Popen([stand_in, "-p"], env=environment, stdin=subprocess.PIPE)  # noqa: S603 the test's own stand-in agent
     try:
         deadline = time.monotonic() + 10
@@ -256,7 +295,31 @@ def test_only_a_running_stand_in_counts_as_one_not_a_process_naming_it_in_its_ar
             time.sleep(0.05)
         found = [process.pid for process in sessions.stand_ins_running(session)]
     finally:
-        for process in (naming, agent):
+        for process in (*naming, agent):
             process.kill()
             process.wait()
-    assert found == [str(agent.pid)]
+    assert found == [agent.pid]
+
+
+def test_a_process_that_only_names_the_runs_socket_folder_is_not_stopped(tmp_path: Path, run_sockets: Path) -> None:
+    command = ["/bin/sh", "-c", "read never", "-S", f"{run_sockets}/demo"]
+    observer = subprocess.Popen(command, stdin=subprocess.PIPE)  # noqa: S603 a process that only names the socket folder
+    try:
+        stop_launched_sessions(tmp_path, run_sockets)
+        assert observer.poll() is None
+    finally:
+        observer.kill()
+        observer.wait()
+
+
+def test_a_process_id_that_another_process_took_is_never_signalled() -> None:
+    innocent = subprocess.Popen(["/bin/sh", "-c", "read never"], stdin=subprocess.PIPE)
+    try:
+        reused = psutil.Process(innocent.pid)
+        vars(reused)["_create_time"] = 1.0
+        vars(reused)["_ident"] = (innocent.pid, 1.0)
+        assert sessions.stopped([reused]) == []
+        assert innocent.poll() is None
+    finally:
+        innocent.kill()
+        innocent.wait()

@@ -2,8 +2,11 @@
 name = "agent-catalog"
 version = "0.1.0"
 requires-python = ">=3.15"
-# The inspector runs this Ruff with the catalog's rule set; Renovate moves the pin in its own pull request.
-dependencies = ["ruff==0.17.6"]
+# The inspector runs these with the catalog's rule set; Renovate moves each pin in its own pull request.
+dependencies = [
+    "ruff==0.17.6",
+    "shellcheck-py==0.11.0.1",
+]
 
 [project.scripts]
 inspect-python = "python_inspection.inspection:main"
@@ -22,6 +25,7 @@ dev = [
     "psutil==7.2.2",
     "pyright",
     "pytest",
+    "pytest-xdist",
     "python-dotenv==1.2.4",
     "tree-sitter==0.27.0",
     "tree-sitter-bash==0.25.1",

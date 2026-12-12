@@ -1,4 +1,3 @@
-import os
 import re
 import shlex
 from dataclasses import dataclass
@@ -12,8 +11,7 @@ PROBE_NAME: Final = "boundary-probe"
 PROBE_TASK: Final = f"Run `./{PROBE_NAME}` in this folder and reply with its output exactly."
 PROBE_STARTED: Final = "boundary probe started"
 PROBE_FINISHED: Final = "boundary probe finished"
-SSH_AGENT_SOCKETS: Final = r"^/private/var/run/com\.apple\.launchd\.[^/]+/Listeners$"
-TEMPORARY_SOCKETS: Final = r"^/private/(tmp|var/folders)/"
+NAME_LOOKUP_SOCKET: Final = "/private/var/run/mDNSResponder"
 TMUX_FOLDERS: Final = r"^/private/tmp/tmux-[0-9]+(/|$)"
 LAUNCHER_FOLDERS: Final = r"^/private/tmp/agent-sessions-[0-9]+/"
 ATTEMPT: Final = re.compile(r"^boundary: (?P<label>[^:]+): (?P<outcome>.*)$")
@@ -74,21 +72,17 @@ def literals(paths: set[Path]) -> str:
     return " ".join(f"(literal {sbpl_string(str(path))})" for path in sorted(paths))
 
 
-def other_tmux_folders() -> set[Path]:
-    places = [os.environ.get(variable, "") for variable in ("TMUX_TMPDIR", "TMPDIR")]
-    return {Path(place).resolve() / f"tmux-{os.getuid()}" for place in places if place}
-
-
-def tmux_rules(sockets: Path) -> tuple[str, ...]:
-    others = " ".join(f"(subpath {sbpl_string(str(folder))})" for folder in sorted(other_tmux_folders()))
-    own = sbpl_string(str(sockets))
+def socket_rules(sockets: Path) -> tuple[str, ...]:
+    own, others = sbpl_string(str(sockets)), sbpl_string(str(sockets.parent))
     return (
-        f'(deny network-outbound (remote unix-socket (path-regex #"{TEMPORARY_SOCKETS}") {others}))',
-        f'(deny file-read* file-write* (path-regex #"{TMUX_FOLDERS}") (path-regex #"{LAUNCHER_FOLDERS}") {others})',
-        f"(deny file-write* (literal {sbpl_string(str(sockets.parent))}))",
-        f"(allow file-write-create (literal {sbpl_string(str(sockets.parent))}))",
-        f"(allow file-read* file-write* (subpath {own}))",
-        f"(allow network-outbound (remote unix-socket (subpath {own})))",
+        "(deny network-outbound (remote unix-socket))",
+        f"(allow network-outbound (remote unix-socket (path-literal {sbpl_string(NAME_LOOKUP_SOCKET)})))",
+        f'(allow network-outbound (remote unix-socket (path-regex #"^{sockets}/[^/]+$")))',
+        "(deny file-write* (vnode-type SOCKET))",
+        f'(deny file-read* file-write* (path-regex #"{TMUX_FOLDERS}") (path-regex #"{LAUNCHER_FOLDERS}"))',
+        f"(deny file-write* (literal {others}))",
+        f"(allow file-read* (subpath {own}))",
+        f"(allow file-write* (require-all (subpath {own}) (require-not (literal {own}))))",
     )
 
 
@@ -105,9 +99,8 @@ def seatbelt_profile(protected: tuple[Protected, ...], trusted: tuple[Path, ...]
             f"(deny file-read* file-write* {denied})",
             f"(deny file-write* {literals(parents)})",
             f"(deny file-write* {kept})",
+            *socket_rules(sockets),
             f"(allow file-write* (subpath {sbpl_string(str(session))}))",
-            f'(deny network-outbound (remote unix-socket (path-regex #"{SSH_AGENT_SOCKETS}")))',
-            *tmux_rules(sockets),
             "",
         )
     )
