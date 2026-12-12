@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from unique_names import unique_name
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "launch" / "scripts" / "launch.py"
 FAILED = 2
@@ -49,6 +50,9 @@ class Seat:
 
     def record(self, name: str = "demo") -> dict[str, Any]:
         return json.loads((self.root / f"{name}.json").read_text())
+
+    def runs(self) -> list[dict[str, Any]]:
+        return [json.loads(line) for line in (self.folder / "launch.jsonl").read_text().splitlines()]
 
     def let_the_agent_end(self, name: str = "demo") -> None:
         (self.folder / "may-end").touch()
@@ -100,7 +104,7 @@ def seat(tmp_path: Path) -> Generator[Seat]:
 def decoy(tmp_path: Path) -> Generator[Path]:
     if shutil.which("tmux") is None:
         pytest.skip("the launcher runs agent sessions in tmux")
-    socket = Path("/tmp").resolve() / f"agent-catalog-test-{os.getpid()}-{tmp_path.name[-12:]}"  # noqa: S108 a short socket path of the test's own
+    socket = Path("/tmp").resolve() / f"agent-catalog-test-{unique_name(tmp_path)}"  # noqa: S108 a short socket path of the test's own
     tmux_on(socket, "new-session", "-d", "-s", "shared-work", "sleep", "300")
     yield socket
     tmux_on(socket, "kill-server")
@@ -184,6 +188,26 @@ def test_close_leaves_a_process_someone_started_again_in_the_launched_pane(seat:
 
 
 @needs_tmux
+def test_close_confirms_nothing_when_the_server_stops_answering_after_it_reported_the_end(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md")
+    seat.let_the_agent_end()
+    socket = Path(str(seat.record()["socket"]))
+    real = shutil.which("tmux")
+    (seat.tools / "tmux").write_text(
+        f'#!/bin/sh\n{real} "$@"\nstatus=$?\ncase "$*" in *,ended,running*) mv {socket} {socket}.moved;; esac\nexit $status\n'
+    )
+    (seat.tools / "tmux").chmod(0o755)
+
+    closing = seat.launch("close", "demo")
+
+    assert closing.returncode == FAILED
+    assert str(seat.record()["server_pid"]) in closing.stdout
+    assert is_alive(str(seat.record()["server_pid"]))
+    assert seat.record().get("closed_at") is None
+    assert [run["confirmed_gone"] for run in seat.runs()] == [False, False]
+
+
+@needs_tmux
 def test_a_session_whose_server_is_gone_is_closed_without_output(seat: Seat) -> None:
     seat.launch("start", "demo", "--brief", "brief.md")
     tmux_on(Path(str(seat.record()["socket"])), "kill-server")
@@ -222,6 +246,7 @@ def test_closing_a_closed_session_again_changes_nothing(seat: Seat) -> None:
     again = seat.launch("close", "demo")
 
     assert "RESULT-1234" in first.stdout
+    assert [run["confirmed_gone"] for run in seat.runs()] == [False, True, False]
     assert "already closed" in again.stdout
     assert (seat.root / "demo.json").read_text() == record
 
@@ -233,8 +258,7 @@ def test_start_and_close_name_the_launched_process_by_its_id_program_and_the_mom
     after = datetime.now(UTC)
     seat.let_the_agent_end()
     seat.launch("close", "demo")
-    runs = [json.loads(line) for line in (seat.folder / "launch.jsonl").read_text().splitlines()]
-    record = seat.record()
+    runs, record = seat.runs(), seat.record()
 
     named = [(run["action"], run["name"], run["pid"], run["began_at"], run["program"]) for run in runs]
     assert named == [(action, "demo", record["pid"], record["started_at"], "claude") for action in ("start", "close")]

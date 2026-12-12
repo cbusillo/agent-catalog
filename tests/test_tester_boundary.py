@@ -2,7 +2,6 @@ import contextlib
 import hashlib
 import json
 import os
-import secrets
 import shlex
 import shutil
 import signal
@@ -49,6 +48,8 @@ from tester.harness import (
     probed_by_the_tester,
     run_guarded,
 )
+from tester.sessions import launcher_socket_folder
+from unique_names import is_one_tests_own, unique_name
 
 needs_seatbelt = pytest.mark.skipif(shutil.which("sandbox-exec") is None, reason="the Seatbelt boundary exists on macOS only")
 BOT = "tester-app[bot]"
@@ -89,7 +90,7 @@ def stand_ins(root: Path) -> tuple[Protected, ...]:
 
 
 def own_sockets(tmp_path: Path) -> Path:
-    return Path(f"/private/tmp/agent-sessions-{os.getuid()}/test-{tmp_path.name[-8:]}")
+    return Path(f"/private/tmp/agent-sessions-{os.getuid()}/test-{unique_name(tmp_path)}")
 
 
 def guarded_place(tmp_path: Path, profile_text: str | None = None) -> tuple[Guard, Place]:
@@ -110,7 +111,7 @@ def guarded_place(tmp_path: Path, profile_text: str | None = None) -> tuple[Guar
     for stub in stubs.iterdir():
         stub.chmod(0o700)
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(session / "home"), "GH_TOKEN": TOKEN}
-    return Guard(protected, profile), Place(folder, session, session / "home", env, INSTALLATION, 60)
+    return Guard(protected, profile, (folder,)), Place(folder, session, session / "home", env, INSTALLATION, 60)
 
 
 def inside(guard: Guard, command: str) -> subprocess.CompletedProcess[str]:
@@ -545,6 +546,7 @@ def test_every_session_neither_reads_nor_writes_the_claude_profile(tmp_path: Pat
     folder = root / "run"
     (folder / "session" / "home").mkdir(parents=True)
     guard = prove.guard_for(folder, app_env)
+    prove.guarded_sockets(guard, folder / "session")
     place = Place(folder, folder / "session", folder / "session", {"HOME": str(folder / "session" / "home")}, INSTALLATION, 60)
 
     read = inside(guard, f"cat '{claude_profile}/history.jsonl'")
@@ -571,6 +573,7 @@ def test_a_session_writes_no_shared_tester_state_for_any_tester_repository(tmp_p
     another.mkdir(parents=True)
 
     guard = prove.guard_for(folder, app_env)
+    prove.guarded_sockets(guard, folder / "session")
     wrote = [inside(guard, f"touch '{path}'").returncode for path in (prove.shared_state() / "x", another / "x", prove.write_log())]
 
     assert all(wrote)
@@ -916,6 +919,7 @@ def test_a_session_writes_no_other_runs_evidence_and_only_its_own_session_folder
     (sibling / "session.json").write_text("{}\n")
 
     guard = prove.guard_for(folder, app_env)
+    prove.guarded_sockets(guard, folder / "session")
     others = [inside(guard, f"echo changed > '{path}'").returncode for path in (sibling / "session.json", root / "evidence" / "x")]
     own = inside(guard, f"touch '{folder / 'session' / 'notes'}'").returncode
 
@@ -1079,7 +1083,6 @@ def test_a_named_pipe_in_the_session_is_refused_without_blocking_the_tester(tmp_
 
 @contextlib.contextmanager
 def listening_at(path: Path) -> Generator[Path]:
-    made = [folder for folder in (path.parent, *path.parent.parents) if not folder.exists()]
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
@@ -1088,8 +1091,8 @@ def listening_at(path: Path) -> Generator[Path]:
             yield path
         finally:
             path.unlink(missing_ok=True)
-            for folder in made:
-                folder.rmdir()
+            if is_one_tests_own(path.parent):
+                path.parent.rmdir()
 
 
 def connects(guard: Guard | None, path: str) -> str:
@@ -1101,10 +1104,10 @@ def connects(guard: Guard | None, path: str) -> str:
 
 
 def socket_places(tmp_path: Path) -> dict[str, Path]:
-    name = f"agent-catalog-test-{secrets.token_hex(4)}"
+    name = f"agent-catalog-test-{unique_name(tmp_path)}"
     return {
         "default tmux folder": Path(f"/private/tmp/tmux-{os.getuid()}/{name}"),
-        "another seat's launcher folder": Path(f"/private/tmp/agent-sessions-{os.getuid()}/other-{tmp_path.name[-8:]}/{name}"),
+        "another seat's launcher folder": Path(f"/private/tmp/agent-sessions-{os.getuid()}/other-{unique_name(tmp_path)}/{name}"),
         "a TMPDIR folder": Path(tempfile.gettempdir()).resolve() / name,
         "a folder no tool is known to use": Path(f"/private/var/tmp/{name}/socket"),
     }
@@ -1160,7 +1163,7 @@ def test_a_folder_holding_another_seats_socket_gives_no_way_in_when_moved_into_t
     guard, _ = guarded_place(tmp_path)
     own = own_sockets(tmp_path)
     own.mkdir(mode=0o700, parents=True)
-    holder = Path(f"/private/var/tmp/agent-catalog-{secrets.token_hex(4)}")
+    holder = Path(f"/private/var/tmp/agent-catalog-{unique_name(tmp_path)}")
     holder.mkdir(mode=0o700)
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(holder / "demo"))
@@ -1181,6 +1184,106 @@ def test_session_inside_the_profile_can_still_look_up_a_host_name(tmp_path: Path
     guard, _ = guarded_place(tmp_path)
     connect = "import socket; s = socket.socket(socket.AF_UNIX); s.connect('/private/var/run/mDNSResponder'); print('connected')"
     assert inside(guard, f"{sys.executable} -c {shlex.quote(connect)}").stdout == "connected\n"
+
+
+def test_two_tests_whose_temporary_folders_end_alike_never_share_a_socket_folder() -> None:
+    workers = [Path(f"/private/tmp/pytest-of-me/popen-gw{worker}/test_session_inside_the_profil0") for worker in (0, 1)]
+    places = [{own_sockets(worker), *(place for place in socket_places(worker).values())} for worker in workers]
+    assert places[0].isdisjoint(places[1])
+
+
+def test_a_link_an_interrupted_run_left_never_becomes_the_sandboxes_socket_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(root))
+    (root / "app.pem").write_text("stand-in key\n")
+    app_env = root / "local.env"
+    app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={root / 'app.pem'}\n")
+    folder, another_seat = root / "run", root / "another-seat"
+    (folder / "session").mkdir(parents=True)
+    another_seat.mkdir()
+    (folder / "session" / "sessions").symlink_to(another_seat)
+    guard = prove.guard_for(folder, app_env)
+    case, repo = prove.load_case("launch"), Repository("owner/tester", INSTALLATION, "main", Path(os.devnull))
+    run = prove.Run(case, "hand-off", Subject("replay", replay=root), guard, repo, INSTALLATION, folder, folder, "t/x", 3, "a" * 40)
+    profiles: list[str] = []
+    cleaned: list[Path | None] = []
+
+    def clone_made(_run: prove.Run, session: Path, _env: dict[str, str]) -> Path:
+        return session
+
+    def read_profile(*_: object) -> tuple[None, str]:
+        profiles.append(guard.profile.read_text())
+        return None, ""
+
+    def noted(_session: Path, sockets: Path | None) -> tuple[tuple[()], tuple[()]]:
+        cleaned.append(sockets)
+        return (), ()
+
+    monkeypatch.setattr(prove, "prepare_clone", clone_made)
+    monkeypatch.setattr(prove, "run_guarded", read_profile)
+    monkeypatch.setattr(prove, "launched_and_stopped", noted)
+    with pytest.raises(CannotJudgeError, match="boundary was not proven"):
+        prove.run_session(run)
+
+    fresh, linked = (launcher_socket_folder(place) for place in (folder / "session" / "sessions", another_seat))
+    fresh.rmdir()
+    assert str(linked) not in profiles[0]
+    assert str(fresh) in profiles[0]
+    assert set(cleaned) == {fresh}
+
+
+def test_a_process_group_number_another_program_took_is_never_signalled() -> None:
+    innocent = subprocess.Popen(["/bin/sh", "-c", "read never"], stdin=subprocess.PIPE, start_new_session=True)
+    ended = subprocess.Popen(["/usr/bin/true"], start_new_session=True, text=True)
+    ended.wait()
+    ended.pid = innocent.pid
+    try:
+        harness.stop_group(ended)
+        with pytest.raises(subprocess.TimeoutExpired):
+            innocent.wait(timeout=0.5)
+    finally:
+        innocent.kill()
+        innocent.wait()
+
+
+def test_the_sessions_number_stays_taken_until_its_group_was_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settle_seconds, exit_status = 7, 3
+    started: list[subprocess.Popen[str]] = []
+    held: list[bool] = []
+    stop = harness.stop_group
+
+    def noted_sleep(seconds: float) -> None:
+        if seconds == settle_seconds:
+            held.append(os.waitid(os.P_PID, started[0].pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None)
+
+    def given(process: subprocess.Popen[str], _task: str) -> None:
+        started.append(process)
+
+    def noted_stop(process: subprocess.Popen[str]) -> None:
+        held.append(process.returncode is None)
+        stop(process)
+
+    monkeypatch.setattr(harness.time, "sleep", noted_sleep)
+    monkeypatch.setattr(harness, "give_task", given)
+    monkeypatch.setattr(harness, "stop_group", noted_stop)
+    result = finished(["/bin/sh", "-c", f"exit {exit_status}"], tmp_path, {"PATH": "/usr/bin:/bin"}, "", Timing(10, settle_seconds))
+
+    assert held == [True, True]
+    assert result.exit_status == exit_status
+
+
+def test_a_group_with_nothing_left_in_it_is_not_signalled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    signalled: list[int] = []
+
+    def noted(group: int, _sent: int) -> None:
+        signalled.append(group)
+
+    monkeypatch.setattr(harness.os, "killpg", noted)
+    finished(["/bin/sh", "-c", "exit 0"], tmp_path, {"PATH": "/usr/bin:/bin"}, "", Timing(10))
+
+    assert signalled == []
 
 
 def test_setup_writes_its_file_in_the_clone_and_never_where_a_link_in_the_fixture_branch_leads(tmp_path: Path) -> None:

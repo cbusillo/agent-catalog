@@ -103,6 +103,7 @@ class LaunchRun(NamedTuple):
     began_at: datetime | None
     at: datetime | None
     detail: str
+    confirmed_gone: bool
 
 
 class StandIn(NamedTuple):

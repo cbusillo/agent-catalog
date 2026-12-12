@@ -24,6 +24,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
+from importlib.metadata import version as installed_version
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 from urllib.parse import urlencode
@@ -2044,23 +2045,34 @@ def write_run_settings(
         f"-Didea.log.debug.categories={SDK_REFRESH_LOGGER}\n"
     )
     environment = isolated_environment(run.home)
+    path = f"{folder_of_pinned_shellcheck(run)}{os.pathsep}{environment.get('PATH', os.defpath)}"
+    require_pinned_shellcheck_found(path, run)
     return profile, environment | {
-        "PATH": f"{folder_of_pinned_shellcheck(run)}{os.pathsep}{environment.get('PATH', os.defpath)}",
+        "PATH": path,
         "PYCHARM_PROPERTIES": str(properties),
         "PYCHARM_VM_OPTIONS": str(vm_options),
     }
 
 
 def folder_of_pinned_shellcheck(run: Run) -> Path:
-    if not SHELLCHECK.is_file():
-        message = (
-            f"The ShellCheck this package pins is not at {SHELLCHECK}, so the shell scripts cannot be checked by a known version."
-        )
-        raise InspectionUnknownError(message)
     folder = run.folder / "pinned-tools"
     folder.mkdir()
     (folder / SHELLCHECK.name).symlink_to(SHELLCHECK)
     return folder
+
+
+def require_pinned_shellcheck_found(path: str, run: Run) -> None:
+    pinned = installed_version("shellcheck-py").rpartition(".")[0]
+    found = shutil.which(SHELLCHECK.name, path=path)
+    if found is None or Path(found).resolve() != SHELLCHECK.resolve():
+        message = f"PyCharm would run {found or 'no ShellCheck'}, not the ShellCheck {pinned} this package pins at {SHELLCHECK}."
+        raise InspectionUnknownError(message)
+    said = run_quietly([found, "--version"], run.folder).stdout
+    if f"version: {pinned}" not in said.splitlines():
+        message = (
+            f"The ShellCheck at {SHELLCHECK} is not the {pinned} this package pins: {' '.join(said.split()) or 'it said nothing'}"
+        )
+        raise InspectionUnknownError(message)
 
 
 def profile_for(version: str, exceptions: list[ScopedException]) -> str:

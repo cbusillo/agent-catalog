@@ -90,7 +90,8 @@ jobs:
           cd "$project"
           git init -q
           printf '.venv/\n.idea/\n' > .gitignore
-          printf 'from attached_lib import greeting\n\n\ndef welcome() -> str:\n    return greeting()\n' > app.py
+          # A style mistake in a comment, which a prose check shows as advisory and never counts.
+          printf 'from attached_lib import greeting\n\n\ndef welcome() -> str:\n    # The answer is very unique.\n    return greeting()\n' > app.py
           cat > ide/prepared.iml <<'XML'
           <module type="PYTHON_MODULE" version="4"><component name="NewModuleRootManager"><content url="file://$MODULE_DIR$"><excludeFolder url="file://$MODULE_DIR$/.venv"/></content><content url="file://ATTACHED"><sourceFolder url="file://ATTACHED" isTestSource="false"/></content><orderEntry type="inheritedJdk"/><orderEntry type="sourceFolder" forTests="false"/></component></module>
           XML
@@ -126,6 +127,8 @@ jobs:
           cat "$RUNNER_TEMP/prepared-named.err" "$RUNNER_TEMP/prepared-named.log"
           test "$status" = 0
           test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/prepared-named.log")" = "clean: 1 named file of prepared-project"
+          grep -Eqx 'advisory: [0-9]+ grammar or style notes?, never blocking:' "$RUNNER_TEMP/prepared-named.log"
+          grep -Eq '^app\.py:5:[0-9]+: .*\[GrazieStyle\]$' "$RUNNER_TEMP/prepared-named.log"
           grep -Eq 'dropped [0-9]+ findings? in attached files .*ci-attached/app\.py$' "$RUNNER_TEMP/prepared-named.err"
           # PyCharm names the copy's file after '…/' and the attached twin by its absolute path, which coverage relies on.
           named_run=$(dirname "$(ls -t "$INSPECT_PYTHON_HOME"/runs/*/.inspect-python-kept | head -n 1)")
@@ -149,8 +152,7 @@ jobs:
           git add .gitignore touched.py backlog.py
           git commit -qm base
           git switch -qc work
-          # A style mistake in a comment, which a prose check shows as advisory and never counts.
-          printf 'def answer() -> int:\n    # The answer is very unique.\n    return 43\n' > touched.py
+          printf 'def answer() -> int:\n    return 43\n' > touched.py
           git commit -qam 'touch a clean file'
           inspect() {
               local name=$1 status=0
@@ -161,8 +163,6 @@ jobs:
           }
           inspect backlog --backlog --base main
           cat "$RUNNER_TEMP/backlog.log" >> "$GITHUB_STEP_SUMMARY"
-          grep -Eqx 'advisory: [0-9]+ grammar or style notes?, never blocking:' "$RUNNER_TEMP/backlog.log"
-          grep -Eq '^touched\.py:2:[0-9]+: .*\[GrazieStyle\]$' "$RUNNER_TEMP/backlog.log"
           # PyCharm and Ruff each report the missing types, in one answer.
           grep -qx 'backlog: 3 findings in 1 untouched file, not blocking:' "$RUNNER_TEMP/backlog.log"
           grep -Eq '^backlog\.py:1:[0-9]+: .*\[PyMissingTypeHintsInspection\]$' "$RUNNER_TEMP/backlog.log"

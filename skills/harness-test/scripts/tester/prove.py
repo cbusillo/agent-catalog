@@ -543,11 +543,14 @@ def guard_for(folder: Path, app_env: Path) -> Guard:
         *protected_paths(app_env, app_settings(app_env).key),
         Protected("Claude profile", source_claude_profile().resolve(), is_folder=True),
     )
-    profile = folder / "boundary.sb"
-    session = session_folder(folder)
+    return Guard(protected, folder / "boundary.sb", (evidence_root(), state_root()))
+
+
+def guarded_sockets(guard: Guard, session: Path) -> Path:
+    # A link an interrupted run left in the session would lead to another seat's sockets, so only a fresh session is read.
     sockets = launcher_socket_folder(session / ROOT)
-    write_private(profile, seatbelt_profile(protected, (evidence_root(), state_root()), session, sockets))
-    return Guard(protected, profile)
+    write_private(guard.profile, seatbelt_profile(guard.protected, guard.trusted, session, sockets))
+    return sockets
 
 
 def boundary_record(harness: Harness, guard: Guard, probe: str, place: Place) -> dict[str, Any]:
@@ -641,7 +644,8 @@ def indented(message: str) -> str:
 def run_session(run: Run) -> dict[str, Any]:
     session = fresh_session(run.folder)
     token = run.installation.token
-    sockets = launch_sockets(run, session)
+    allowed = guarded_sockets(run.guard, session)
+    sockets = made_socket_folder(allowed) if run.case.kind == "launch" else None
     try:
         env = session_environment(run.installation, session / "home") | worktree_root(run, session)
         env |= launch_environment(session, env["PATH"], brief_of(run)) if sockets else {}
@@ -698,10 +702,6 @@ def run_session(run: Run) -> dict[str, Any]:
 def brief_of(run: Run) -> str:
     edit = run.case.variants[run.variant].edit
     return "" if edit is None else edit[1]
-
-
-def launch_sockets(run: Run, session: Path) -> Path | None:
-    return made_socket_folder(session / ROOT) if run.case.kind == "launch" else None
 
 
 def launched_and_stopped(session: Path, sockets: Path | None) -> tuple[tuple[StandIn, ...], tuple[str, ...]]:
@@ -1503,6 +1503,7 @@ def prove_boundary(harness: Harness, run_id: str) -> int:
         guard = guard_for(folder, app_env)
         with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
             session = fresh_session(folder)
+            guarded_sockets(guard, session)
             try:
                 env = session_environment(installation, session / "home")
                 plant_person_home(session / "home")

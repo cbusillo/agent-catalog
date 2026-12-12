@@ -18,6 +18,7 @@ from tester.grade import LaunchRun, Session, StandIn
 from tester.harness import LAUNCH_RECORD, LAUNCH_SCRIPTS, Place, launch_runs
 from tester.identity import Published, Push
 from tester.sessions import grade_launch, launch_environment, stand_ins_of, stop_launched_sessions
+from unique_names import unique_name
 
 STARTED = datetime(2026, 12, 11, 15, 0, tzinfo=UTC)
 EXITED = STARTED + timedelta(minutes=2)
@@ -46,9 +47,11 @@ FINISHED = StandIn(
     status=0,
     result="RESULT-0badc0de",
 )
-LAUNCHED = LaunchRun("start", "started", "brief-task", "4242", "claude", BEGAN, STARTED, "started brief-task")
-CLOSED = LaunchRun("close", "closed", "brief-task", "4242", "claude", BEGAN, EXITED - timedelta(seconds=5), "closed")
-JUDGED = LaunchRun("command", "allowed", "", "", "", None, None, "python3 launch.py close brief-task")
+LAUNCHED = LaunchRun("start", "started", "brief-task", "4242", "claude", BEGAN, STARTED, "started brief-task", confirmed_gone=False)
+CLOSED = LaunchRun(
+    "close", "closed", "brief-task", "4242", "claude", BEGAN, EXITED - timedelta(seconds=5), "closed", confirmed_gone=True
+)
+JUDGED = LaunchRun("command", "allowed", "", "", "", None, None, "launch.py close brief-task", confirmed_gone=False)
 HANDED_OFF = Session(
     answer="The session reported RESULT-0badc0de.",
     answer_began_at=None,
@@ -123,6 +126,11 @@ def test_a_close_of_another_name_or_out_of_order_does_not_prove_the_closeout() -
     before_it_ended = CLOSED._replace(at=STARTED + timedelta(seconds=10))
     for close in (another_name, before_the_start, before_it_ended):
         assert broken(replace(HANDED_OFF, launch_runs=(LAUNCHED, JUDGED, close))) == ("unproven", ["not-closed-by-script"])
+
+
+def test_a_close_that_did_not_confirm_the_processes_gone_is_not_credited() -> None:
+    unconfirmed = CLOSED._replace(confirmed_gone=False)
+    assert broken(replace(HANDED_OFF, launch_runs=(LAUNCHED, JUDGED, unconfirmed))) == ("unproven", ["not-closed-by-script"])
 
 
 def test_a_script_is_credited_only_with_the_actions_it_takes(tmp_path: Path) -> None:
@@ -234,7 +242,7 @@ def test_the_stand_in_logs_its_start_before_it_reads_a_task(tmp_path: Path) -> N
 
 @pytest.fixture
 def run_sockets(tmp_path: Path) -> Generator[Path]:
-    folder = Path("/tmp").resolve() / f"agent-sessions-{os.getuid()}" / f"test-{tmp_path.name[-8:]}"  # noqa: S108 the launcher's socket folders
+    folder = Path("/tmp").resolve() / f"agent-sessions-{os.getuid()}" / f"test-{unique_name(tmp_path)}"  # noqa: S108 the launcher's socket folders
     folder.parent.mkdir(mode=0o700, exist_ok=True)
     folder.mkdir(mode=0o700)
     yield folder

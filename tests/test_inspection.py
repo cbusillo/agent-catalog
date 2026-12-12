@@ -1086,6 +1086,24 @@ def test_a_missing_pinned_shellcheck_answers_unknown(tmp_path: Path, monkeypatch
         inspection.write_run_settings("3.15", run_in(tmp_path / "run"), [], [])
 
 
+@pytest.mark.parametrize(("mode", "version"), [(0o644, "pinned"), (0o755, "9.9.9")], ids=["not executable", "another version"])
+def test_an_unusable_pinned_shellcheck_answers_unknown_though_the_caller_has_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, version: str
+) -> None:
+    callers, pinned = tmp_path / "callers-tools" / "shellcheck", tmp_path / "pinned" / "shellcheck"
+    for place in (callers, pinned):
+        place.parent.mkdir()
+        shutil.copy(inspection.SHELLCHECK, place)
+    if version != "pinned":
+        pinned.write_text(f"#!/bin/sh\necho 'version: {version}'\n")
+    pinned.chmod(mode)
+    monkeypatch.setenv("PATH", f"{callers.parent}:{os.environ['PATH']}")
+    monkeypatch.setattr(inspection, "SHELLCHECK", pinned)
+
+    with pytest.raises(InspectionUnknownError, match="ShellCheck"):
+        inspection.write_run_settings("3.15", run_in(tmp_path / "run"), [], [])
+
+
 def test_the_editable_install_ignores_the_callers_uv_settings_and_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run = run_in(tmp_path)
     monkeypatch.setenv("HOME", "/personal")

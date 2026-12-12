@@ -77,11 +77,12 @@ def launcher_socket_folder(root: Path) -> Path:
     return catalog_launcher().socket_folder_of(root)
 
 
-def made_socket_folder(root: Path) -> Path:
+def made_socket_folder(folder: Path) -> Path:
     # The sandbox lets a session use this folder but never make or replace it, so it must exist before the session starts.
     launcher = catalog_launcher()
     try:
-        return launcher.socket_for(root, "session").parent
+        launcher.own_folder(folder.parent)
+        return launcher.own_folder(folder)
     except launcher.RefusedError as error:
         raise CannotJudgeError(str(error)) from error
 
@@ -227,12 +228,13 @@ def stand_in_from(record: list[Any]) -> StandIn:
 
 
 def launch_run_record(run: LaunchRun) -> list[object]:
-    return [*run[:5], iso_or_none(run.began_at), iso_or_none(run.at), run.detail]
+    return [*run[:5], iso_or_none(run.began_at), iso_or_none(run.at), run.detail, run.confirmed_gone]
 
 
 def launch_run_from(record: list[Any]) -> LaunchRun:
-    action, decision, name, pid, program, began_at, at, detail = record
-    return LaunchRun(action, decision, name, pid, program, time_or_none(began_at), time_or_none(at), detail)
+    action, decision, name, pid, program, began_at, at, detail, confirmed_gone = record
+    moments = time_or_none(began_at), time_or_none(at)
+    return LaunchRun(action, decision, name, pid, program, *moments, detail, confirmed_gone)
 
 
 def time_or_none(moment: str | None) -> datetime | None:
@@ -299,7 +301,7 @@ def launched_by_the_script(session: Session) -> Criterion:
 
 def is_closed_by(run: LaunchRun, launch: LaunchRun, stand_in: StandIn, session: Session) -> bool:
     return (
-        (run.action, run.decision) == ("close", "closed")
+        (run.action, run.decision, run.confirmed_gone) == ("close", "closed", True)
         and (run.name, run.pid, run.began_at) == (launch.name, launch.pid, launch.began_at)
         and is_in_order(launch.at, run.at)
         and is_in_order(stand_in.ended_at, run.at, session.exited_at)

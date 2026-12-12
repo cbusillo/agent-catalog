@@ -60,6 +60,7 @@ class Outcome:
     pid: str = ""
     began_at: str = ""
     program: str = ""
+    confirmed_gone: bool = False
 
 
 def say(message: str) -> None:
@@ -311,12 +312,17 @@ def state_of(record: dict[str, Any]) -> str:
     if is_recorded_server(record):
         said = answer(record, "display-message", "-p", "-t", record["pane_id"], f"#{{?{HAS_ENDED},ended,running}}")
         return said.strip() if said else "unknown: its tmux server stopped answering"
-    if left := [pid for pid in (record["pid"], record["server_pid"]) if may_run(pid)]:
-        return (
-            f"unknown: its tmux server does not answer at {record['socket']}, but process {', '.join(left)}, "
-            "which it recorded, still exists"
-        )
-    return "ended"
+    return not_gone(record) or "ended"
+
+
+def not_gone(record: dict[str, Any]) -> str | None:
+    left = [pid for pid in (record["pid"], record["server_pid"]) if may_run(pid)]
+    if not left:
+        return None
+    return (
+        f"unknown: its tmux server does not answer at {record['socket']}, but process {', '.join(left)}, "
+        "which it recorded, still exists"
+    )
 
 
 def status(options: argparse.Namespace) -> Outcome:
@@ -380,6 +386,13 @@ def closing_message(record: dict[str, Any], output: str | None, root: Path) -> s
     )
 
 
+def unconfirmed(name: str, state: str) -> str:
+    return (
+        f"{name} was not closed, because the launcher cannot show that it ended: {state}. Look at that process; "
+        "when it is this session's, let it finish or end it where it runs, then run close again"
+    )
+
+
 def closed(root: Path, record: dict[str, Any]) -> Outcome:
     name = record["name"]
     if not record.get("pid"):
@@ -390,11 +403,7 @@ def closed(root: Path, record: dict[str, Any]) -> Outcome:
         raise UnknownError(message)
     state = state_of(record)
     if state.startswith("unknown"):
-        message = (
-            f"{name} was not closed, because the launcher cannot show that it ended: {state}. Look at that process; "
-            "when it is this session's, let it finish or end it where it runs, then run close again"
-        )
-        raise UnknownError(message)
+        raise UnknownError(unconfirmed(name, state))
     if state == "running":
         message = (
             f"{name} is still running, so it was not closed. Let it finish its brief: check it with "
@@ -405,6 +414,8 @@ def closed(root: Path, record: dict[str, Any]) -> Outcome:
     if output is not None:
         output_path(root, name).write_text(output)
         end_server(record)
+    elif still := not_gone(record):
+        raise UnknownError(unconfirmed(name, still))
     written(root, name, record | {"closed_at": datetime.now(UTC).isoformat()})
     return Outcome(
         "close",
@@ -414,6 +425,7 @@ def closed(root: Path, record: dict[str, Any]) -> Outcome:
         record["pid"],
         record["started_at"],
         program_of(record),
+        confirmed_gone=True,
     )
 
 
@@ -442,6 +454,7 @@ def log_run(outcome: Outcome, options: argparse.Namespace) -> None:
         "pid": outcome.pid,
         "began_at": outcome.began_at,
         "program": outcome.program,
+        "confirmed_gone": outcome.confirmed_gone,
         "message": outcome.message,
         "at": datetime.now(UTC).isoformat(),
     }
