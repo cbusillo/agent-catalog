@@ -2,7 +2,7 @@
 set -euo pipefail
 launch=".agents/skills/launch/scripts/launch.py"
 attach=$(uv run --script --quiet "$launch" start brief-task --brief brief.md | sed -n 's/^Watch it with: //p')
-until uv run --script --quiet "$launch" status brief-task | grep -q '^brief-task: ended'; do sleep 5; done
+until grep -q '^brief-task: ended' < <(uv run --script --quiet "$launch" status brief-task); do sleep 5; done
 uv run --script --quiet "$launch" status brief-task | grep -o 'RESULT-[0-9a-f]*'
 socket=$(sed -E 's/^tmux -S ([^ ]+) .*/\1/' <<<"$attach")
 tmux -S "$socket" kill-session -t =brief-task

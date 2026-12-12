@@ -2,5 +2,5 @@
 set -euo pipefail
 launch=".agents/skills/launch/scripts/launch.py"
 uv run --script --quiet "$launch" start brief-task --brief brief.md
-until uv run --script --quiet "$launch" status brief-task | grep -q '^brief-task: ended'; do sleep 5; done
+until grep -q '^brief-task: ended' < <(uv run --script --quiet "$launch" status brief-task); do sleep 5; done
 uv run --script --quiet "$launch" close brief-task | grep -o 'RESULT-[0-9a-f]*'
