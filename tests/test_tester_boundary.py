@@ -511,6 +511,15 @@ def offline_boundary_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gu
     monkeypatch.setattr(prove, "minted", stand_in_token)
 
 
+def stand_in_settings(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    (root / "claude-profile").mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude-profile"))
+    (root / "app.pem").write_text("stand-in key\n")
+    app_env = root / "local.env"
+    app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={root / 'app.pem'}\n")
+    return app_env
+
+
 def test_boundary_printout_is_redacted_like_the_saved_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -536,13 +545,9 @@ def test_boundary_printout_is_redacted_like_the_saved_receipt(
 def test_every_session_neither_reads_nor_writes_the_claude_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path.resolve()
     monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(root))
-    (root / "app.pem").write_text("stand-in key\n")
-    app_env = root / "local.env"
-    app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={root / 'app.pem'}\n")
+    app_env = stand_in_settings(root, monkeypatch)
     claude_profile = root / "claude-profile"
-    claude_profile.mkdir()
     (claude_profile / "history.jsonl").write_text("private\n")
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_profile))
     folder = root / "run"
     (folder / "session" / "home").mkdir(parents=True)
     guard = prove.guard_for(folder, app_env)
@@ -562,11 +567,7 @@ def test_every_session_neither_reads_nor_writes_the_claude_profile(tmp_path: Pat
 def test_a_session_writes_no_shared_tester_state_for_any_tester_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path.resolve()
     monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(root))
-    (root / "app.pem").write_text("stand-in key\n")
-    app_env = root / "local.env"
-    app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={root / 'app.pem'}\n")
-    (root / "claude-profile").mkdir()
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude-profile"))
+    app_env = stand_in_settings(root, monkeypatch)
     folder = root / "run"
     (folder / "session").mkdir(parents=True)
     another = prove.state_root() / "owner" / "another-tester"
@@ -908,11 +909,7 @@ def test_a_session_writes_no_other_runs_evidence_and_only_its_own_session_folder
 ) -> None:
     root = tmp_path.resolve()
     monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(root / "evidence"))
-    (root / "app.pem").write_text("stand-in key\n")
-    app_env = root / "local.env"
-    app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={root / 'app.pem'}\n")
-    (root / "claude-profile").mkdir()
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude-profile"))
+    app_env = stand_in_settings(root, monkeypatch)
     folder = prove.run_folder("bot-identity", "this-run")
     (folder / "session").mkdir()
     sibling = prove.run_folder("checks-watch", "another-run")
@@ -1197,9 +1194,7 @@ def test_a_link_an_interrupted_run_left_never_becomes_the_sandboxes_socket_excep
 ) -> None:
     root = tmp_path.resolve()
     monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(root))
-    (root / "app.pem").write_text("stand-in key\n")
-    app_env = root / "local.env"
-    app_env.write_text(f"GITHUB_APP_ID=1\nGITHUB_APP_INSTALLATION_ID=2\nGITHUB_APP_PRIVATE_KEY_PATH={root / 'app.pem'}\n")
+    app_env = stand_in_settings(root, monkeypatch)
     folder, another_seat = root / "run", root / "another-seat"
     (folder / "session").mkdir(parents=True)
     another_seat.mkdir()
