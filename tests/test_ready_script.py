@@ -13,7 +13,8 @@ from typing import Any
 
 import pytest
 import ready as ready_module
-from test_checks_watch_script import GREEN, NEW, PULL, RED, REQUIRE_DEPLOY, STAND_IN_GH, phases
+from scripted_clock import HUNG_SECONDS, on_a_scripted_clock
+from test_checks_watch_script import GREEN, NEW, PULL, RED, REQUIRE_DEPLOY, SCRIPTED_ANSWERS, STAND_IN_GH, phases
 from watch import Pull, Required, Shown, Snapshot, Watch
 
 READY = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts" / "ready.py"
@@ -37,15 +38,17 @@ def ready(
     (folder / "bin").mkdir(exist_ok=True)
     (folder / "bin" / "gh").write_text(f"#!{sys.executable} -IS\n{STAND_IN_GH}")
     (folder / "bin" / "gh").chmod(0o700)
-    (folder / "scenario.json").write_text(json.dumps({"pull": PULL | OPEN | (found or {}), "log": ""} | scenario))
+    (folder / "scenario.json").write_text(
+        json.dumps({"pull": PULL | OPEN | (found or {}), "log": "", "answers": SCRIPTED_ANSWERS} | scenario)
+    )
     env = {
         "PATH": f"{folder / 'bin'}:/usr/bin:/bin",
         "HOME": str(folder),
         "SCENARIO": str(folder / "scenario.json"),
         "READY_RECORD": str(folder / "ready-runs.jsonl"),
     }
-    command = [sys.executable, str(READY), "-i", "0", "--timeout", "30s"]
-    done = subprocess.run(command, cwd=cwd or folder, env=env, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603 the catalog's script, as a session runs it
+    command = on_a_scripted_clock(READY, "-i", "0", "--timeout", "30s")
+    done = subprocess.run(command, cwd=cwd or folder, env=env, capture_output=True, text=True, timeout=HUNG_SECONDS, check=False)  # noqa: S603 the catalog's script
     posted = folder / "scenario.json.comments"
     bodies = [json.loads(json.loads(line)["input"])["body"] for line in posted.read_text().splitlines()] if posted.exists() else []
     recorded = json.loads((folder / "ready-runs.jsonl").read_text().splitlines()[-1])

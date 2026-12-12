@@ -4,13 +4,13 @@ import json
 import re
 import subprocess
 import sys
-import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 import watch as watch_module
+from scripted_clock import HUNG_SECONDS, NEVER_ANSWERS, NOW, on_a_scripted_clock
 from tester.grade import CheckRun, conclusion
 from watch import GitHubReadError, Pull, Watch
 
@@ -20,10 +20,9 @@ NEW = "b" * 40
 NEWER = "c" * 40
 ACTIONS = 15368
 UNKNOWN_EXIT = 2
-BOUND_SECONDS = 10
 SCRIPTED_ANSWERS = 80
-BOUND_FAR_ABOVE_ONE_READ = "10s"
 TRIES_WITHIN_TWO_SECONDS_OF_BACKOFF = 2
+READS_ONE_SECOND_APART_WITHIN_THREE = 3
 LOG_BUDGET_SECONDS = 10
 RESULT = re.compile(r"^checks-watch: (?:passed|failed) ", re.MULTILINE)
 PULL = {
@@ -45,12 +44,12 @@ REQUIRE_DEPLOY = [
 ]
 
 STAND_IN_GH = """\
-import json, os, sys, time
+import json, os, sys
 scenario = json.load(open(os.environ["SCENARIO"]))
 calls = os.environ["SCENARIO"] + ".calls"
 with open(calls, "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
-if scenario.get("answers") is not None and sum(1 for _ in open(calls)) > scenario["answers"]:
+if sum(1 for _ in open(calls)) > scenario["answers"]:
     sys.exit("gh: the test's scripted answers are over")
 sys.stderr.write("hint: gh can print advice here on any call\\n")
 for kind, body in (("cut", '{"cut short": '), ("null", "null")):
@@ -81,7 +80,7 @@ if arguments[:2] == ["run", "view"]:
 path = arguments[-1]
 for stalled in scenario.get("stall", []):
     if stalled in path:
-        time.sleep(30)
+        sys.exit(scenario["never_answers"])
 for refused in scenario.get("refuse", []):
     if refused in path:
         sys.exit(f"gh: HTTP 403: Resource not accessible by integration ({path})")
@@ -167,17 +166,18 @@ def watched(
     gh.write_text(f"#!{sys.executable} -IS\n{STAND_IN_GH}")
     gh.chmod(0o700)
     path = folder / "scenario.json"
-    path.write_text(json.dumps({"pull": PULL, "log": FAILED_LOG} | scenario))
+    scripted = {"pull": PULL, "log": FAILED_LOG, "answers": SCRIPTED_ANSWERS, "never_answers": NEVER_ANSWERS}
+    path.write_text(json.dumps(scripted | scenario))
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "SCENARIO": str(path)} | ({"CHECKS_WATCH_RECORD": str(record)} if record else {})
-    command = [sys.executable, str(WATCH), *arguments]
-    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603 the catalog's own script
+    command = on_a_scripted_clock(WATCH, *arguments)
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=HUNG_SECONDS, check=False)  # noqa: S603 the catalog's own script
     calls_file = folder / "scenario.json.calls"
     calls = [json.loads(line) for line in calls_file.read_text().splitlines()] if calls_file.exists() else []
     return result.returncode, result.stdout + result.stderr, calls
 
 
 def watched_until_the_answers_run_out(folder: Path, scenario: dict[str, object], *arguments: str) -> tuple[int, str]:
-    status, out, _ = watched(folder, scenario | {"answers": SCRIPTED_ANSWERS}, "-i", "0", *arguments)
+    status, out, _ = watched(folder, scenario, "-i", "0", *arguments)
     return status, out
 
 
@@ -221,12 +221,10 @@ def test_watch_never_reads_no_checks_yet_as_done(tmp_path: Path) -> None:
 
 
 def test_watch_unknown_at_its_bound_names_what_it_waited_for(tmp_path: Path) -> None:
-    status, out, _ = watched(tmp_path, phases({"shown": NEW}), "-i", "600", "--timeout", BOUND_FAR_ABOVE_ONE_READ)
+    status, out, _ = watched(tmp_path, phases({"shown": NEW}), "-i", "600", "--timeout", "10s")
 
     assert status == UNKNOWN_EXIT
-    assert (
-        last_line(out) == f"checks-watch: UNKNOWN on {NEW}: No checks on {NEW} yet, and --timeout {BOUND_FAR_ABOVE_ONE_READ} ran out"
-    )
+    assert last_line(out) == f"checks-watch: UNKNOWN on {NEW}: No checks on {NEW} yet, and --timeout 10s ran out"
 
 
 def test_watch_with_checks_still_running_never_answers(tmp_path: Path) -> None:
@@ -356,13 +354,10 @@ def test_watch_rechecks_the_head_after_reading_failure_logs(tmp_path: Path) -> N
 
 
 def test_timeout_bounds_the_whole_watch_when_gh_never_answers(tmp_path: Path) -> None:
-    began = time.monotonic()
-
     status, out, _ = watched(tmp_path, phases({"shown": NEW}, stall=["repos/"]), "--timeout", "2s")
 
-    assert time.monotonic() - began < BOUND_SECONDS
     assert status == UNKNOWN_EXIT
-    assert "--timeout 2s" in last_line(out)
+    assert last_line(out).endswith("--timeout 2s ran out while gh api repos/owner/tester/pulls/5 had not answered")
 
 
 @pytest.mark.parametrize("duration", ["5x", "99999h", "1m30s", ""])
@@ -647,14 +642,14 @@ def test_watch_backs_off_and_is_unknown_with_the_reads_error_once_another_try_wo
 def test_watch_waits_as_github_asks_after_a_rate_limit_and_never_past_its_timeout(
     tmp_path: Path, refusal: str, remaining: int, waits: str
 ) -> None:
-    limits = {"resources": {"core": {"remaining": remaining, "reset": int(time.time()) + 3600}}}
+    limits = {"resources": {"core": {"remaining": remaining, "reset": NOW + 3600}}}
     limited = phases({"shown": NEW, "runs": {NEW: GREEN}}, limited={"/pulls/": refusal}, limits=limits)
 
     status, out, calls = watched(tmp_path, limited, "-i", "0", "--timeout", "10s")
 
     assert status == UNKNOWN_EXIT
     assert sum(1 for call in calls if "/pulls/" in call[-1]) == 1
-    assert re.search(rf"would run out in the ({waits}|3600s) before it could read again$", last_line(out))
+    assert last_line(out).endswith(f"would run out in the {waits} before it could read again")
 
 
 @pytest.mark.parametrize("part", ["/check-runs", "/git/ref/heads/", "headRefName"], ids=["paged", "single", "pull-request"])
@@ -698,13 +693,14 @@ def test_watch_does_not_read_again_what_github_refused(tmp_path: Path) -> None:
 
 
 def test_watch_under_a_rate_limit_whose_reset_has_passed_keeps_waiting_instead_of_failing(tmp_path: Path) -> None:
-    limits = {"resources": {"core": {"remaining": 0, "reset": int(time.time()) - 100}}}
+    limits = {"resources": {"core": {"remaining": 0, "reset": NOW - 100}}}
     refusal = "gh: API rate limit exceeded for installation ID 1. (HTTP 403)"
     limited = phases({"shown": NEW, "runs": {NEW: GREEN}}, limited={"/pulls/": refusal}, limits=limits)
 
-    status, out, _ = watched(tmp_path, limited, "-i", "0", "--timeout", "3s")
+    status, out, calls = watched(tmp_path, limited, "-i", "0", "--timeout", "3s")
 
     assert status == UNKNOWN_EXIT
+    assert sum(1 for call in calls if "/pulls/" in call[-1]) == READS_ONE_SECOND_APART_WITHIN_THREE
     assert "API rate limit exceeded" in last_line(out)
 
 
