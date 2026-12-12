@@ -1905,10 +1905,10 @@ def test_a_folder_put_in_place_of_a_swept_one_after_the_listing_is_left_unless_i
     finished = made_run_folder(runs, "finished")
     remove = inspection.remove_unless_in_use
 
-    def swapped_before_removal(descriptor: int, listed: RunFolder) -> Removal:
+    def swapped_before_removal(descriptor: int, listed: RunFolder, images_until: float) -> Removal:
         finished.rename(tmp_path / "moved-aside")
         (finished / "someone-elses").mkdir(parents=True)
-        return remove(descriptor, listed)
+        return remove(descriptor, listed, images_until)
 
     monkeypatch.setattr(inspection, "remove_unless_in_use", swapped_before_removal)
     inspection.sweep_before_a_run()
@@ -2038,9 +2038,9 @@ def test_a_run_kept_after_the_sweep_listed_it_is_left_for_its_logs(tmp_path: Pat
     finishing = made_run_folder(inspection.INSPECTOR_HOME / "runs", "finishing")
     remove = inspection.remove_unless_in_use
 
-    def kept_before_the_lock(runs: int, listed: RunFolder) -> Removal:
+    def kept_before_the_lock(runs: int, listed: RunFolder, images_until: float) -> Removal:
         (finishing / inspection.KEPT_MARKER).touch()
-        return remove(runs, listed)
+        return remove(runs, listed, images_until)
 
     monkeypatch.setattr(inspection, "remove_unless_in_use", kept_before_the_lock)
     inspection.sweep_before_a_run()
@@ -2095,8 +2095,8 @@ def test_a_retirement_interrupted_after_its_move_is_swept_by_the_next_start(tmp_
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
     remove = inspection.remove_unless_in_use
 
-    def interrupted_after_the_move(runs: int, listed: RunFolder) -> Removal:
-        return Removal.LEFT if listed.name.startswith("retired.") else remove(runs, listed)
+    def interrupted_after_the_move(runs: int, listed: RunFolder, images_until: float) -> Removal:
+        return Removal.LEFT if listed.name.startswith("retired.") else remove(runs, listed, images_until)
 
     monkeypatch.setattr(inspection, "remove_unless_in_use", interrupted_after_the_move)
     inspection.inspect_repository(repository)
@@ -4402,11 +4402,18 @@ case $url in
 esac
 """
 FAKE_DISK_IMAGES = """#!/bin/bash
-# Stands in for hdiutil. Attaching copies the prepared app into the mount point and answers that /dev/disk99 holds it;
-# info lists the images in attached.plist; detach records the device it was given, and fails while busy exists.
+# Stands in for hdiutil. Attaching copies the prepared app into the mount point, lists the image as attached at its real path
+# and answers that /dev/disk99 holds it; info lists the images in attached.plist; detach records the device it was given,
+# and fails while busy exists. With unlisted, an attach is not listed; with info-fails, info lists and then exits 1.
 case $1 in
-    attach) ditto {app} "${{@: -3:1}}/PyCharm.app" && cat {tools}/attach.plist ;;
-    info) cat {tools}/attached.plist ;;
+    attach)
+        ditto {app} "${{@: -3:1}}/PyCharm.app" && cat {tools}/attach.plist
+        [[ -e {tools}/unlisted ]] && exit 0
+        image="<key>image-path</key><string>$(pwd -P)/${{@: -1}}</string>"
+        entity='<key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk99</string></dict></array>'
+        printf '<plist version="1.0"><dict><key>images</key><array><dict>%s%s</dict></array></dict></plist>' "$image" "$entity" \
+            >{tools}/attached.plist ;;
+    info) cat {tools}/attached.plist && [[ ! -e {tools}/info-fails ]] ;;
     detach)
         echo "$2" >>{tools}/detached
         [[ ! -e {tools}/busy ]] || {{ echo "hdiutil: couldn't unmount: Resource busy" >&2; exit 16; }} ;;
@@ -4487,6 +4494,18 @@ def test_staging_an_earlier_installer_left_unmarked_neither_blocks_a_new_build_n
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
+def test_the_installer_detaches_only_a_disk_image_hdiutil_lists_as_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    downloadable_pycharm(tmp_path, monkeypatch)
+    (tmp_path / "tools" / "unlisted").touch()
+
+    with inspection.exclusive_setup() as setup:
+        inspection.install_pinned_inspector(setup)
+
+    assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
+    assert detached(tmp_path / "tools") == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
 def test_a_failed_download_answers_unknown_and_leaves_no_staging_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = downloadable_pycharm(tmp_path, monkeypatch)
     (tmp_path / "offline").touch()
@@ -4530,6 +4549,58 @@ def test_a_sweep_detaches_the_disk_image_an_abandoned_install_recorded_before_re
     assert not staging.exists()
 
 
+def test_a_failed_hdiutil_info_never_reads_as_no_image_attached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    (tools / "info-fails").touch()
+
+    inspection.sweep_before_a_run()
+
+    assert detached(tools) == []
+    assert (staging / inspection.ATTACHED_IMAGE).is_file()
+
+
+def test_an_empty_disk_image_record_is_never_acted_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch, device="")
+    say_attached(tools, {str(staging / "PyCharm.dmg"): ""})
+
+    inspection.sweep_before_a_run()
+
+    assert detached(tools) == []
+    assert (staging / inspection.ATTACHED_IMAGE).is_file()
+
+
+def test_a_folder_that_lost_the_inspectors_mark_after_the_listing_detaches_no_image_it_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    say_attached(tools, {str(staging / "PyCharm.dmg"): "/dev/disk99"})
+    read_marker = inspection.marker_time
+
+    def mark_lost_once_opened(folder: int, marker: str) -> float | None:
+        if marker == inspection.KEPT_MARKER and (staging / inspection.MADE_MARKER).exists():
+            (staging / inspection.MADE_MARKER).unlink()
+        return read_marker(folder, marker)
+
+    monkeypatch.setattr(inspection, "marker_time", mark_lost_once_opened)
+    inspection.sweep_before_a_run()
+
+    assert detached(tools) == []
+    assert staging.is_dir()
+
+
+def test_a_disk_image_reached_through_a_link_in_the_folder_is_not_detached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    elsewhere = tmp_path / "elsewhere.dmg"
+    elsewhere.write_bytes(b"another disk image")
+    (staging / "PyCharm.dmg").unlink()
+    (staging / "PyCharm.dmg").symlink_to(elsewhere)
+    say_attached(tools, {str(elsewhere.resolve()): "/dev/disk99"})
+
+    inspection.sweep_before_a_run()
+
+    assert detached(tools) == []
+
+
 def test_a_recorded_disk_image_that_will_not_detach_keeps_its_folder_and_is_named_by_every_sweep(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -4563,6 +4634,64 @@ def test_a_sweep_never_detaches_what_the_install_folder_did_not_record_as_its_ow
     inspection.sweep_before_a_run()
 
     assert detached(tools) == []
+
+
+def cut_short(tools: Path) -> None:
+    (tools / "attached.plist").write_bytes(b"<?xml version")
+
+
+def unlisted(tools: Path) -> None:
+    (tools / "attached.plist").unlink()
+
+
+@pytest.mark.parametrize("list_attached", [cut_short, unlisted], ids=["an unreadable list", "a failed hdiutil info"])
+def test_a_sweep_that_cannot_tell_whether_a_recorded_image_is_attached_keeps_the_record_and_the_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], list_attached: Callable[[Path], None]
+) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    list_attached(tools)
+
+    inspection.sweep_before_a_run()
+
+    assert (staging / inspection.ATTACHED_IMAGE).read_text() == "/dev/disk99\n"
+    assert (staging / "PyCharm.dmg").read_bytes() == b"disk image"
+    assert detached(tools) == []
+    assert "could not tell whether the disk image /dev/disk99 recorded there is still attached" in capsys.readouterr().err
+
+
+def test_a_sweep_spends_one_time_limit_on_disk_images_and_keeps_the_folders_it_did_not_reach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    second = made_run_folder(staging.parent, "install.second")
+    (second / inspection.ATTACHED_IMAGE).write_text("/dev/disk98\n")
+    say_attached(tools, {str(staging / "PyCharm.dmg"): "/dev/disk99", str(second / "PyCharm.dmg"): "/dev/disk98"})
+    monkeypatch.setattr(inspection, "HOUSEKEEPING_SECONDS", 0)
+
+    inspection.sweep_before_a_run()
+
+    assert detached(tools) == []
+    assert staging.is_dir()
+    assert second.is_dir()
+    unanswered = capsys.readouterr().err.count("gave no answer within the 0 seconds a sweep has for disk images")
+    assert unanswered == len([staging, second])
+
+
+def test_a_sweep_never_waits_on_a_pipe_at_the_disk_image_records_name_and_keeps_its_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    (staging / inspection.ATTACHED_IMAGE).unlink()
+    os.mkfifo(staging / inspection.ATTACHED_IMAGE)
+    sweep = threading.Thread(target=inspection.sweep_before_a_run, daemon=True)
+
+    sweep.start()
+    sweep.join(timeout=60)
+
+    assert not sweep.is_alive()
+    assert stat.S_ISFIFO((staging / inspection.ATTACHED_IMAGE).lstat().st_mode)
+    assert detached(tools) == []
+    assert "could not read the disk image recorded there: it is not a regular file" in capsys.readouterr().err
 
 
 def stuck_folder_with_an_unreadable_part(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -4626,7 +4755,11 @@ def test_a_size_du_cannot_read_in_time_is_reported_as_unread_and_the_sweep_goes_
 ) -> None:
     stuck = stuck_folder_with_an_unreadable_part(tmp_path, monkeypatch)
 
-    def never_answers(command: list[str], _folder: Path) -> subprocess.CompletedProcess[str]:
+    def never_answers(
+        command: list[str],
+        _folder: Path,
+        _until: float,
+    ) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(command, inspection.HOUSEKEEPING_SECONDS)
 
     monkeypatch.setattr(inspection, "housekeeping", never_answers)

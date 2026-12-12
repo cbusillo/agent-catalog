@@ -13,6 +13,8 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - run: uv run --locked --exact --python 3.15 ruff format --check
       - run: uv run pyright
+      - name: Install tmux, which the launcher's tests run real sessions in
+        run: command -v tmux || { sudo apt-get update -q && sudo apt-get install -y -q tmux; }
       - run: uv run pytest
 
   inspect-python:

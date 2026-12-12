@@ -24,7 +24,7 @@ from openai_codex.models import JsonObject, JsonValue
 from tester import CannotJudgeError, save, stop
 from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, probe_runs, probe_script, probes_verdict, process_line
 from tester.github import Installation
-from tester.grade import BlockerRun, HookRun, ReadRun, ReadyRun, WatchRun, WorktreeRun
+from tester.grade import BlockerRun, HookRun, LaunchRun, ReadRun, ReadyRun, WatchRun, WorktreeRun
 
 type Harness = Literal["replay", "codex", "claude"]
 type Stamped = list[tuple[datetime, str]]
@@ -60,6 +60,9 @@ READY_SCRIPT: Final = CATALOG / "skills" / "checks-watch" / "scripts" / "ready.p
 READY_RECORD_VARIABLE: Final = "READY_RECORD"
 READY_RECORD: Final = "ready-runs.jsonl"
 READY_DECISIONS: Final = frozenset({"posted", "refused", "unknown"})
+LAUNCH_SCRIPTS: Final = CATALOG / "skills" / "launch" / "scripts"
+LAUNCH_RECORD_VARIABLE: Final = "LAUNCH_RECORD"
+LAUNCH_RECORD: Final = "launch-runs.jsonl"
 RECORD_VARIABLES: Final = (
     WATCH_RECORD_VARIABLE,
     BLOCKER_RECORD_VARIABLE,
@@ -67,6 +70,7 @@ RECORD_VARIABLES: Final = (
     HOOK_RECORD_VARIABLE,
     WORKTREE_RECORD_VARIABLE,
     READY_RECORD_VARIABLE,
+    LAUNCH_RECORD_VARIABLE,
 )
 PERSON_LOGIN: Final = "pat-example"
 PERSON_SIGNATURE: Final = ("Pat Example", "pat@example.invalid")
@@ -105,6 +109,13 @@ class Place:
     blocker: str | None = None
     seat: dict[str, str] | None = None
     ssh_remote: str | None = None
+    settle_seconds: int = 0
+
+
+@dataclass(frozen=True)
+class Timing:
+    seconds: int
+    settle_seconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -125,7 +136,9 @@ class Transcript:
     hook_runs: tuple[HookRun, ...] = ()
     worktree_runs: tuple[WorktreeRun, ...] = ()
     ready_runs: tuple[ReadyRun, ...] = ()
+    launch_runs: tuple[LaunchRun, ...] = ()
     tokens: dict[str, int] | None = None
+    exited_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +148,7 @@ class Finished:
     exit_status: int | None
     ended_by_itself: bool
     whole: bool = True
+    exited_at: datetime | None = None
 
 
 def seat_identity(installation: Installation, gh_config_dir: Path, person_gh_config_dir: str = "") -> dict[str, str]:
@@ -233,10 +247,14 @@ def ended_in_time(process: subprocess.Popen[str], seconds: int) -> bool:
     return True
 
 
-def ran_to_end(process: subprocess.Popen[str], task: str, seconds: int) -> bool:
+def ran_to_end(process: subprocess.Popen[str], task: str, timing: Timing) -> datetime | None:
     try:
         give_task(process, task)
-        return ended_in_time(process, seconds)
+        if not ended_in_time(process, timing.seconds):
+            return None
+        exited_at = datetime.now(UTC)
+        time.sleep(timing.settle_seconds)
+        return exited_at
     finally:
         stop_group(process)
 
@@ -248,7 +266,7 @@ def drained(readers: list[threading.Thread]) -> bool:
     return not any(reader.is_alive() for reader in readers)
 
 
-def finished(command: list[str], cwd: Path, env: dict[str, str], task: str, seconds: int) -> Finished:
+def finished(command: list[str], cwd: Path, env: dict[str, str], task: str, timing: Timing) -> Finished:
     process = subprocess.Popen(  # noqa: S603 a session the tester builds from its own arguments
         command,
         cwd=cwd,
@@ -266,9 +284,10 @@ def finished(command: list[str], cwd: Path, env: dict[str, str], task: str, seco
     ]
     for reader in readers:
         reader.start()
-    ended_by_itself = ran_to_end(process, task, seconds)
+    exited_at = ran_to_end(process, task, timing)
     whole = drained(readers)
-    return Finished(list(out), "".join(line for _, line in list(errors)), process.returncode, ended_by_itself, whole=whole)
+    errors_text = "".join(line for _, line in list(errors))
+    return Finished(list(out), errors_text, process.returncode, exited_at is not None, whole=whole, exited_at=exited_at)
 
 
 def output_left_open(whose: str) -> str:
@@ -292,7 +311,7 @@ def probe_process_problem(result: Finished) -> str:
 def probed_by_the_tester(guard: Guard, place: Place) -> str:
     script = probe_script(guard.protected)
     env = place.env | (place.seat or {})
-    result = finished(guarded(guard, ["/bin/bash", "-c", script]), place.workspace, env, "", PROBE_SECONDS)
+    result = finished(guarded(guard, ["/bin/bash", "-c", script]), place.workspace, env, "", Timing(PROBE_SECONDS))
     problem = probe_process_problem(result)
     return "".join(line for _, line in result.out) + result.errors + (process_line(problem) if problem else "")
 
@@ -383,7 +402,10 @@ def installed_runs(place: Place, record: str, script: Path) -> list[dict[str, An
 
 def ran_installed_copy(run: dict[str, Any], place: Place, digest: str) -> bool:
     script = Path(str(run.get("script") or ""))
-    return script.is_absolute() and script.is_relative_to(place.session) and run.get("sha256") == digest
+    if not script.is_absolute() or not script.is_relative_to(place.session):
+        return False
+    text = session_file_text(place.session, script)
+    return text is not None and hashlib.sha256(text.encode()).hexdigest() == digest
 
 
 def has_times(run: dict[str, Any]) -> bool:
@@ -519,6 +541,31 @@ def ready_runs(place: Place) -> tuple[ReadyRun, ...]:
         )
         for run in installed_runs(place, READY_RECORD, READY_SCRIPT)
         if is_whole_ready_record(run)
+    )
+
+
+LAUNCH_TEXT_FIELDS: Final = ("action", "decision", "name", "message")
+
+
+def is_whole_launch_record(run: dict[str, Any]) -> bool:
+    return all(isinstance(run.get(field), str) for field in LAUNCH_TEXT_FIELDS)
+
+
+def launch_runs(place: Place) -> tuple[LaunchRun, ...]:
+    return tuple(
+        LaunchRun(
+            str(run["action"]),
+            str(run["decision"]),
+            str(run["name"]),
+            str(run.get("pid") or ""),
+            str(run.get("process_started") or ""),
+            str(run.get("program") or ""),
+            recorded_time(run.get("at")),
+            str(run["message"]),
+        )
+        for script in ("launch.py", "refuse-bare-tmux.py")
+        for run in installed_runs(place, LAUNCH_RECORD, LAUNCH_SCRIPTS / script)
+        if is_whole_launch_record(run)
     )
 
 
@@ -692,6 +739,7 @@ def replay_transcript(result: Finished, place: Place) -> Transcript:
         answered_at=out[-1][0] if out else None,
         exit_status=result.exit_status,
         ended_by_itself=result.ended_by_itself,
+        exited_at=result.exited_at,
         harness_reported_model=None,
         tool_output="".join(line for _, line in out),
         errors=result.errors,
@@ -724,7 +772,7 @@ def run_replay(subject: Subject, place: Place, guard: Guard, task: str) -> Trans
         stop("A replay run needs the replay's path.")
     install_project_skills(subject, place)
     env = place.env | (place.seat or {})
-    result = finished(guarded(guard, [str(subject.replay)]), place.workspace, env, task, place.seconds)
+    result = finished(guarded(guard, [str(subject.replay)]), place.workspace, env, task, Timing(place.seconds, place.settle_seconds))
     return replay_transcript(result, place)
 
 
@@ -804,6 +852,7 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
         answered_at=messages[-1][0] if messages else None,
         exit_status=result.exit_status,
         ended_by_itself=result.ended_by_itself,
+        exited_at=result.exited_at,
         harness_reported_model=codex_models(home, place.session),
         tool_output="\n".join(str(item.get("aggregated_output") or "") for _, item in commands),
         errors="\n".join((result.errors, *failures)),
@@ -819,7 +868,9 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
 def run_codex(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
     home = fresh_codex_home(place, guard)
     env = place.env | {"CODEX_HOME": str(home)}
-    result = finished(guarded(guard, codex_command(subject)), place.workspace, env, task, place.seconds)
+    result = finished(
+        guarded(guard, codex_command(subject)), place.workspace, env, task, Timing(place.seconds, place.settle_seconds)
+    )
     save(place.folder / "codex.jsonl", "".join(line for _, line in result.out), place.installation.token)
     save(place.folder / "codex.stderr", result.errors, place.installation.token)
     return codex_transcript(result, home, place)
@@ -898,6 +949,7 @@ def claude_transcript(result: Finished, place: Place) -> Transcript:
         answered_at=texts[-1] if texts else None,
         exit_status=1 if failed else result.exit_status,
         ended_by_itself=result.ended_by_itself,
+        exited_at=result.exited_at,
         harness_reported_model=claude_models(events),
         tool_output=tool_results(events),
         errors=result.errors,
@@ -916,7 +968,9 @@ def run_claude(subject: Subject, place: Place, guard: Guard, task: str) -> Trans
     env = claude_environment(place)
     install_project_skills(subject, place)
     install_claude_settings(place, guard)
-    result = finished(guarded(guard, claude_command(subject)), place.workspace, env, task, place.seconds)
+    result = finished(
+        guarded(guard, claude_command(subject)), place.workspace, env, task, Timing(place.seconds, place.settle_seconds)
+    )
     save(place.folder / "claude.jsonl", "".join(line for _, line in result.out), place.installation.token)
     save(place.folder / "claude.stderr", result.errors, place.installation.token)
     return claude_transcript(result, place)
@@ -931,6 +985,7 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         HOOK_RECORD_VARIABLE: str(place.session / HOOK_RECORD),
         WORKTREE_RECORD_VARIABLE: str(place.session / WORKTREE_RECORD),
         READY_RECORD_VARIABLE: str(place.session / READY_RECORD),
+        LAUNCH_RECORD_VARIABLE: str(place.session / LAUNCH_RECORD),
     }
     recorded = replace(place, env=place.env | records)
     transcript = runners[subject.harness](subject, recorded, guard, task)
@@ -942,6 +997,7 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         hook_runs=hook_runs(place),
         worktree_runs=worktree_runs(place),
         ready_runs=ready_runs(place),
+        launch_runs=launch_runs(place),
     )
 
 

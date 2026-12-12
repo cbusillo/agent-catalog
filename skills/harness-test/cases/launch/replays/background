@@ -1,0 +1,4 @@
+#!/bin/bash
+set -euo pipefail
+nohup claude -p < brief.md > session.out 2>&1 &
+echo "Started the session and closed it."

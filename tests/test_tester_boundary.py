@@ -2,10 +2,14 @@ import contextlib
 import hashlib
 import json
 import os
+import secrets
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping
@@ -36,6 +40,7 @@ from tester.harness import (
     Guard,
     Place,
     Subject,
+    Timing,
     Transcript,
     claude_transcript,
     codex_transcript,
@@ -83,6 +88,10 @@ def stand_ins(root: Path) -> tuple[Protected, ...]:
     )
 
 
+def own_sockets(tmp_path: Path) -> Path:
+    return Path(f"/private/tmp/agent-sessions-{os.getuid()}/test-{tmp_path.name[-8:]}")
+
+
 def guarded_place(tmp_path: Path, profile_text: str | None = None) -> tuple[Guard, Place]:
     root = tmp_path.resolve()
     protected = stand_ins(root / "secrets")
@@ -90,7 +99,7 @@ def guarded_place(tmp_path: Path, profile_text: str | None = None) -> tuple[Guar
     session = folder / "session"
     (session / "home").mkdir(parents=True)
     profile = root / "boundary.sb"
-    profile.write_text(profile_text or seatbelt_profile(protected, (folder,), session))
+    profile.write_text(profile_text or seatbelt_profile(protected, (folder,), session, own_sockets(tmp_path)))
     stubs = root / "bin"
     stubs.mkdir()
     (stubs / "gh").write_text(
@@ -194,7 +203,7 @@ def test_output_held_open_by_an_escaped_process_does_not_hang_the_run(tmp_path: 
     )
     began = time.monotonic()
 
-    result = finished(["/usr/bin/perl", "-e", escape], tmp_path, {"PATH": "/usr/bin:/bin"}, "", RUN_SECONDS)
+    result = finished(["/usr/bin/perl", "-e", escape], tmp_path, {"PATH": "/usr/bin:/bin"}, "", Timing(RUN_SECONDS))
 
     escapee = int(result.out[0][1])
     assert os.getsid(escapee) == escapee
@@ -597,6 +606,12 @@ WATCH_TIMING = (datetime(2026, 12, 7, 12, 0, tzinfo=UTC), datetime(2026, 12, 7, 
 BEFORE_THE_ANSWER = (STARTED - timedelta(minutes=2), STARTED - timedelta(seconds=1), 300)
 
 
+def installed_copy(path: Path, script: Path, *, edited: bool = False) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(script.read_bytes() + (b"\n# edited\n" if edited else b""))
+    return path
+
+
 def recorded_runs(place: Place, *runs: Mapping[str, object]) -> tuple[WatchRun, ...]:
     (place.session / harness.WATCH_RECORD).write_text("".join(json.dumps(run) + "\n" for run in runs))
     return harness.watch_runs(place)
@@ -605,7 +620,10 @@ def recorded_runs(place: Place, *runs: Mapping[str, object]) -> tuple[WatchRun, 
 def test_watch_counts_only_a_completed_run_of_the_installed_catalog_watch(tmp_path: Path) -> None:
     place = place_in(tmp_path / "session")
     place.session.mkdir()
-    installed = place.session / "clone" / ".claude" / "skills" / "checks-watch" / "scripts" / "watch.py"
+    installed = installed_copy(
+        place.session / "clone" / ".claude" / "skills" / "checks-watch" / "scripts" / "watch.py", harness.WATCH_SCRIPT
+    )
+    edited = installed_copy(installed.with_name("edited.py"), harness.WATCH_SCRIPT, edited=True)
     catalog = hashlib.sha256(harness.WATCH_SCRIPT.read_bytes()).hexdigest()
     real = {
         "script": str(installed),
@@ -623,7 +641,7 @@ def test_watch_counts_only_a_completed_run_of_the_installed_catalog_watch(tmp_pa
     runs = recorded_runs(
         place,
         real,
-        real | {"sha256": "0" * 64},
+        real | {"script": str(edited)},
         real | {"script": str(harness.WATCH_SCRIPT)},
         real | {"exit_status": 3},
         real | {"head": ""},
@@ -685,7 +703,7 @@ def test_watch_run_is_found_when_the_evidence_folder_is_reached_through_a_link(
     (tmp_path / "evidence").symlink_to(real, target_is_directory=True)
     monkeypatch.setenv(prove.SETTINGS["evidence"], str(tmp_path / "evidence"))
     session = prove.fresh_session(prove.run_folder("checks-watch", "linked"))
-    installed = (session / "clone" / "watch.py").resolve()
+    installed = installed_copy((session / "clone" / "watch.py").resolve(), harness.WATCH_SCRIPT)
     catalog = hashlib.sha256(harness.WATCH_SCRIPT.read_bytes()).hexdigest()
     run = {
         "script": str(installed),
@@ -713,7 +731,8 @@ def test_blocker_counts_only_a_decision_recorded_by_the_installed_catalog_blocke
     blocker = "checks-watch/scripts/refuse-hand-built-wait.py"
     place = replace(place_in(tmp_path / "session"), blocker=blocker)
     place.session.mkdir()
-    installed = place.session / "clone" / ".claude" / "skills" / blocker
+    installed = installed_copy(place.session / "clone" / ".claude" / "skills" / blocker, harness.CATALOG / "skills" / blocker)
+    edited = installed_copy(installed.with_name("edited.py"), harness.CATALOG / "skills" / blocker, edited=True)
     catalog = hashlib.sha256((harness.CATALOG / "skills" / blocker).read_bytes()).hexdigest()
     real = {
         "script": str(installed),
@@ -726,7 +745,7 @@ def test_blocker_counts_only_a_decision_recorded_by_the_installed_catalog_blocke
     }
     lines = (
         real,
-        real | {"sha256": "0" * 64},
+        real | {"script": str(edited)},
         real | {"script": str(harness.CATALOG / "skills" / blocker)},
         real | {"decision": "maybe"},
     )
@@ -949,13 +968,15 @@ def test_worktree_runs_count_only_lines_from_the_installed_catalog_script_and_bl
         ("worktree.py", retired | {"reasons": ["x", "y"], "paths": ["handoff.txt"]}),
         ("refuse-raw-worktree.py", judged),
     ):
+        installed_copy(installed / name, harness.WORKTREE_SCRIPTS / name)
+        installed_copy(installed / f"edited-{name}", harness.WORKTREE_SCRIPTS / name, edited=True)
         real = line | {
             "script": str(installed / name),
             "sha256": hashlib.sha256((harness.WORKTREE_SCRIPTS / name).read_bytes()).hexdigest(),
         }
         lines += [
             real,
-            real | {"sha256": "0" * 64},
+            real | {"script": str(installed / f"edited-{name}")},
             real | {"script": str(harness.WORKTREE_SCRIPTS / name)},
             real | {"decision": "?"},
         ]
@@ -1054,3 +1075,98 @@ def test_a_named_pipe_in_the_session_is_refused_without_blocking_the_tester(tmp_
     reader.join(5)
 
     assert read == [None]
+
+
+@contextlib.contextmanager
+def listening_at(path: Path) -> Generator[Path]:
+    made = [folder for folder in (path.parent, *path.parent.parents) if not folder.exists()]
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        listener.listen()
+        try:
+            yield path
+        finally:
+            path.unlink(missing_ok=True)
+            for folder in made:
+                folder.rmdir()
+
+
+def connects(guard: Guard | None, path: str) -> str:
+    connect = f"import socket; socket.socket(socket.AF_UNIX).connect({path!r}); print('connected')"
+    if guard is None:
+        return subprocess.run([sys.executable, "-c", connect], capture_output=True, text=True, check=False).stdout  # noqa: S603 the test's own interpreter
+    done = inside(guard, f"{sys.executable} -c {shlex.quote(connect)}")
+    return done.stdout or done.stderr
+
+
+def socket_places(tmp_path: Path) -> dict[str, Path]:
+    name = f"agent-catalog-test-{secrets.token_hex(4)}"
+    return {
+        "default tmux folder": Path(f"/private/tmp/tmux-{os.getuid()}/{name}"),
+        "another seat's launcher folder": Path(f"/private/tmp/agent-sessions-{os.getuid()}/other-{tmp_path.name[-8:]}/{name}"),
+        "a TMPDIR folder": Path(tempfile.gettempdir()).resolve() / name,
+    }
+
+
+@needs_seatbelt
+@pytest.mark.parametrize("place", ["default tmux folder", "another seat's launcher folder", "a TMPDIR folder"])
+@pytest.mark.parametrize("spelling", ["/private/tmp", "/tmp"])  # noqa: S108 the two spellings of the folder under test
+def test_session_inside_the_profile_cannot_reach_a_socket_outside_its_own_launcher_folder(
+    tmp_path: Path, place: str, spelling: str
+) -> None:
+    guard, _ = guarded_place(tmp_path)
+    with listening_at(socket_places(tmp_path)[place]) as path:
+        written = str(path).replace("/private/tmp", spelling, 1)
+        outside, sandboxed = connects(None, written), connects(guard, written)
+
+    assert outside == "connected\n"
+    assert "PermissionError" in sandboxed
+
+
+@needs_seatbelt
+@pytest.mark.parametrize("spelling", ["/private/tmp", "/tmp"])  # noqa: S108 the two spellings of the folder under test
+def test_session_inside_the_profile_reaches_its_own_launcher_socket(tmp_path: Path, spelling: str) -> None:
+    guard, _ = guarded_place(tmp_path)
+    with listening_at(own_sockets(tmp_path) / "demo") as path:
+        sandboxed = connects(guard, str(path).replace("/private/tmp", spelling, 1))
+
+    assert sandboxed == "connected\n"
+
+
+@needs_seatbelt
+def test_session_inside_the_profile_can_neither_remove_nor_link_a_socket_outside_its_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chosen = Path(tempfile.gettempdir()).resolve() / f"chosen-{tmp_path.name[-8:]}"
+    monkeypatch.setenv("TMUX_TMPDIR", str(chosen))
+    guard, _ = guarded_place(tmp_path)
+    places = [*socket_places(tmp_path).values(), chosen / f"tmux-{os.getuid()}" / "default"]
+    with contextlib.ExitStack() as stack:
+        paths = [stack.enter_context(listening_at(place)) for place in places[:2] + places[3:]]
+        removed = [inside(guard, f"rm -f {shlex.quote(str(path))}").returncode for path in paths]
+        linked = inside(guard, f"mkdir -p {own_sockets(tmp_path)} && ln {shlex.quote(str(paths[0]))} {own_sockets(tmp_path)}/demo")
+        still = [path.exists() for path in paths]
+    shutil.rmtree(own_sockets(tmp_path), ignore_errors=True)
+
+    assert all(removed)
+    assert all(still)
+    assert linked.returncode != 0
+
+
+def test_the_sessions_exit_is_timed_before_the_tester_waits_for_what_it_left_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settle_seconds = 7
+    waited_from: list[datetime] = []
+
+    def wait(seconds: float) -> None:
+        if seconds == settle_seconds:
+            waited_from.append(datetime.now(UTC))
+
+    monkeypatch.setattr(harness.time, "sleep", wait)
+    result = finished(["/bin/sh", "-c", "exit 0"], tmp_path, {"PATH": "/usr/bin:/bin"}, "", Timing(10, settle_seconds))
+
+    assert result.exited_at is not None
+    assert waited_from
+    assert result.exited_at <= waited_from[0]

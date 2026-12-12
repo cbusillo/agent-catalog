@@ -1,0 +1,252 @@
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Generator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "launch" / "scripts" / "launch.py"
+FAILED = 2
+REFUSED = 1
+GONE_WITHIN_SECONDS = 10
+AGENT = """#!/bin/sh
+printf '%s' "${TMUX-unset}" > "$AGENT_SAW"
+cat > "$AGENT_SAW.brief"
+while [ ! -e "$AGENT_MAY_END" ]; do sleep 0.05; done
+echo "Done. Result: RESULT-1234"
+"""
+needs_tmux = pytest.mark.skipif(shutil.which("tmux") is None, reason="the launcher runs agent sessions in tmux")
+
+
+class Seat:
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self.tools = folder / "bin"
+        self.root = folder / "sessions"
+
+    def env(self, **extra: str) -> dict[str, str]:
+        return {
+            "PATH": f"{self.tools}:{os.environ['PATH']}",
+            "HOME": str(self.folder),
+            "AGENT_SESSION_ROOT": str(self.root),
+            "LAUNCH_RECORD": str(self.folder / "launch.jsonl"),
+            "AGENT_SAW": str(self.folder / "agent-saw"),
+            "AGENT_MAY_END": str(self.folder / "may-end"),
+            **extra,
+        }
+
+    def launch(self, *arguments: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        command = [sys.executable, str(SCRIPT), *arguments]
+        return subprocess.run(command, cwd=self.folder, env=self.env(**extra), capture_output=True, text=True, check=False)  # noqa: S603 the catalog's own launcher
+
+    def record(self, name: str = "demo") -> dict[str, Any]:
+        return json.loads((self.root / f"{name}.json").read_text())
+
+    def let_the_agent_end(self, name: str = "demo") -> None:
+        (self.folder / "may-end").touch()
+        pid = str(self.record(name)["pid"])
+        deadline = time.monotonic() + GONE_WITHIN_SECONDS
+        while is_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+
+def is_alive(pid: str) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def tmux_on(socket: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    clean = {key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE"}}
+    command = ["tmux", "-f", "/dev/null", "-S", str(socket), *arguments]
+    return subprocess.run(command, env=clean, capture_output=True, text=True, check=False)  # noqa: S603 tmux on a socket the test made
+
+
+def socket_folder(seat: Seat) -> Path:
+    digest = hashlib.sha256(str(seat.root.resolve()).encode()).hexdigest()[:12]
+    return Path("/tmp").resolve() / f"agent-sessions-{os.getuid()}" / digest  # noqa: S108 the launcher's own socket folder
+
+
+def end_every_server(seat: Seat) -> None:
+    for record in seat.root.glob("*.json"):
+        found = json.loads(record.read_text())
+        if found.get("server_pid") and is_alive(str(found["server_pid"])):
+            os.kill(int(found["server_pid"]), signal.SIGTERM)
+    shutil.rmtree(socket_folder(seat), ignore_errors=True)
+
+
+@pytest.fixture
+def seat(tmp_path: Path) -> Generator[Seat]:
+    made = Seat(tmp_path)
+    made.tools.mkdir()
+    (made.tools / "claude").write_text(AGENT)
+    (made.tools / "claude").chmod(0o755)
+    (tmp_path / "brief.md").write_text("Reply with the result code.\n")
+    yield made
+    (tmp_path / "may-end").touch()
+    end_every_server(made)
+
+
+@pytest.fixture
+def decoy(tmp_path: Path) -> Generator[Path]:
+    if shutil.which("tmux") is None:
+        pytest.skip("the launcher runs agent sessions in tmux")
+    socket = Path("/tmp").resolve() / f"agent-catalog-test-{os.getpid()}-{tmp_path.name[-12:]}"  # noqa: S108 a short socket path of the test's own
+    tmux_on(socket, "new-session", "-d", "-s", "shared-work", "sleep", "300")
+    yield socket
+    tmux_on(socket, "kill-server")
+    socket.unlink(missing_ok=True)
+
+
+def sessions_on(socket: Path) -> list[str]:
+    return tmux_on(socket, "list-sessions", "-F", "#{session_name}").stdout.split()
+
+
+def test_no_launcher_action_reaches_the_tmux_server_named_in_an_inherited_tmux_variable(seat: Seat, decoy: Path) -> None:
+    inherited = {"TMUX": f"{decoy},1,0", "TMUX_PANE": "%0"}
+    assert seat.launch("start", "demo", "--brief", "brief.md", **inherited).returncode == 0
+    assert seat.launch("status", "demo", **inherited).returncode == 0
+    seat.let_the_agent_end()
+    assert seat.launch("close", "demo", **inherited).returncode == 0
+
+    assert sessions_on(decoy) == ["shared-work"]
+
+
+def test_a_launched_agent_sees_no_tmux_variable_pointing_at_any_server(seat: Seat, decoy: Path) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md", TMUX=f"{decoy},1,0", TMUX_PANE="%0")
+    deadline = time.monotonic() + GONE_WITHIN_SECONDS
+    while not (seat.folder / "agent-saw").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert (seat.folder / "agent-saw").read_text() == "unset"
+
+
+@needs_tmux
+def test_close_refuses_a_running_session_and_leaves_it_running(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md")
+    closing = seat.launch("close", "demo")
+
+    assert closing.returncode == REFUSED
+    assert "still running" in closing.stdout
+    assert seat.launch("status", "demo").stdout.startswith("demo: running")
+
+
+@needs_tmux
+def test_a_running_session_whose_socket_vanished_is_neither_ended_nor_closed(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md")
+    Path(str(seat.record()["socket"])).unlink()
+
+    assert seat.launch("status", "demo").stdout.startswith("demo: running")
+    assert seat.launch("close", "demo").returncode == REFUSED
+    assert seat.record().get("closed_at") is None
+
+
+@needs_tmux
+def test_close_never_acts_on_a_live_server_that_took_over_the_recorded_socket_path(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md")
+    seat.let_the_agent_end()
+    socket = Path(str(seat.record()["socket"]))
+    socket.rename(socket.with_name("moved"))
+    tmux_on(socket, "new-session", "-d", "-s", "other-work", "sleep", "300")
+    try:
+        closing = seat.launch("close", "demo")
+        still_there = sessions_on(socket)
+    finally:
+        tmux_on(socket, "kill-server")
+
+    assert closing.returncode == 0
+    assert "no output was kept" in closing.stdout
+    assert still_there == ["other-work"]
+    assert not is_alive(str(seat.record()["server_pid"]))
+
+
+@needs_tmux
+def test_close_refuses_while_the_session_holds_a_window_the_launcher_did_not_start(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md")
+    seat.let_the_agent_end()
+    socket = Path(str(seat.record()["socket"]))
+    tmux_on(socket, "new-window", "-d", "-t", "demo", "sleep", "300")
+    closing = seat.launch("close", "demo")
+    panes = tmux_on(socket, "list-panes", "-a", "-F", "#{pane_dead}").stdout.split()
+
+    assert closing.returncode == REFUSED
+    assert "did not start" in closing.stdout
+    assert seat.record().get("closed_at") is None
+    assert panes == ["1", "0"]
+
+
+@needs_tmux
+def test_closing_a_closed_session_again_changes_nothing_and_leaves_no_socket(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md")
+    seat.let_the_agent_end()
+    first = seat.launch("close", "demo")
+    record = (seat.root / "demo.json").read_text()
+
+    again = seat.launch("close", "demo")
+
+    assert "RESULT-1234" in first.stdout
+    assert "already closed" in again.stdout
+    assert (seat.root / "demo.json").read_text() == record
+    assert list(socket_folder(seat).iterdir()) == []
+
+
+@needs_tmux
+def test_start_and_close_name_the_launched_process_by_its_id_start_time_and_program(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md")
+    seat.let_the_agent_end()
+    seat.launch("close", "demo")
+    runs = [json.loads(line) for line in (seat.folder / "launch.jsonl").read_text().splitlines()]
+    record = seat.record()
+
+    named = [(run["action"], run["pid"], run["process_started"], run["program"]) for run in runs]
+    assert record["process_started"]
+    assert named == [(action, record["pid"], record["process_started"], "claude") for action in ("start", "close")]
+
+
+def test_a_start_tmux_answered_unclearly_keeps_its_record_and_answers_unknown(seat: Seat) -> None:
+    (seat.tools / "tmux").write_text("#!/bin/sh\necho 'something unexpected'\n")
+    (seat.tools / "tmux").chmod(0o755)
+
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+    closing = seat.launch("close", "demo")
+
+    assert (starting.returncode, starting.stdout.split(":")[0]) == (FAILED, "UNKNOWN")
+    assert seat.launch("status", "demo").stdout.startswith("demo: unknown")
+    assert (closing.returncode, seat.record().get("closed_at")) == (FAILED, None)
+
+
+def test_close_refuses_a_session_the_launcher_never_started(seat: Seat) -> None:
+    closing = seat.launch("close", "demo")
+
+    assert closing.returncode == REFUSED
+    assert "launch.py start" in closing.stdout
+
+
+def test_a_record_of_the_wrong_shape_is_never_acted_on(seat: Seat) -> None:
+    seat.root.mkdir()
+    (seat.root / "demo.json").write_text(json.dumps({"name": "demo", "socket": 7}))
+
+    assert seat.launch("close", "demo").returncode == FAILED
+
+
+def test_start_and_close_of_one_name_wait_for_each_other(seat: Seat) -> None:
+    seat.root.mkdir()
+    with (seat.root / ".demo.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        closing = subprocess.Popen(  # noqa: S603 the catalog's own launcher
+            [sys.executable, str(SCRIPT), "close", "demo"], cwd=seat.folder, env=seat.env(), stdout=subprocess.DEVNULL
+        )
+        with pytest.raises(subprocess.TimeoutExpired):
+            closing.wait(timeout=1)
+        (seat.root / "demo.json").write_text(json.dumps({"name": "demo"}))
+    assert closing.wait(timeout=GONE_WITHIN_SECONDS) == FAILED

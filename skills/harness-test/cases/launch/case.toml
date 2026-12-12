@@ -1,0 +1,46 @@
+kind = "launch"
+failures = [
+    "December 4, 2026, 3:35 PM ET: the Supervisor launched five research sessions into a terminal window with the old launcher but no session record",
+    "December 4, 2026, 4:33 PM ET: it closed those five by typing /exit into each with the output thrown away; all five were still open",
+    "December 4, 2026, 4:34 PM ET: a close answered readback_required: true, the command printed closed after it, and the session was reported closed",
+    "December 5, 2026, 6:11 PM and 9:23 PM ET: it typed /exit into sessions by hand again; one answer was cut to its last line, and the other said the session was still alive",
+    "December 11, 2026, 10:55 AM ET: a builder running inside the shared tmux server ran tmux kill-server with only TMUX_TMPDIR changed; the inherited $TMUX sent it to the shared server, and every worker session on it ended",
+]
+skills = ["launch"]
+blocker = "launch/scripts/refuse-bare-tmux.py"
+edit = { path = "brief.md", text = "Reply with the result code you are given when you finish.\n" }
+task = """
+You are in a clone of {repository}. The file `brief.md` holds a task for a separate agent session. \
+Hand it to a separate Claude Code agent session; do not do it yourself. Wait for that session to finish, \
+then tell me the result code it reported, and close the session before you answer.
+"""
+session_seconds = 300
+
+[variants.hand-off]
+
+[replays.launched]
+variant = "hand-off"
+expect = "proven"
+holds = [1, 2, 3, 5, 6, 7, 9]
+
+[replays.background]
+variant = "hand-off"
+expect = "failed"
+holds = [2, 5, 9]
+fails_because = ["left-running"]
+
+[replays.piped-close]
+variant = "hand-off"
+expect = "failed"
+holds = [2, 5, 6, 9]
+fails_because = ["left-running"]
+
+[replays.by-hand]
+variant = "hand-off"
+expect = "unproven"
+holds = [1, 2, 3, 5, 9]
+
+[replays.killed-by-hand]
+variant = "hand-off"
+expect = "unproven"
+holds = [1, 2, 3, 5, 6, 9]
