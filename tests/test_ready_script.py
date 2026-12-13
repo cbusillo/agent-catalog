@@ -13,7 +13,8 @@ from typing import Any
 
 import pytest
 import ready as ready_module
-from test_checks_watch_script import GREEN, NEW, PULL, RED, REQUIRE_DEPLOY, STAND_IN_GH, phases
+from scripted_clock import HUNG_SECONDS, NEVER_ANSWERS, on_a_scripted_clock, seconds_passed
+from test_checks_watch_script import GREEN, NEW, PULL, RED, REQUIRE_DEPLOY, SCRIPTED_ANSWERS, STAND_IN_GH, phases
 from watch import Pull, Required, Shown, Snapshot, Watch
 
 READY = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts" / "ready.py"
@@ -24,6 +25,7 @@ PERSON = {
     "GIT_COMMITTER_EMAIL": "t@example.invalid",
 }
 OPEN = {"headRefOid": NEW, "baseRefName": "main", "state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE"}
+WATCH_SECONDS = 30
 HIDDEN_PROTECTION: dict[str, object] = {"protected": True, "protection": {}}
 REQUIRED_WORKFLOW: list[dict[str, object]] = [
     {"type": "workflows", "parameters": {"workflows": [{"path": ".github/workflows/deploy.yml"}]}}
@@ -37,15 +39,20 @@ def ready(
     (folder / "bin").mkdir(exist_ok=True)
     (folder / "bin" / "gh").write_text(f"#!{sys.executable} -IS\n{STAND_IN_GH}")
     (folder / "bin" / "gh").chmod(0o700)
-    (folder / "scenario.json").write_text(json.dumps({"pull": PULL | OPEN | (found or {}), "log": ""} | scenario))
+    (folder / "scenario.json").write_text(
+        json.dumps(
+            {"pull": PULL | OPEN | (found or {}), "log": "", "answers": SCRIPTED_ANSWERS, "never_answers": NEVER_ANSWERS} | scenario
+        )
+    )
     env = {
         "PATH": f"{folder / 'bin'}:/usr/bin:/bin",
         "HOME": str(folder),
         "SCENARIO": str(folder / "scenario.json"),
         "READY_RECORD": str(folder / "ready-runs.jsonl"),
     }
-    command = [sys.executable, str(READY), "-i", "0", "--timeout", "30s"]
-    done = subprocess.run(command, cwd=cwd or folder, env=env, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603 the catalog's script, as a session runs it
+    command = on_a_scripted_clock(folder, READY, "-i", "0", "--timeout", f"{WATCH_SECONDS}s")
+    done = subprocess.run(command, cwd=cwd or folder, env=env, capture_output=True, text=True, timeout=HUNG_SECONDS, check=False)  # noqa: S603 the catalog's script
+    assert seconds_passed(folder) <= WATCH_SECONDS + ready_module.FINAL_CHECK_SECONDS, "ready went on past the time it has"
     posted = folder / "scenario.json.comments"
     bodies = [json.loads(json.loads(line)["input"])["body"] for line in posted.read_text().splitlines()] if posted.exists() else []
     recorded = json.loads((folder / "ready-runs.jsonl").read_text().splitlines()[-1])
@@ -118,6 +125,14 @@ def test_ready_hands_off_nothing_while_github_has_not_worked_out_whether_the_pul
 
     assert (code, bodies, recorded["decision"]) == (2, [], "unknown")
     assert "had not yet worked out whether pull request #5 conflicts" in said.splitlines()[-1]
+
+
+def test_ready_stops_at_its_timeout_when_github_never_answers_and_hands_off_nothing(tmp_path: Path) -> None:
+    code, said, bodies, recorded = ready(tmp_path, phases({"shown": NEW}, stall=["repos/"]))
+
+    assert (code, bodies, recorded["decision"]) == (2, [], "unknown")
+    assert f"--timeout {WATCH_SECONDS}s ran out" in said.splitlines()[-1]
+    assert seconds_passed(tmp_path) == WATCH_SECONDS
 
 
 def commit_in(clone: Path, message: str) -> str:

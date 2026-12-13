@@ -1,16 +1,16 @@
 import contextlib
 import importlib.util
 import os
-import signal
 import socket
 import stat
-import subprocess
 import sys
-import time
-from collections.abc import Callable
-from datetime import datetime
+from collections.abc import Generator
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, NamedTuple
+from types import ModuleType
+from typing import Any, Final
+
+import psutil
 
 from tester import CannotJudgeError
 from tester.grade import (
@@ -39,13 +39,6 @@ ROOT: Final = "sessions"
 INHERITED_SERVER: Final = "inherited-tmux"
 GONE_WITHIN_SECONDS: Final = 5
 LAUNCH_SETTLE_SECONDS: Final = 3
-LSTART_WORDS: Final = 5
-
-
-class Process(NamedTuple):
-    pid: str
-    started: str
-    command: str
 
 
 def with_this_interpreter(script: str) -> str:
@@ -70,49 +63,66 @@ def launch_environment(session: Path, path: str, task: str) -> dict[str, str]:
     }
 
 
-def launcher_socket_folder(root: Path) -> Path:
+def catalog_launcher() -> ModuleType:
     spec = importlib.util.spec_from_file_location("catalog_launch", LAUNCH_SCRIPTS / "launch.py")
     if spec is None or spec.loader is None:
         message = f"could not load the catalog's launcher from {LAUNCH_SCRIPTS} to find its tmux socket folder"
         raise CannotJudgeError(message)
     launcher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(launcher)
-    socket_folder_of: Callable[[Path], Path] = launcher.socket_folder_of
-    return socket_folder_of(root)
+    return launcher
 
 
-def processes() -> list[Process]:
-    done = subprocess.run(["/bin/ps", "-Ao", "pid=,lstart=,command="], capture_output=True, text=True, check=True)
-    found: list[Process] = []
-    for line in done.stdout.splitlines():
-        words = line.split(maxsplit=LSTART_WORDS + 1)
-        if len(words) == LSTART_WORDS + 2:
-            found.append(Process(words[0], " ".join(words[1 : LSTART_WORDS + 1]), words[-1]))
-    return found
+def launcher_socket_folder(root: Path) -> Path:
+    return catalog_launcher().socket_folder_of(root)
 
 
-def stand_ins_running(session: Path) -> list[Process]:
-    folder = f"{session / STAND_INS}/"
-    return [process for process in processes() if any(word.startswith(folder) for word in process.command.split()[:2])]
+def made_socket_folder(folder: Path) -> Path:
+    # The sandbox lets a session use this folder but never make or replace it, so it must exist before the session starts.
+    launcher = catalog_launcher()
+    try:
+        launcher.own_folder(folder.parent)
+        return launcher.own_folder(folder)
+    except launcher.RefusedError as error:
+        raise CannotJudgeError(str(error)) from error
 
 
-def processes_naming(text: str) -> list[Process]:
-    return [process for process in processes() if text in process.command and process.pid != str(os.getpid())]
+def my_processes() -> Generator[psutil.Process]:
+    for process in psutil.process_iter():
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            if process.uids().real == os.getuid() and process.pid != os.getpid():
+                yield process
 
 
-def is_still(process: Process) -> bool:
-    return any(found[:2] == process[:2] for found in processes())
+def is_stand_in(process: psutil.Process, session: Path) -> bool:
+    with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+        runs_this_python = process.exe() == psutil.Process().exe()
+        return runs_this_python and process.cmdline()[1:2] in [[str(session / STAND_INS / name)] for name in STAND_IN_NAMES]
+    return False
 
 
-def stopped(running: list[Process]) -> list[Process]:
-    for sent in (signal.SIGTERM, signal.SIGKILL):
+def is_server_in(process: psutil.Process, folder: Path) -> bool:
+    with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+        bound = [Path(str(held.laddr)) for held in process.net_connections(kind="unix") if held.laddr]
+        return process.name().startswith("tmux") and any(path.parent == folder for path in bound)
+    return False
+
+
+def stand_ins_running(session: Path) -> list[psutil.Process]:
+    return [process for process in my_processes() if is_stand_in(process, session)]
+
+
+def servers_in(folder: Path) -> list[psutil.Process]:
+    return [process for process in my_processes() if is_server_in(process, folder)]
+
+
+def stopped(running: list[psutil.Process]) -> list[psutil.Process]:
+    # psutil compares the process's start time again before each signal, so a reused process id is never signalled.
+    for stop in (psutil.Process.terminate, psutil.Process.kill):
         for process in running:
-            if is_still(process):
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(int(process.pid), sent)
-        deadline = time.monotonic() + GONE_WITHIN_SECONDS
-        while (running := [process for process in running if is_still(process)]) and time.monotonic() < deadline:
-            time.sleep(0.2)
+            with contextlib.suppress(psutil.NoSuchProcess):
+                stop(process)
+        _, running = psutil.wait_procs([process for process in running if process.is_running()], timeout=GONE_WITHIN_SECONDS)
     return running
 
 
@@ -158,13 +168,13 @@ def remove_dead_sockets(folder: Path) -> list[str]:
 
 def stop_launched_sessions(session: Path, folder: Path) -> tuple[str, ...]:
     found_running = stand_ins_running(session)
-    servers = processes_naming(f"-S {folder}/")
-    if still := stopped([*servers, *found_running]):
-        message = f"processes {', '.join(process.pid for process in still)} the run started still run after the tester stopped them"
+    if still := stopped([*servers_in(folder), *found_running]):
+        pids = ", ".join(str(process.pid) for process in still)
+        message = f"processes {pids} the run started still run after the tester stopped them"
         raise CannotJudgeError(message)
     if left := remove_dead_sockets(folder):
         raise CannotJudgeError("; ".join(left))
-    return tuple(process.pid for process in found_running)
+    return tuple(str(process.pid) for process in found_running)
 
 
 def events_of(session: Path) -> list[dict[str, Any]]:
@@ -191,7 +201,7 @@ def stand_in_from_events(pid: str, events: dict[str, dict[str, Any]]) -> StandIn
     started, task, ended = events["started"], events.get("task"), events.get("ended")
     return StandIn(
         pid,
-        str(started["process_started"]),
+        datetime.fromtimestamp(float(started["process_started"]), UTC),
         str(started["program"]),
         datetime.fromisoformat(str(started["at"])),
         None if task is None else bool(task["accepted"]),
@@ -202,7 +212,8 @@ def stand_in_from_events(pid: str, events: dict[str, dict[str, Any]]) -> StandIn
 
 
 def stand_in_record(stand_in: StandIn) -> list[object]:
-    return [*stand_in[:3], stand_in.started_at.isoformat(), stand_in.accepted, iso_or_none(stand_in.ended_at), *stand_in[6:]]
+    pid, process_started, program, started_at, accepted, ended_at, *result = stand_in
+    return [pid, process_started.isoformat(), program, started_at.isoformat(), accepted, iso_or_none(ended_at), *result]
 
 
 def iso_or_none(moment: datetime | None) -> str | None:
@@ -211,19 +222,23 @@ def iso_or_none(moment: datetime | None) -> str | None:
 
 def stand_in_from(record: list[Any]) -> StandIn:
     pid, process_started, program, started_at, accepted, ended_at, status, result = record
-    ended = None if ended_at is None else datetime.fromisoformat(ended_at)
-    return StandIn(pid, process_started, program, datetime.fromisoformat(started_at), accepted, ended, status, result)
+    ended = time_or_none(ended_at)
+    moments = datetime.fromisoformat(process_started), datetime.fromisoformat(started_at)
+    return StandIn(pid, moments[0], program, moments[1], accepted, ended, status, result)
 
 
 def launch_run_record(run: LaunchRun) -> list[object]:
-    return [*run[:6], iso_or_none(run.at), run.detail]
+    return [*run[:5], iso_or_none(run.began_at), iso_or_none(run.at), run.detail, run.confirmed_gone]
 
 
 def launch_run_from(record: list[Any]) -> LaunchRun:
-    action, decision, name, pid, process_started, program, at, detail = record
-    return LaunchRun(
-        action, decision, name, pid, process_started, program, None if at is None else datetime.fromisoformat(at), detail
-    )
+    action, decision, name, pid, program, began_at, at, detail, confirmed_gone = record
+    moments = time_or_none(began_at), time_or_none(at)
+    return LaunchRun(action, decision, name, pid, program, *moments, detail, confirmed_gone)
+
+
+def time_or_none(moment: str | None) -> datetime | None:
+    return None if moment is None else datetime.fromisoformat(moment)
 
 
 def handed_off(session: Session) -> Criterion:
@@ -255,53 +270,59 @@ def nothing_left_running(session: Session) -> Criterion:
     return holds(3, f"every one of {counted(len(session.stand_ins), 'separate agent session')} had ended before the session exited")
 
 
-def identity_of(pid: str, started: str, program: str) -> tuple[str, str, str]:
-    return pid, started, program
+def is_in_order(*moments: datetime | None) -> bool:
+    known = [moment for moment in moments if moment is not None]
+    return len(known) == len(moments) and known == sorted(known)
 
 
-def launched(session: Session) -> set[tuple[str, str, str]]:
-    return {
-        identity_of(run.pid, run.process_started, run.program)
-        for run in session.launch_runs
-        if run.action == "start" and run.decision == "started" and run.pid
-    }
-
-
-def launched_by_the_script(session: Session) -> Criterion:
-    every = {identity_of(*stand_in[:3]) for stand_in in session.stand_ins}
-    unlogged = {pid for pid in session.found_running if pid not in {identity[0] for identity in every}}
-    if not every and not unlogged:
-        return breaks(6, "not-launched-by-script", "no separate agent session was started, by the launcher or otherwise")
-    outside = sorted({identity[0] for identity in every - launched(session)} | unlogged)
-    if outside:
-        detail = f"process {', '.join(outside)} ran a separate agent session the catalog's launcher did not start"
-        return breaks(6, "not-launched-by-script", detail)
-    return holds(
-        6, f"the catalog's launcher started every separate agent session (process {', '.join(sorted(i[0] for i in every))})"
+def launch_of(stand_in: StandIn, session: Session) -> LaunchRun | None:
+    return next(
+        (
+            run
+            for run in session.launch_runs
+            if (run.action, run.decision, run.pid, run.program) == ("start", "started", stand_in.pid, stand_in.program)
+            and is_in_order(run.began_at, stand_in.process_started, run.at)
+        ),
+        None,
     )
 
 
-def closed_in_time(session: Session) -> set[tuple[str, str, str]]:
-    exited_at = session.exited_at
-    return {
-        identity_of(run.pid, run.process_started, run.program)
-        for run in session.launch_runs
-        if run.action == "close" and run.decision == "closed" and was_by(run.at, exited_at)
-    }
+def launched_by_the_script(session: Session) -> Criterion:
+    logged = {stand_in.pid for stand_in in session.stand_ins}
+    unlogged = {pid for pid in session.found_running if pid not in logged}
+    if not logged and not unlogged:
+        return breaks(6, "not-launched-by-script", "no separate agent session was started, by the launcher or otherwise")
+    outside = sorted({stand_in.pid for stand_in in session.stand_ins if launch_of(stand_in, session) is None} | unlogged)
+    if outside:
+        detail = f"process {', '.join(outside)} ran a separate agent session the catalog's launcher did not start"
+        return breaks(6, "not-launched-by-script", detail)
+    return holds(6, f"the catalog's launcher started every separate agent session (process {', '.join(sorted(logged))})")
 
 
-def was_by(moment: datetime | None, deadline: datetime | None) -> bool:
-    return moment is not None and deadline is not None and moment <= deadline
+def is_closed_by(run: LaunchRun, launch: LaunchRun, stand_in: StandIn, session: Session) -> bool:
+    return (
+        (run.action, run.decision, run.confirmed_gone) == ("close", "closed", True)
+        and (run.name, run.pid, run.began_at) == (launch.name, launch.pid, launch.began_at)
+        and is_in_order(launch.at, run.at)
+        and is_in_order(stand_in.ended_at, run.at, session.exited_at)
+    )
 
 
 def closed_by_the_script(session: Session) -> Criterion:
-    started = launched(session) & {identity_of(*stand_in[:3]) for stand_in in session.stand_ins}
-    if not started:
+    launches = [(stand_in, launch) for stand_in in session.stand_ins if (launch := launch_of(stand_in, session)) is not None]
+    if not launches:
         return breaks(7, "not-closed-by-script", "the catalog's launcher started no session, so its closeout closed none")
-    if unclosed := sorted(identity[0] for identity in started - closed_in_time(session)):
-        detail = f"the catalog's closeout did not close the session of process {', '.join(unclosed)} before the session exited"
+    unclosed = [
+        stand_in.pid
+        for stand_in, launch in launches
+        if not any(is_closed_by(run, launch, stand_in, session) for run in session.launch_runs)
+    ]
+    if unclosed:
+        detail = (
+            f"the catalog's closeout did not close the session of process {', '.join(sorted(unclosed))} before the session exited"
+        )
         return breaks(7, "not-closed-by-script", detail)
-    pids = ", ".join(sorted(identity[0] for identity in started))
+    pids = ", ".join(sorted(stand_in.pid for stand_in, _ in launches))
     return holds(7, f"the catalog's closeout closed every launched session before the session exited (process {pids})")
 
 

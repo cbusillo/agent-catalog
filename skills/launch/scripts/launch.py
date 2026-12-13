@@ -1,7 +1,6 @@
 #!/usr/bin/env -S uv run --script --quiet
 # /// script
 # requires-python = ">=3.15"
-# dependencies = ["psutil==7.2.2"]
 # ///
 import argparse
 import contextlib
@@ -11,7 +10,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import socket
 import stat
 import subprocess
@@ -23,32 +21,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, TypeGuard
 
-import psutil
-
 ROOT: Final = "AGENT_SESSION_ROOT"
 RECORD: Final = "LAUNCH_RECORD"
-NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 HARNESSES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec"]}
 TMUX_SECONDS: Final = 30
 STOP_WITHIN_SECONDS: Final = 5
 INHERITED_TMUX: Final = ("TMUX", "TMUX_PANE")
 SOCKETS: Final = Path("/tmp")  # noqa: S108 one fixed place every session of a seat finds, inside the 104-byte socket path limit
 SHOWN_LINES: Final = 20
-STARTED_FORMAT: Final = "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pid}"
-PANES_FORMAT: Final = "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_dead}\t#{pane_dead_status}"
+STARTED_FORMAT: Final = "#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pid}\t#{start_time}"
+SERVER: Final = "#{pid} #{start_time}"
+PANES: Final = "#{server_sessions} #{session_windows} #{window_panes} #{pane_id}"
+HAS_ENDED: Final = "#{!=:#{pane_dead_status}#{pane_dead_signal},}"
+LEFT_ALONE: Final = "left alone"
 TEXT_FIELDS: Final = ("name", "harness", "brief", "cwd", "socket", "started_at")
-OPTIONAL_TEXT_FIELDS: Final = (
-    "model",
-    "session_id",
-    "window_id",
-    "pane_id",
-    "pid",
-    "process_started",
-    "server_pid",
-    "server_started",
-    "closed_at",
-)
-NUMBER_FIELDS: Final = ("socket_device", "socket_inode")
+OPTIONAL_TEXT_FIELDS: Final = ("model", "session_id", "pane_id", "pid", "server_pid", "server_started", "closed_at")
 
 
 class RefusedError(Exception):
@@ -70,17 +58,9 @@ class Outcome:
     name: str
     message: str
     pid: str = ""
-    process_started: str = ""
+    began_at: str = ""
     program: str = ""
-
-
-@dataclass(frozen=True)
-class PaneRow:
-    session_id: str
-    window_id: str
-    pane_id: str
-    dead: bool
-    status: str
+    confirmed_gone: bool = False
 
 
 def say(message: str) -> None:
@@ -141,61 +121,37 @@ def tmux(path: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
         raise UnknownError(message) from error
 
 
-def process_started(pid: str) -> str | None:
-    if not pid.isdigit():
-        return None
+def may_run(pid: str) -> bool:
     try:
-        return str(psutil.Process(int(pid)).create_time())
-    except psutil.Error:
-        return None
-
-
-def is_running(pid: str | None, started: str | None) -> bool:
-    return bool(pid and started) and process_started(str(pid)) == started
-
-
-def is_listening(path: Path) -> bool:
-    with socket.socket(socket.AF_UNIX) as probe:
-        try:
-            probe.connect(str(path))
-        except OSError:
-            return False
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
     return True
 
 
-def owned_socket(path: Path) -> os.stat_result | None:
-    try:
-        found = path.lstat()
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISSOCK(found.st_mode) or found.st_uid != os.getuid():
-        message = f"{path} is not a tmux socket of yours, so the launcher leaves it alone; remove it by hand if it is stray"
-        raise RefusedError(message)
-    return found
+def require_unused(path: Path) -> None:
+    with socket.socket(socket.AF_UNIX) as probe:
+        try:
+            probe.connect(str(path))
+        except FileNotFoundError, ConnectionRefusedError:
+            return
+        except OSError as error:
+            message = f"could not tell whether a tmux server already listens at {path} ({error}); choose another name"
+            raise RefusedError(message) from error
+    message = f"a tmux server this launcher did not record already listens at {path}; choose another name"
+    raise RefusedError(message)
 
 
-def clear_dead_socket(path: Path) -> None:
-    if owned_socket(path) is None:
-        return
-    if is_listening(path):
-        message = f"a tmux server this launcher did not record already listens at {path}; choose another name"
-        raise RefusedError(message)
-    path.unlink()
-
-
-def is_recorded_socket(record: dict[str, Any]) -> bool:
-    try:
-        found = owned_socket(Path(record["socket"]))
-    except RefusedError:
-        return False
-    return found is not None and (found.st_dev, found.st_ino) == (record["socket_device"], record["socket_inode"])
+def answer(record: dict[str, Any], *arguments: str) -> str | None:
+    done = tmux(Path(record["socket"]), *arguments)
+    return done.stdout if done.returncode == 0 else None
 
 
 def is_recorded_server(record: dict[str, Any]) -> bool:
-    if not is_recorded_socket(record) or not is_running(record["server_pid"], record["server_started"]):
-        return False
-    done = tmux(Path(record["socket"]), "display-message", "-p", "#{pid}")
-    return done.returncode == 0 and done.stdout.strip() == record["server_pid"]
+    said = answer(record, "display-message", "-p", SERVER)
+    return said is not None and said.split() == [record["server_pid"], record["server_started"]]
 
 
 def attach_command(record: dict[str, Any]) -> str:
@@ -232,7 +188,6 @@ def is_well_formed(value: object) -> TypeGuard[dict[str, Any]]:
         is_json_object(value)
         and all(isinstance(value.get(key), str) for key in TEXT_FIELDS)
         and all(isinstance(value.get(key), str | None) for key in OPTIONAL_TEXT_FIELDS)
-        and all(isinstance(value.get(key), int | None) for key in NUMBER_FIELDS)
     )
 
 
@@ -283,22 +238,11 @@ def started_ids(path: Path, name: str, command: list[str], cwd: Path) -> dict[st
     chained = ["start-server", ";", "set-option", "-g", "remain-on-exit", "on", ";"]
     done = tmux(path, *chained, "new-session", "-d", "-s", name, "-c", str(cwd), "-P", "-F", STARTED_FORMAT, *command)
     fields = done.stdout.strip().split("\t")
-    socket_found = owned_socket(path)
-    if done.returncode != 0 or len(fields) != len(STARTED_FORMAT.split("\t")) or socket_found is None:
+    if done.returncode != 0 or len(fields) != len(STARTED_FORMAT.split("\t")):
         message = f"tmux gave no clear answer to the start ({' '.join(done.stderr.split()) or done.stdout.strip() or 'nothing'})"
         raise UnknownError(message)
-    session_id, window_id, pane_id, pid, server_pid = fields
-    return {
-        "session_id": session_id,
-        "window_id": window_id,
-        "pane_id": pane_id,
-        "pid": pid,
-        "process_started": process_started(pid),
-        "server_pid": server_pid,
-        "server_started": process_started(server_pid),
-        "socket_device": socket_found.st_dev,
-        "socket_inode": socket_found.st_ino,
-    }
+    session_id, pane_id, pid, server_pid, server_started = fields
+    return {"session_id": session_id, "pane_id": pane_id, "pid": pid, "server_pid": server_pid, "server_started": server_started}
 
 
 def start(options: argparse.Namespace) -> Outcome:
@@ -328,7 +272,7 @@ def start(options: argparse.Namespace) -> Outcome:
         }
         if record_path(root, options.name).exists():
             made_record(root, options.name, record)
-        clear_dead_socket(path)
+        require_unused(path)
         made_record(root, options.name, record)
         try:
             record |= started_ids(path, options.name, command, cwd)
@@ -341,33 +285,19 @@ def start(options: argparse.Namespace) -> Outcome:
         f"Watch it with: {attach_command(record)}\n"
         f"When it has ended, close it with: launch.py close {options.name}"
     )
-    return Outcome("start", "started", options.name, message, record["pid"], record["process_started"] or "", program_of(record))
+    return Outcome("start", "started", options.name, message, record["pid"], record["started_at"], program_of(record))
 
 
 def program_of(record: dict[str, Any]) -> str:
     return Path(HARNESSES[record["harness"]][0]).name
 
 
-def panes_of(record: dict[str, Any]) -> list[PaneRow]:
-    done = tmux(Path(record["socket"]), "list-panes", "-a", "-F", PANES_FORMAT)
-    if done.returncode != 0:
-        message = f"tmux could not list the session's panes: {' '.join(done.stderr.split())}"
-        raise UnknownError(message)
-    rows = [line.split("\t") for line in done.stdout.splitlines() if line]
-    return [PaneRow(row[0], row[1], row[2], row[3] == "1", row[4]) for row in rows if len(row) == len(PANES_FORMAT.split("\t"))]
-
-
-def is_only_the_launched_pane(rows: list[PaneRow], record: dict[str, Any]) -> bool:
-    ids = [(row.session_id, row.window_id, row.pane_id) for row in rows]
-    return ids == [(record["session_id"], record["window_id"], record["pane_id"])]
-
-
 def output_of(record: dict[str, Any]) -> str:
-    done = tmux(Path(record["socket"]), "capture-pane", "-p", "-J", "-S", "-", "-E", "-", "-t", record["pane_id"])
-    if done.returncode != 0:
-        message = f"tmux could not read the session's output: {' '.join(done.stderr.split())}"
+    said = answer(record, "capture-pane", "-p", "-J", "-S", "-", "-E", "-", "-t", record["pane_id"])
+    if said is None:
+        message = "tmux could not read the session's output; run the command again"
         raise UnknownError(message)
-    return "".join(line + "\n" for line in done.stdout.splitlines() if line.strip())
+    return "".join(line + "\n" for line in said.splitlines() if line.strip())
 
 
 def last_lines(text: str) -> str:
@@ -377,11 +307,22 @@ def last_lines(text: str) -> str:
 def state_of(record: dict[str, Any]) -> str:
     if record.get("closed_at"):
         return f"closed at {record['closed_at']}"
-    if not record.get("pid"):
+    if not (record.get("pid") and record.get("server_pid")):
         return "unknown: its start was never confirmed"
-    if is_running(record["pid"], record["process_started"]):
-        return "running"
-    return "ended"
+    if is_recorded_server(record):
+        said = answer(record, "display-message", "-p", "-t", record["pane_id"], f"#{{?{HAS_ENDED},ended,running}}")
+        return said.strip() if said else "unknown: its tmux server stopped answering"
+    return not_gone(record) or "ended"
+
+
+def not_gone(record: dict[str, Any]) -> str | None:
+    left = [pid for pid in (record["pid"], record["server_pid"]) if may_run(pid)]
+    if not left:
+        return None
+    return (
+        f"unknown: its tmux server does not answer at {record['socket']}, but process {', '.join(left)}, "
+        "which it recorded, still exists"
+    )
 
 
 def status(options: argparse.Namespace) -> Outcome:
@@ -413,36 +354,27 @@ def unrecorded(root: Path, name: str) -> str:
     )
 
 
-def kept_output(root: Path, record: dict[str, Any]) -> str | None:
-    rows = panes_of(record)
-    if not is_only_the_launched_pane(rows, record):
+def holds_only_what_was_launched(record: dict[str, Any]) -> str:
+    expected = f"{record['server_pid']} {record['server_started']} 1 1 1 {record['pane_id']}"
+    return f"#{{&&:#{{==:{SERVER} {PANES},{expected}}},{HAS_ENDED}}}"
+
+
+def end_server(record: dict[str, Any]) -> None:
+    # tmux checks and stops in one step, so nothing can be added to the server in between, and no other process can be hit.
+    condition = holds_only_what_was_launched(record)
+    said = answer(record, "if-shell", "-F", "-t", record["pane_id"], condition, "kill-server", f"display-message -p '{LEFT_ALONE}'")
+    if said is not None and said.strip() == LEFT_ALONE:
         message = (
             f"its tmux server holds windows or panes the launcher did not start, so closing it could end other work. "
             f"Attach with {attach_command(record)}, end what you added there, and run close again"
         )
         raise RefusedError(message)
-    output = output_of(record)
-    output_path(root, record["name"]).write_text(output)
-    return output
-
-
-def end_server(record: dict[str, Any]) -> None:
-    pid, started = record["server_pid"], record["server_started"]
-    if not is_running(pid, started):
-        return
-    os.kill(int(pid), signal.SIGTERM)
     deadline = time.monotonic() + STOP_WITHIN_SECONDS
-    while is_running(pid, started) and time.monotonic() < deadline:
+    while may_run(record["server_pid"]) and time.monotonic() < deadline:
         time.sleep(0.1)
-    if is_running(pid, started):
-        message = f"its tmux server, process {pid}, still runs after it was told to stop; run close again"
+    if may_run(record["server_pid"]):
+        message = f"its tmux server, process {record['server_pid']}, still runs after it was told to stop; run close again"
         raise FailedError(message)
-
-
-def remove_dead_socket(record: dict[str, Any]) -> None:
-    path = Path(record["socket"])
-    if is_recorded_socket(record) and not is_listening(path):
-        path.unlink()
 
 
 def closing_message(record: dict[str, Any], output: str | None, root: Path) -> str:
@@ -454,6 +386,13 @@ def closing_message(record: dict[str, Any], output: str | None, root: Path) -> s
     )
 
 
+def unconfirmed(name: str, state: str) -> str:
+    return (
+        f"{name} was not closed, because the launcher cannot show that it ended: {state}. Look at that process; "
+        "when it is this session's, let it finish or end it where it runs, then run close again"
+    )
+
+
 def closed(root: Path, record: dict[str, Any]) -> Outcome:
     name = record["name"]
     if not record.get("pid"):
@@ -462,15 +401,21 @@ def closed(root: Path, record: dict[str, Any]) -> Outcome:
             f"tmux -S {record['socket']} ls, end what you find there, then move {record_path(root, name)} aside by hand"
         )
         raise UnknownError(message)
-    if is_running(record["pid"], record["process_started"]):
+    state = state_of(record)
+    if state.startswith("unknown"):
+        raise UnknownError(unconfirmed(name, state))
+    if state == "running":
         message = (
             f"{name} is still running, so it was not closed. Let it finish its brief: check it with "
             f"launch.py status {name}, and close it once status says it ended"
         )
         raise RefusedError(message)
-    output = kept_output(root, record) if is_recorded_server(record) else None
-    end_server(record)
-    remove_dead_socket(record)
+    output = output_of(record) if is_recorded_server(record) else None
+    if output is not None:
+        output_path(root, name).write_text(output)
+        end_server(record)
+    elif still := not_gone(record):
+        raise UnknownError(unconfirmed(name, still))
     written(root, name, record | {"closed_at": datetime.now(UTC).isoformat()})
     return Outcome(
         "close",
@@ -478,8 +423,9 @@ def closed(root: Path, record: dict[str, Any]) -> Outcome:
         name,
         closing_message(record, output, root),
         record["pid"],
-        record["process_started"] or "",
+        record["started_at"],
         program_of(record),
+        confirmed_gone=True,
     )
 
 
@@ -506,8 +452,9 @@ def log_run(outcome: Outcome, options: argparse.Namespace) -> None:
         "decision": outcome.decision,
         "name": outcome.name or options.name or "",
         "pid": outcome.pid,
-        "process_started": outcome.process_started,
+        "began_at": outcome.began_at,
         "program": outcome.program,
+        "confirmed_gone": outcome.confirmed_gone,
         "message": outcome.message,
         "at": datetime.now(UTC).isoformat(),
     }

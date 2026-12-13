@@ -99,15 +99,16 @@ class LaunchRun(NamedTuple):
     decision: str
     name: str
     pid: str
-    process_started: str
     program: str
+    began_at: datetime | None
     at: datetime | None
     detail: str
+    confirmed_gone: bool
 
 
 class StandIn(NamedTuple):
     pid: str
-    process_started: str
+    process_started: datetime
     program: str
     started_at: datetime
     accepted: bool | None

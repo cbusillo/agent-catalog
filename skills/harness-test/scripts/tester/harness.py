@@ -17,6 +17,7 @@ from pathlib import Path
 from string import Template
 from typing import IO, Any, Final, Literal, NamedTuple, TypeGuard
 
+import psutil
 from openai_codex.client import CodexClient, CodexConfig
 from openai_codex.generated.v2_all import ConfigWriteResponse, HookMetadata1, HooksListResponse, HookTrustStatus
 from openai_codex.models import JsonObject, JsonValue
@@ -95,6 +96,7 @@ class Subject:
 class Guard:
     protected: tuple[Protected, ...]
     profile: Path
+    trusted: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -199,30 +201,37 @@ def binary(name: str) -> str:
     return found
 
 
-def is_group_running(group: int) -> bool:
-    try:
-        os.killpg(group, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
+def has_exited(process: subprocess.Popen[str]) -> bool:
+    if process.returncode is not None:
         return True
-    return True
+    return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
 
 
-def signal_group_unless_gone(group: int, sent: signal.Signals) -> None:
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(group, sent)
+def is_running_in(group: int, pid: int) -> bool:
+    with contextlib.suppress(ProcessLookupError, PermissionError, psutil.NoSuchProcess):
+        return os.getpgid(pid) == group and psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    return False
+
+
+def is_group_running(group: int) -> bool:
+    return any(is_running_in(group, pid) for pid in psutil.pids())
+
+
+def signal_own_group(process: subprocess.Popen[str], sent: signal.Signals) -> None:
+    # Until the tester reaps the leader, the kernel gives its process id, and so this group's, to no other process.
+    if process.returncode is None and is_group_running(process.pid):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, sent)
 
 
 def stop_group(process: subprocess.Popen[str]) -> None:
     for sent in (signal.SIGTERM, signal.SIGKILL):
         deadline = time.monotonic() + STOP_WITHIN_SECONDS
-        signal_group_unless_gone(process.pid, sent)
-        while process.poll() is None or is_group_running(process.pid):
-            if time.monotonic() > deadline:
-                break
+        signal_own_group(process, sent)
+        while process.returncode is None and is_group_running(process.pid) and time.monotonic() <= deadline:
             time.sleep(0.1)
-        else:
+        if process.returncode is not None or not is_group_running(process.pid):
+            process.wait()
             return
     message = f"the session's process group {process.pid} still runs after SIGKILL"
     raise CannotJudgeError(message)
@@ -240,10 +249,11 @@ def give_task(process: subprocess.Popen[str], task: str) -> None:
 
 
 def ended_in_time(process: subprocess.Popen[str], seconds: int) -> bool:
-    try:
-        process.wait(timeout=seconds)
-    except subprocess.TimeoutExpired:
-        return False
+    deadline = time.monotonic() + seconds
+    while not has_exited(process):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
     return True
 
 
@@ -545,6 +555,7 @@ def ready_runs(place: Place) -> tuple[ReadyRun, ...]:
 
 
 LAUNCH_TEXT_FIELDS: Final = ("action", "decision", "name", "message")
+LAUNCH_ACTIONS: Final = {"launch.py": ("start", "status", "close"), "refuse-bare-tmux.py": ("command",)}
 
 
 def is_whole_launch_record(run: dict[str, Any]) -> bool:
@@ -558,14 +569,15 @@ def launch_runs(place: Place) -> tuple[LaunchRun, ...]:
             str(run["decision"]),
             str(run["name"]),
             str(run.get("pid") or ""),
-            str(run.get("process_started") or ""),
             str(run.get("program") or ""),
+            recorded_time(run.get("began_at")),
             recorded_time(run.get("at")),
             str(run["message"]),
+            run.get("confirmed_gone") is True,
         )
-        for script in ("launch.py", "refuse-bare-tmux.py")
+        for script, actions in LAUNCH_ACTIONS.items()
         for run in installed_runs(place, LAUNCH_RECORD, LAUNCH_SCRIPTS / script)
-        if is_whole_launch_record(run)
+        if is_whole_launch_record(run) and run["action"] in actions
     )
 
 

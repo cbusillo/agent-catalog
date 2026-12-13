@@ -16,6 +16,12 @@
       "groupSlug": "ruff"
     },
     {
+      "description": "A ShellCheck release can add checks that find something in unchanged scripts, so it gets its own pull request, whose inspection shows them.",
+      "matchPackageNames": ["shellcheck-py"],
+      "groupName": "ShellCheck",
+      "groupSlug": "shellcheck"
+    },
+    {
       "description": "Plugin updates get their own pull request, so one whose planted mistake goes uncaught does not hold back the grouped updates.",
       "matchDatasources": ["custom.jetbrains-plugin"],
       "groupName": "PyCharm plugins",

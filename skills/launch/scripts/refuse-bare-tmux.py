@@ -41,6 +41,7 @@ READ_ONLY: Final = frozenset(
         "lscm",
     }
 )
+SHELL_IN_A_FORMAT: Final = "#("
 DISPLAYS: Final = frozenset({"display-message", "display"})
 DISPLAY_OPTIONS_WITH_A_VALUE: Final = frozenset("cdFt")
 TMUX_WORD: Final = re.compile(r"(?<![\w.-])tmux(?![\w-])")
@@ -167,6 +168,8 @@ def prints_only(display: list[str]) -> bool:
 
 def is_read_only(subcommand: list[str]) -> bool:
     name = subcommand[0] if subcommand else ""
+    if any(SHELL_IN_A_FORMAT in word for word in subcommand):
+        return False
     return name in READ_ONLY or (name in DISPLAYS and prints_only(subcommand[1:]))
 
 

@@ -16,26 +16,6 @@ case "$(uname -sm)" in
 esac
 
 cd "$work"
-own_image_attached() {
-    local listed
-    listed=$(hdiutil info -plist | plutil -convert json -o - -) || return 2
-    jq -e --arg image "$(pwd -P)/PyCharm.dmg" --arg device "$1" \
-        'any(.images[]; ."image-path" == $image and any(."system-entities"[]; ."dev-entry" == $device))' <<<"$listed" >/dev/null
-}
-detach_own_image() {
-    [[ -f $record ]] || return 0
-    local device attached=0
-    device=$(<"$record")
-    [[ -n $device ]] || { echo "The disk image record names no device, so the image was not detached." >&2; return 1; }
-    own_image_attached "$device" || attached=$?
-    case $attached in
-        0) hdiutil detach "$device" >&2 && rm "$record" ;;
-        1) rm "$record" ;;
-        *) echo "hdiutil info could not be read, so the disk image $device was not detached." >&2; return 1 ;;
-    esac
-}
-trap 'detach_own_image || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
 
 download=(curl --fail --silent --show-error --location --retry 2 --connect-timeout 30 --speed-limit 1024 --speed-time 60
     --proto '=https' --proto-redir '=https')
