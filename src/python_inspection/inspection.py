@@ -24,6 +24,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
+from importlib.metadata import PackageNotFoundError, requires
 from importlib.metadata import version as installed_version
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
@@ -66,6 +67,9 @@ RUFF_RULES: Final = PACKAGE / "ruff.toml"
 RUFF: Final = (sys.executable, "-m", "ruff")
 # The ShellCheck the package pins, which PyCharm runs from its PATH, so every run answers by one version's checks.
 SHELLCHECK: Final = Path(sysconfig.get_path("scripts")) / "shellcheck"
+CATALOG_DISTRIBUTION: Final = "agent-catalog"
+SHELLCHECK_DISTRIBUTION: Final = "shellcheck-py"
+EXACT_SHELLCHECK_PIN: Final = re.compile(rf"^{SHELLCHECK_DISTRIBUTION}==(?P<version>[0-9][0-9.]*)$")
 RUFF_SUFFIXES: Final = frozenset({".py", ".pyi", ".ipynb"})
 RUFF_SETTINGS_FILE: Final = "pyproject.toml"
 RUFF_PROOF: Final = ("ruff_proof.py", 1, "Ruff T201")
@@ -2061,8 +2065,29 @@ def folder_of_pinned_shellcheck(run: Run) -> Path:
     return folder
 
 
+def declared_shellcheck_package() -> str:
+    try:
+        declared = requires(CATALOG_DISTRIBUTION) or []
+        installed = installed_version(SHELLCHECK_DISTRIBUTION)
+    except PackageNotFoundError as error:
+        message = (
+            f"The installed metadata of {error.name} is missing, so the ShellCheck this package pins cannot be checked; "
+            "reinstall the catalog with uv sync"
+        )
+        raise InspectionUnknownError(message) from error
+    matches = (EXACT_SHELLCHECK_PIN.match(requirement) for requirement in declared)
+    pins = [found["version"] for found in matches if found is not None]
+    if pins != [installed]:
+        message = (
+            f"The catalog pins {SHELLCHECK_DISTRIBUTION} {' and '.join(pins) or 'at no exact version'}, "
+            f"but {installed} is installed, so PyCharm would not run the pinned ShellCheck; reinstall the catalog with uv sync"
+        )
+        raise InspectionUnknownError(message)
+    return installed
+
+
 def require_pinned_shellcheck_found(path: str, run: Run) -> None:
-    pinned = installed_version("shellcheck-py").rpartition(".")[0]
+    pinned = declared_shellcheck_package().rpartition(".")[0]
     found = shutil.which(SHELLCHECK.name, path=path)
     if found is None or Path(found).resolve() != SHELLCHECK.resolve():
         message = f"PyCharm would run {found or 'no ShellCheck'}, not the ShellCheck {pinned} this package pins at {SHELLCHECK}."

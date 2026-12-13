@@ -225,6 +225,13 @@ def signal_own_group(process: subprocess.Popen[str], sent: signal.Signals) -> No
 
 
 def stop_group(process: subprocess.Popen[str]) -> None:
+    try:
+        signal_group_until_stopped(process)
+    finally:
+        reap_if_exited(process)
+
+
+def signal_group_until_stopped(process: subprocess.Popen[str]) -> None:
     for sent in (signal.SIGTERM, signal.SIGKILL):
         deadline = time.monotonic() + STOP_WITHIN_SECONDS
         signal_own_group(process, sent)
@@ -235,6 +242,11 @@ def stop_group(process: subprocess.Popen[str]) -> None:
             return
     message = f"the session's process group {process.pid} still runs after SIGKILL"
     raise CannotJudgeError(message)
+
+
+def reap_if_exited(process: subprocess.Popen[str]) -> None:
+    if has_exited(process):
+        process.wait()
 
 
 def read_lines(stream: IO[str], lines: Stamped) -> None:

@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx2
+import psutil
 import pytest
 from githubkit import Response
 from githubkit.exception import GitHubException, RequestFailed
@@ -800,6 +801,25 @@ def test_group_whose_only_member_has_exited_but_is_not_yet_reaped_counts_as_stop
     stop_group(process)
 
     assert not harness.is_group_running(process.pid)
+
+
+@pytest.mark.parametrize("failure", ["a member survives SIGKILL", "the process listing fails"])
+def test_an_exited_leader_is_reaped_however_stopping_its_group_ends(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    def still_running(_group: int) -> bool:
+        return True
+
+    def listing_fails(_group: int) -> bool:
+        raise psutil.AccessDenied
+
+    monkeypatch.setattr(harness, "STOP_WITHIN_SECONDS", 0)
+    monkeypatch.setattr(harness, "is_group_running", still_running if failure == "a member survives SIGKILL" else listing_fails)
+    process = subprocess.Popen(["/usr/bin/true"], start_new_session=True, text=True)
+    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+
+    with pytest.raises((prove.CannotJudgeError, psutil.AccessDenied)):
+        stop_group(process)
+
+    assert process.returncode == 0
 
 
 def test_interrupted_session_still_has_its_process_group_stopped(monkeypatch: pytest.MonkeyPatch) -> None:

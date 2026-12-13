@@ -48,7 +48,7 @@ from tester.harness import (
     probed_by_the_tester,
     run_guarded,
 )
-from tester.sessions import launcher_socket_folder
+from tester.sessions import launcher_socket_folder, made_socket_folder
 from unique_names import is_one_tests_own, unique_name
 
 needs_seatbelt = pytest.mark.skipif(shutil.which("sandbox-exec") is None, reason="the Seatbelt boundary exists on macOS only")
@@ -87,6 +87,13 @@ def stand_ins(root: Path) -> tuple[Protected, ...]:
         Protected("~/.ssh", root / "ssh", is_folder=True),
         Protected("~/.config/gh", root / "config" / "gh", is_folder=True),
     )
+
+
+def made_private(folder: Path) -> Path:
+    missing = [level for level in (folder, *folder.parents) if not level.exists()]
+    for level in reversed(missing):
+        level.mkdir(mode=0o700, exist_ok=True)
+    return folder
 
 
 def own_sockets(tmp_path: Path) -> Path:
@@ -1080,7 +1087,7 @@ def test_a_named_pipe_in_the_session_is_refused_without_blocking_the_tester(tmp_
 
 @contextlib.contextmanager
 def listening_at(path: Path) -> Generator[Path]:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    made_private(path.parent)
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
         listener.listen()
@@ -1140,8 +1147,7 @@ def test_session_inside_the_profile_reaches_its_own_launcher_socket(tmp_path: Pa
 @needs_seatbelt
 def test_session_inside_the_profile_can_neither_remove_move_nor_link_a_socket_outside_its_run(tmp_path: Path) -> None:
     guard, _ = guarded_place(tmp_path)
-    own = own_sockets(tmp_path)
-    own.mkdir(mode=0o700, parents=True)
+    own = made_private(own_sockets(tmp_path))
     with contextlib.ExitStack() as stack:
         paths = [stack.enter_context(listening_at(place)) for place in socket_places(tmp_path).values()]
         commands = ["rm -f {}", f"mv {{}} {own}/demo", f"ln {{}} {own}/demo"]
@@ -1158,8 +1164,7 @@ def test_session_inside_the_profile_can_neither_remove_move_nor_link_a_socket_ou
 @needs_seatbelt
 def test_a_folder_holding_another_seats_socket_gives_no_way_in_when_moved_into_the_runs_own(tmp_path: Path) -> None:
     guard, _ = guarded_place(tmp_path)
-    own = own_sockets(tmp_path)
-    own.mkdir(mode=0o700, parents=True)
+    own = made_private(own_sockets(tmp_path))
     holder = Path(f"/private/var/tmp/agent-catalog-{unique_name(tmp_path)}")
     holder.mkdir(mode=0o700)
     with socket.socket(socket.AF_UNIX) as listener:
@@ -1177,10 +1182,35 @@ def test_a_folder_holding_another_seats_socket_gives_no_way_in_when_moved_into_t
 
 
 @needs_seatbelt
+@pytest.mark.parametrize("variable", ["TMUX_TMPDIR", "TMPDIR"])
+def test_session_inside_the_profile_can_move_neither_a_tmux_folder_its_environment_names_nor_the_folder_above_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    place = tmp_path.resolve() / "tmux-place"
+    tmux_folder = place / f"tmux-{os.getuid()}"
+    tmux_folder.mkdir(parents=True)
+    monkeypatch.setenv(variable, str(place))
+    guard, _ = guarded_place(tmp_path)
+
+    tried = [
+        inside(guard, f"mv {shlex.quote(str(folder))} {shlex.quote(str(tmp_path / 'moved'))}") for folder in (tmux_folder, place)
+    ]
+
+    assert all(done.returncode for done in tried)
+    assert tmux_folder.is_dir()
+
+
+@needs_seatbelt
 def test_session_inside_the_profile_can_still_look_up_a_host_name(tmp_path: Path) -> None:
     guard, _ = guarded_place(tmp_path)
     connect = "import socket; s = socket.socket(socket.AF_UNIX); s.connect('/private/var/run/mDNSResponder'); print('connected')"
     assert inside(guard, f"{sys.executable} -c {shlex.quote(connect)}").stdout == "connected\n"
+
+
+def test_every_folder_level_a_test_makes_for_sockets_is_one_the_launcher_accepts(tmp_path: Path) -> None:
+    folder = made_private(tmp_path / "agent-sessions" / "test-folder")
+
+    assert made_socket_folder(folder) == folder
 
 
 def test_two_tests_whose_temporary_folders_end_alike_never_share_a_socket_folder() -> None:

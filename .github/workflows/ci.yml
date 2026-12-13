@@ -17,7 +17,9 @@ jobs:
         run: command -v tmux || { sudo apt-get update -q && sudo apt-get install -y -q tmux; }
       - run: uv run pytest -n auto
 
-  inspect-python:
+  # PyCharm's work is bound by each runner's three processors, so the two macOS jobs run at once; inspect-python is the
+  # required check that passes only when both did.
+  inspect-self:
     runs-on: macos-26
     timeout-minutes: 30
     permissions:
@@ -36,10 +38,23 @@ jobs:
               set -- --backlog --base "origin/$GITHUB_BASE_REF"
           fi
           status=0
-          .venv/bin/inspect-python "$@" > "$RUNNER_TEMP/self.log" || status=$?
+          # time shows the processor time and peak memory beside the wall time, so the log tells what the runner was short of.
+          /usr/bin/time -l .venv/bin/inspect-python "$@" > "$RUNNER_TEMP/self.log" || status=$?
           cat "$RUNNER_TEMP/self.log"
           cat "$RUNNER_TEMP/self.log" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+
+  inspect-proofs:
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - run: uv sync --locked --python 3.15
       - name: Inspect a declared dependency, then remove its declaration in an Odoo add-on
         env:
           INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python
@@ -174,3 +189,14 @@ jobs:
           test "$status" = 1
           grep -Eq '^backlog\.py:1:[0-9]+: .*\[PyMissingTypeHintsInspection\]$' "$RUNNER_TEMP/changed.log"
           test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/changed.log" | tail -n 1)" = "3 findings in 2 changed files of scoped-project"
+
+  inspect-python:
+    needs: [inspect-self, inspect-proofs]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Pass only when this repository's inspection and every proof passed
+        env:
+          RESULTS: ${{ needs.inspect-self.result }} ${{ needs.inspect-proofs.result }}
+        run: test "$RESULTS" = "success success"
