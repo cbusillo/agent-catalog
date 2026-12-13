@@ -141,6 +141,12 @@ PACKAGE_READ_REFRESH: Final = "PythonSdkUpdateProjectActivityKt$refreshPaths$"
 MODULE_SETTINGS_APPLIED: Final = re.compile(r"JpsProjectModelSynchronizer - Attempt \d+: Changes were successfully applied")
 MODULES_REBUILT: Final = re.compile(r"EntitiesOrphanageImpl - Update orphanage\. (\d+) modules added")
 RESULTS_INDEX: Final = ".descriptions.json"
+# The Python Security plugin's startup scan reads the installed packages outside the setup the inspection waits for, so the
+# interpreter refresh that read starts can overlap the analysis. No check uses the scan, and Disabled stops it before it reads.
+SECURITY_STARTUP_SCAN_OFF: Final = (
+    '<application><component name="PythonSecuritySettings">'
+    '<option name="SAFETY_DB_MODE" value="Disabled" /></component></application>\n'
+)
 POSTGRESQL_DIALECT: Final = (
     '<project version="4"><component name="SqlDialectMappings"><file url="PROJECT" dialect="PostgreSQL" /></component></project>\n'
 )
@@ -2042,6 +2048,8 @@ def write_run_settings(
     profile, properties, vm_options = (run.folder / name for name in ("profile.xml", "idea.properties", "pycharm.vmoptions"))
     profile.write_text(profile_for(version, exceptions))
     properties.write_text(ide_properties(run))
+    run.options.mkdir(parents=True, exist_ok=True)
+    (run.options / "python-security.xml").write_text(SECURITY_STARTUP_SCAN_OFF)
     vm_options.write_text(
         f"-Xmx{INSPECTOR_MAX_HEAP}\n-Duser.home={run.home}\n-Dij.load.shell.env=false\n"
         "-Dide.inspect.activity.based.inspections.enabled=true\n"

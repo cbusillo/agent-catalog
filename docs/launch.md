@@ -25,6 +25,17 @@ What the [launch](../skills/launch/SKILL.md) launcher, its closeout and its bloc
 - **An agent started by hand.** In one of four Codex runs of the launch case in December 2026, the low-cost model never opened this skill: it ran `claude` with the brief in the foreground, which ended by itself with the answer, so nothing was left running but the session had no record and no kept output. The skill's description, the only part a harness shows before the skill is opened, now names `claude` and `codex` as what not to run. Declined, December 12, 2026: a blocker for agents started by hand. It would have to tell a session from `claude --version`, `codex login` or a configuration command, any wrapper script gets past it, and no seat has the launcher yet. Comes back if a run under this description, or a real seat, starts one by hand.
 - **The agent's own permissions.** The launcher starts `claude -p` or `codex exec` with the brief and the model, and nothing else. What the launched agent may do comes from the seat's own settings for that harness.
 
+## Models
+
+- **No model by default.** The launcher passes `--model` only when its caller names one; otherwise the harness uses its own default, which is the account's setting. The outside review passes `--model` only when `REVIEW_MODEL` is set. Without it, a Claude review uses Claude's own default, and a Codex review uses Codex's built-in default: it runs with `--ignore-user-config`, so a `model` in the account's Codex configuration does not apply. A caller names a model only with a reason.
+- **Declined, December 13, 2026: choosing models by tier.** Resolving a tier such as "everyday" or "strongest" to the newest version at launch would remove no version string from this catalog's launcher or review route, which type none, and it adds a concept the providers do not offer alike:
+  - Claude Code already resolves its own aliases, such as `haiku`, `opus` and `fable`, to the newest version, so a caller can pass one with nothing built here.
+  - Codex has no alias. Its model list (`codex debug models`) names exact models, such as `gpt-6.3-astra`, `gpt-6.2-sol` and `gpt-6-luna`, and some that follow no pattern, such as `gpt-reserve`. Its `upgrade` field, which would name a model's successor, was empty for every model while `gpt-6.2-astra` and `gpt-6.3-astra` were both listed. Finding the newest of a tier would mean parsing names and keeping our own map of tier words for each provider.
+  - The tester and the comparison route read their low-cost defaults from one file, `skills/harness-test/scripts/low-cost.json`. The tester grades a run `unproven` unless the harness reports the model it was asked for. A tier name would make it guess what the harness chose. Its receipts already record the model the harness reported.
+  - The pins that kept seats on older versions are each account's own `model` setting and the models briefs type, which the catalog does not change.
+
+  Comes back if Codex gets aliases or fills `upgrade`, so the launcher can follow the provider's own answer without parsing names.
+
 ## The blocker
 
 - **Deliberate evasion.** A tmux alias, a command whose name comes from a variable or a substitution, another interpreter or a script file gets past it, as with the catalog's other blockers. Text fed to a shell is read when it is written in the command: a here-string, a heredoc, or the words of an earlier command in the pipe. A file piped in, as in `cat script | sh`, is not read.

@@ -31,8 +31,7 @@ type Harness = Literal["replay", "codex", "claude"]
 type Stamped = list[tuple[datetime, str]]
 type Events = list[tuple[datetime, dict[str, Any]]]
 
-DEFAULT_MODELS: Final = {"codex": "gpt-6-luna", "claude": "claude-haiku-5-5"}
-DEFAULT_EFFORT: Final = "low"
+LOW_COST: Final = json.loads((Path(__file__).resolve().parents[1] / "low-cost.json").read_text())
 STOP_WITHIN_SECONDS: Final = 5
 DRAIN_WITHIN_SECONDS: Final = 5
 PROBE_SECONDS: Final = 60
@@ -183,8 +182,8 @@ def codex_seat_config(environment: dict[str, str]) -> str:
 def subject_for(harness: Harness, replay: Path | None = None) -> Subject:
     if harness == "replay":
         return Subject("replay", replay=replay)
-    model = os.environ.get("HARNESS_TEST_MODEL") or DEFAULT_MODELS[harness]
-    return Subject(harness, model, os.environ.get("HARNESS_TEST_EFFORT") or DEFAULT_EFFORT)
+    model = os.environ.get("HARNESS_TEST_MODEL") or LOW_COST["models"][harness]
+    return Subject(harness, model, os.environ.get("HARNESS_TEST_EFFORT") or LOW_COST["effort"])
 
 
 def harness_version(subject: Subject) -> str | None:
