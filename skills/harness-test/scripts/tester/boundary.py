@@ -1,3 +1,4 @@
+import os
 import re
 import shlex
 from dataclasses import dataclass
@@ -72,6 +73,19 @@ def literals(paths: set[Path]) -> str:
     return " ".join(f"(literal {sbpl_string(str(path))})" for path in sorted(paths))
 
 
+def other_tmux_folders() -> set[Path]:
+    places = [os.environ.get(variable, "") for variable in ("TMUX_TMPDIR", "TMPDIR")]
+    return {Path(place).resolve() / f"tmux-{os.getuid()}" for place in places if place}
+
+
+def kept_in_place(folders: set[Path]) -> tuple[str, ...]:
+    if not folders:
+        return ()
+    parents = {parent for folder in folders for parent in folder.parents}
+    subpaths = " ".join(f"(subpath {sbpl_string(str(folder))})" for folder in sorted(folders))
+    return (f"(deny file-write* {subpaths} {literals(parents)})",)
+
+
 def socket_rules(sockets: Path) -> tuple[str, ...]:
     own, others = sbpl_string(str(sockets)), sbpl_string(str(sockets.parent))
     return (
@@ -81,6 +95,7 @@ def socket_rules(sockets: Path) -> tuple[str, ...]:
         "(deny file-write* (vnode-type SOCKET))",
         f'(deny file-read* file-write* (path-regex #"{TMUX_FOLDERS}") (path-regex #"{LAUNCHER_FOLDERS}"))',
         f"(deny file-write* (literal {others}))",
+        *kept_in_place(other_tmux_folders()),
         f"(allow file-read* (subpath {own}))",
         f"(allow file-write* (require-all (subpath {own}) (require-not (literal {own}))))",
     )

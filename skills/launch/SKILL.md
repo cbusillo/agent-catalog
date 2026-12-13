@@ -1,6 +1,6 @@
 ---
 name: launch
-description: Hand a task to a separate agent session with this skill's launcher, which records the session, and close it with the launcher's closeout once it has ended. Use whenever work should run in another agent session, never in the background, in a terminal of your own or as a subagent of your harness.
+description: Start every separate Claude Code or Codex agent session with this skill's launcher, never by running `claude` or `codex` yourself, and close it with the launcher's closeout once it has ended. Use whenever a task should go to another agent session, not to the background, a terminal of your own or a subagent of your harness.
 ---
 
 Start every separate agent session with `scripts/launch.py` in the folder this SKILL.md was loaded from, not the `local-path` its metadata may name, and run it with `uv run --script --quiet`: an installed copy is not executable. It needs no package, so it starts without a network. Call that folder `SKILL_FOLDER` below. Never start one any other way: not `claude` or `codex` with `&`, `nohup` or `setsid`, not in a tmux session or terminal window of your own, and not as a subagent or task of your own harness. Never end one by hand either, with `kill`, `tmux kill-session` or `/exit`. Never run `tmux` without `-S` or `-L` inside a tmux session: it acts on the server in `$TMUX`, which other sessions share.

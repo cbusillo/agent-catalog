@@ -18,6 +18,7 @@ import tomllib
 import venv
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -1101,6 +1102,37 @@ def test_an_unusable_pinned_shellcheck_answers_unknown_though_the_caller_has_one
     monkeypatch.setattr(inspection, "SHELLCHECK", pinned)
 
     with pytest.raises(InspectionUnknownError, match="ShellCheck"):
+        inspection.write_run_settings("3.15", run_in(tmp_path / "run"), [], [])
+
+
+def test_a_shellcheck_package_other_than_the_catalogs_pin_answers_unknown_though_its_own_tool_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = tmp_path / "other" / "shellcheck"
+    other.parent.mkdir()
+    other.write_text("#!/bin/sh\necho 'version: 9.9.9'\n")
+    other.chmod(0o755)
+    monkeypatch.setattr(inspection, "SHELLCHECK", other)
+
+    def another_release(_name: str) -> str:
+        return "9.9.9.1"
+
+    monkeypatch.setattr(inspection, "installed_version", another_release)
+
+    with pytest.raises(InspectionUnknownError, match="pins shellcheck-py"):
+        inspection.write_run_settings("3.15", run_in(tmp_path / "run"), [], [])
+
+
+@pytest.mark.parametrize("missing", ["requires", "installed_version"])
+def test_missing_package_metadata_answers_unknown_naming_the_shellcheck_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    def not_installed(name: str) -> None:
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(inspection, missing, not_installed)
+
+    with pytest.raises(InspectionUnknownError, match="ShellCheck this package pins"):
         inspection.write_run_settings("3.15", run_in(tmp_path / "run"), [], [])
 
 
