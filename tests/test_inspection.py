@@ -957,6 +957,19 @@ def test_checks_that_answer_from_pypi_or_github_are_off_while_undeclared_imports
     assert tools.get("IllegalJobDependency", "true") == "true"
 
 
+def test_no_plugin_reads_the_installed_packages_at_startup_outside_the_interpreter_refresh_the_analysis_waits_for(
+    tmp_path: Path,
+) -> None:
+    run = run_in(tmp_path)
+
+    inspection.write_run_settings("3.15", run, [], [])
+
+    settings = parse(run.options / "python-security.xml").getroot()  # noqa: S314 written by the code under test
+    scan = settings.find("component[@name='PythonSecuritySettings']/option[@name='SAFETY_DB_MODE']")
+    assert scan is not None
+    assert scan.get("value") == "Disabled"
+
+
 def exempted_folders(project: Path, profile: str) -> dict[str, set[str]]:
     patterns: dict[str, str] = {}
     for supplied in (project / ".idea" / "scopes").glob("*.xml"):
