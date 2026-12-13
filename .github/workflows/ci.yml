@@ -83,9 +83,8 @@ jobs:
           uv add docker
           git add src pyproject.toml uv.lock
           "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --evidence "$UNKNOWN_LOGS" --keep
-          projects=("$INSPECT_PYTHON_HOME"/runs/*/project)
-          test "${#projects[@]}" = 1
-          project=${projects[0]}
+          # A relaunch keeps the first attempt's run too; the newest kept run is the one that answered.
+          project=$(dirname "$(stat -f '%.9Fm %N' "$INSPECT_PYTHON_HOME"/runs/*/.inspect-python-kept | sort -rn | head -n 1 | cut -d ' ' -f 2-)")/project
           cd "$project"
           .venv/bin/python -IB -c 'from pathlib import Path; import clean_project; assert Path(clean_project.__file__).resolve().is_relative_to(Path.cwd())'
           cd "$RUNNER_TEMP/clean-project"
@@ -146,7 +145,9 @@ jobs:
           grep -q 'preparing the copy' "$RUNNER_TEMP/prepared.err"
           # The answer comes before the advisory section, which lists prose notes and never changes it.
           test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/prepared.log")" = "clean: prepared-project"
-          grep -q 'ci-attached' "$INSPECT_PYTHON_HOME"/runs/*/project/.idea/prepared.iml
+          # A relaunch keeps the first attempt's run too; the newest kept run is the one that answered.
+          newest_kept_run() { dirname "$(stat -f '%.9Fm %N' "$INSPECT_PYTHON_HOME"/runs/*/.inspect-python-kept | sort -rn | head -n 1 | cut -d ' ' -f 2-)"; }
+          grep -q 'ci-attached' "$(newest_kept_run)"/project/.idea/prepared.iml
           test ! -e .venv
           status=0
           "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --evidence "$UNKNOWN_LOGS" --keep app.py > "$RUNNER_TEMP/prepared-named.log" 2> "$RUNNER_TEMP/prepared-named.err" || status=$?
@@ -157,7 +158,7 @@ jobs:
           grep -Eq '^app\.py:5:[0-9]+: .*\[GrazieStyle\]$' "$RUNNER_TEMP/prepared-named.log"
           grep -Eq 'dropped [0-9]+ findings? in attached files .*ci-attached/app\.py$' "$RUNNER_TEMP/prepared-named.err"
           # PyCharm names the copy's file after '…/' and the attached twin by its absolute path, which coverage relies on.
-          named_run=$(dirname "$(ls -t "$INSPECT_PYTHON_HOME"/runs/*/.inspect-python-kept | head -n 1)")
+          named_run=$(newest_kept_run)
           grep -hF 'Analyzing code in ' "$named_run"/inspection-log/idea.log > "$RUNNER_TEMP/prepared-analysed.txt"
           grep -qF 'Analyzing code in …/app.py' "$RUNNER_TEMP/prepared-analysed.txt"
           grep -qF "Analyzing code in $INSPECT_PYTHON_HOME/prepared/ci-attached/app.py" "$RUNNER_TEMP/prepared-analysed.txt"

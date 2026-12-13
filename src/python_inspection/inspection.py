@@ -980,7 +980,7 @@ def exclusive_setup() -> Generator[Setup]:
 
 
 @contextmanager
-def private_run(adoption: Adoption, evidence: Path | None = None, *, keep: bool = False) -> Generator[Run]:
+def private_run(adoption: Adoption, evidence: Path | None = None, *, keep: bool = False, keep_logs: bool = False) -> Generator[Run]:
     with ExitStack() as in_use:
         try:
             run = claim_run(in_use, adoption)
@@ -996,8 +996,9 @@ def private_run(adoption: Adoption, evidence: Path | None = None, *, keep: bool 
             sweep_after_a_run(run.folder)
             message = f"{error}{copied} {said}"
             raise type(error)(message) from error
-        if keep:
-            say(kept_for_its_logs(run.folder))
+        if keep or keep_logs:
+            copied = f" {logs_copied_to(run.folder, evidence)}" if keep_logs and evidence is not None else ""
+            say(f"{kept_for_its_logs(run.folder)}{copied}")
         in_use.close()
         sweep_after_a_run(run.folder)
 
@@ -2895,9 +2896,11 @@ def inspect_repository(
     adoption = adoption_for(files)
     if adoption.odoo:
         say(f"{repository.name} holds an Odoo add-on {ODOO_MANIFEST}, so Odoo IDE and its proofs are added")
+    launched: list[Run] = []
 
-    def findings_in_a_new_run() -> list[Finding]:
-        with private_run(adoption, evidence, keep=keep) as run:
+    def findings_in_a_new_run(*, relaunch: bool = False) -> list[Finding]:
+        with private_run(adoption, evidence, keep=keep, keep_logs=relaunch) as run:
+            launched.append(run)
             asked = f"{len(files)} files" if selected is None else f"{len(selected)} of {len(files)} files"
             planted = f"{len(adoption.proofs)} planted mistakes and {len(ADVISORY_PROOFS)} planted prose mistakes"
             say(f"inspecting {asked} of {repository.name} with {planted} in {run.folder}")
@@ -2908,10 +2911,9 @@ def inspect_repository(
     except LateStartupRefreshError as late:
         say(f"relaunching PyCharm once, in a new run folder with a new copy of the project, because {late}")
         try:
-            findings = findings_in_a_new_run()
+            findings = findings_in_a_new_run(relaunch=True)
         except InspectionUnknownError as again:
-            message = f"{again} This was the relaunch. The first launch was not used because {late}"
-            raise InspectionUnknownError(message) from again
+            raise InspectionUnknownError(unknown_after_relaunch(again, late, launched)) from again
     if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
         retire_unused_builds()
     repository_findings = [finding for finding in findings if is_repository_finding(finding)]
@@ -2920,6 +2922,12 @@ def inspect_repository(
         advisory=[finding for finding in repository_findings if finding.is_advisory],
         unproven=unproven_advisory_checks(findings),
     )
+
+
+def unknown_after_relaunch(again: InspectionUnknownError, late: LateStartupRefreshError, launched: list[Run]) -> str:
+    first, *relaunched = (run.inspection_log / "idea.log" for run in launched)
+    relaunch_log = f"The relaunch's PyCharm log is {relaunched[0]}" if relaunched else "The relaunch made no run folder"
+    return f"{again} {relaunch_log}, and the first launch's is {first}. The first launch was not used because {late}"
 
 
 def stop_the_run(stopping: int, _frame: object) -> None:
