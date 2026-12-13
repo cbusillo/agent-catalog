@@ -957,9 +957,7 @@ def test_checks_that_answer_from_pypi_or_github_are_off_while_undeclared_imports
     assert tools.get("IllegalJobDependency", "true") == "true"
 
 
-def test_no_plugin_reads_the_installed_packages_at_startup_outside_the_interpreter_refresh_the_analysis_waits_for(
-    tmp_path: Path,
-) -> None:
+def test_every_run_sets_the_security_plugins_package_scan_to_disabled(tmp_path: Path) -> None:
     run = run_in(tmp_path)
 
     inspection.write_run_settings("3.15", run, [], [])
