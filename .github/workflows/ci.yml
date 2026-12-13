@@ -33,16 +33,25 @@ jobs:
       - name: Inspect this repository; on a pull request only touched files block, and the rest is listed as backlog
         env:
           INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python
+          UNKNOWN_LOGS: ${{ runner.temp }}/unknown-logs
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
               set -- --backlog --base "origin/$GITHUB_BASE_REF"
           fi
           status=0
           # time shows the processor time and peak memory beside the wall time, so the log tells what the runner was short of.
-          /usr/bin/time -l .venv/bin/inspect-python "$@" > "$RUNNER_TEMP/self.log" || status=$?
+          /usr/bin/time -l .venv/bin/inspect-python --evidence "$UNKNOWN_LOGS" "$@" > "$RUNNER_TEMP/self.log" || status=$?
           cat "$RUNNER_TEMP/self.log"
           cat "$RUNNER_TEMP/self.log" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - name: Keep PyCharm's log of an UNKNOWN answer, which the run copies into the evidence folder
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unknown-idea-log-self
+          path: ${{ runner.temp }}/unknown-logs/*/idea.log
+          if-no-files-found: ignore
+          retention-days: 5
 
   inspect-proofs:
     runs-on: macos-26
@@ -58,6 +67,7 @@ jobs:
       - name: Inspect a declared dependency, then remove its declaration in an Odoo add-on
         env:
           INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python
+          UNKNOWN_LOGS: ${{ runner.temp }}/unknown-logs
         run: |
           uv init "$RUNNER_TEMP/clean-project" --bare --lib --vcs git --build-backend uv --author-from none --name clean-project --python 3.15
           cd "$RUNNER_TEMP/clean-project"
@@ -72,7 +82,7 @@ jobs:
           PY
           uv add docker
           git add src pyproject.toml uv.lock
-          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --keep
+          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --evidence "$UNKNOWN_LOGS" --keep
           projects=("$INSPECT_PYTHON_HOME"/runs/*/project)
           test "${#projects[@]}" = 1
           project=${projects[0]}
@@ -88,7 +98,7 @@ jobs:
           uv remove --no-sync docker
           .venv/bin/python -IB -c 'from docker.errors import DockerException'
           status=0
-          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" > "$RUNNER_TEMP/undeclared.log" 2> "$RUNNER_TEMP/undeclared.err" || status=$?
+          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --evidence "$UNKNOWN_LOGS" > "$RUNNER_TEMP/undeclared.log" 2> "$RUNNER_TEMP/undeclared.err" || status=$?
           cat "$RUNNER_TEMP/undeclared.err" "$RUNNER_TEMP/undeclared.log"
           grep -q 'holds an Odoo add-on __manifest__.py' "$RUNNER_TEMP/undeclared.err"
           test "$status" = 1
@@ -99,6 +109,7 @@ jobs:
       - name: Prepare a project without an environment, whose preparation makes one and attaches the only root its import resolves through
         env:
           INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python
+          UNKNOWN_LOGS: ${{ runner.temp }}/unknown-logs
         run: |
           project="$RUNNER_TEMP/prepared-project"
           mkdir -p "$project/.github" "$project/ide"
@@ -129,7 +140,7 @@ jobs:
           printf '{"qualityGate": {"inspection": {"prepare": "sh prepare.sh"}}}\n' > .github/github.json
           git add .gitignore app.py prepare.sh ide .github/github.json
           status=0
-          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --keep > "$RUNNER_TEMP/prepared.log" 2> "$RUNNER_TEMP/prepared.err" || status=$?
+          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --evidence "$UNKNOWN_LOGS" --keep > "$RUNNER_TEMP/prepared.log" 2> "$RUNNER_TEMP/prepared.err" || status=$?
           cat "$RUNNER_TEMP/prepared.err" "$RUNNER_TEMP/prepared.log"
           test "$status" = 0
           grep -q 'preparing the copy' "$RUNNER_TEMP/prepared.err"
@@ -138,7 +149,7 @@ jobs:
           grep -q 'ci-attached' "$INSPECT_PYTHON_HOME"/runs/*/project/.idea/prepared.iml
           test ! -e .venv
           status=0
-          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --keep app.py > "$RUNNER_TEMP/prepared-named.log" 2> "$RUNNER_TEMP/prepared-named.err" || status=$?
+          "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --evidence "$UNKNOWN_LOGS" --keep app.py > "$RUNNER_TEMP/prepared-named.log" 2> "$RUNNER_TEMP/prepared-named.err" || status=$?
           cat "$RUNNER_TEMP/prepared-named.err" "$RUNNER_TEMP/prepared-named.log"
           test "$status" = 0
           test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/prepared-named.log")" = "clean: 1 named file of prepared-project"
@@ -153,6 +164,7 @@ jobs:
       - name: Inspect the whole project with a backlog in an untouched file, then only the changed files
         env:
           INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python
+          UNKNOWN_LOGS: ${{ runner.temp }}/unknown-logs
         run: |
           project="$RUNNER_TEMP/scoped-project"
           mkdir -p "$project"
@@ -172,7 +184,7 @@ jobs:
           inspect() {
               local name=$1 status=0
               shift
-              "$GITHUB_WORKSPACE/.venv/bin/inspect-python" "$@" > "$RUNNER_TEMP/$name.log" 2> "$RUNNER_TEMP/$name.err" || status=$?
+              "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --evidence "$UNKNOWN_LOGS" "$@" > "$RUNNER_TEMP/$name.log" 2> "$RUNNER_TEMP/$name.err" || status=$?
               cat "$RUNNER_TEMP/$name.err" "$RUNNER_TEMP/$name.log"
               return "$status"
           }
@@ -189,6 +201,14 @@ jobs:
           test "$status" = 1
           grep -Eq '^backlog\.py:1:[0-9]+: .*\[PyMissingTypeHintsInspection\]$' "$RUNNER_TEMP/changed.log"
           test "$(sed '/^advisory: /,$d' "$RUNNER_TEMP/changed.log" | tail -n 1)" = "3 findings in 2 changed files of scoped-project"
+      - name: Keep PyCharm's log of an UNKNOWN answer, which the run copies into the evidence folder
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unknown-idea-log-proofs
+          path: ${{ runner.temp }}/unknown-logs/*/idea.log
+          if-no-files-found: ignore
+          retention-days: 5
 
   inspect-python:
     needs: [inspect-self, inspect-proofs]
