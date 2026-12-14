@@ -138,6 +138,7 @@ LAUNCH_RECORDS: Final = (
     "IDE SHUTDOWN",
 )
 PACKAGE_READ_REFRESH: Final = "PythonSdkUpdateProjectActivityKt$refreshPaths$"
+STARTUP_REFRESH: Final = "triggered by STARTUP_ACTIVITY"
 MODULE_SETTINGS_APPLIED: Final = re.compile(r"JpsProjectModelSynchronizer - Attempt \d+: Changes were successfully applied")
 MODULES_REBUILT: Final = re.compile(r"EntitiesOrphanageImpl - Update orphanage\. (\d+) modules added")
 RESULTS_INDEX: Final = ".descriptions.json"
@@ -163,6 +164,10 @@ ODOO_PLUGINS: Final = {"dev.ngocta.pycharm-odoo": "2026.9.0-263"}
 
 
 class InspectionUnknownError(Exception):
+    pass
+
+
+class LateStartupRefreshError(InspectionUnknownError):
     pass
 
 
@@ -367,6 +372,7 @@ class SdkRefresh:
     started: int
     finished: int | None
     follows_package_read: bool
+    at_startup: bool
 
     def overlaps(self, analysis_started: int, analysis_finished: int) -> bool:
         return self.started < analysis_finished and (self.finished is None or self.finished > analysis_started)
@@ -442,7 +448,13 @@ def sdk_refreshes(records: list[LogRecord]) -> list[SdkRefresh]:
 
 
 def started_refresh(start: LogRecord, sdk: str, finished: int | None) -> SdkRefresh:
-    return SdkRefresh(sdk, start.line, finished, follows_package_read=PACKAGE_READ_REFRESH in start.trace)
+    return SdkRefresh(
+        sdk,
+        start.line,
+        finished,
+        follows_package_read=PACKAGE_READ_REFRESH in start.trace,
+        at_startup=STARTUP_REFRESH in start.message,
+    )
 
 
 def require_setup_finished_before_analysis(log: str, interpreter: str) -> None:
@@ -451,9 +463,21 @@ def require_setup_finished_before_analysis(log: str, interpreter: str) -> None:
         only_record_line(records, marker)
     started, finished = analysis_lines(records)
     refreshes = sdk_refreshes(records)
+    require_startup_refresh_before_analysis(refreshes, started, interpreter)
     require_analysis_apart_from_sdk_refreshes(refreshes, started, finished)
     require_packages_read_before(refreshes, started, interpreter)
     require_module_settings_applied_before(records, started)
+
+
+def require_startup_refresh_before_analysis(refreshes: list[SdkRefresh], started: int, interpreter: str) -> None:
+    first = min(refreshes, key=lambda refresh: refresh.started, default=None)
+    if first is not None and first.sdk == interpreter and first.at_startup and first.started > started:
+        message = (
+            f"PyCharm's inspection log shows its startup refresh of the interpreter {interpreter} starting at line "
+            f"{first.started}, after the analysis started at line {started}, with no refresh before it: the wait for setup "
+            "ended before PyCharm began its startup interpreter refresh, so checks may have run before the interpreter was ready."
+        )
+        raise LateStartupRefreshError(message)
 
 
 def require_analysis_apart_from_sdk_refreshes(refreshes: list[SdkRefresh], started: int, finished: int) -> None:
@@ -956,7 +980,7 @@ def exclusive_setup() -> Generator[Setup]:
 
 
 @contextmanager
-def private_run(adoption: Adoption, evidence: Path | None = None, *, keep: bool = False) -> Generator[Run]:
+def private_run(adoption: Adoption, evidence: Path | None = None, *, keep: bool = False, keep_logs: bool = False) -> Generator[Run]:
     with ExitStack() as in_use:
         try:
             run = claim_run(in_use, adoption)
@@ -971,9 +995,10 @@ def private_run(adoption: Adoption, evidence: Path | None = None, *, keep: bool 
             in_use.close()
             sweep_after_a_run(run.folder)
             message = f"{error}{copied} {said}"
-            raise InspectionUnknownError(message) from error
-        if keep:
-            say(kept_for_its_logs(run.folder))
+            raise type(error)(message) from error
+        if keep or keep_logs:
+            copied = f" {logs_copied_to(run.folder, evidence)}" if keep_logs and evidence is not None else ""
+            say(f"{kept_for_its_logs(run.folder)}{copied}")
         in_use.close()
         sweep_after_a_run(run.folder)
 
@@ -2624,7 +2649,7 @@ def require_launch_log_ordered(run: Run) -> None:
         require_setup_finished_before_analysis(read_inspection_log(folder), str(run.project / ".venv"))
     except InspectionUnknownError as error:
         message = f"{error} The log is {folder / 'idea.log'}."
-        raise InspectionUnknownError(message) from error
+        raise type(error)(message) from error
 
 
 def is_project_setting(project: Path, file: str) -> bool:
@@ -2871,11 +2896,24 @@ def inspect_repository(
     adoption = adoption_for(files)
     if adoption.odoo:
         say(f"{repository.name} holds an Odoo add-on {ODOO_MANIFEST}, so Odoo IDE and its proofs are added")
-    with private_run(adoption, evidence, keep=keep) as run:
-        asked = f"{len(files)} files" if selected is None else f"{len(selected)} of {len(files)} files"
-        planted = f"{len(adoption.proofs)} planted mistakes and {len(ADVISORY_PROOFS)} planted prose mistakes"
-        say(f"inspecting {asked} of {repository.name} with {planted} in {run.folder}")
-        findings = proven_findings(repository, files, run, selected, snapshot)
+    launched: list[Run] = []
+
+    def findings_in_a_new_run(*, relaunch: bool = False) -> list[Finding]:
+        with private_run(adoption, evidence, keep=keep, keep_logs=relaunch) as run:
+            launched.append(run)
+            asked = f"{len(files)} files" if selected is None else f"{len(selected)} of {len(files)} files"
+            planted = f"{len(adoption.proofs)} planted mistakes and {len(ADVISORY_PROOFS)} planted prose mistakes"
+            say(f"inspecting {asked} of {repository.name} with {planted} in {run.folder}")
+            return proven_findings(repository, files, run, selected, snapshot)
+
+    try:
+        findings = findings_in_a_new_run()
+    except LateStartupRefreshError as late:
+        say(f"relaunching PyCharm once, in a new run folder with a new copy of the project, because {late}")
+        try:
+            findings = findings_in_a_new_run(relaunch=True)
+        except InspectionUnknownError as again:
+            raise InspectionUnknownError(unknown_after_relaunch(again, late, launched)) from again
     if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
         retire_unused_builds()
     repository_findings = [finding for finding in findings if is_repository_finding(finding)]
@@ -2884,6 +2922,12 @@ def inspect_repository(
         advisory=[finding for finding in repository_findings if finding.is_advisory],
         unproven=unproven_advisory_checks(findings),
     )
+
+
+def unknown_after_relaunch(again: InspectionUnknownError, late: LateStartupRefreshError, launched: list[Run]) -> str:
+    first, *relaunched = (run.inspection_log / "idea.log" for run in launched)
+    relaunch_log = f"The relaunch's PyCharm log is {relaunched[0]}" if relaunched else "The relaunch made no run folder"
+    return f"{again} {relaunch_log}, and the first launch's is {first}. The first launch was not used because {late}"
 
 
 def stop_the_run(stopping: int, _frame: object) -> None:

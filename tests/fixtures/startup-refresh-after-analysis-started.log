@@ -1,0 +1,77 @@
+2026-12-13 20:20:53,685 [     17]   INFO - #c.i.p.i.b.AppStarter - ------------------------------------------------------ IDE STARTED ------------------------------------------------------
+2026-12-13 20:20:53,770 [    102]   INFO - #c.i.p.i.b.AppStarter - args: inspect /inspection-home/project /inspection-home/profile.xml /results -v2 -format json -scope file:backlog.py||file:touched.py||file:inspect-python-planted-mistakes//*
+2026-12-13 20:20:54,914 [   1246]   INFO - #c.i.d.l.LogLevelConfigurationManager - Level DEBUG is set for the following category: #com.jetbrains.python.sdk.PythonSdkUpdater$Trigger
+2026-12-13 20:20:54,914 [   1246]   INFO - #c.i.d.l.LogLevelConfigurationManager - Level DEBUG is set for the following category: com.jetbrains.python.sdk.PythonSdkUpdater$Trigger
+2026-12-13 20:20:54,953 [   1285]   INFO - STDOUT - Starting up PyCharm 2026.3.1 RC (build PY-263.8311.32)…done.
+2026-12-13 20:20:55,156 [   1488]   INFO - STDOUT - Opening project…
+2026-12-13 20:20:56,403 [   2735]   INFO - #c.i.w.i.i.j.s.JpsProjectModelSynchronizer - Attempt 1: Apply JPS storage (iml files)
+2026-12-13 20:20:56,872 [   3204]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-13 20:20:57,051 [   3383]   INFO - #c.i.w.i.i.j.s.JpsProjectModelSynchronizer - Attempt 1: Changes were successfully applied
+2026-12-13 20:20:57,101 [   3433]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-13 20:20:57,580 [   3912]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-13 20:20:57,610 [   3942]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-13 20:20:57,735 [   4067]   INFO - STDOUT - done.
+2026-12-13 20:20:57,963 [   4295]   INFO - STDOUT - Initializing project…Loaded the 'inspect-python' profile from the file '/inspection-home/profile.xml'
+2026-12-13 20:20:57,996 [   4328]   INFO - STDOUT - done.
+2026-12-13 20:20:57,997 [   4329]   INFO - STDOUT - Inspecting with the 'inspect-python' profile
+2026-12-13 20:20:58,044 [   4376]   INFO - STDOUT - 
+2026-12-13 20:20:58,051 [   4383]   INFO - STDOUT - 'scanning' is in progress...
+2026-12-13 20:21:01,050 [   7382]   INFO - STDOUT - 'scanning' is completed.
+2026-12-13 20:21:01,050 [   7382]   INFO - STDOUT - 'dumb-mode' is in progress...
+2026-12-13 20:21:03,306 [   9638]   INFO - STDOUT - 'dumb-mode' is completed.
+2026-12-13 20:21:03,307 [   9639]   INFO - STDOUT - 'external-system (startup)' is in progress...
+2026-12-13 20:21:04,352 [  10684]   INFO - STDOUT - 'external-system (startup)' is completed.
+2026-12-13 20:21:04,352 [  10684]   INFO - STDOUT - 'external-system (startup)' is in progress...
+2026-12-13 20:21:05,369 [  11701]   INFO - STDOUT - 'external-system (startup)' is completed.
+2026-12-13 20:21:05,376 [  11708]   INFO - STDOUT - Scanning scope…
+2026-12-13 20:21:05,443 [  11775]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Starting SDK refresh for '/inspection-home/project/.venv' triggered by STARTUP_ACTIVITY
+2026-12-13 20:21:05,462 [  11794]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-13 20:21:05,553 [  11885]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-13 20:21:05,900 [  12232]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-13 20:21:09,818 [  16150]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Finishing SDK refresh for '/inspection-home/project/.venv' originally scheduled at 2026-12-13T20:21:05.439831Z by STARTUP_ACTIVITY
+2026-12-13 20:21:09,878 [  16210]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Starting SDK refresh for '/inspection-home/project/.venv' triggered by Unknown trigger:
+java.lang.Throwable
+	at com.jetbrains.python.sdk.PythonSdkUpdater$PyUpdateSdkRequestData.<init>(PythonSdkUpdater.java:266)
+	at com.jetbrains.python.sdk.PythonSdkUpdater$PyUpdateSdkRequestData.<init>(PythonSdkUpdater.java:262)
+	at com.jetbrains.python.sdk.PythonSdkUpdater.scheduleUpdate(PythonSdkUpdater.java:248)
+	at com.jetbrains.python.sdk.PythonSdkUpdateProjectActivityKt$refreshPaths$2.invokeSuspend(PythonSdkUpdateProjectActivity.kt:76)
+	at kotlin.coroutines.jvm.internal.BaseContinuationImpl.resumeWith(ContinuationImpl.kt:34)
+	at kotlinx.coroutines.DispatchedTask.run(DispatchedTask.kt:100)
+	at kotlinx.coroutines.internal.SoftLimitedDispatcher$Worker.run(SoftLimitedDispatcher.kt:171)
+	at kotlinx.coroutines.scheduling.TaskImpl.run(Tasks.kt:100)
+	at kotlinx.coroutines.scheduling.CoroutineScheduler.runSafely(CoroutineScheduler.kt:725)
+	at kotlinx.coroutines.scheduling.CoroutineScheduler$Worker.executeTask(CoroutineScheduler.kt:1277)
+	at kotlinx.coroutines.scheduling.CoroutineScheduler$Worker.runWorker(CoroutineScheduler.kt:890)
+	at kotlinx.coroutines.scheduling.CoroutineScheduler$Worker.run(CoroutineScheduler.kt:877)
+
+2026-12-13 20:21:10,335 [  16667]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Finishing SDK refresh for '/inspection-home/project/.venv' originally scheduled at 2026-12-13T20:21:09.801492Z by Unknown trigger:
+2026-12-13 20:21:26,222 [  32554]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/.env.example
+2026-12-13 20:21:26,224 [  32556]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/shellcheck.sh
+2026-12-13 20:21:26,307 [  32639]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/Dockerfile
+2026-12-13 20:21:27,057 [  33389]   INFO - STDOUT - Analyzing code in …/backlog.py
+2026-12-13 20:21:27,057 [  33389]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/missing_type_hints.py
+2026-12-13 20:21:27,058 [  33390]   INFO - STDOUT - Analyzing code in …/touched.py
+2026-12-13 20:21:27,798 [  34130]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/augmented_assignment.py
+2026-12-13 20:21:27,934 [  34266]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/asserts.py
+2026-12-13 20:21:27,988 [  34320]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/pycharm_security.py
+2026-12-13 20:21:28,032 [  34364]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/ruff_format_proof.py
+2026-12-13 20:21:28,448 [  34780]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/unreachable.py
+2026-12-13 20:21:28,600 [  34932]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/mapper_guard.py
+2026-12-13 20:21:28,607 [  34939]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/test_betterpy.py
+2026-12-13 20:21:28,664 [  34996]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/canary.py
+2026-12-13 20:21:29,197 [  35529]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/ruff_proof.py
+2026-12-13 20:21:29,277 [  35609]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/pyannotations.py
+2026-12-13 20:21:30,188 [  36520]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/.github/workflows/proof.yml
+2026-12-13 20:21:31,091 [  37423]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/systemd.service
+2026-12-13 20:21:32,890 [  39222]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/compose.yaml
+2026-12-13 20:21:33,088 [  39420]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/duplicate_b.py
+2026-12-13 20:21:33,112 [  39444]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/duplicate_a.py
+2026-12-13 20:21:34,709 [  41041]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/sql.py
+2026-12-13 20:21:35,643 [  41975]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/javascript.js
+2026-12-13 20:21:36,357 [  42689]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/README.md
+2026-12-13 20:21:36,358 [  42690]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/plain-text.txt
+2026-12-13 20:21:36,453 [  42785]   INFO - STDOUT - Analyzing code in …/inspect-python-planted-mistakes/prose.md
+2026-12-13 20:21:36,513 [  42845]   INFO - STDOUT - 
+2026-12-13 20:21:36,513 [  42845]   INFO - STDOUT - Done.
+2026-12-13 20:21:36,513 [  42845]   INFO - STDOUT - 
+2026-12-13 20:21:39,207 [  45539]   INFO - #c.i.p.i.b.AppStarter - ------------------------------------------------------ IDE SHUTDOWN ------------------------------------------------------

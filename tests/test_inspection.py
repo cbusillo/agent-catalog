@@ -41,6 +41,7 @@ from python_inspection.inspection import (
     Finding,
     Inspection,
     InspectionUnknownError,
+    LateStartupRefreshError,
     Removal,
     Run,
     RunFolder,
@@ -57,6 +58,8 @@ PACKAGE_READ_FAILED = FIXTURES / "package-read-failed.log"
 MODULE_REBUILT = FIXTURES / "module-rebuilt.log"
 FIXTURE_INTERPRETER = "/inspection-home/project/.venv"
 REFRESH_DURING_ANALYSIS = FIXTURES / "sdk-refresh-during-analysis.log"
+# CI's launch at 958e0ee whose wait ended before PyCharm's startup interpreter update began, cut to the records the checks read.
+LATE_STARTUP_REFRESH = FIXTURES / "startup-refresh-after-analysis-started.log"
 # The shared pool workers and process reapers of a real stalled launch, each cut to its first 31 lines.
 DECLARED_PACKAGES_STALL_THREADS = FIXTURES / "declared-packages-stall-threads.txt"
 IDLE_SHARED_POOL_WORKER = """"JobScheduler FJ pool 3/16" #74 [41475] daemon prio=5 waiting on condition
@@ -96,6 +99,11 @@ if lent.exists():
     pathlib.Path({calls!r} + "-license").write_text(f"{{lent.stat().st_mode & 0o777:o}} {{lent.read_text()}}")
 with pathlib.Path({calls!r}).open("a") as calls:
     calls.write(project.name + "\\n")
+launched_here = project / ".idea" / "launched-here"
+with pathlib.Path({calls!r} + "-projects").open("a") as projects:
+    projects.write(f"{{project}} {{'reused' if launched_here.exists() else 'new'}}\\n")
+launched_here.parent.mkdir(exist_ok=True)
+launched_here.touch()
 pathlib.Path({calls!r} + "-arguments").write_text(json.dumps(sys.argv[4:]))
 gate = pathlib.Path(sys.argv[0]).with_name("gate")
 if gate.exists():
@@ -129,7 +137,11 @@ problems = [
 (output / ".descriptions.json").write_text({index!r})
 log = pathlib.Path(settings["idea.log.path"])
 log.mkdir(parents=True, exist_ok=True)
-(log / "idea.log").write_text(pathlib.Path({launch_log!r}).read_text().replace("/inspection-home", str(project.parent)))
+queued = sorted(pathlib.Path({launch_log!r}).parent.glob("queued-launch-*.log"))
+played = queued[0] if queued else pathlib.Path({launch_log!r})
+(log / "idea.log").write_text(played.read_text().replace("/inspection-home", str(project.parent)))
+if queued:
+    played.unlink()
 (output / "Reported.json").write_text(json.dumps(dict(problems=problems)))
 """
 
@@ -2498,10 +2510,11 @@ def test_a_launch_whose_only_refreshes_finish_after_analysis_cannot_show_the_pac
     refreshes = [record for record in records if "SDK refresh for" in record]
     rest = [record for record in records if record not in refreshes]
     done = next(index for index, record in enumerate(rest) if "STDOUT - Done." in record)
-    late = "".join(rest[: done + 1] + refreshes + rest[done + 1 :])
+    late = inspection.log_records("".join(rest[: done + 1] + refreshes + rest[done + 1 :]))
+    started, _ = inspection.analysis_lines(late)
     assert "refreshPaths" in "".join(refreshes)
     with pytest.raises(InspectionUnknownError, match="no installed-package list"):
-        require_setup_in(late)
+        inspection.require_packages_read_before(inspection.sdk_refreshes(late), started, FIXTURE_INTERPRETER)
 
 
 def test_the_saved_launch_whose_package_read_failed_is_unknown_although_its_refreshes_finished_first() -> None:
@@ -2533,6 +2546,143 @@ def test_the_inspection_reads_its_own_launch_log_and_answers_unknown_on_overlap(
     shutil.copy(REFRESH_DURING_ANALYSIS, tmp_path / "launch.log")
     monkeypatch.chdir(make_repository(tmp_path / "repository", {"module.py": "x = 1\n"}))
     assert "while the analysis ran" in answer_unknown(capsys)
+
+
+def test_the_recorded_startup_refresh_that_began_after_the_wait_ended_is_a_late_start() -> None:
+    with pytest.raises(LateStartupRefreshError, match="starting at line 27, after the analysis started at line 26"):
+        require_setup_in(LATE_STARTUP_REFRESH.read_text())
+
+
+def test_a_startup_refresh_that_began_before_the_analysis_and_overlapped_it_is_not_a_late_start() -> None:
+    with pytest.raises(InspectionUnknownError, match="while the analysis ran") as raised:
+        require_setup_in(REFRESH_DURING_ANALYSIS.read_text())
+    assert not isinstance(raised.value, LateStartupRefreshError)
+
+
+def test_a_late_refresh_after_an_earlier_one_is_not_a_late_start() -> None:
+    late_refresh = (
+        "2026-12-01 14:04:20,000 [  15090]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - "
+        "Starting SDK refresh for '/inspection-home/project/.venv' triggered by STARTUP_ACTIVITY\n"
+    )
+    with pytest.raises(InspectionUnknownError) as raised:
+        require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Scanning scope", late_refresh))
+    assert not isinstance(raised.value, LateStartupRefreshError)
+
+
+def test_a_first_refresh_after_scanning_for_another_interpreter_is_not_a_late_start() -> None:
+    elsewhere = LATE_STARTUP_REFRESH.read_text().replace(FIXTURE_INTERPRETER, "/inspection-home/elsewhere/.venv")
+    with pytest.raises(InspectionUnknownError) as raised:
+        require_setup_in(elsewhere)
+    assert not isinstance(raised.value, LateStartupRefreshError)
+
+
+def test_a_first_refresh_after_scanning_with_another_trigger_is_not_a_late_start() -> None:
+    other_trigger = LATE_STARTUP_REFRESH.read_text().replace("triggered by STARTUP_ACTIVITY", "triggered by Unknown trigger:")
+    with pytest.raises(InspectionUnknownError) as raised:
+        require_setup_in(other_trigger)
+    assert not isinstance(raised.value, LateStartupRefreshError)
+
+
+def queue_launch_logs(home: Path, *logs: Path) -> None:
+    for number, log in enumerate(logs):
+        shutil.copy(log, home / f"queued-launch-{number}.log")
+
+
+def launched_projects(calls: Path) -> list[tuple[Path, str]]:
+    lines = Path(f"{calls}-projects").read_text().splitlines()
+    return [(Path(project), reuse) for project, reuse in (line.rsplit(" ", 1) for line in lines)]
+
+
+def test_a_late_startup_refresh_relaunches_once_in_a_new_copy_and_answers_from_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    queue_launch_logs(tmp_path, LATE_STARTUP_REFRESH, SETUP_FINISHED)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+
+    assert inspection.inspect_repository(repository).findings == []
+
+    [(first, first_reuse), (second, second_reuse)] = launched_projects(calls)
+    assert (first_reuse, second_reuse) == ("new", "new")
+    assert first.parent != second.parent
+    assert (first.parent / inspection.KEPT_MARKER).is_file()
+    assert "triggered by STARTUP_ACTIVITY" in (first.parent / "inspection-log" / "idea.log").read_text()
+    assert "relaunching PyCharm once, in a new run folder with a new copy of the project" in capsys.readouterr().err
+
+
+def kept_log(project: Path) -> Path:
+    assert (project.parent / inspection.KEPT_MARKER).is_file()
+    return project.parent / "inspection-log" / "idea.log"
+
+
+def test_a_relaunch_that_answers_keeps_both_logs_and_copies_both_to_evidence_without_keep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    queue_launch_logs(tmp_path, LATE_STARTUP_REFRESH, SETUP_FINISHED)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+
+    assert inspection.inspect_repository(repository, evidence=evidence).findings == []
+
+    [(first, _), (relaunched, _)] = launched_projects(calls)
+    for project in (first, relaunched):
+        copied = evidence / f"inspect-python-{project.parent.name}" / "idea.log"
+        assert copied.read_text() == kept_log(project).read_text()
+
+
+def test_a_relaunch_reports_the_blocking_finding_it_answers_with(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    queue_launch_logs(tmp_path, LATE_STARTUP_REFRESH, SETUP_FINISHED)
+    set_reports(tmp_path, [*planted_reports(), ("app.py", 1, "PyTypeChecker", None)])
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+
+    assert inspection.inspect_repository(repository).findings == [Finding("app.py", 1, 1, "PyTypeChecker", "PyTypeChecker")]
+
+
+def test_a_relaunch_unknown_from_missing_coverage_names_both_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    queue_launch_logs(tmp_path, LATE_STARTUP_REFRESH, SETUP_FINISHED)
+    skip_analysis(tmp_path, [f"{PLANTED_FOLDER}/plain-text.txt"])
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+
+    with pytest.raises(InspectionUnknownError, match="without analyzing") as raised:
+        inspection.inspect_repository(repository)
+
+    [(first, _), (relaunched, _)] = launched_projects(calls)
+    for project in (first, relaunched):
+        assert str(kept_log(project)) in str(raised.value)
+
+
+@pytest.mark.parametrize("relaunch_log", [LATE_STARTUP_REFRESH, REFRESH_DURING_ANALYSIS])
+def test_a_relaunch_that_is_unknown_answers_unknown_naming_both_logs_and_never_launches_a_third_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relaunch_log: Path
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    queue_launch_logs(tmp_path, LATE_STARTUP_REFRESH, relaunch_log)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+
+    with pytest.raises(InspectionUnknownError) as raised:
+        inspection.inspect_repository(repository)
+
+    assert not isinstance(raised.value, LateStartupRefreshError)
+    [(first, _), (relaunched, _)] = launched_projects(calls)
+    for project in (first, relaunched):
+        assert str(project.parent / "inspection-log" / "idea.log") in str(raised.value)
+
+
+def test_an_overlap_that_is_not_a_late_start_answers_unknown_without_a_relaunch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    queue_launch_logs(tmp_path, REFRESH_DURING_ANALYSIS, SETUP_FINISHED)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+
+    with pytest.raises(InspectionUnknownError, match="while the analysis ran"):
+        inspection.inspect_repository(repository)
+
+    assert len(launched_projects(calls)) == 1
 
 
 def test_a_rotated_launch_log_is_unknown(tmp_path: Path) -> None:
