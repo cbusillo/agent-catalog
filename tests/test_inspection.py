@@ -4368,9 +4368,211 @@ def test_an_inspection_runs_ruff_for_the_lowest_python_the_repository_supports(
     install_fake_pycharm(tmp_path, monkeypatch)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n", **settings})
 
-    assert inspection.inspect_repository(repository, keep=True).findings == []
+    inspection.inspect_repository(repository, keep=True)
 
     assert (only_run_folder() / "ruff.toml").read_text().startswith(f'target-version = "{target}"\n')
+
+
+DECLARED_PROJECT = '[project]\nname = "app"\nrequires-python = ">=3.13"\n'
+
+
+def uv_findings_in(project: Path, files: dict[str, str]) -> list[inspection.Finding]:
+    for name, text in files.items():
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_text(text)
+    return inspection.uv_findings(project, sorted(files))
+
+
+def found_where(findings: list[inspection.Finding]) -> set[tuple[str, str]]:
+    return {(finding.file, finding.inspection) for finding in findings}
+
+
+def test_a_repository_without_a_root_pyproject_gets_no_uv_finding_whatever_it_holds(tmp_path: Path) -> None:
+    files = {"app.py": "", "requirements.txt": "", "Pipfile": "", "poetry.lock": "", "tool/pyproject.toml": "[tool.poetry]\n"}
+
+    assert uv_findings_in(tmp_path, files) == []
+
+
+def test_a_root_pyproject_without_a_uv_lock_is_a_finding_that_says_to_run_uv_lock(tmp_path: Path) -> None:
+    (finding,) = uv_findings_in(tmp_path, {"pyproject.toml": DECLARED_PROJECT})
+
+    assert (finding.file, finding.inspection) == ("pyproject.toml", "uv lock")
+    assert "Run `uv lock` and commit uv.lock" in finding.description
+
+
+ADD_REQUIRES_PYTHON = "Add requires-python under [project], such as '>=3.13'"
+UNDO_DYNAMIC = 'Remove "requires-python" from dynamic under [project], and add requires-python under [project]'
+NEW_PROJECT_TABLE = (
+    "It has no [project] table, which uv needs with a name, a version and requires-python, such as [project] with "
+    'name = "app", version = "0.1.0" and requires-python = ">=3.13"'
+)
+
+
+@pytest.mark.parametrize(
+    ("settings", "fix"),
+    [
+        ('[project]\nname = "app"\n', ADD_REQUIRES_PYTHON),
+        ('[project]\nrequires-python = ""\n', ADD_REQUIRES_PYTHON),
+        ('[project]\nname = "app"\ndynamic = ["requires-python"]\n', UNDO_DYNAMIC),
+        ("[tool.x]\n", NEW_PROJECT_TABLE),
+    ],
+)
+def test_a_root_pyproject_without_requires_python_is_a_finding_whose_fix_leaves_settings_uv_can_lock(
+    tmp_path: Path, settings: str, fix: str
+) -> None:
+    (finding,) = uv_findings_in(tmp_path, {"pyproject.toml": settings, "uv.lock": ""})
+
+    assert (finding.file, finding.inspection) == ("pyproject.toml", "uv requires-python")
+    assert fix in finding.description
+    assert finding.description.endswith("then run `uv lock`.")
+
+
+def test_a_pyproject_that_is_not_utf_8_answers_unknown_for_the_ruff_target_and_the_uv_rule(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_bytes(b'[project]\nname = "\xff"\nrequires-python = ">=3.13"\n')
+    said = r"Could not read the Python pyproject\.toml declares"
+
+    with pytest.raises(InspectionUnknownError, match=said):
+        inspection.ruff_target_version(tmp_path, "3.15")
+    with pytest.raises(InspectionUnknownError, match=said):
+        inspection.uv_findings(tmp_path, ["pyproject.toml", "uv.lock"])
+
+
+OTHER_MANAGERS = [
+    ({"requirements.txt": ""}, ("requirements.txt", "uv pip-requirements"), "Run `uv add -r requirements.txt`"),
+    (
+        {"docker/requirements-dev.txt": ""},
+        ("docker/requirements-dev.txt", "uv pip-requirements"),
+        "`uv add -r docker/requirements-dev.txt`",
+    ),
+    ({"poetry.lock": ""}, ("poetry.lock", "uv poetry"), "run `uv lock`, then remove poetry.lock"),
+    (
+        {"pyproject.toml": f"{DECLARED_PROJECT}[tool.poetry]\nname = 'app'\n"},
+        ("pyproject.toml", "uv poetry"),
+        "run `uv lock`, then remove [tool.poetry] in pyproject.toml",
+    ),
+    ({"Pipfile": ""}, ("Pipfile", "uv pipenv"), "run `uv lock`, then remove Pipfile"),
+    ({"Pipfile.lock": "{}"}, ("Pipfile.lock", "uv pipenv"), "run `uv lock`, then remove Pipfile.lock"),
+]
+
+
+@pytest.mark.parametrize(("files", "where", "fix"), OTHER_MANAGERS)
+def test_pip_poetry_or_pipenv_settings_in_a_pyproject_repository_without_a_uv_lock_are_findings_that_name_the_uv_fix(
+    tmp_path: Path, files: dict[str, str], where: tuple[str, str], fix: str
+) -> None:
+    findings = uv_findings_in(tmp_path, {"pyproject.toml": DECLARED_PROJECT} | files)
+
+    assert found_where(findings) == {("pyproject.toml", "uv lock"), where}
+    assert any(fix in finding.description for finding in findings if (finding.file, finding.inspection) == where)
+
+
+@pytest.mark.parametrize("files", [files for files, _, _ in OTHER_MANAGERS])
+def test_pip_poetry_or_pipenv_settings_beside_a_root_uv_lock_are_no_finding(tmp_path: Path, files: dict[str, str]) -> None:
+    assert uv_findings_in(tmp_path, {"pyproject.toml": DECLARED_PROJECT, "uv.lock": ""} | files) == []
+
+
+@pytest.mark.parametrize("poetry", ["false", '["app"]'])
+def test_a_poetry_key_under_tool_that_is_not_a_table_is_not_reported_as_poetry_settings(tmp_path: Path, poetry: str) -> None:
+    findings = uv_findings_in(tmp_path, {"pyproject.toml": f"{DECLARED_PROJECT}[tool]\npoetry = {poetry}\n"})
+
+    assert found_where(findings) == {("pyproject.toml", "uv lock")}
+
+
+def test_a_uv_finding_counts_in_its_own_file_or_wherever_the_change_set_touches_uv_settings(tmp_path: Path) -> None:
+    files = sorted(["pyproject.toml", "app.py", "requirements.txt"])
+    uv_findings_in(tmp_path, {"pyproject.toml": DECLARED_PROJECT, "app.py": "", "requirements.txt": ""})
+    everything = {("pyproject.toml", "uv lock"), ("requirements.txt", "uv pip-requirements")}
+
+    assert inspection.counted_uv_findings(tmp_path, files, ["app.py"], None) == []
+    assert found_where(inspection.counted_uv_findings(tmp_path, files, ["requirements.txt"], None)) == {
+        ("requirements.txt", "uv pip-requirements")
+    }
+    assert found_where(inspection.counted_uv_findings(tmp_path, files, None, None)) == everything
+    lock_removed = inspection.Changes("base", ["app.py"], ["uv.lock"])
+    assert found_where(inspection.counted_uv_findings(tmp_path, files, ["app.py"], lock_removed)) == everything
+    unrelated = inspection.Changes("base", ["app.py"], ["old.py"])
+    assert inspection.counted_uv_findings(tmp_path, files, ["app.py"], unrelated) == []
+
+
+def test_an_inspection_reports_a_missing_uv_lock_in_the_pyproject_it_inspects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    monkeypatch.chdir(make_repository(tmp_path / "repo", {"app.py": "x = 1\n", "pyproject.toml": DECLARED_PROJECT}))
+
+    assert inspection.main(["app.py"]) == 0
+    capsys.readouterr()
+    assert inspection.main(["pyproject.toml"]) == 1
+
+    said = capsys.readouterr().out.splitlines()
+    assert said[0].startswith("pyproject.toml:1:1: No uv.lock beside pyproject.toml")
+    assert said[0].endswith("[uv lock]")
+    assert said[1] == "1 finding in 1 named file of repo"
+
+
+def uv_project_branch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: dict[str, str]) -> Path:
+    repository = branched_repository(tmp_path, monkeypatch)
+    for name, text in settings.items():
+        (repository / name).write_text(text)
+    git(repository, "add", "-A")
+    git(repository, "commit", "-qm", "uv settings")
+    git(repository, "branch", "-qf", "main")
+    return repository
+
+
+def lines_with(said: str, inspection_name: str) -> list[str]:
+    return [line for line in said.splitlines() if line.endswith(f"[{inspection_name}]")]
+
+
+def test_a_branch_that_only_deletes_uv_lock_fails_changed_and_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = uv_project_branch(tmp_path, monkeypatch, {"pyproject.toml": DECLARED_PROJECT, "uv.lock": ""})
+    git(repository, "rm", "-q", "uv.lock")
+    git(repository, "commit", "-qm", "drop the lock")
+
+    assert inspection.main(["--changed", "--base", "main"]) == 1
+    said = capsys.readouterr().out
+    assert len(lines_with(said, "uv lock")) == 1
+    assert said.splitlines()[-1] == "1 finding in the uv settings of repo, whose branch removed uv.lock"
+
+    assert inspection.main(["--backlog", "--base", "main"]) == 1
+    said = capsys.readouterr().out
+    assert said.startswith(lines_with(said, "uv lock")[0])
+    assert "backlog:" not in said
+
+
+def test_a_branch_that_adds_a_requirements_file_without_a_uv_lock_blocks_on_every_uv_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = uv_project_branch(tmp_path, monkeypatch, {"pyproject.toml": DECLARED_PROJECT})
+    (repository / "requirements.txt").write_text("requests\n")
+    git(repository, "add", "-A")
+    git(repository, "commit", "-qm", "pip again")
+
+    assert inspection.main(["--changed", "--base", "main"]) == 1
+    said = capsys.readouterr().out
+    assert (len(lines_with(said, "uv lock")), len(lines_with(said, "uv pip-requirements"))) == (1, 1)
+
+    assert inspection.main(["--backlog", "--base", "main"]) == 1
+    said = capsys.readouterr().out
+    assert "backlog:" not in said
+    assert (len(lines_with(said, "uv lock")), len(lines_with(said, "uv pip-requirements"))) == (1, 1)
+
+
+def test_a_branch_that_touches_no_uv_settings_leaves_an_old_uv_finding_in_the_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    repository = uv_project_branch(tmp_path, monkeypatch, {"pyproject.toml": DECLARED_PROJECT})
+    (repository / "app.py").write_text("x = 2\n")
+    git(repository, "commit", "-qam", "unrelated")
+
+    assert inspection.main(["--backlog", "--base", "main"]) == 0
+    said = capsys.readouterr().out.splitlines()
+    assert said[0] == "backlog: 1 finding in 1 untouched file, not blocking:"
+    assert said[1].endswith("[uv lock]")
 
 
 def test_ruff_settings_that_cannot_be_written_are_named_in_the_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4412,7 +4614,12 @@ def test_a_file_ruffs_formatter_would_change_is_a_finding_in_named_files_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
-    files = {"app.py": "x = 1\nVALUE = [1,2]\n", "other.py": "VALUE = [3,4]\n", "pyproject.toml": "[tool.x]\nv = [1,2]\n"}
+    files = {
+        "app.py": "x = 1\nVALUE = [1,2]\n",
+        "other.py": "VALUE = [3,4]\n",
+        "pyproject.toml": f"{DECLARED_PROJECT}[tool.x]\nv = [1,2]\n",
+        "uv.lock": "",
+    }
     monkeypatch.chdir(make_repository(tmp_path / "repo", files))
 
     assert inspection.main(["--keep", "app.py", "pyproject.toml"]) == 1
