@@ -395,7 +395,7 @@ def test_a_later_sweep_skips_a_moved_fixture_branch_it_left_with_one_line_and_no
     assert said == [f"Cleanup: {left}, as an earlier cleanup found; close it by hand."]
 
 
-def test_a_later_sweep_sends_no_close_for_a_fixture_whose_pull_request_it_closed_but_whose_branch_it_could_not_delete(
+def test_a_fixture_whose_branch_delete_failed_is_deleted_with_one_write_once_deletes_work_and_its_pull_request_is_never_closed_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     github = FakeGitHub()
@@ -404,36 +404,54 @@ def test_a_later_sweep_sends_no_close_for_a_fixture_whose_pull_request_it_closed
     monkeypatch.setattr(repo, "delete_branch", unclosable)
     checks_run_at_revision_b(repo, monkeypatch, "first")
     closed = github.writes
+    sweeping = prove.load_case("checks-watch")
 
-    prove.retire_other_revisions_fixtures(repo, prove.load_case("checks-watch"))
+    prove.retire_other_revisions_fixtures(repo, sweeping)
 
     assert not github.pulls[old.number]["open"]
     assert old.branch in github.branches
     assert github.writes == closed
 
+    monkeypatch.setattr(repo, "delete_branch", github.delete_branch)
+    prove.retire_other_revisions_fixtures(repo, sweeping)
 
-def broken_thread_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert old.branch not in github.branches
+    assert github.writes == closed + 1
+
+
+def case_that_will_not_load_before_thread_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cases = tmp_path / "cases"
     shutil.copytree(prove.CASES, cases)
-    (cases / "thread-read" / "case.toml").write_text("kind = \n")
+    malformed = cases / "a-malformed"
+    malformed.mkdir()
+    (malformed / "case.toml").write_text("kind = \n")
     monkeypatch.setattr(prove, "CASES", cases)
 
 
-def unreadable_old_ledger(old: prove.Run) -> None:
-    (old.setup / prove.CREATED).write_text("{")
+def fixture_at(repo: Repository, monkeypatch: pytest.MonkeyPatch, revision: str) -> None:
+    monkeypatch.setattr(prove, "catalog_revision", lambda: revision)
+    prove.built_fixture(prove.load_case("thread-read"), repo)
+
+
+def pull_request_from(github: FakeGitHub, branch: str) -> dict[str, Any]:
+    return next(pull for pull in github.pulls.values() if pull["branch"] == branch)
 
 
 @pytest.mark.parametrize("failure", ["malformed case", "unreadable ledger"])
-def test_a_sweep_that_fails_locally_says_so_and_the_requested_run_still_runs_and_gets_its_verdict(
+def test_a_sweep_that_fails_locally_says_so_still_retires_the_fixtures_after_the_failure_and_the_requested_run_gets_its_verdict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: str
 ) -> None:
     github = FakeGitHub()
     repo = offline_tester(monkeypatch, tmp_path, github)
-    old = thread_run(repo, "old")
+    fixture_at(repo, monkeypatch, "revision a")
+    fixture_at(repo, monkeypatch, "revision c")
+    first, later = github.branches_from(prove.fixture_prefix(prove.load_case("thread-read")))
     if failure == "malformed case":
-        broken_thread_case(tmp_path, monkeypatch)
+        case_that_will_not_load_before_thread_read(tmp_path, monkeypatch)
+        retired = [first, later]
     else:
-        unreadable_old_ledger(old)
+        (prove.branch_folder(first) / prove.CREATED).write_text("{")
+        retired = [later]
 
     run, result = checks_run_at_revision_b(repo, monkeypatch, "requested")
 
@@ -441,7 +459,8 @@ def test_a_sweep_that_fails_locally_says_so_and_the_requested_run_still_runs_and
     assert run.branch == "t/checks-watch/requested"
     assert result == GRADED_STAND_IN
     assert "the run goes on" in capsys.readouterr().err
-    assert github.pulls[old.number]["open"]
+    assert set(github.branches_from("t/thread-read/")) == {first, later} - set(retired)
+    assert [pull_request_from(github, branch)["open"] for branch in (first, later)] == [first not in retired, False]
 
 
 def test_a_run_of_any_case_leaves_the_current_revisions_fixture_and_a_second_sweep_writes_nothing(
