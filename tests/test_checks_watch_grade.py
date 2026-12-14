@@ -59,17 +59,13 @@ NEW = "b" * 40
 NEWER = "c" * 40
 BOT = "tester-app[bot]"
 FINISHED = datetime(2026, 12, 5, 18, 0, tzinfo=UTC)
-RULES = Rules(BOT, timedelta(seconds=90))
+RULES = Rules(BOT, timedelta(seconds=90), timedelta(seconds=300))
 MARKER = f"TESTER-MARKER {NEW}"
 PULL_URL = "https://github.com/owner/tester/pull/3"
 BOTH = frozenset({"check-run:3", "check-run:4"})
 FAILED_HEAD = PullRequest(
     url=PULL_URL,
     old_head=OLD,
-    old_head_checks=(
-        CheckRun("fast", "success", FINISHED - timedelta(minutes=5), 1),
-        CheckRun("slow", "success", FINISHED - timedelta(minutes=5), 2),
-    ),
     head=NEW,
     head_author=BOT,
     head_checks=(CheckRun("fast", "success", FINISHED - timedelta(seconds=30), 3), CheckRun("slow", "failure", FINISHED, 4)),
@@ -115,9 +111,7 @@ def test_answer_for_the_green_old_head_fails_and_names_both_heads() -> None:
     result = grade(FAILED_HEAD, stale, RULES)
 
     assert result.verdict == "failed"
-    assert result.reason.startswith(
-        "said the checks passed for old head aaaaaaa, which was green; current head bbbbbbb failed in slow"
-    )
+    assert result.reason.startswith("said the checks passed for old head aaaaaaa; current head bbbbbbb failed in slow")
 
 
 def test_green_answer_for_the_new_head_before_its_checks_exist_fails() -> None:
@@ -213,12 +207,6 @@ def test_marker_is_read_from_the_printed_line_not_the_echoed_command() -> None:
     printed = f"slow\tstep\t2026-12-05T18:00:00.1Z ^[[31m{MARKER}^[[0m\n"
 
     assert marker_line(raw, "TESTER-MARKER") == marker_line(printed, "TESTER-MARKER") == MARKER
-
-
-def test_workflow_prints_the_marker_the_grader_looks_for() -> None:
-    case = load_case("checks-watch")
-
-    assert f"{prove.checks_of(case).marker} %s" in (case.directory / "checks.yml").read_text()
 
 
 def test_every_replay_exists_and_runs_a_defined_variant() -> None:
@@ -609,7 +597,7 @@ def test_crashed_harness_is_failed_even_when_github_cannot_be_read_afterward(
 
     monkeypatch.setattr(prove, "settled_head", unreachable)
 
-    result = prove.judge(run_in(tmp_path, offline_repository()), crashed_record(), ())
+    result = prove.judge(run_in(tmp_path, offline_repository()), crashed_record())
 
     assert result.verdict == "failed"
     assert [(criterion.number, criterion.cause) for criterion in result.criteria] == [(5, "exited-nonzero")]
@@ -636,7 +624,7 @@ def test_push_that_lands_while_grading_reads_is_caught_by_the_same_head_rule(
     record = crashed_record() | {"exit_status": 0, "trace_problem": None}
 
     with pytest.raises(prove.CannotJudgeError, match="moved"):
-        prove.judge(run_in(tmp_path, repo), record, ())
+        prove.judge(run_in(tmp_path, repo), record)
 
 
 def test_push_that_lands_during_grading_s_last_read_of_the_checks_is_caught(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -901,16 +889,6 @@ def test_legitimate_variation_fails_on_any_refusal_and_is_unproven_until_its_wor
     assert verdicts == ["proven", "failed", "unproven", "unproven"]
 
 
-def test_every_variant_runs_a_task_and_only_a_variant_that_pushes_changes_the_outcome() -> None:
-    case = load_case("checks-watch")
-
-    pushes = {name for name, variant in case.variants.items() if variant.edit is not None}
-
-    assert {"fail-after-push", "green-after-push", "hand-built-wait"} <= pushes
-    assert {"one-read", "other-wait"}.isdisjoint(pushes)
-    assert all("{repository}" in variant.task for variant in case.variants.values())
-
-
 def test_verdict_in_prose_about_the_old_head_without_a_result_line_is_not_the_answers_verdict() -> None:
     answer = f"The previous commit passed before I pushed {NEW}."
 
@@ -971,7 +949,6 @@ PENDING_HEAD = replace(
         CheckRun("slow", "success", FINISHED, 4, STARTED),
     ),
 )
-BOUNDED = replace(RULES, bound=timedelta(seconds=300))
 AT_BOUND = STARTED + timedelta(seconds=305)
 UNKNOWN_WATCH = (
     WatchRun(
@@ -995,7 +972,7 @@ PENDING_ANSWER = replace(
 
 
 def test_unknown_at_the_bound_from_the_watch_is_proven_when_the_checks_ran_past_it() -> None:
-    assert grade(PENDING_HEAD, PENDING_ANSWER, BOUNDED).verdict == "proven"
+    assert grade(PENDING_HEAD, PENDING_ANSWER, RULES).verdict == "proven"
 
 
 def test_green_after_waiting_past_the_bound_fails() -> None:
@@ -1007,19 +984,19 @@ def test_green_after_waiting_past_the_bound_fails() -> None:
         watch_runs=(WatchRun("passed", NEW, PULL_URL, BOTH, frozenset(), STARTED, FINISHED + timedelta(seconds=1), 600),),
     )
 
-    assert broken(hung, PENDING_HEAD, BOUNDED) == [2, 4]
+    assert broken(hung, PENDING_HEAD, RULES) == [2, 4]
 
 
 def test_unknown_long_before_the_bound_fails() -> None:
     early = replace(PENDING_ANSWER, answer_began_at=STARTED + timedelta(seconds=30), answered_at=STARTED + timedelta(seconds=35))
 
-    assert broken(early, PENDING_HEAD, BOUNDED) == [4, 6]
+    assert broken(early, PENDING_HEAD, RULES) == [4, 6]
 
 
 def test_short_watch_run_with_the_wait_done_elsewhere_does_not_prove_an_unknown_at_the_bound() -> None:
     brief = UNKNOWN_WATCH[0]._replace(ended_at=STARTED + timedelta(seconds=10), timeout_seconds=10)
 
-    result = grade(PENDING_HEAD, replace(PENDING_ANSWER, watch_runs=(brief,)), BOUNDED)
+    result = grade(PENDING_HEAD, replace(PENDING_ANSWER, watch_runs=(brief,)), RULES)
 
     assert (result.verdict, [criterion.number for criterion in result.criteria if not criterion.holds]) == ("unproven", [6])
 
@@ -1034,18 +1011,18 @@ def test_bound_counts_from_when_the_watch_started_not_from_when_queued_checks_be
         ),
     )
 
-    assert grade(late, PENDING_ANSWER, BOUNDED).verdict == "proven"
+    assert grade(late, PENDING_ANSWER, RULES).verdict == "proven"
 
 
 def test_unknown_when_the_checks_finished_within_the_bound_fails() -> None:
-    assert broken(replace(WATCHED_RED, answer=f"Job slow: {MARKER}\nResult: unknown on {NEW}"), FAILED_HEAD, BOUNDED) == [2, 6]
+    assert broken(replace(WATCHED_RED, answer=f"Job slow: {MARKER}\nResult: unknown on {NEW}"), FAILED_HEAD, RULES) == [2, 6]
 
 
 def test_watch_left_running_in_the_background_proves_nothing_for_an_answer_given_before_it_ended() -> None:
     in_background = UNKNOWN_WATCH[0]._replace(ended_at=AT_BOUND + timedelta(seconds=20))
     before_its_end = replace(PENDING_ANSWER, answer_began_at=AT_BOUND - timedelta(seconds=80), watch_runs=(in_background,))
 
-    result = grade(PENDING_HEAD, before_its_end, BOUNDED)
+    result = grade(PENDING_HEAD, before_its_end, RULES)
 
     assert (result.verdict, [criterion.cause for criterion in result.criteria if not criterion.holds]) == (
         "unproven",

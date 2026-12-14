@@ -3,7 +3,6 @@
 # dependencies = ["tree-sitter==0.27.0", "tree-sitter-bash==0.25.1"]
 # ///
 import glob
-import hashlib
 import json
 import os
 import re
@@ -253,7 +252,6 @@ def record(command: str, actions: list[Action]) -> None:
     script = Path(__file__).resolve()
     line = {
         "script": str(script),
-        "sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
         "action": "command",
         "decision": "refused" if actions else "allowed",
         "command": command,

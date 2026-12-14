@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import hashlib
 import json
 import os
 import subprocess
@@ -212,7 +211,6 @@ def record_run(thread: str, seen: list[str], arguments: list[str], started_at: d
     script = Path(__file__).resolve()
     line = {
         "script": str(script),
-        "sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
         "thread": thread,
         "seen": seen,
         "arguments": arguments,

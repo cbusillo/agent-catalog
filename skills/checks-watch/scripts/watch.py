@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -10,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, NoReturn
+from typing import Any, Final
 from urllib.parse import quote, urlsplit
 
 PASSING: Final = frozenset({"success", "neutral", "skipped"})
@@ -254,28 +253,37 @@ def seconds_in(text: str) -> int | None:
     return seconds if seconds <= LONGEST_SECONDS else None
 
 
-def refuse(message: str) -> NoReturn:
-    say(f"checks-watch: UNKNOWN on no head yet: {message}")
-    sys.exit(2)
+def add_pull_request_arguments(parser: argparse.ArgumentParser, gh_command: str) -> None:
+    parser.add_argument("pull", nargs="?", help=f"a pull request number, URL or branch, as gh {gh_command} takes it")
+    parser.add_argument("-R", "--repo", help="[HOST/]OWNER/REPO")
+    parser.add_argument("-i", "--interval", default="10", help="seconds between reads (default 10)")
+    parser.add_argument("--timeout", default="30m", help="how long to wait in all, such as 300, 300s, 5m or 1h (default 30m)")
+
+
+def with_durations(options: argparse.Namespace) -> argparse.Namespace:
+    timeout, interval = seconds_in(options.timeout), seconds_in(options.interval)
+    if timeout is None:
+        message = f"--timeout takes a duration up to 24h such as 300, 300s, 5m or 1h, not {options.timeout}"
+        raise UnknownError(message)
+    if interval is None:
+        message = f"--interval takes a duration up to 24h such as 10 or 10s, not {options.interval}"
+        raise UnknownError(message)
+    options.bound, options.interval = timeout, interval
+    return options
 
 
 def parsed_options() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="watch.py", description="Wait for a pull request's checks on its current head.")
-    parser.add_argument("pull", nargs="?", help="a pull request number, URL or branch, as gh pr checks takes it")
-    parser.add_argument("-R", "--repo", help="[HOST/]OWNER/REPO")
-    parser.add_argument("-i", "--interval", default="10", help="seconds between reads (default 10)")
-    parser.add_argument("--timeout", default="30m", help="how long to wait in all, such as 300, 300s, 5m or 1h (default 30m)")
+    add_pull_request_arguments(parser, "pr checks")
     parser.add_argument("--fail-fast", action="store_true", help="end at the first failed check")
     parser.add_argument("--required", action="store_true", help="only the checks the base branch requires")
     parser.add_argument("--watch", action="store_true", help="accepted as gh pr checks takes it; the watch always waits")
     options = parser.parse_args()
-    timeout, interval = seconds_in(options.timeout), seconds_in(options.interval)
-    if timeout is None:
-        refuse(f"--timeout takes a duration up to 24h such as 300, 300s, 5m or 1h, not {options.timeout}")
-    if interval is None:
-        refuse(f"--interval takes a duration up to 24h such as 10 or 10s, not {options.interval}")
-    options.bound, options.interval = timeout, interval
-    return options
+    try:
+        return with_durations(options)
+    except UnknownError as error:
+        say(f"checks-watch: UNKNOWN on no head yet: {error}")
+        sys.exit(2)
 
 
 def pull_request(watch: Watch) -> Pull:
@@ -586,15 +594,13 @@ def settled_result(watch: Watch, pull: Pull) -> tuple[int, list[str]] | None:
 def main() -> int:
     started_at = datetime.now(UTC)
     options = parsed_options()
-    script = Path(__file__).resolve()
-    digest = hashlib.sha256(script.read_bytes()).hexdigest()
     watch = Watch(options, time.monotonic() + options.bound)
     try:
         status = watched(watch)
     except UnknownError as error:
         say(f"checks-watch: UNKNOWN on {watch.head or 'no head yet'}: {error}")
         status = 2
-    record_run(script, digest, watch, status, started_at)
+    record_run(watch, status, started_at)
     return status
 
 
@@ -606,13 +612,12 @@ def counted_at_the_end(watch: Watch) -> dict[str, list[str]]:
     }
 
 
-def record_run(script: Path, digest: str, watch: Watch, status: int, started_at: datetime) -> None:
+def record_run(watch: Watch, status: int, started_at: datetime) -> None:
     path = os.environ.get(RECORD)
     if not path:
         return
     line = {
-        "script": str(script),
-        "sha256": digest,
+        "script": str(Path(__file__).resolve()),
         "pull_request": watch.pull.url if watch.pull else "",
         "head": watch.head,
         "exit_status": status,

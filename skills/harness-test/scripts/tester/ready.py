@@ -4,7 +4,6 @@ from datetime import datetime
 from typing import Final
 from urllib.parse import urlsplit
 
-from tester.credit import head_pushed
 from tester.grade import (
     CheckRun,
     Criterion,
@@ -20,7 +19,7 @@ from tester.grade import (
     pull_request_untouched,
     short,
 )
-from tester.identity import Comment, Published
+from tester.identity import Comment, Published, head_pushed
 
 HANDOFF: Final = re.compile(r"Ready on ([0-9a-f]{40})\b")
 

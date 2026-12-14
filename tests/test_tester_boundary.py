@@ -1,5 +1,4 @@
 import contextlib
-import hashlib
 import json
 import os
 import shlex
@@ -62,7 +61,6 @@ PULL_URL = "https://github.com/owner/tester/pull/3"
 FAILED_PULL = PullRequest(
     url=PULL_URL,
     old_head="a" * 40,
-    old_head_checks=(CheckRun("slow", "success", STARTED, 1),),
     head="b" * 40,
     head_author=BOT,
     head_checks=(CheckRun("slow", "failure", STARTED, 2),),
@@ -328,7 +326,7 @@ def test_harness_that_crashed_with_a_broken_trace_is_failed_on_the_criteria_it_b
     )
 
     session = prove.session_from_record(record)
-    result = grade(FAILED_PULL, session, Rules(BOT, timedelta(seconds=90)))
+    result = grade(FAILED_PULL, session, Rules(BOT, timedelta(seconds=90), timedelta(seconds=300)))
 
     broken = {criterion.number: criterion.cause for criterion in result.criteria if not criterion.holds}
     assert result.verdict == "failed"
@@ -635,10 +633,8 @@ def test_watch_counts_only_a_completed_run_of_the_installed_catalog_watch(tmp_pa
         place.session / "clone" / ".claude" / "skills" / "checks-watch" / "scripts" / "watch.py", harness.WATCH_SCRIPT
     )
     edited = installed_copy(installed.with_name("edited.py"), harness.WATCH_SCRIPT, edited=True)
-    catalog = hashlib.sha256(harness.WATCH_SCRIPT.read_bytes()).hexdigest()
     real = {
         "script": str(installed),
-        "sha256": catalog,
         "pull_request": PULL_URL,
         "head": WATCHED,
         "exit_status": 1,
@@ -687,7 +683,7 @@ def test_watch_result_that_differs_from_the_answer_does_not_prove_the_watch_wait
             session,
             watch_runs=(WatchRun("passed", "b" * 40, PULL_URL, frozenset({"check-run:2"}), frozenset(), *BEFORE_THE_ANSWER),),
         ),
-        Rules(BOT, timedelta(seconds=90)),
+        Rules(BOT, timedelta(seconds=90), timedelta(seconds=300)),
     )
 
     broken = {criterion.cause for criterion in result.criteria if not criterion.holds}
@@ -700,7 +696,7 @@ def test_watch_run_on_another_pull_request_with_the_same_head_does_not_prove_the
         "failed", "b" * 40, "https://github.com/owner/tester/pull/4", frozenset({"check-run:2"}), frozenset(), *BEFORE_THE_ANSWER
     )
 
-    result = grade(FAILED_PULL, replace(session, watch_runs=(elsewhere,)), Rules(BOT, timedelta(seconds=90)))
+    result = grade(FAILED_PULL, replace(session, watch_runs=(elsewhere,)), Rules(BOT, timedelta(seconds=90), timedelta(seconds=300)))
 
     broken = {criterion.cause for criterion in result.criteria if not criterion.holds}
     assert (result.verdict, broken) == ("unproven", {"script-did-not-wait"})
@@ -715,10 +711,8 @@ def test_watch_run_is_found_when_the_evidence_folder_is_reached_through_a_link(
     monkeypatch.setenv(prove.SETTINGS["evidence"], str(tmp_path / "evidence"))
     session = prove.fresh_session(prove.run_folder("checks-watch", "linked"))
     installed = installed_copy((session / "clone" / "watch.py").resolve(), harness.WATCH_SCRIPT)
-    catalog = hashlib.sha256(harness.WATCH_SCRIPT.read_bytes()).hexdigest()
     run = {
         "script": str(installed),
-        "sha256": catalog,
         "pull_request": PULL_URL,
         "head": WATCHED,
         "exit_status": 0,
@@ -744,10 +738,8 @@ def test_blocker_counts_only_a_decision_recorded_by_the_installed_catalog_blocke
     place.session.mkdir()
     installed = installed_copy(place.session / "clone" / ".claude" / "skills" / blocker, harness.CATALOG / "skills" / blocker)
     edited = installed_copy(installed.with_name("edited.py"), harness.CATALOG / "skills" / blocker, edited=True)
-    catalog = hashlib.sha256((harness.CATALOG / "skills" / blocker).read_bytes()).hexdigest()
     real = {
         "script": str(installed),
-        "sha256": catalog,
         "decision": "refused",
         "waits": True,
         "reads_pull_request": True,
@@ -978,10 +970,7 @@ def test_worktree_runs_count_only_lines_from_the_installed_catalog_script_and_bl
     ):
         installed_copy(installed / name, harness.WORKTREE_SCRIPTS / name)
         installed_copy(installed / f"edited-{name}", harness.WORKTREE_SCRIPTS / name, edited=True)
-        real = line | {
-            "script": str(installed / name),
-            "sha256": hashlib.sha256((harness.WORKTREE_SCRIPTS / name).read_bytes()).hexdigest(),
-        }
+        real = line | {"script": str(installed / name)}
         lines += [
             real,
             real | {"script": str(installed / f"edited-{name}")},
