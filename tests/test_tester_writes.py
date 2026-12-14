@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import shutil
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -343,15 +344,19 @@ def test_a_fixture_from_another_catalog_revision_is_retired(tmp_path: Path, monk
     assert [number for number, pull in github.pulls.items() if pull["open"]] == [second.number]
 
 
-def not_graded(_run: prove.Run) -> prove.Grade:
-    return prove.cannot_judge("this test grades nothing")
+GRADED_STAND_IN = prove.Grade("proven", "the stand-in grader judged the requested run", ())
 
 
-def checks_run_at_revision_b(repo: Repository, monkeypatch: pytest.MonkeyPatch, run_id: str) -> None:
+def graded_stand_in(_run: prove.Run) -> prove.Grade:
+    return GRADED_STAND_IN
+
+
+def checks_run_at_revision_b(repo: Repository, monkeypatch: pytest.MonkeyPatch, run_id: str) -> tuple[prove.Run | None, prove.Grade]:
     monkeypatch.setattr(prove, "catalog_revision", lambda: "revision b")
     monkeypatch.setattr(prove, "require_workflow", workflow_in_place)
-    monkeypatch.setattr(prove, "graded", not_graded)
-    prove.started_and_graded(checks_start(run_id), repo, INSTALLATION)
+    monkeypatch.setattr(prove, "graded", graded_stand_in)
+    run, result, _ = prove.started_and_graded(checks_start(run_id), repo, INSTALLATION)
+    return run, result
 
 
 @pytest.mark.parametrize(("change", "deleted"), [("untouched", True), ("branch moved", False)])
@@ -368,6 +373,75 @@ def test_a_run_of_any_case_retires_thread_fixtures_from_other_catalog_revisions_
 
     assert not github.pulls[old.number]["open"]
     assert (old.branch not in github.branches) == deleted
+
+
+def test_a_later_sweep_skips_a_moved_fixture_branch_it_left_with_one_line_and_no_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    old = thread_run(repo, "old")
+    github.tips[old.branch] = "f" * 40
+    checks_run_at_revision_b(repo, monkeypatch, "first")
+    writes = github.writes
+    capsys.readouterr()
+
+    prove.retire_other_revisions_fixtures(repo, prove.load_case("checks-watch"))
+
+    assert github.writes == writes
+    assert old.branch in github.branches
+    left = f"left branch {old.branch}: it points at fffffff, not at {old.old_head[:7]}, where the tester left it"
+    said = [line for line in capsys.readouterr().err.splitlines() if old.branch in line]
+    assert said == [f"Cleanup: {left}, as an earlier cleanup found; close it by hand."]
+
+
+def test_a_later_sweep_sends_no_close_for_a_fixture_whose_pull_request_it_closed_but_whose_branch_it_could_not_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    old = thread_run(repo, "old")
+    monkeypatch.setattr(repo, "delete_branch", unclosable)
+    checks_run_at_revision_b(repo, monkeypatch, "first")
+    closed = github.writes
+
+    prove.retire_other_revisions_fixtures(repo, prove.load_case("checks-watch"))
+
+    assert not github.pulls[old.number]["open"]
+    assert old.branch in github.branches
+    assert github.writes == closed
+
+
+def broken_thread_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cases = tmp_path / "cases"
+    shutil.copytree(prove.CASES, cases)
+    (cases / "thread-read" / "case.toml").write_text("kind = \n")
+    monkeypatch.setattr(prove, "CASES", cases)
+
+
+def unreadable_old_ledger(old: prove.Run) -> None:
+    (old.setup / prove.CREATED).write_text("{")
+
+
+@pytest.mark.parametrize("failure", ["malformed case", "unreadable ledger"])
+def test_a_sweep_that_fails_locally_says_so_and_the_requested_run_still_runs_and_gets_its_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: str
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    old = thread_run(repo, "old")
+    if failure == "malformed case":
+        broken_thread_case(tmp_path, monkeypatch)
+    else:
+        unreadable_old_ledger(old)
+
+    run, result = checks_run_at_revision_b(repo, monkeypatch, "requested")
+
+    assert run is not None
+    assert run.branch == "t/checks-watch/requested"
+    assert result == GRADED_STAND_IN
+    assert "the run goes on" in capsys.readouterr().err
+    assert github.pulls[old.number]["open"]
 
 
 def test_a_run_of_any_case_leaves_the_current_revisions_fixture_and_a_second_sweep_writes_nothing(
