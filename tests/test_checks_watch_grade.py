@@ -336,6 +336,11 @@ def test_grader_waits_for_the_head_checks_of_a_variant_that_runs_past_its_bound(
     assert len(prove.wait_for_checks(repo, NEW, checks, prove.head_checks_within(run))) == len(checks.names)
 
 
+def with_cleanup_reads_offline(monkeypatch: pytest.MonkeyPatch, repo: Repository) -> None:
+    monkeypatch.setattr(repo, "branches", returning([]))
+    monkeypatch.setattr(repo, "state", returning((True, False)))
+
+
 def with_nothing_on_github_yet(monkeypatch: pytest.MonkeyPatch, repo: Repository, messages: list[str] | None = None) -> None:
     def put_file(_path: str, _text: str, _branch: str, message: str) -> str:
         (messages if messages is not None else []).append(message)
@@ -343,6 +348,7 @@ def with_nothing_on_github_yet(monkeypatch: pytest.MonkeyPatch, repo: Repository
 
     monkeypatch.setattr(repo, "branch_head", returning(None))
     monkeypatch.setattr(repo, "pull_requests_from", returning([]))
+    with_cleanup_reads_offline(monkeypatch, repo)
     monkeypatch.setattr(repo, "base_head", returning(NEWER))
     monkeypatch.setattr(repo, "create_branch", returning(None))
     monkeypatch.setattr(repo, "put_file", put_file)
@@ -408,6 +414,7 @@ def cleaned_up_after(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repo: Repo
     monkeypatch.setattr(repo, "file", returning(((case.directory / "checks.yml").read_text(), "sha")))
     monkeypatch.setattr(repo, "close_pull_request", close)
     monkeypatch.setattr(repo, "delete_branch", delete)
+    with_cleanup_reads_offline(monkeypatch, repo)
     monkeypatch.setattr(prove, "graded", returning(Grade("unproven", "stand-in", ())))
     run_start = RunStart(case, "fail-after-push", Subject("replay", replay=case.replays["correct"].path), NO_GUARD, tmp_path)
     _, result, reported = started_and_graded(run_start, repo, Installation("not-a-real-token", BOT, "bot@example.invalid"))
@@ -438,6 +445,7 @@ def test_cleanup_reports_a_branch_deletion_github_refused(tmp_path: Path, monkey
     )
     monkeypatch.setattr(repo, "retried_only_when_refused", refusing)
     monkeypatch.setattr(repo, "close_pull_request", returning(None))
+    with_cleanup_reads_offline(monkeypatch, repo)
 
     left = prove.leave_closed(repo, tmp_path)
 

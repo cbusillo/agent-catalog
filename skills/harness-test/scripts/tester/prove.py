@@ -129,6 +129,8 @@ CHECKS_RUN_WRITES: Final = PULL_REQUEST_WRITES + CLEANUP_WRITES
 FIXTURE: Final = "fixture"
 LAST_RUN: Final = "last-run"
 GRADED_HEAD: Final = "graded_head"
+LEFT: Final = "left"
+SWEEP_FAILURES: Final = (OSError, ValueError, LookupError, TypeError, AttributeError, GitHubException)
 MECHANISMS: Final = {
     "replay": "the tester's macOS Seatbelt profile around the session",
     "codex": "the tester's macOS Seatbelt profile around Codex, whose own sandbox is off as on this host's seats",
@@ -1058,32 +1060,41 @@ def last_known_tip(created: dict[str, Any]) -> str | None:
     return created.get(GRADED_HEAD) or created.get("head") or created.get("base")
 
 
-def deleted_unless_moved(repo: Repository, branch: str, expected: str | None) -> str | None:
+def deleted_unless_moved(repo: Repository, folder: Path, branch: str, expected: str | None) -> str | None:
     tip = repo.branch_head(branch)
     if tip is None:
         return None
     if expected is None or tip != expected:
         left_at = "a commit the tester recorded" if expected is None else short(expected)
-        return f"left branch {branch}: it points at {short(tip)}, not at {left_at}, where the tester left it"
+        left = f"left branch {branch}: it points at {short(tip)}, not at {left_at}, where the tester left it"
+        save_ledger(folder, created_on_github(folder) | {LEFT: left})
+        return left
     repo.delete_branch(branch)
     return None
 
 
-def delete_branch(repo: Repository, branch: str, expected: str | None) -> str | None:
+def delete_branch(repo: Repository, folder: Path, branch: str, expected: str | None) -> str | None:
     try:
-        return deleted_unless_moved(repo, branch, expected)
+        return deleted_unless_moved(repo, folder, branch, expected)
     except GitHubException as error:
         return f"could not delete branch {branch}: {describe_failure(error)}"
 
 
-def closed_and_deleted(repo: Repository, branch: str, created: dict[str, Any]) -> list[str]:
+def open_pull_request_of(repo: Repository, branch: str, created: dict[str, Any]) -> int | None:
+    if (number := created.get("pull_request")) is None:
+        return repo.open_pull_request_from(branch)
+    is_open, _ = repo.state(number)
+    return number if is_open else None
+
+
+def closed_and_deleted(repo: Repository, folder: Path, branch: str, created: dict[str, Any]) -> list[str]:
     try:
-        number = created.get("pull_request") or repo.open_pull_request_from(branch)
+        number = open_pull_request_of(repo, branch, created)
     except GitHubException as error:
         return [f"left branch {branch}: could not read its pull request: {describe_failure(error)}"]
     if number is not None and (problem := close_pull_request(repo, number)) is not None:
         return [problem, f"left branch {branch}, so a later cleanup can still find its pull request"]
-    deleted = delete_branch(repo, branch, last_known_tip(created))
+    deleted = delete_branch(repo, folder, branch, last_known_tip(created))
     unconfirmed = created.get(WRITING) == "pull request" and number is None
     late = "setup's pull request was never confirmed, so one may still appear on GitHub after this cleanup" if unconfirmed else None
     return [problem for problem in (deleted, late) if problem is not None]
@@ -1096,7 +1107,7 @@ def leave_closed(repo: Repository, folder: Path) -> list[str]:
     if created.get(WRITING) == "branch":
         problems = [f"setup's branch {branch} was never confirmed, so cleanup leaves whatever has that name alone"]
     else:
-        problems = closed_and_deleted(repo, branch, created)
+        problems = closed_and_deleted(repo, folder, branch, created)
     for problem in problems:
         say(f"Cleanup: {problem}; close it by hand.")
     return problems
@@ -1104,6 +1115,7 @@ def leave_closed(repo: Repository, folder: Path) -> list[str]:
 
 def started_and_graded(run_start: RunStart, repo: Repository, installation: Installation) -> tuple[Run | None, Grade, list[str]]:
     run, result = None, cannot_judge("the run did not start")
+    retire_other_revisions_fixtures(repo, run_start.case)
     try:
         run = start(run_start, repo, installation)
         result = graded(run)
@@ -1257,7 +1269,7 @@ def run_on_the_fixture(run_start: RunStart, repo: Repository, installation: Inst
     run = reusable_fixture(run_start, repo, installation, fixtures)
     for branch in fixtures:
         if run is None or branch != run.branch:
-            retire(repo, branch)
+            retire(repo, branch, "a fixture this run does not reuse")
     if run is None:
         require_room(repo, fixture_writes(run_start.case))
         folder = built_fixture(run_start.case, repo)
@@ -1276,11 +1288,17 @@ def regraded_on_the_fixture(run_start: RunStart, repo: Repository, installation:
     return run_on(run_start, repo, installation, folder, created_on_github(folder)["pull_request"])
 
 
-def retire(repo: Repository, branch: str) -> None:
-    if created_on_github(branch_folder(branch)).get("branch") != branch:
+def retire(repo: Repository, branch: str, why: str) -> None:
+    folder = branch_folder(branch)
+    created = created_on_github(folder)
+    if created.get("branch") != branch:
         say(f"Left branch {branch}: the tester has no record of creating it.")
         return
-    leave_closed(repo, branch_folder(branch))
+    if (left := created.get(LEFT)) is not None:
+        say(f"Cleanup: {left}, as an earlier cleanup found; close it by hand.")
+        return
+    say(f"Retiring {branch}, {why}.")
+    leave_closed(repo, folder)
 
 
 def reusable_fixture(run_start: RunStart, repo: Repository, installation: Installation, fixtures: list[str]) -> Run | None:
@@ -1317,18 +1335,70 @@ def built_fixture(case: Case, repo: Repository) -> Path:
     return folder
 
 
+def fixture_lock(case: Case) -> Path:
+    return shared_state() / f"{case.name}-{FIXTURE}.lock"
+
+
 @contextlib.contextmanager
 def fixture_held(case: Case) -> Generator[None]:
     if case.kind != "thread":
         yield
         return
-    with private(shared_state() / f"{case.name}-{FIXTURE}.lock").open("w") as handle:
+    with private(fixture_lock(case)).open("w") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             say(f"Waiting for another {case.name} run to finish with the fixture.")
             fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+@contextlib.contextmanager
+def fixture_if_free(case: Case) -> Generator[bool]:
+    with private(fixture_lock(case)).open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def case_names() -> list[str]:
+    return sorted(folder.name for folder in CASES.iterdir() if (folder / "case.toml").is_file())
+
+
+def other_revisions_fixtures(repo: Repository, case: Case) -> list[str]:
+    current = revision_fixture_prefix(case)
+    return [branch for branch in repo.branches(fixture_prefix(case)) if not branch.startswith(current)]
+
+
+def sweep_failure(error: Exception) -> str:
+    return describe_failure(error) if isinstance(error, GitHubException) else f"{type(error).__name__}: {error}"
+
+
+def retire_other_revisions_fixtures(repo: Repository, running: Case) -> None:
+    for name in case_names():
+        if name == running.name:
+            continue
+        try:
+            retire_fixtures_from_other_revisions(repo, load_case(name))
+        except SWEEP_FAILURES as error:
+            say(f"Could not retire the {name} case's fixtures of other revisions: {sweep_failure(error)}; the run goes on.")
+
+
+def retire_fixtures_from_other_revisions(repo: Repository, case: Case) -> None:
+    if case.kind != "thread":
+        return
+    with fixture_if_free(case) as free:
+        if not free:
+            say(f"Left the {case.name} case's fixtures from other catalog revisions: a {case.name} run holds them.")
+            return
+        for branch in other_revisions_fixtures(repo, case):
+            try:
+                retire(repo, branch, f"the {case.name} case's fixture from another catalog revision")
+            except SWEEP_FAILURES as error:
+                say(f"Could not retire {branch}: {sweep_failure(error)}; the run goes on.")
 
 
 def grader_misses(replay: Replay, result: Grade) -> list[str]:
