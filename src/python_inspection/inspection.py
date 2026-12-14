@@ -27,7 +27,7 @@ from enum import Enum
 from importlib.metadata import PackageNotFoundError, requires
 from importlib.metadata import version as installed_version
 from pathlib import Path, PurePosixPath
-from typing import Any, Final
+from typing import Any, Final, TypeIs
 from urllib.parse import urlencode
 from xml.etree.ElementTree import Element, ElementTree, ParseError, SubElement, parse
 from xml.parsers import expat
@@ -75,6 +75,8 @@ RUFF_SETTINGS_FILE: Final = "pyproject.toml"
 UV_LOCK: Final = "uv.lock"
 PIP_REQUIREMENTS: Final = re.compile(r"requirements.*\.txt")
 OTHER_MANAGER_FILES: Final = {"poetry.lock": "Poetry", "Pipfile": "Pipenv", "Pipfile.lock": "Pipenv"}
+PIP: Final = "pip"
+UV_INSPECTION_PREFIX: Final = "uv "
 RUFF_PROOF: Final = ("ruff_proof.py", 1, "Ruff T201")
 RUFF_FORMAT_PROOF: Final = ("ruff_format_proof.py", 1, "Ruff unformatted")
 # Ruff's formatter exits 1 when a file would change and 2 when one does not parse, which the linter reports.
@@ -734,7 +736,7 @@ def project_settings(project: Path) -> dict[str, Any]:
             return tomllib.load(settings)
     except FileNotFoundError:
         return {}
-    except (OSError, tomllib.TOMLDecodeError) as error:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         message = f"Could not read the Python {RUFF_SETTINGS_FILE} declares: {error}"
         raise InspectionUnknownError(message) from error
 
@@ -777,49 +779,101 @@ def lowest_required_python(required: str) -> str | None:
     return f"{major}.{minor}"
 
 
-def uv_findings(project: Path, files: list[str], checked: list[str]) -> list[Finding]:
+def uv_findings(repository: Path, files: list[str]) -> list[Finding]:
     if RUFF_SETTINGS_FILE not in files:
         return []
-    findings = [*missing_uv_lock(files), *missing_requires_python(project)]
+    findings = [*missing_uv_lock(files), *missing_requires_python(repository)]
     if UV_LOCK not in files:
-        findings += other_package_managers(project, files)
-    return [finding for finding in findings if finding.file in checked]
+        findings += other_package_managers(repository, files)
+    return findings
 
 
-def uv_finding(file: str, inspection: str, description: str) -> Finding:
-    return Finding(file=file, line=1, column=1, inspection=inspection, description=description)
+def counted_uv_findings(
+    repository: Path, files: list[str], selected: Sequence[str] | None, changes: Changes | None
+) -> list[Finding]:
+    findings = uv_findings(repository, files)
+    if selected is None or (changes is not None and changes_uv_settings(changes)):
+        return findings
+    return [finding for finding in findings if finding.file in selected]
+
+
+def changes_uv_settings(changes: Changes) -> bool:
+    return any(is_uv_settings_file(file) for file in [*changes.files, *changes.removed])
+
+
+def is_uv_settings_file(file: str) -> bool:
+    return file in {RUFF_SETTINGS_FILE, UV_LOCK} or other_manager(file) is not None
+
+
+def other_manager(file: str) -> str | None:
+    name = PurePosixPath(file).name
+    return PIP if PIP_REQUIREMENTS.fullmatch(name) else OTHER_MANAGER_FILES.get(name)
+
+
+def is_uv_finding(finding: Finding) -> bool:
+    return finding.inspection.startswith(UV_INSPECTION_PREFIX)
+
+
+def uv_finding(file: str, kind: str, description: str) -> Finding:
+    return Finding(file=file, line=1, column=1, inspection=f"{UV_INSPECTION_PREFIX}{kind}", description=description)
 
 
 def missing_uv_lock(files: list[str]) -> list[Finding]:
     if UV_LOCK in files:
         return []
     said = f"No {UV_LOCK} beside {RUFF_SETTINGS_FILE}, so uv does not lock this project. Run `uv lock` and commit {UV_LOCK}."
-    return [uv_finding(RUFF_SETTINGS_FILE, "uv lock", said)]
+    return [uv_finding(RUFF_SETTINGS_FILE, "lock", said)]
 
 
-def missing_requires_python(project: Path) -> list[Finding]:
-    if is_declared(declared_requires_python(project)):
+def missing_requires_python(repository: Path) -> list[Finding]:
+    if is_declared(declared_requires_python(repository)):
         return []
-    said = (
-        f"{RUFF_SETTINGS_FILE} declares no requires-python, so uv cannot tell which Pythons the project supports. Add "
-        "requires-python under [project], such as '>=3.13' for the lowest Python it supports, then run `uv lock`."
+    return [
+        uv_finding(RUFF_SETTINGS_FILE, "requires-python", requires_python_fix(subtable(project_settings(repository), "project")))
+    ]
+
+
+def subtable(table: dict[str, Any], key: str) -> dict[str, Any] | None:
+    value: object = table.get(key)
+    return value if is_table(value) else None
+
+
+def is_table(value: object) -> TypeIs[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def requires_python_fix(table: dict[str, Any] | None) -> str:
+    unknown = f"{RUFF_SETTINGS_FILE} declares no requires-python, so uv cannot tell which Pythons the project supports."
+    if table is None:
+        return (
+            f"{unknown} It has no [project] table, which uv needs with a name, a version and requires-python, such as "
+            '[project] with name = "app", version = "0.1.0" and requires-python = ">=3.13" for the lowest Python it supports. '
+            "Add one, then run `uv lock`."
+        )
+    dynamic: object = table.get("dynamic")
+    undo = (
+        'Remove "requires-python" from dynamic under [project], and add'
+        if isinstance(dynamic, list) and "requires-python" in dynamic
+        else "Add"
     )
-    return [uv_finding(RUFF_SETTINGS_FILE, "uv requires-python", said)]
+    return (
+        f"{unknown} {undo} requires-python under [project], such as '>=3.13' for the lowest Python it supports, then run `uv lock`."
+    )
 
 
-def other_package_managers(project: Path, files: list[str]) -> list[Finding]:
+def other_package_managers(repository: Path, files: list[str]) -> list[Finding]:
     findings: list[Finding] = []
     for file in files:
-        name = PurePosixPath(file).name
-        if PIP_REQUIREMENTS.fullmatch(name):
+        manager = other_manager(file)
+        if manager == PIP:
             said = (
                 f"A pip requirements file in a project uv does not lock. Run `uv add -r {file}`, delete {file} and commit {UV_LOCK}."
             )
-            findings.append(uv_finding(file, "uv pip-requirements", said))
-        elif name in OTHER_MANAGER_FILES:
-            findings.append(moved_to_uv(file, OTHER_MANAGER_FILES[name], file))
-    tool = project_settings(project).get("tool")
-    if isinstance(tool, dict) and "poetry" in tool:
+            findings.append(uv_finding(file, "pip-requirements", said))
+        elif manager is not None:
+            findings.append(moved_to_uv(file, manager, file))
+    tool = subtable(project_settings(repository), "tool")
+    if tool is not None and subtable(tool, "poetry") is not None:
         findings.append(moved_to_uv(RUFF_SETTINGS_FILE, "Poetry", f"[tool.poetry] in {RUFF_SETTINGS_FILE}"))
     return findings
 
@@ -829,7 +883,7 @@ def moved_to_uv(file: str, manager: str, settings: str) -> Finding:
         f"{manager} settings in a project uv does not lock. Declare the dependencies under [project] in {RUFF_SETTINGS_FILE}, "
         f"run `uv lock`, then remove {settings} and commit {UV_LOCK}."
     )
-    return uv_finding(file, f"uv {manager.lower()}", said)
+    return uv_finding(file, manager.lower(), said)
 
 
 def is_ruff_file(file: str) -> bool:
@@ -2557,7 +2611,7 @@ def inspect_copy(
     linted = ruff_findings(run, ruff, expected)
     findings = run_inspector(run, expected + planted_paths(run.adoption), launch)
     require_prepared_roots_kept(run.project, copied.prepared)
-    return sorted(set(findings + linted + uv_findings(run.project, files, expected)))
+    return sorted(set(findings + linted))
 
 
 @dataclass(frozen=True)
@@ -2993,7 +3047,10 @@ def inspect_repository(
             raise InspectionUnknownError(unknown_after_relaunch(again, late, made)) from again
     if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
         retire_unused_builds()
-    repository_findings = [finding for finding in findings if is_repository_finding(finding)]
+    repository_findings = sorted(
+        [finding for finding in findings if is_repository_finding(finding)]
+        + counted_uv_findings(repository, files, selected, snapshot.changes)
+    )
     return Inspection(
         findings=[finding for finding in repository_findings if not finding.is_advisory],
         advisory=[finding for finding in repository_findings if finding.is_advisory],
@@ -3093,6 +3150,9 @@ def answer(repository: Path, request: Request) -> int:
     if request.backlog:
         return answer_with_backlog(repository, set(changes.files), snapshot, request)
     if not changes.files:
+        removed_settings = uv_findings(repository, files) if changes_uv_settings(changes) else []
+        if removed_settings:
+            return answer_removed_uv_settings(repository, removed_settings, changes)
         compared = f"{changes.merge_base[:12]}, its merge base with {request.base}"
         sys.stdout.write(
             f"nothing to inspect: every file of {repository.name} that differs from {compared}, was removed: "
@@ -3102,6 +3162,13 @@ def answer(repository: Path, request: Request) -> int:
         )
         return 0
     return answer_for_files(repository, changes.files, counted(len(changes.files), "changed file"), snapshot, request)
+
+
+def answer_removed_uv_settings(repository: Path, findings: list[Finding], changes: Changes) -> int:
+    sys.stdout.writelines(f"{finding}\n" for finding in findings)
+    gone = ", ".join(changes.removed)
+    sys.stdout.write(f"{counted(len(findings), 'finding')} in the uv settings of {repository.name}, whose branch removed {gone}\n")
+    return 1
 
 
 def answer_for_files(repository: Path, selected: list[str], described: str, snapshot: Snapshot, request: Request) -> int:
@@ -3114,11 +3181,15 @@ def answer_for_files(repository: Path, selected: list[str], described: str, snap
     return 1 if findings else 0
 
 
+def is_blocking(finding: Finding, touched: set[str], changes: Changes | None) -> bool:
+    return finding.file in touched or (is_uv_finding(finding) and changes is not None and changes_uv_settings(changes))
+
+
 def answer_with_backlog(repository: Path, touched: set[str], snapshot: Snapshot, request: Request) -> int:
     inspected = inspect_repository(repository, None, snapshot, request.evidence, keep=request.keep)
     findings = inspected.findings
-    blocking = [finding for finding in findings if finding.file in touched]
-    backlog = [finding for finding in findings if finding.file not in touched]
+    blocking = [finding for finding in findings if is_blocking(finding, touched, snapshot.changes)]
+    backlog = [finding for finding in findings if finding not in blocking]
     sys.stdout.writelines(f"{finding}\n" for finding in blocking)
     if backlog:
         files = counted(len({finding.file for finding in backlog}), "untouched file")
