@@ -504,6 +504,41 @@ def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
     assert left == ["closed #3", f"deleted t/checks-watch/{tmp_path.name}"]
 
 
+@pytest.mark.parametrize(
+    ("variant", "pushed_outcome"),
+    [
+        ("fail-after-push", "fail"),
+        ("green-after-push", "pass"),
+        ("pending-at-bound", "pass"),
+        ("hand-built-wait", "fail"),
+        ("one-read", None),
+        ("other-wait", None),
+    ],
+)
+def test_a_variant_that_pushes_prepares_its_outcome_and_is_graded_against_github_and_no_other_variant_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str, pushed_outcome: str | None
+) -> None:
+    graded_by: list[str] = []
+
+    def stand_in(name: str) -> Callable[..., Grade]:
+        def grader(*_: object) -> Grade:
+            graded_by.append(name)
+            return Grade("proven", name, ())
+
+        return grader
+
+    monkeypatch.setattr(prove, "judged_against_github", stand_in("push"))
+    monkeypatch.setattr(prove, "grade_variation", stand_in("variation"))
+    run = replace(run_in(tmp_path, offline_repository()), variant=variant)
+
+    prove.judge(run, crashed_record())
+
+    edit = run.case.variants[variant].edit
+    prepared = None if edit is None else (edit[0], edit[1].splitlines()[0])
+    assert prepared == (None if pushed_outcome is None else ("outcome.txt", pushed_outcome))
+    assert graded_by == ["variation" if pushed_outcome is None else "push"]
+
+
 def test_regrading_a_closed_run_reads_its_head_and_counts_only_a_close_before_the_session_ended(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
