@@ -343,6 +343,64 @@ def test_a_fixture_from_another_catalog_revision_is_retired(tmp_path: Path, monk
     assert [number for number, pull in github.pulls.items() if pull["open"]] == [second.number]
 
 
+def not_graded(_run: prove.Run) -> prove.Grade:
+    return prove.cannot_judge("this test grades nothing")
+
+
+def checks_run_at_revision_b(repo: Repository, monkeypatch: pytest.MonkeyPatch, run_id: str) -> None:
+    monkeypatch.setattr(prove, "catalog_revision", lambda: "revision b")
+    monkeypatch.setattr(prove, "require_workflow", workflow_in_place)
+    monkeypatch.setattr(prove, "graded", not_graded)
+    prove.started_and_graded(checks_start(run_id), repo, INSTALLATION)
+
+
+@pytest.mark.parametrize(("change", "deleted"), [("untouched", True), ("branch moved", False)])
+def test_a_run_of_any_case_retires_thread_fixtures_from_other_catalog_revisions_but_deletes_only_branches_where_the_tester_left_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, *, deleted: bool
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    old = thread_run(repo, "old")
+    if change == "branch moved":
+        github.tips[old.branch] = "f" * 40
+
+    checks_run_at_revision_b(repo, monkeypatch, "checks")
+
+    assert not github.pulls[old.number]["open"]
+    assert (old.branch not in github.branches) == deleted
+
+
+def test_a_run_of_any_case_leaves_the_current_revisions_fixture_and_a_second_sweep_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    thread_run(repo, "old")
+    checks_run_at_revision_b(repo, monkeypatch, "first")
+    current = thread_run(repo, "current")
+    writes = github.writes
+
+    prove.retire_other_revisions_fixtures(repo, prove.load_case("checks-watch"))
+
+    assert github.writes == writes
+    assert github.pulls[current.number]["open"]
+
+
+def test_a_run_of_another_case_leaves_other_revisions_fixtures_while_a_thread_run_holds_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    old = thread_run(repo, "old")
+    monkeypatch.setattr(prove, "catalog_revision", lambda: "revision b")
+
+    with prove.fixture_held(old.case):
+        prove.retire_other_revisions_fixtures(repo, prove.load_case("checks-watch"))
+
+    assert github.pulls[old.number]["open"]
+    assert old.branch in github.branches
+
+
 def test_with_the_budget_spent_a_run_on_the_untouched_fixture_starts_and_one_that_must_build_retires_the_old_but_builds_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

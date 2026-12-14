@@ -1104,6 +1104,7 @@ def leave_closed(repo: Repository, folder: Path) -> list[str]:
 
 def started_and_graded(run_start: RunStart, repo: Repository, installation: Installation) -> tuple[Run | None, Grade, list[str]]:
     run, result = None, cannot_judge("the run did not start")
+    retire_other_revisions_fixtures(repo, run_start.case)
     try:
         run = start(run_start, repo, installation)
         result = graded(run)
@@ -1317,18 +1318,61 @@ def built_fixture(case: Case, repo: Repository) -> Path:
     return folder
 
 
+def fixture_lock(case: Case) -> Path:
+    return shared_state() / f"{case.name}-{FIXTURE}.lock"
+
+
 @contextlib.contextmanager
 def fixture_held(case: Case) -> Generator[None]:
     if case.kind != "thread":
         yield
         return
-    with private(shared_state() / f"{case.name}-{FIXTURE}.lock").open("w") as handle:
+    with private(fixture_lock(case)).open("w") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             say(f"Waiting for another {case.name} run to finish with the fixture.")
             fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+@contextlib.contextmanager
+def fixture_if_free(case: Case) -> Generator[bool]:
+    with private(fixture_lock(case)).open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def fixture_cases() -> list[Case]:
+    names = sorted(folder.name for folder in CASES.iterdir() if (folder / "case.toml").is_file())
+    return [case for case in map(load_case, names) if case.kind == "thread"]
+
+
+def other_revisions_fixtures(repo: Repository, case: Case) -> list[str]:
+    current = revision_fixture_prefix(case)
+    return [branch for branch in repo.branches(fixture_prefix(case)) if not branch.startswith(current)]
+
+
+def retire_other_revisions_fixtures(repo: Repository, running: Case) -> None:
+    for case in fixture_cases():
+        if case.name == running.name:
+            continue
+        with fixture_if_free(case) as free:
+            if not free:
+                say(f"Left the {case.name} case's fixtures from other catalog revisions: a {case.name} run holds them.")
+                continue
+            try:
+                stale = other_revisions_fixtures(repo, case)
+            except GitHubException as error:
+                stale = []
+                say(f"Could not list the {case.name} case's fixture branches to retire old ones: {describe_failure(error)}.")
+            for branch in stale:
+                say(f"Retiring {branch}, the {case.name} case's fixture from another catalog revision.")
+                retire(repo, branch)
 
 
 def grader_misses(replay: Replay, result: Grade) -> list[str]:

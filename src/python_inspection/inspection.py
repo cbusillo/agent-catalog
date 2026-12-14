@@ -980,10 +980,12 @@ def exclusive_setup() -> Generator[Setup]:
 
 
 @contextmanager
-def private_run(adoption: Adoption, evidence: Path | None = None, *, keep: bool = False, keep_logs: bool = False) -> Generator[Run]:
+def private_run(
+    adoption: Adoption, made: list[Path], evidence: Path | None = None, *, keep: bool = False, keep_logs: bool = False
+) -> Generator[Run]:
     with ExitStack() as in_use:
         try:
-            run = claim_run(in_use, adoption)
+            run = claim_run(in_use, adoption, made)
         except OSError as error:
             message = f"Could not prepare a private inspection folder in {INSPECTOR_HOME}: {error}"
             raise InspectionUnknownError(message) from error
@@ -999,6 +1001,7 @@ def private_run(adoption: Adoption, evidence: Path | None = None, *, keep: bool 
         if keep or keep_logs:
             copied = f" {logs_copied_to(run.folder, evidence)}" if keep_logs and evidence is not None else ""
             say(f"{kept_for_its_logs(run.folder)}{copied}")
+            say(f"answered from the run in {run.folder}")
         in_use.close()
         sweep_after_a_run(run.folder)
 
@@ -1030,12 +1033,13 @@ def logs_copied_to(folder: Path, evidence: Path) -> str:
     return f"PyCharm's logs are copied to {logs}."
 
 
-def claim_run(in_use: ExitStack, adoption: Adoption) -> Run:
+def claim_run(in_use: ExitStack, adoption: Adoption, made: list[Path]) -> Run:
     require_home_without_links()
     (INSPECTOR_HOME / "runs").mkdir(parents=True, exist_ok=True)
     with exclusive_setup() as setup:
         sweep_before_a_run(setup)
         folder = made_run_folder()
+        made.append(folder)
         locks = [in_use.enter_context(locked(folder, fcntl.LOCK_SH))]
         try:
             plugins = set_up_run(adoption, folder, setup, in_use, locks)
@@ -2896,11 +2900,10 @@ def inspect_repository(
     adoption = adoption_for(files)
     if adoption.odoo:
         say(f"{repository.name} holds an Odoo add-on {ODOO_MANIFEST}, so Odoo IDE and its proofs are added")
-    launched: list[Run] = []
+    made: list[Path] = []
 
     def findings_in_a_new_run(*, relaunch: bool = False) -> list[Finding]:
-        with private_run(adoption, evidence, keep=keep, keep_logs=relaunch) as run:
-            launched.append(run)
+        with private_run(adoption, made, evidence, keep=keep, keep_logs=relaunch) as run:
             asked = f"{len(files)} files" if selected is None else f"{len(selected)} of {len(files)} files"
             planted = f"{len(adoption.proofs)} planted mistakes and {len(ADVISORY_PROOFS)} planted prose mistakes"
             say(f"inspecting {asked} of {repository.name} with {planted} in {run.folder}")
@@ -2913,7 +2916,7 @@ def inspect_repository(
         try:
             findings = findings_in_a_new_run(relaunch=True)
         except InspectionUnknownError as again:
-            raise InspectionUnknownError(unknown_after_relaunch(again, late, launched)) from again
+            raise InspectionUnknownError(unknown_after_relaunch(again, late, made)) from again
     if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
         retire_unused_builds()
     repository_findings = [finding for finding in findings if is_repository_finding(finding)]
@@ -2924,10 +2927,18 @@ def inspect_repository(
     )
 
 
-def unknown_after_relaunch(again: InspectionUnknownError, late: LateStartupRefreshError, launched: list[Run]) -> str:
-    first, *relaunched = (run.inspection_log / "idea.log" for run in launched)
-    relaunch_log = f"The relaunch's PyCharm log is {relaunched[0]}" if relaunched else "The relaunch made no run folder"
-    return f"{again} {relaunch_log}, and the first launch's is {first}. The first launch was not used because {late}"
+def unknown_after_relaunch(again: InspectionUnknownError, late: LateStartupRefreshError, made: list[Path]) -> str:
+    first, *relaunched = (folder / "inspection-log" / "idea.log" for folder in made)
+    relaunch = relaunch_log_named(relaunched)
+    return f"{again} {relaunch}, and the first launch's is {first}. The first launch was not used because {late}"
+
+
+def relaunch_log_named(relaunched: list[Path]) -> str:
+    if not relaunched:
+        return "The relaunch made no run folder"
+    if not relaunched[0].is_file():
+        return f"The relaunch's run folder {relaunched[0].parents[1]} holds no PyCharm log"
+    return f"The relaunch's PyCharm log is {relaunched[0]}"
 
 
 def stop_the_run(stopping: int, _frame: object) -> None:

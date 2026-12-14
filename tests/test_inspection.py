@@ -2672,6 +2672,46 @@ def test_a_relaunch_that_is_unknown_answers_unknown_naming_both_logs_and_never_l
         assert str(project.parent / "inspection-log" / "idea.log") in str(raised.value)
 
 
+def test_a_relaunch_names_its_own_run_folder_as_the_one_that_answered_never_the_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    queue_launch_logs(tmp_path, LATE_STARTUP_REFRESH, SETUP_FINISHED)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+
+    inspection.inspect_repository(repository)
+
+    [(first, _), (relaunched, _)] = launched_projects(calls)
+    answered = [line for line in capsys.readouterr().err.splitlines() if "answered from the run in" in line]
+    assert answered == [f"inspect-python: answered from the run in {relaunched.parent}"]
+    assert first.parent != relaunched.parent
+
+
+def test_a_relaunch_whose_setup_fails_names_the_run_folder_it_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    queue_launch_logs(tmp_path, LATE_STARTUP_REFRESH)
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
+    install = inspection.install_adopted_plugins
+    installed: list[Path] = []
+
+    def failed_second_install(adoption: inspection.Adoption, plugins: Path, partial: Path) -> None:
+        if installed:
+            message = "Could not install the PyCharm plugin under test"
+            raise InspectionUnknownError(message)
+        installed.append(partial)
+        install(adoption, plugins, partial)
+
+    monkeypatch.setattr(inspection, "install_adopted_plugins", failed_second_install)
+    with pytest.raises(InspectionUnknownError, match="Could not install") as raised:
+        inspection.inspect_repository(repository)
+
+    [(first, _)] = launched_projects(calls)
+    [relaunch_folder] = [folder for folder in run_folders(inspection.INSPECTOR_HOME) if folder != first.parent]
+    assert "made no run folder" not in str(raised.value)
+    assert f"The relaunch's run folder {relaunch_folder} holds no PyCharm log" in str(raised.value)
+    assert str(first.parent / "inspection-log" / "idea.log") in str(raised.value)
+
+
 def test_an_overlap_that_is_not_a_late_start_answers_unknown_without_a_relaunch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
