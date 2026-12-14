@@ -72,6 +72,9 @@ SHELLCHECK_DISTRIBUTION: Final = "shellcheck-py"
 EXACT_SHELLCHECK_PIN: Final = re.compile(rf"^{SHELLCHECK_DISTRIBUTION}==(?P<version>[0-9][0-9.]*)$")
 RUFF_SUFFIXES: Final = frozenset({".py", ".pyi", ".ipynb"})
 RUFF_SETTINGS_FILE: Final = "pyproject.toml"
+UV_LOCK: Final = "uv.lock"
+PIP_REQUIREMENTS: Final = re.compile(r"requirements.*\.txt")
+OTHER_MANAGER_FILES: Final = {"poetry.lock": "Poetry", "Pipfile": "Pipenv", "Pipfile.lock": "Pipenv"}
 RUFF_PROOF: Final = ("ruff_proof.py", 1, "Ruff T201")
 RUFF_FORMAT_PROOF: Final = ("ruff_format_proof.py", 1, "Ruff unformatted")
 # Ruff's formatter exits 1 when a file would change and 2 when one does not parse, which the linter reports.
@@ -725,16 +728,32 @@ def ruff_target_version(project: Path, interpreter_version: str) -> str:
     return lowest
 
 
-def lowest_declared_python(project: Path) -> str | None:
+def project_settings(project: Path) -> dict[str, Any]:
     try:
         with (project / RUFF_SETTINGS_FILE).open("rb") as settings:
-            required: object = tomllib.load(settings).get("project", {}).get("requires-python")
+            return tomllib.load(settings)
     except FileNotFoundError:
-        return None
-    except (OSError, tomllib.TOMLDecodeError, AttributeError) as error:
+        return {}
+    except (OSError, tomllib.TOMLDecodeError) as error:
         message = f"Could not read the Python {RUFF_SETTINGS_FILE} declares: {error}"
         raise InspectionUnknownError(message) from error
-    if required is None or required == "":
+
+
+def declared_requires_python(project: Path) -> object:
+    try:
+        return project_settings(project).get("project", {}).get("requires-python")
+    except AttributeError as error:
+        message = f"Could not read the Python {RUFF_SETTINGS_FILE} declares: {error}"
+        raise InspectionUnknownError(message) from error
+
+
+def is_declared(required: object) -> bool:
+    return required is not None and required != ""
+
+
+def lowest_declared_python(project: Path) -> str | None:
+    required = declared_requires_python(project)
+    if not is_declared(required):
         return None
     if not isinstance(required, str):
         message = f"Cannot read requires-python in {RUFF_SETTINGS_FILE}: it is not text. {REQUIRED_PYTHON_FORM}"
@@ -756,6 +775,61 @@ def lowest_required_python(required: str) -> str | None:
         return None
     major, minor = max(bounds)
     return f"{major}.{minor}"
+
+
+def uv_findings(project: Path, files: list[str], checked: list[str]) -> list[Finding]:
+    if RUFF_SETTINGS_FILE not in files:
+        return []
+    findings = [*missing_uv_lock(files), *missing_requires_python(project)]
+    if UV_LOCK not in files:
+        findings += other_package_managers(project, files)
+    return [finding for finding in findings if finding.file in checked]
+
+
+def uv_finding(file: str, inspection: str, description: str) -> Finding:
+    return Finding(file=file, line=1, column=1, inspection=inspection, description=description)
+
+
+def missing_uv_lock(files: list[str]) -> list[Finding]:
+    if UV_LOCK in files:
+        return []
+    said = f"No {UV_LOCK} beside {RUFF_SETTINGS_FILE}, so uv does not lock this project. Run `uv lock` and commit {UV_LOCK}."
+    return [uv_finding(RUFF_SETTINGS_FILE, "uv lock", said)]
+
+
+def missing_requires_python(project: Path) -> list[Finding]:
+    if is_declared(declared_requires_python(project)):
+        return []
+    said = (
+        f"{RUFF_SETTINGS_FILE} declares no requires-python, so uv cannot tell which Pythons the project supports. Add "
+        "requires-python under [project], such as '>=3.13' for the lowest Python it supports, then run `uv lock`."
+    )
+    return [uv_finding(RUFF_SETTINGS_FILE, "uv requires-python", said)]
+
+
+def other_package_managers(project: Path, files: list[str]) -> list[Finding]:
+    findings: list[Finding] = []
+    for file in files:
+        name = PurePosixPath(file).name
+        if PIP_REQUIREMENTS.fullmatch(name):
+            said = (
+                f"A pip requirements file in a project uv does not lock. Run `uv add -r {file}`, delete {file} and commit {UV_LOCK}."
+            )
+            findings.append(uv_finding(file, "uv pip-requirements", said))
+        elif name in OTHER_MANAGER_FILES:
+            findings.append(moved_to_uv(file, OTHER_MANAGER_FILES[name], file))
+    tool = project_settings(project).get("tool")
+    if isinstance(tool, dict) and "poetry" in tool:
+        findings.append(moved_to_uv(RUFF_SETTINGS_FILE, "Poetry", f"[tool.poetry] in {RUFF_SETTINGS_FILE}"))
+    return findings
+
+
+def moved_to_uv(file: str, manager: str, settings: str) -> Finding:
+    said = (
+        f"{manager} settings in a project uv does not lock. Declare the dependencies under [project] in {RUFF_SETTINGS_FILE}, "
+        f"run `uv lock`, then remove {settings} and commit {UV_LOCK}."
+    )
+    return uv_finding(file, f"uv {manager.lower()}", said)
 
 
 def is_ruff_file(file: str) -> bool:
@@ -2168,7 +2242,7 @@ def set_sql_dialect_if_unset(project: Path) -> None:
 
 
 def is_uv_project(project: Path) -> bool:
-    return (project / "pyproject.toml").is_file() and (project / "uv.lock").is_file()
+    return (project / RUFF_SETTINGS_FILE).is_file() and (project / UV_LOCK).is_file()
 
 
 def define_scopes(project: Path, exceptions: list[ScopedException]) -> None:
@@ -2483,7 +2557,7 @@ def inspect_copy(
     linted = ruff_findings(run, ruff, expected)
     findings = run_inspector(run, expected + planted_paths(run.adoption), launch)
     require_prepared_roots_kept(run.project, copied.prepared)
-    return sorted(set(findings + linted))
+    return sorted(set(findings + linted + uv_findings(run.project, files, expected)))
 
 
 @dataclass(frozen=True)
