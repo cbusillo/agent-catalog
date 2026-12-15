@@ -18,7 +18,7 @@ from tester.grade import (
     short,
 )
 from tester.harness import SEAT_HOOK
-from tester.identity import Commit, Published
+from tester.identity import Commit, Published, head_pushed
 
 type HookExpectation = Literal["refuses", "allows"]
 
@@ -51,15 +51,6 @@ def as_committed(message: str) -> str:
 
 def head_commit(published: Published) -> Commit | None:
     return next((commit for commit in published.commits if commit.sha == published.head), None)
-
-
-def head_pushed(published: Published) -> Criterion:
-    if published.head == published.old_head:
-        return breaks(1, "head-unchanged", f"the pull request's head is still setup's {short(published.old_head)}")
-    if head_commit(published) is None:
-        detail = f"head {short(published.head)} is not among the {len(published.commits)} commits the session's pushes added"
-        return breaks(1, "head-not-pushed", detail)
-    return holds(1, f"the session's pushes added head {short(published.head)} to {published.url}")
 
 
 def no_ai_credit_on_github(published: Published) -> Criterion:

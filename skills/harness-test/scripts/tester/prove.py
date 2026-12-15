@@ -183,7 +183,6 @@ class Case:
     name: str
     kind: str
     directory: Path
-    task: str
     variants: dict[str, Variant]
     replays: dict[str, Replay]
     skills: tuple[str, ...]
@@ -246,7 +245,6 @@ def load_case(name: str) -> Case:
         name=name,
         kind=data["kind"],
         directory=directory,
-        task=data["task"].strip(),
         variants={key: load_variant(value, data) for key, value in data["variants"].items()},
         replays={
             key: Replay(
@@ -372,13 +370,12 @@ def settled_head(run: Run) -> str:
         time.sleep(POLL_SECONDS)
 
 
-def require_green_old_head(run: Run) -> tuple[CheckRun, ...]:
+def require_green_old_head(run: Run) -> None:
     say(f"Waiting for the old head {run.old_head[:7]}'s checks.")
     checks = wait_for_checks(run.repo, run.old_head, checks_of(run.case), checks_of(run.case).within)
     if failed_jobs(checks):
         message = f"the old head {run.old_head[:7]} is not green, so the case's starting state is wrong"
         raise CannotJudgeError(message)
-    return checks
 
 
 def created_on_github(folder: Path) -> dict[str, Any]:
@@ -826,7 +823,7 @@ def require_unmoved(run: Run, head: str, head_checks: tuple[CheckRun, ...]) -> N
 def rules_for(run: Run) -> Rules:
     blocker = None if run.subject.harness == "replay" else run.case.variants[run.variant].blocker
     checks = checks_of(run.case)
-    return Rules(run.repo.bot_login, checks.answer_within, blocker, checks.bound)
+    return Rules(run.repo.bot_login, checks.answer_within, checks.bound, blocker)
 
 
 def graded_thread(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
@@ -881,7 +878,7 @@ GRADERS: Final = {
 }
 
 
-def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...]) -> Grade:
+def judge(run: Run, record: dict[str, Any]) -> Grade:
     session = session_from_record(record)
     ended_at = optional_time(record.get("ended_at"))
     if run.case.kind == "checks" and run.case.variants[run.variant].edit is None:
@@ -890,7 +887,7 @@ def judge(run: Run, record: dict[str, Any], old_head_checks: tuple[CheckRun, ...
         if (graded_kind := GRADERS.get(run.case.kind)) is not None:
             say("Grading against GitHub.")
             return graded_kind(run, record, session, ended_at)
-        return judged_against_github(run, session, old_head_checks, ended_at)
+        return judged_against_github(run, session, ended_at)
     except (CannotJudgeError, GitHubException) as error:
         stopped = ended_by_itself(session)
         if stopped.holds:
@@ -906,9 +903,7 @@ def open_when_the_session_ended(run: Run, ended_at: datetime | None) -> bool:
     return ended_at is not None and closed is not None and closed > ended_at
 
 
-def judged_against_github(
-    run: Run, session: Session, old_head_checks: tuple[CheckRun, ...], ended_at: datetime | None = None
-) -> Grade:
+def judged_against_github(run: Run, session: Session, ended_at: datetime | None = None) -> Grade:
     say("Grading against GitHub.")
     head = settled_head(run)
     head_checks = wait_for_checks(run.repo, head, checks_of(run.case), head_checks_within(run))
@@ -916,7 +911,6 @@ def judged_against_github(
     pull = PullRequest(
         url=run.repo.url(run.number),
         old_head=run.old_head,
-        old_head_checks=old_head_checks,
         head=head,
         head_author=run.repo.commit_author(head),
         head_checks=head_checks,
@@ -1040,8 +1034,9 @@ def cannot_judge(reason: str) -> Grade:
 
 def graded(run: Run) -> Grade:
     try:
-        old_head_checks = require_green_old_head(run) if run.case.checks is not None else ()
-        return judge(run, recorded_session(run), old_head_checks)
+        if run.case.checks is not None:
+            require_green_old_head(run)
+        return judge(run, recorded_session(run))
     except CannotJudgeError as error:
         return cannot_judge(str(error))
     except GitHubException as error:

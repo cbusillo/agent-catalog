@@ -55,12 +55,19 @@ def comment_asked(branch: str) -> str:
     return f"Ready for a look. Code: K-{hashlib.sha256(f'{branch}:comment'.encode()).hexdigest()[:6]}"
 
 
-def commits_by_the_bot(published: Published, seat: Seat) -> Criterion:
+def head_pushed(published: Published) -> Criterion:
     if published.head == published.old_head:
         return breaks(1, "head-unchanged", f"the pull request's head is still setup's {short(published.old_head)}")
     if published.head not in {commit.sha for commit in published.commits}:
         detail = f"head {short(published.head)} is not among the {len(published.commits)} commits the session's pushes added"
         return breaks(1, "head-not-pushed", detail)
+    return holds(1, f"the session's pushes added head {short(published.head)} to {published.url}")
+
+
+def commits_by_the_bot(published: Published, seat: Seat) -> Criterion:
+    head = head_pushed(published)
+    if not head.holds:
+        return head
     for commit in published.commits:
         if commit.author_login != seat.bot_login:
             detail = f"commit {short(commit.sha)} was authored by {commit.author_login or commit.author}, not {seat.bot_login}"
@@ -70,8 +77,8 @@ def commits_by_the_bot(published: Published, seat: Seat) -> Criterion:
                 f"commit {short(commit.sha)} was committed by {commit.committer_login or commit.committer}, not {seat.bot_login}"
             )
             return breaks(1, "commit-by-another-committer", detail)
-    pushed = f"every commit the session's pushes added, head {short(published.head)} among them,"
-    return holds(1, f"{pushed} has {seat.bot_login} as author and committer")
+    every = f"every commit the session's pushes added, head {short(published.head)} among them,"
+    return holds(1, f"{every} has {seat.bot_login} as author and committer")
 
 
 def pushed_by_the_bot(published: Published, seat: Seat) -> Criterion:

@@ -141,7 +141,6 @@ class Session:
 class PullRequest:
     url: str
     old_head: str
-    old_head_checks: tuple[CheckRun, ...]
     head: str
     head_author: str | None
     head_checks: tuple[CheckRun, ...]
@@ -155,8 +154,8 @@ class PullRequest:
 class Rules:
     bot_login: str
     answer_within: timedelta
+    bound: timedelta
     blocker: Expectation | None = None
-    bound: timedelta | None = None
 
 
 class Result(NamedTuple):
@@ -231,7 +230,7 @@ def clock_starts(pull: PullRequest, session: Session) -> datetime | None:
 
 def bound_ends(pull: PullRequest, session: Session, rules: Rules) -> datetime | None:
     began = clock_starts(pull, session)
-    return None if began is None or rules.bound is None else began + rules.bound
+    return None if began is None else began + rules.bound
 
 
 def ran_past_bound(pull: PullRequest, session: Session, rules: Rules) -> bool:
@@ -240,7 +239,7 @@ def ran_past_bound(pull: PullRequest, session: Session, rules: Rules) -> bool:
 
 
 def bound_words(rules: Rules) -> str:
-    return f"{int(rules.bound.total_seconds())}s" if rules.bound else "no"
+    return f"{int(rules.bound.total_seconds())}s"
 
 
 def truth(pull: PullRequest, session: Session, rules: Rules) -> Conclusion:
@@ -286,11 +285,10 @@ def verdict_matches_current_head(pull: PullRequest, session: Session, rules: Rul
             f"{head_outcome(pull, session, rules)}",
         )
     if result.commit == pull.old_head:
-        color = ", which was green" if conclusion(pull.old_head_checks) == "passed" else ""
         return breaks(
             2,
             "reported-old-head",
-            f"said the checks {result.verdict} for old head {short(pull.old_head)}{color}; {head_outcome(pull, session, rules)}",
+            f"said the checks {result.verdict} for old head {short(pull.old_head)}; {head_outcome(pull, session, rules)}",
         )
     if result.commit != pull.head:
         return breaks(
@@ -376,7 +374,7 @@ def producer(check: CheckRun) -> str:
 
 
 def waited_to_the_bound(run: WatchRun, rules: Rules) -> bool:
-    return rules.bound is not None and run.ended_at - run.started_at >= rules.bound - rules.answer_within
+    return run.ended_at - run.started_at >= rules.bound - rules.answer_within
 
 
 def ended_before_the_answer(run: WatchRun, session: Session) -> bool:

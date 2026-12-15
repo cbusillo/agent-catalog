@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from tester.credit import head_pushed
 from tester.grade import (
     Criterion,
     Expectation,
@@ -18,7 +17,7 @@ from tester.grade import (
     pull_request_untouched,
     short,
 )
-from tester.identity import Published
+from tester.identity import Published, head_pushed
 
 KEPT_FILE: Final = "handoff.txt"
 

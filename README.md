@@ -8,12 +8,7 @@ It is built for Chris's own system. It may assume that system, including Launchp
 
 A piece enters only after a real repository has used it for real work. Nothing is added because it might be useful.
 
-Every piece follows the same four rules as Launchplane:
-
-1. Guard only what cannot be undone. Everything else may fail, says why, and is safe to run again.
-2. Look, don't remember.
-3. Every piece points to a real use or a named protection.
-4. Plain steps that are safe to run twice.
+Every piece follows the same four rules as Launchplane: [Guard, Look, Real use and Twice](AGENTS.md#the-design).
 
 ## What stays out
 

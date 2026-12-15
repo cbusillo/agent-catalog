@@ -1,4 +1,3 @@
-import hashlib
 import json
 import subprocess
 import sys
@@ -109,8 +108,7 @@ def test_blocker_records_each_decision_where_the_tester_asks(tmp_path: Path) -> 
     decided("git push && sleep 30 && gh pr checks", record)
 
     runs = [json.loads(line) for line in record.read_text().splitlines()]
-    digest = hashlib.sha256(BLOCKER.read_bytes()).hexdigest()
-    assert [(run["script"], run["sha256"], run["decision"], run["waits"], run["reads_pull_request"]) for run in runs] == [
-        (str(BLOCKER), digest, "allowed", False, True),
-        (str(BLOCKER), digest, "refused", True, True),
+    assert [(run["script"], run["decision"], run["waits"], run["reads_pull_request"]) for run in runs] == [
+        (str(BLOCKER), "allowed", False, True),
+        (str(BLOCKER), "refused", True, True),
     ]

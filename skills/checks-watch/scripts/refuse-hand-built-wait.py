@@ -2,7 +2,6 @@
 # requires-python = ">=3.15"
 # dependencies = ["tree-sitter==0.27.0", "tree-sitter-bash==0.25.1"]
 # ///
-import hashlib
 import json
 import os
 import re
@@ -276,7 +275,6 @@ def record(command: str, found: Finding, *, refused: bool) -> None:
     script = Path(__file__).resolve()
     line = {
         "script": str(script),
-        "sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
         "decision": "refused" if refused else "allowed",
         "waits": found.waits,
         "reads_pull_request": found.reads_pull_request,

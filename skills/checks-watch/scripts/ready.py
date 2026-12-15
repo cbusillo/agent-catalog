@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -70,23 +69,8 @@ def gh(*arguments: str, timeout: float, stdin: str | None = None) -> str:
 
 
 def watch_for(options: argparse.Namespace) -> Watch:
-    bound, interval = checks_watch.seconds_in(options.timeout), checks_watch.seconds_in(options.interval)
-    if bound is None or interval is None:
-        message = (
-            f"--timeout and --interval take durations up to 24h such as 300, 5m or 1h, not {options.timeout} and {options.interval}"
-        )
-        raise UnknownError(message)
-    settings = argparse.Namespace(
-        pull=options.pull,
-        repo=options.repo,
-        timeout=options.timeout,
-        interval=interval,
-        bound=bound,
-        fail_fast=False,
-        required=False,
-        watch=False,
-    )
-    return Watch(settings, time.monotonic() + bound)
+    settings = checks_watch.with_durations(argparse.Namespace(**vars(options), fail_fast=False, required=False, watch=False))
+    return Watch(settings, time.monotonic() + settings.bound)
 
 
 def failed_checks(watch: Watch) -> tuple[str, ...]:
@@ -336,7 +320,6 @@ def record(outcome: Outcome, started_at: datetime) -> None:
     script = Path(__file__).resolve()
     line = {
         "script": str(script),
-        "sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
         "decision": outcome.decision,
         "head": outcome.head,
         "pull_request": outcome.pull_request,
@@ -358,10 +341,7 @@ def parsed_options() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="ready.py", description="Wait for a pull request's checks, then hand its head off as ready to merge."
     )
-    parser.add_argument("pull", nargs="?", help="a pull request number, URL or branch, as gh pr view takes it")
-    parser.add_argument("-R", "--repo", help="[HOST/]OWNER/REPO")
-    parser.add_argument("-i", "--interval", default="10", help="seconds between the watch's reads (default 10)")
-    parser.add_argument("--timeout", default="30m", help="how long the watch may wait, such as 300, 5m or 1h (default 30m)")
+    checks_watch.add_pull_request_arguments(parser, "pr view")
     return parser.parse_args()
 
 

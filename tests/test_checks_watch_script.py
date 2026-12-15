@@ -1,5 +1,4 @@
 import argparse
-import hashlib
 import json
 import re
 import subprocess
@@ -110,9 +109,6 @@ elif "/branches/" in path:
     answer = scenario.get("branch", {"protected": False})
 elif "/pulls/" in path:
     answer = {"head": {"sha": head}, "base": {"ref": phase.get("base", "main")}}
-elif "/jobs" in path:
-    run_id = path.split("/actions/runs/")[1].split("/")[0]
-    answer = [{"jobs": [{"name": name} for name in phase.get("jobs", {}).get(run_id, [])]}]
 elif "/git/ref/heads/" in path:
     answer = {"object": {"sha": phase.get("tip", head)}}
 elif "/check-runs" in path:
@@ -468,7 +464,6 @@ def test_required_ignores_optional_workflows_and_statuses_still_pending(tmp_path
         "runs": {NEW: GREEN},
         "statuses": {NEW: optional_status},
         "workflows": [workflow_page(("nightly", "queued"))],
-        "jobs": {"nightly": ["nightly-build"]},
     }
 
     status, out, _ = watched(tmp_path, phases(state, branch={"protected": True, "protection": protection}), "--required", "-i", "1")
@@ -533,7 +528,6 @@ def test_watch_records_its_own_completed_run_where_the_tester_asks(tmp_path: Pat
     moments = [datetime.fromisoformat(runs[0].pop(moment)) for moment in ("started_at", "ended_at")]
     expected = {
         "script": str(WATCH),
-        "sha256": hashlib.sha256(WATCH.read_bytes()).hexdigest(),
         "pull_request": PULL["url"],
         "head": NEW,
         "exit_status": 1,
@@ -574,16 +568,12 @@ def test_base_branch_and_its_requirements_are_read_again_during_the_wait(
     assert f"Required checks have not started on {NEW}: deploy." in out
 
 
-@pytest.mark.parametrize(
-    "jobs", [["slow"], [], ["fast"]], ids=["required-job-listed", "no-job-listed", "required-job-not-listed-yet"]
-)
-def test_required_waits_for_a_rerun_of_the_workflow_that_produced_a_required_check(tmp_path: Path, jobs: list[str]) -> None:
+def test_required_waits_for_a_rerun_of_the_workflow_that_produced_a_required_check(tmp_path: Path) -> None:
     protection = {"required_status_checks": {"enforcement_level": "everyone", "contexts": ["slow"]}}
     state: dict[str, object] = {
         "shown": NEW,
         "runs": {NEW: [in_suite(run("fast"), 7), in_suite(run("slow", job=12), 7)]},
         "workflows": [workflow_page(("checks", "in_progress"), suite=7)],
-        "jobs": {"checks": jobs},
     }
 
     status, out = watched_until_the_answers_run_out(

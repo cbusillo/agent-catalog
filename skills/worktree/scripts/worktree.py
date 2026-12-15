@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import argparse
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -473,7 +472,6 @@ def record(outcome: Outcome) -> None:
     script = Path(__file__).resolve()
     line = {
         "script": str(script),
-        "sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
         "action": outcome.action,
         "decision": outcome.decision,
         "path": str(outcome.path),

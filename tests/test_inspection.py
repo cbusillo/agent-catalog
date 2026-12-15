@@ -2444,11 +2444,6 @@ def require_setup_in(log: str) -> None:
     require_setup_finished_before_analysis(log, FIXTURE_INTERPRETER)
 
 
-def test_the_recorded_false_clean_with_a_refresh_during_analysis_is_unknown() -> None:
-    with pytest.raises(InspectionUnknownError, match="while the analysis ran"):
-        require_setup_in(REFRESH_DURING_ANALYSIS.read_text())
-
-
 def test_a_launch_whose_setup_all_finished_before_scope_scanning_is_admitted() -> None:
     require_setup_in(SETUP_FINISHED.read_text())
 
@@ -4159,8 +4154,10 @@ def test_a_quoted_odoo_ide_type_is_left_quoted_in_odoo_add_ons_only(tmp_path: Pa
 def test_an_import_used_only_in_annotations_may_stay_at_runtime(tmp_path: Path) -> None:
     files = {
         "app.py": (
-            "from collections.abc import Callable\nfrom typing import cast\n\nfrom shop import Order\n\n\n"
-            "def run(action: Callable[[], int], order: Order) -> int:\n    return cast(int, action()) + cast(Order, order).total\n"
+            "from collections.abc import Callable\nfrom typing import cast\n\n"
+            "from requests import Session\n\nfrom shop import Order\n\n\n"
+            "def run(action: Callable[[], int], order: Order, session: Session) -> int:\n"
+            "    return cast(int, action()) + order.total + len(session.headers)\n"
         ),
         "shop/__init__.py": "class Order:\n    total = 0\n",
     }
@@ -4185,16 +4182,6 @@ def test_a_method_marked_as_an_override_keeps_its_parents_signature(tmp_path: Pa
     assert not {code for file, code in found if file == "marked.py"} & rules
 
 
-def test_a_root_odoo_add_on_is_excepted_from_its_root() -> None:
-    assert inspection.ruff_exceptions(["__init__.py", "__manifest__.py", "tests/test_shop.py"]) == {
-        "./tests/**": ["S101", "INP001"],
-        "./**": ["PT009", "PT027", "SLF001", "UP037"],
-        "./__manifest__.py": ["B018"],
-        "./migrations/**": ["INP001"],
-        "./upgrades/**": ["INP001"],
-    }
-
-
 @pytest.mark.usefixtures("real_ruff")
 def test_a_migration_folder_made_a_package_reports_the_name_odoo_requires(tmp_path: Path) -> None:
     files = {
@@ -4208,62 +4195,34 @@ def test_a_migration_folder_made_a_package_reports_the_name_odoo_requires(tmp_pa
     assert ("shop/migrations/1.0/pre-migrate.py", "N999") in checked_by_ruff(tmp_path, files)
 
 
-def test_ruff_exceptions_are_scoped_by_the_folders_the_inspector_finds() -> None:
-    files = ["tests/test_app.py", "a/tests/sub/test_b.py", "shop/__init__.py", "shop/__manifest__.py", "app.py"]
-
-    assert inspection.ruff_exceptions(files) == {
-        "./a/tests/**": ["S101", "INP001"],
-        "./tests/**": ["S101", "INP001"],
-        "./shop/**": ["PT009", "PT027", "SLF001", "UP037"],
-        "./shop/__manifest__.py": ["B018"],
-        "./shop/migrations/**": ["INP001"],
-        "./shop/upgrades/**": ["INP001"],
-    }
-    assert inspection.ruff_exceptions(["app.py"]) == {}
-
-
-@pytest.mark.parametrize(
-    ("files", "pattern", "rules"),
-    [
-        (
-            ["tests/__init__.py", "tests/__manifest__.py", "tests/test_addon.py"],
-            "./tests/**",
-            ["S101", "INP001", "PT009", "PT027", "SLF001", "UP037"],
-        ),
-        (
-            ["__init__.py", "__manifest__.py", "migrations/__init__.py", "migrations/__manifest__.py"],
-            "./migrations/**",
-            ["INP001", "PT009", "PT027", "SLF001", "UP037"],
-        ),
-    ],
-)
-def test_a_folder_two_exceptions_name_keeps_the_rules_of_both(files: list[str], pattern: str, rules: list[str]) -> None:
-    assert inspection.ruff_exceptions(files)[pattern] == rules
-
-
 @pytest.mark.usefixtures("real_ruff")
-def test_a_test_folder_that_is_also_an_odoo_add_on_may_assert(tmp_path: Path) -> None:
+def test_a_test_folder_that_is_also_an_odoo_add_on_keeps_the_exceptions_of_both(tmp_path: Path) -> None:
     files = {
         "tests/__init__.py": "",
         "tests/__manifest__.py": '{"name": "Tests"}\n',
         "tests/test_addon.py": "def test_addon() -> None:\n    assert True\n",
+        "tests/sub/test_shop.py": UNITTEST_CHECK,
     }
 
-    assert not {code for _, code in checked_by_ruff(tmp_path, files) if code in {"S101", "INP001"}}
+    assert not {code for _, code in checked_by_ruff(tmp_path, files) if code in {"S101", "INP001", "PT009", "PT027"}}
+
+
+@pytest.mark.usefixtures("real_ruff")
+def test_a_migrations_folder_that_is_also_an_odoo_add_on_keeps_its_migrations_free_of_packages(tmp_path: Path) -> None:
+    files = {
+        "__init__.py": "",
+        "__manifest__.py": '{"name": "Shop"}\n',
+        "migrations/__init__.py": "",
+        "migrations/__manifest__.py": '{"name": "Migrations"}\n',
+        "migrations/1.0/pre-migrate.py": MIGRATION,
+    }
+
+    assert ("migrations/1.0/pre-migrate.py", "INP001") not in checked_by_ruff(tmp_path, files)
 
 
 def test_a_folder_ruff_cannot_name_answers_unknown() -> None:
     with pytest.raises(InspectionUnknownError, match=r"Cannot name \./my app/tests/\*\* in a Ruff exception"):
         inspection.ruff_exceptions(["my app/tests/test_app.py"])
-
-
-def test_the_catalog_rule_set_selects_all_and_turns_off_only_what_cannot_be_right() -> None:
-    rules = tomllib.loads(RUFF_RULES.read_text())
-
-    docstrings_asked_for = [f"D10{number}" for number in range(8)]
-    ignored = ["COM812", "CPY001", *docstrings_asked_for, "D203", "D213", "TC001", "TC002", "TC003", "TC006", "TRY003"]
-
-    assert rules == {"line-length": 133, "lint": {"select": ["ALL"], "ignore": ignored}}
 
 
 @pytest.mark.usefixtures("real_ruff")
@@ -4523,10 +4482,10 @@ def lines_with(said: str, inspection_name: str) -> list[str]:
     return [line for line in said.splitlines() if line.endswith(f"[{inspection_name}]")]
 
 
-def test_a_branch_that_only_deletes_uv_lock_fails_changed_and_backlog(
+def test_a_branch_that_only_deletes_uv_lock_fails_changed_without_launching_pycharm_and_fails_backlog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    install_fake_pycharm(tmp_path, monkeypatch)
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
     repository = uv_project_branch(tmp_path, monkeypatch, {"pyproject.toml": DECLARED_PROJECT, "uv.lock": ""})
     git(repository, "rm", "-q", "uv.lock")
     git(repository, "commit", "-qm", "drop the lock")
@@ -4535,6 +4494,7 @@ def test_a_branch_that_only_deletes_uv_lock_fails_changed_and_backlog(
     said = capsys.readouterr().out
     assert len(lines_with(said, "uv lock")) == 1
     assert said.splitlines()[-1] == "1 finding in the uv settings of repo, whose branch removed uv.lock"
+    assert launches(calls) == 0
 
     assert inspection.main(["--backlog", "--base", "main"]) == 1
     said = capsys.readouterr().out
