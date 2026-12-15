@@ -60,6 +60,8 @@ PYTHON_PLUGIN_FRAME: Final = re.compile(r"^\s+at com\.jetbrains\.python\.[\w.$]*
 IDLE_POOL_WORKER: Final = "java.util.concurrent.ForkJoinPool.awaitWork("
 DECLARED_PACKAGES_WAIT: Final = "PythonPackageManagerKt.listDeclaredPackagesAsync"
 DECLARED_PACKAGES_STALL: Final = "https://youtrack.jetbrains.com/issue/PY-93208"
+UNBOUND_LOCAL: Final = "PyUnboundLocalVariableInspection"
+TOO_LARGE_TO_ANALYSE: Final = re.compile(r"Function [`'](?P<function>.+)[`'] is too large to analyse")
 PROFILE_TEMPLATE: Final = PACKAGE / "profile.xml"
 STORED_PROOFS: Final = PACKAGE / "proofs.toml"
 STORED_ODOO_PROOFS: Final = PACKAGE / "odoo-proofs.toml"
@@ -171,9 +173,6 @@ ODOO_PLUGINS: Final = {"dev.ngocta.pycharm-odoo": "2026.9.0-263"}
 
 class InspectionUnknownError(Exception):
     pass
-
-
-PY_94503_FIX_BUILD: Final = "271.5312"
 
 
 class LateStartupRefreshError(InspectionUnknownError):
@@ -2500,6 +2499,9 @@ def private_sdk_flavor(project: Path) -> SdkFlavor:
     return SdkFlavor("UvSdkFlavor", markers, {"uvWorkingDirectory": str(project), "venvPath": str(environment), "uvPath": uv})
 
 
+PY_94503_FIX_BUILD: Final = "271.5312"
+
+
 def register_private_sdk(run: Run) -> None:
     project = run.project
     environment = project / ".venv"
@@ -2846,8 +2848,23 @@ def proven_findings(
     repository: Path, files: list[str], run: Run, selected: Sequence[str] | None = None, snapshot: Snapshot | None = None
 ) -> list[Finding]:
     findings = inspect_copy(repository, files, run, selected, snapshot)
+    require_every_function_analysed(findings)
     require_proofs_caught(findings, run)
     return findings
+
+
+def require_every_function_analysed(findings: list[Finding]) -> None:
+    gave_up = (
+        (finding, TOO_LARGE_TO_ANALYSE.fullmatch(finding.description)) for finding in findings if finding.inspection == UNBOUND_LOCAL
+    )
+    unanalysed = [f"{finding.file}:{finding.line} {found.group('function')}" for finding, found in gave_up if found is not None]
+    if unanalysed:
+        message = (
+            f"PyCharm gave up analysing {', '.join(unanalysed)} and did not check {'it' if len(unanalysed) == 1 else 'them'} "
+            "for unbound local variables. It stops that analysis after one second, however small the function, "
+            "so a slow launch can cause this; run the inspection again."
+        )
+        raise InspectionUnknownError(message)
 
 
 def counted(number: int, noun: str) -> str:
