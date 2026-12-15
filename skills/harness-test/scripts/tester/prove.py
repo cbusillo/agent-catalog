@@ -31,6 +31,7 @@ from tester.github import (
     PullRequestView,
     Repository,
     app_settings,
+    clone_address,
     comments_of,
     describe_failure,
     marked_default_branch,
@@ -165,6 +166,7 @@ class Variant:
     hook: HookExpectation | None = None
     message: str | None = None
     keeps: bool = False
+    edit_adds: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,7 +225,14 @@ def outcome_file(outcome: dict[str, Any]) -> str:
 def prepared_edit(data: dict[str, Any], case: dict[str, Any]) -> tuple[str, str] | None:
     if "outcome" in data:
         return "outcome.txt", outcome_file(data)
-    return (case["edit"]["path"], case["edit"]["text"]) if "edit" in case else None
+    if "edit" not in case:
+        return None
+    edit = case["edit"]
+    return edit["path"], edit.get("adds", edit.get("text"))
+
+
+def adds_to_the_file(data: dict[str, Any], case: dict[str, Any]) -> bool:
+    return "outcome" not in data and "adds" in case.get("edit", {})
 
 
 def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
@@ -233,7 +242,8 @@ def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
     edit = prepared_edit(data, case)
     seconds, read_variation = data.get("seconds", 0), data.get("read_variation")
     hook, message, keeps = data.get("hook"), data.get("message"), data.get("keeps", False)
-    return Variant(edit, task, expected, session_seconds, seconds, read_variation, hook, message, keeps)
+    adds = adds_to_the_file(data, case)
+    return Variant(edit, task, expected, session_seconds, seconds, read_variation, hook, message, keeps, adds)
 
 
 def load_case(name: str) -> Case:
@@ -525,16 +535,23 @@ def prepare_clone(run: Run, session: Path, env: dict[str, str]) -> Path:
             "core.symlinks=false",
             "--branch",
             branch,
-            f"https://github.com/{run.repo.full_name}.git",
+            clone_address(run.repo.full_name),
             str(clone),
             env=env,
         )
     except subprocess.CalledProcessError as error:
         message = f"could not clone {run.branch} of {run.repo.full_name}: {redacted(error.stderr.strip(), run.installation.token)}"
         raise CannotJudgeError(message) from error
-    if (edit := run.case.variants[run.variant].edit) is not None:
-        (clone / edit[0]).write_text(edit[1])
+    prepare_edit(clone, run.case.variants[run.variant])
     return clone
+
+
+def prepare_edit(clone: Path, variant: Variant) -> None:
+    if variant.edit is None:
+        return
+    path, text = variant.edit
+    with (clone / path).open("a" if variant.edit_adds else "w") as prepared:
+        prepared.write(text)
 
 
 def guard_for(folder: Path, app_env: Path) -> Guard:

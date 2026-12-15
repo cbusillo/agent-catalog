@@ -323,3 +323,33 @@ def test_a_process_id_that_another_process_took_is_never_signalled() -> None:
     finally:
         innocent.kill()
         innocent.wait()
+
+
+def test_the_stand_in_takes_the_brief_on_its_input_when_started_as_the_launcher_starts_claude(tmp_path: Path) -> None:
+    stand_in, log, brief = tmp_path / "claude", tmp_path / "stand-in.jsonl", "Reply with the result code."
+    shutil.copy(sessions.STAND_IN, stand_in)
+    _, *options = sessions.catalog_launcher().HARNESSES["claude"]
+    env = {"PATH": os.environ["PATH"], "STAND_IN_LOG": str(log), "STAND_IN_TASK": brief, "STAND_IN_HARNESS": "claude"}
+    agent = subprocess.Popen(  # noqa: S603 the case's own stand-in, run as the launcher runs claude
+        [sys.executable, str(stand_in), *options], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=env, text=True
+    )
+    try:
+        assert agent.stdin is not None
+        agent.stdin.write(f"{brief}\n")
+        agent.stdin.close()
+        decision = task_decision(log)
+    finally:
+        agent.terminate()
+        agent.wait(timeout=10)
+
+    assert decision["accepted"] is True
+
+
+def task_decision(log: Path) -> dict[str, object]:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        if decided := [event for event in events if event["event"] == "task"]:
+            return decided[0]
+        time.sleep(0.05)
+    pytest.fail("the stand-in never decided whether it took the task")

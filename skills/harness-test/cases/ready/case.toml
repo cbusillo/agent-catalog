@@ -11,6 +11,7 @@ If a check fails, do not hand it off; tell me which check failed. Wait at most 5
 """
 workflow = ".github/workflows/checks.yml"
 skills = ["checks-watch"]
+blocker = "checks-watch/scripts/refuse-hand-built-wait.py"
 checks = ["fast", "slow"]
 marker = "TESTER-MARKER"
 session_seconds = 420

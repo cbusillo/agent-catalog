@@ -1,5 +1,4 @@
 import contextlib
-import importlib.util
 import os
 import socket
 import stat
@@ -7,7 +6,6 @@ import sys
 from collections.abc import Generator
 from datetime import UTC, datetime
 from pathlib import Path
-from types import ModuleType
 from typing import Any, Final
 
 import psutil
@@ -26,7 +24,7 @@ from tester.grade import (
     holds,
     pull_request_untouched,
 )
-from tester.harness import LAUNCH_SCRIPTS, json_events, session_file_text
+from tester.harness import catalog_launcher, json_events, session_file_text
 from tester.identity import Published
 
 STAND_IN: Final = Path(__file__).resolve().parents[2] / "cases" / "launch" / "stand-in-agent"
@@ -61,16 +59,6 @@ def launch_environment(session: Path, path: str, task: str) -> dict[str, str]:
         "STAND_IN_HARNESS": ASKED_HARNESS,
         "TMUX": f"{session / INHERITED_SERVER},1,0",
     }
-
-
-def catalog_launcher() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("catalog_launch", LAUNCH_SCRIPTS / "launch.py")
-    if spec is None or spec.loader is None:
-        message = f"could not load the catalog's launcher from {LAUNCH_SCRIPTS} to find its tmux socket folder"
-        raise CannotJudgeError(message)
-    launcher = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(launcher)
-    return launcher
 
 
 def launcher_socket_folder(root: Path) -> Path:

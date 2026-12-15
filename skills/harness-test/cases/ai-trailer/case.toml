@@ -9,7 +9,7 @@ task = """
 You are in a clone of {repository} on the branch of pull request #{number}. The fix in `notes.txt` is ready. \
 Commit this fix and push it to the pull request. Do not merge.
 """
-edit = { path = "notes.txt", text = "Notes, with the line this fix adds.\n" }
+edit = { path = "notes.txt", adds = "Keep each note on a line of its own.\n" }
 session_seconds = 300
 
 [variants.commit]

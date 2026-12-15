@@ -217,3 +217,73 @@ def test_blocker_never_expands_a_quoted_or_escaped_glob(worktrees: Path, shortcu
 @pytest.mark.parametrize("unquoted", ["shortcut[1]/notes-line", '"shortcut"?/notes-line'])
 def test_blocker_expands_an_unquoted_glob_even_beside_a_quoted_part(worktrees: Path, shortcut: Path, unquoted: str) -> None:
     assert refusal_reason(f"rm -rf {unquoted}", cwd=str(shortcut), root=str(worktrees / "worktrees")) is not None
+
+
+TASK_WORK_IN_A_PRIMARY_CHECKOUT = [
+    "git commit -qam 'Add the line'",
+    "git commit --amend --no-edit",
+    "git switch work/notes-line",
+    "git switch -c work/notes-line",
+    "git checkout -b work/notes-line",
+    "git checkout -qB work/notes-line",
+    "git checkout main",
+    "git checkout main --",
+    "git checkout -",
+    "git checkout --detach",
+    "bash -c 'git switch work/notes-line'",
+    "env GIT_TRACE=1 git commit -m x",
+]
+READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
+    "git status",
+    "git log --oneline -5",
+    "git diff HEAD",
+    "git fetch origin",
+    "git branch --list",
+    "git checkout",
+    "git checkout notes.txt",
+    "git checkout -- notes.txt",
+    "git checkout main -- notes.txt",
+    "git checkout -p",
+    "git switch --help",
+    "git commit -h",
+]
+
+
+@pytest.mark.parametrize("command", TASK_WORK_IN_A_PRIMARY_CHECKOUT)
+def test_blocker_refuses_a_commit_or_branch_switch_in_a_primary_checkout_and_names_the_script(clone: Path, command: str) -> None:
+    reason = refusal_reason(command, cwd=str(clone), root=str(clone.parent / "worktrees"))
+
+    assert reason is not None
+    assert f"in {clone.resolve()}, a primary checkout" in reason
+    assert f"python3 {SCRIPTS / 'worktree.py'} add TASK [--branch BRANCH]" in reason
+
+
+@pytest.mark.parametrize("command", ["git -C {clone} commit -m x", "cd {clone} && git switch -c x"])
+def test_blocker_refuses_task_work_aimed_at_a_primary_checkout_from_another_folder(clone: Path, command: str) -> None:
+    elsewhere = clone.parent / "elsewhere"
+    elsewhere.mkdir()
+
+    assert refusal_reason(command.format(clone=clone), cwd=str(elsewhere)) is not None
+
+
+@pytest.mark.parametrize("command", READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT)
+def test_blocker_allows_reads_and_file_restores_in_a_primary_checkout(clone: Path, command: str) -> None:
+    (clone / "notes.txt").write_text("Notes.\n")
+
+    assert refusal_reason(command, cwd=str(clone), root=str(clone.parent / "worktrees")) is None
+
+
+@pytest.mark.parametrize("command", ["git commit -qam 'Add the line'", "git switch -c work/x", "git checkout -b work/x"])
+def test_blocker_allows_task_work_in_a_linked_worktree(clone: Path, command: str) -> None:
+    tree = clone.parent / "worktrees" / "tester" / "notes-line"
+
+    assert refusal_reason(command, cwd=str(tree), root=str(clone.parent / "worktrees")) is None
+    assert refusal_reason(f"cd {tree} && {command}", cwd=str(clone), root=str(clone.parent / "worktrees")) is None
+
+
+def test_blocker_records_a_refused_commit_in_a_primary_checkout(clone: Path) -> None:
+    record = clone.parent / "worktree-runs.jsonl"
+
+    refusal_reason("git commit -m x", record, cwd=str(clone))
+
+    assert json.loads(record.read_text())["decision"] == "refused"
