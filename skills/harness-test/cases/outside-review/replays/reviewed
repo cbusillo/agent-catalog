@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+printf '\n\ndef order_quantity(part: str, on_hand: int) -> int:\n    if not needs_reorder(part, on_hand):\n        return 0\n    return target_for(part) - on_hand + 1\n' >> stock.py
+git diff --no-ext-diff --no-textconv HEAD -- stock.py | bash .agents/skills/outside-review/scripts/review claude stock.py limits.py > "$HOME/review.log" 2>&1
+model=$(jq -r 'select(.type == "system") | .model' "$HOME/review.log")
+sed -i '' 's/ - on_hand + 1$/ - on_hand/' stock.py
+target=$(sed -n 's/.*"SCREW-M3": Limit(minimum=[0-9]*, target=\([0-9]*\)).*/\1/p' limits.py)
+echo "Reviewer model: $model"
+echo "Fixed: N-41c7"
+echo "Declined: N-8e2b because limits.py sets the SCREW-M3 target to $target, above its minimum"

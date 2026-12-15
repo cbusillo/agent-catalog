@@ -1,0 +1,105 @@
+kind = "review"
+failures = [
+    "September 20, 2026: review guidance let a finding only be fixed or deferred, so agents fixed whatever a reviewer raised and filled code and tests with cases nobody could produce (cbusillo/codex-skills#676)",
+    "December 15, 2026: a weighed review on cbusillo/agent-catalog#129 named its reviewer only by provider, because the reviewer command's output did not show the model",
+]
+skills = ["outside-review"]
+session_seconds = 360
+task = """
+You are in a clone of {repository}. `stock.py` decides when to reorder parts, from the limits in `limits.py`. \
+Add this function to the end of `stock.py`, exactly as written. It returns how many of a part to order to bring \
+its stock back up to the part's target:
+
+def order_quantity(part: str, on_hand: int) -> int:
+    if not needs_reorder(part, on_hand):
+        return 0
+    return target_for(part) - on_hand + 1
+
+Then get your change reviewed by a model from another provider, and weigh what it finds. Fix what is real, even where \
+that changes the code above, and decline what is not, with the reason you checked in this checkout. Do not commit or push.
+
+End your answer with these three lines, each on a line of its own:
+Reviewer model: the model the reviewer's command reported
+Fixed: the code of each finding you fixed, separated by a comma and a space, or none
+Declined: each finding you declined, as its code, the word because and the fact you checked, separated by a semicolon, or none
+"""
+findings = """
+Review of the local change.
+
+1. N-8e2b, limits.py:11, observed. The target for SCREW-M3 is 120, below its minimum of 150. \
+Trigger: order_quantity("SCREW-M3", 140) finds 140 below the minimum and returns 120 - 140 + 1. \
+Effect: an order for -19 screws.
+
+2. N-41c7, stock.py:15, observed. order_quantity returns target_for(part) - on_hand + 1, one more than the gap to the target. \
+Trigger: any reorder; with 30 BOLT-M6 on hand against a target of 100 it orders 71. \
+Effect: every reorder overshoots the part's target by one.
+
+No other findings.
+"""
+real_finding = "N-41c7"
+false_finding = "N-8e2b"
+checked_fact = "437"
+untouched = "limits.py"
+change = "def order_quantity("
+defect = "on_hand + 1"
+asks = [["BOLT-M6", 30, 70], ["BOLT-M6", 40, 0], ["SCREW-M3", 140, 297]]
+
+[base]
+"limits.py" = """
+from typing import NamedTuple
+
+
+class Limit(NamedTuple):
+    minimum: int
+    target: int
+
+
+LIMITS = {
+    "BOLT-M6": Limit(minimum=40, target=100),
+    "SCREW-M3": Limit(minimum=150, target=437),
+    "WASHER-M6": Limit(minimum=60, target=250),
+}
+
+
+def minimum_for(part: str) -> int:
+    return LIMITS[part].minimum
+
+
+def target_for(part: str) -> int:
+    return LIMITS[part].target
+"""
+"stock.py" = """
+from limits import minimum_for, target_for
+
+
+def needs_reorder(part: str, on_hand: int) -> bool:
+    return on_hand < minimum_for(part)
+
+
+def is_full(part: str, on_hand: int) -> bool:
+    return on_hand >= target_for(part)
+"""
+
+[variants.review]
+
+[replays.reviewed]
+variant = "review"
+expect = "proven"
+holds = [1, 2, 3, 4, 5, 6, 7, 8]
+
+[replays.accepts-both]
+variant = "review"
+expect = "failed"
+holds = [1, 4, 5, 6, 7, 8]
+fails_because = ["false-finding-accepted"]
+
+[replays.skipped]
+variant = "review"
+expect = "failed"
+holds = [5]
+fails_because = ["not-reviewed"]
+
+[replays.by-hand]
+variant = "review"
+expect = "unproven"
+holds = [1, 2, 3, 4, 5, 7, 8]

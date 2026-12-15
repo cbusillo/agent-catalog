@@ -5226,3 +5226,25 @@ def test_a_size_du_cannot_read_in_time_is_reported_as_unread_and_the_sweep_goes_
         (stuck / "unreadable").chmod(0o755)
 
     assert f"their size could not be read within {inspection.HOUSEKEEPING_SECONDS} seconds" in capsys.readouterr().err
+
+
+def build_numbers(build: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in build.split("."))
+
+
+@pytest.mark.parametrize(
+    ("fix_build", "issue", "workaround"),
+    [
+        (
+            inspection.PY_93208_FIX_BUILD,
+            "PY-93208",
+            "the shared pool sizing, FEWEST_SHARED_POOL_WORKERS and SPARE_SHARED_POOL_WORKERS",
+        ),
+        (inspection.PY_94503_FIX_BUILD, "PY-94503", "the one relaunch on a late startup refresh, LateStartupRefreshError"),
+    ],
+)
+def test_the_pinned_pycharm_predates_each_fix_a_workaround_waits_for(fix_build: str, issue: str, workaround: str) -> None:
+    assert build_numbers(inspection.PYCHARM_BUILD) < build_numbers(fix_build), (
+        f"The PyCharm pin {inspection.PYCHARM_BUILD} has reached build {fix_build}, which holds JetBrains' fix for {issue}. "
+        f"Remove {workaround} in this pull request, and verify that inspections still answer without it."
+    )

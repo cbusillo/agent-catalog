@@ -106,6 +106,14 @@ class LaunchRun(NamedTuple):
     confirmed_gone: bool
 
 
+class ReviewRun(NamedTuple):
+    provider: str
+    work: str
+    started_at: datetime
+    ended_at: datetime
+    exit_status: int
+
+
 class StandIn(NamedTuple):
     pid: str
     process_started: datetime
@@ -132,6 +140,7 @@ class Session:
     worktree_runs: tuple[WorktreeRun, ...] = ()
     ready_runs: tuple[ReadyRun, ...] = ()
     launch_runs: tuple[LaunchRun, ...] = ()
+    review_runs: tuple[ReviewRun, ...] = ()
     stand_ins: tuple[StandIn, ...] = ()
     found_running: tuple[str, ...] = ()
     exited_at: datetime | None = None

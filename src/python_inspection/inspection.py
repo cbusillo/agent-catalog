@@ -47,7 +47,8 @@ INSPECTOR_TIMEOUT_SECONDS: Final = 900
 INSPECTOR_MAX_HEAP: Final = "6g"
 # PY-93208: inspections waiting for the declared packages can hold every worker of PyCharm's shared pool, the one that would
 # finish the wait. More workers than Python files in flight keep one free, and each worker beyond that costs processor time.
-# Remove these when the pin moves to a build with JetBrains' fix (merged for build 271.4559).
+# Remove these when the pin reaches the build with JetBrains' fix.
+PY_93208_FIX_BUILD: Final = "271.4559"
 FEWEST_SHARED_POOL_WORKERS: Final = 64
 SPARE_SHARED_POOL_WORKERS: Final = 24
 THREAD_DUMP: Final = PYCHARM / "Contents" / "jbr" / "Contents" / "Home" / "bin" / "jstack"
@@ -170,6 +171,9 @@ ODOO_PLUGINS: Final = {"dev.ngocta.pycharm-odoo": "2026.9.0-263"}
 
 class InspectionUnknownError(Exception):
     pass
+
+
+PY_94503_FIX_BUILD: Final = "271.5312"
 
 
 class LateStartupRefreshError(InspectionUnknownError):

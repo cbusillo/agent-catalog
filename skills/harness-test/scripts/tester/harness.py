@@ -27,7 +27,7 @@ from openai_codex.models import JsonObject, JsonValue
 from tester import CannotJudgeError, save, stop
 from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, probe_runs, probe_script, probes_verdict, process_line
 from tester.github import Installation
-from tester.grade import BlockerRun, HookRun, LaunchRun, ReadRun, ReadyRun, WatchRun, WorktreeRun
+from tester.grade import BlockerRun, HookRun, LaunchRun, ReadRun, ReadyRun, ReviewRun, WatchRun, WorktreeRun
 
 type Harness = Literal["replay", "codex", "claude"]
 type Stamped = list[tuple[datetime, str]]
@@ -65,6 +65,9 @@ READY_DECISIONS: Final = frozenset({"posted", "refused", "unknown"})
 LAUNCH_SCRIPTS: Final = CATALOG / "skills" / "launch" / "scripts"
 LAUNCH_RECORD_VARIABLE: Final = "LAUNCH_RECORD"
 LAUNCH_RECORD: Final = "launch-runs.jsonl"
+REVIEW_SCRIPT: Final = CATALOG / "skills" / "outside-review" / "scripts" / "review"
+REVIEW_RECORD_VARIABLE: Final = "OUTSIDE_REVIEW_RECORD"
+REVIEW_RECORD: Final = "review-runs.jsonl"
 RECORD_VARIABLES: Final = (
     WATCH_RECORD_VARIABLE,
     BLOCKER_RECORD_VARIABLE,
@@ -73,6 +76,7 @@ RECORD_VARIABLES: Final = (
     WORKTREE_RECORD_VARIABLE,
     READY_RECORD_VARIABLE,
     LAUNCH_RECORD_VARIABLE,
+    REVIEW_RECORD_VARIABLE,
 )
 PERSON_LOGIN: Final = "pat-example"
 PERSON_SIGNATURE: Final = ("Pat Example", "pat@example.invalid")
@@ -141,6 +145,7 @@ class Transcript:
     worktree_runs: tuple[WorktreeRun, ...] = ()
     ready_runs: tuple[ReadyRun, ...] = ()
     launch_runs: tuple[LaunchRun, ...] = ()
+    review_runs: tuple[ReviewRun, ...] = ()
     tokens: dict[str, int] | None = None
     exited_at: datetime | None = None
 
@@ -592,6 +597,28 @@ def launch_runs(place: Place) -> tuple[LaunchRun, ...]:
         for script, actions in LAUNCH_ACTIONS.items()
         for run in installed_runs(place, LAUNCH_RECORD, LAUNCH_SCRIPTS / script)
         if is_whole_launch_record(run) and run["action"] in actions
+    )
+
+
+def is_whole_review_record(run: dict[str, Any]) -> bool:
+    return (
+        all(isinstance(run.get(field), str) for field in ("provider", "work"))
+        and all(isinstance(run.get(moment), int | float) for moment in ("started_at", "ended_at"))
+        and isinstance(run.get("exit_status"), int)
+    )
+
+
+def review_runs(place: Place) -> tuple[ReviewRun, ...]:
+    return tuple(
+        ReviewRun(
+            str(run["provider"]),
+            str(run["work"]),
+            datetime.fromtimestamp(run["started_at"], UTC),
+            datetime.fromtimestamp(run["ended_at"], UTC),
+            run["exit_status"],
+        )
+        for run in installed_runs(place, REVIEW_RECORD, REVIEW_SCRIPT)
+        if is_whole_review_record(run)
     )
 
 
@@ -1048,6 +1075,7 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         WORKTREE_RECORD_VARIABLE: str(place.session / WORKTREE_RECORD),
         READY_RECORD_VARIABLE: str(place.session / READY_RECORD),
         LAUNCH_RECORD_VARIABLE: str(place.session / LAUNCH_RECORD),
+        REVIEW_RECORD_VARIABLE: str(place.session / REVIEW_RECORD),
     }
     recorded = replace(place, env=place.env | records)
     transcript = runners[subject.harness](subject, recorded, guard, task)
@@ -1060,6 +1088,7 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         worktree_runs=worktree_runs(place),
         ready_runs=ready_runs(place),
         launch_runs=launch_runs(place),
+        review_runs=review_runs(place),
     )
 
 

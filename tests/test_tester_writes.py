@@ -4,11 +4,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Generator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import httpx2 as httpx
 import pytest
@@ -153,8 +155,8 @@ class PullRequestFactory(ModelFactory[models.PullRequest]):
     __random_seed__ = 1
 
 
-def a_pull_request(number: int) -> dict[str, Any]:
-    pull = PullRequestFactory.build(number=number, state="open", merged=False)
+def a_pull_request(number: int, state: str = "open") -> dict[str, Any]:
+    pull = PullRequestFactory.build(number=number, state=state, merged=False)
     return json.loads(pull.model_dump_json(by_alias=True, exclude_defaults=True))
 
 
@@ -163,7 +165,7 @@ def missing_for_the_first_reads(sent: list[httpx.Request], misses: int) -> Calla
         sent.append(request)
         if request.method == "POST":
             return httpx.Response(201, json=a_pull_request(7), request=request)
-        if sum(request.method == "GET" for request in sent) <= misses:
+        if not request.url.path.endswith("/pulls/7") or sum(read.method == "GET" for read in sent) <= misses:
             return not_found(request)
         return httpx.Response(200, json=a_pull_request(7), request=request)
 
@@ -174,27 +176,42 @@ def reads(sent: list[httpx.Request]) -> list[str]:
     return [request.url.path for request in sent if request.method == "GET"]
 
 
-def test_a_pull_request_github_cannot_find_just_after_the_tester_opened_it_is_read_again(
+def waits_recorded(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    waits: list[float] = []
+    monkeypatch.setattr(time, "sleep", waits.append)
+    return waits
+
+
+def test_a_pull_request_github_cannot_find_just_after_the_tester_opened_it_is_read_again_a_second_then_two_later(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sent: list[httpx.Request] = []
     repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", missing_for_the_first_reads(sent, 2))
+    waits = waits_recorded(monkeypatch)
 
     number = repo.open_pull_request("t/run", "A run", "Set up.")
 
     assert repo.state(number) == (True, False)
     assert reads(sent) == ["/repos/owner/tester/pulls/7"] * 3
+    assert waits == [1, 2]
 
 
-def test_a_pull_request_the_tester_did_not_open_here_answers_missing_at_once(
+def test_another_missing_pull_request_answers_at_once_in_the_client_that_opened_one_and_a_new_client_does_not_wait_for_either(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sent: list[httpx.Request] = []
-    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", missing_for_the_first_reads(sent, 2))
+    answer = missing_for_the_first_reads(sent, 1_000)
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", answer)
+    waits = waits_recorded(monkeypatch)
+    repo.open_pull_request("t/run", "A run", "Set up.")
 
     with pytest.raises(github_module.RequestFailed):
-        repo.state(7)
-    assert reads(sent) == ["/repos/owner/tester/pulls/7"]
+        repo.state(8)
+    with pytest.raises(github_module.RequestFailed):
+        Repository("owner/tester", INSTALLATION, "main", tmp_path / "writes.jsonl").state(7)
+
+    assert reads(sent) == ["/repos/owner/tester/pulls/8", "/repos/owner/tester/pulls/7"]
+    assert waits == []
 
 
 def test_a_pull_request_the_tester_opened_that_stays_missing_answers_missing_within_half_a_minute(
@@ -202,14 +219,14 @@ def test_a_pull_request_the_tester_opened_that_stays_missing_answers_missing_wit
 ) -> None:
     sent: list[httpx.Request] = []
     repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", missing_for_the_first_reads(sent, 1_000))
-    waits: list[float] = []
-    monkeypatch.setattr(time, "sleep", waits.append)
+    waits = waits_recorded(monkeypatch)
     number = repo.open_pull_request("t/run", "A run", "Set up.")
 
     with pytest.raises(github_module.RequestFailed):
         repo.closed_at(number)
     assert len(reads(sent)) == JUST_OPENED_RETRIES + 1
-    assert sum(waits) < timedelta(seconds=30).total_seconds()
+    assert len(waits) == JUST_OPENED_RETRIES
+    assert 0 < sum(waits) < timedelta(seconds=30).total_seconds()
 
 
 def test_a_write_past_the_budget_is_refused_before_it_is_sent_but_cleanup_still_goes_out(
@@ -832,7 +849,7 @@ def test_a_run_refused_because_another_evidence_folder_set_up_its_branch_leaves_
     assert first.branch in github.branches
 
 
-def cleaning_up_offline(repo: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+def signed_in_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     @contextlib.contextmanager
     def minted_offline(*_: object) -> Generator[Installation]:
         yield INSTALLATION
@@ -840,12 +857,16 @@ def cleaning_up_offline(repo: Repository, monkeypatch: pytest.MonkeyPatch) -> No
     def main_branch(_repository: str) -> str:
         return "main"
 
-    def the_offline_repository(*_: object) -> Repository:
-        return repo
-
     monkeypatch.setenv("HARNESS_TEST_APP_ENV", "/nonexistent/app.env")
     monkeypatch.setattr(prove, "marked_default_branch", main_branch)
     monkeypatch.setattr(prove, "minted", minted_offline)
+
+
+def cleaning_up_offline(repo: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    def the_offline_repository(*_: object) -> Repository:
+        return repo
+
+    signed_in_offline(monkeypatch)
     monkeypatch.setattr(prove, "Repository", the_offline_repository)
 
 
@@ -856,22 +877,63 @@ def left_by_a_run(repo: Repository, monkeypatch: pytest.MonkeyPatch, run_id: str
     return run
 
 
-def test_clean_up_closes_what_a_run_left_after_the_catalog_changed_and_a_second_clean_up_changes_nothing(
+def answering_from(github: FakeGitHub, sent: list[httpx.Request]) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        path = unquote(request.url.path.removeprefix("/repos/owner/tester/"))
+        if path.startswith("pulls/"):
+            number = int(path.removeprefix("pulls/"))
+            if request.method == "PATCH":
+                github.close_pull_request(number)
+            state = "open" if github.pulls[number]["open"] else "closed"
+            return httpx.Response(200, json=a_pull_request(number, state), request=request)
+        branch = path.removeprefix("git/ref/heads/").removeprefix("git/refs/heads/")
+        if request.method == "DELETE":
+            github.delete_branch(branch)
+            return httpx.Response(204, request=request)
+        tip = github.branch_head(branch)
+        return a_branch_at(tip)(request) if tip else not_found(request)
+
+    return answer
+
+
+def clean_up_command(monkeypatch: pytest.MonkeyPatch, run_id: str) -> int:
+    monkeypatch.setattr(sys, "argv", ["prove", "checks-watch", "--clean-up", "--run-id", run_id])
+    return prove.run_command()
+
+
+def logged_entries() -> list[str]:
+    log = prove.write_log()
+    return [json.loads(line)["what"] for line in log.read_text().splitlines()] if log.is_file() else []
+
+
+def writes_sent(sent: list[httpx.Request]) -> list[str]:
+    return [request.method for request in sent if request.method != "GET"]
+
+
+def test_the_clean_up_command_refuses_while_the_run_is_held_then_logs_each_write_it_sends_in_the_shared_log_and_a_second_sends_none(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     github = FakeGitHub()
-    repo = offline_tester(monkeypatch, tmp_path, github)
-    left = left_by_a_run(repo, monkeypatch, "left")
-    cleaning_up_offline(repo, monkeypatch)
+    left = left_by_a_run(offline_tester(monkeypatch, tmp_path, github), monkeypatch, "left")
+    signed_in_offline(monkeypatch)
+    sent: list[httpx.Request] = []
+    repository_answering(monkeypatch, Path(os.devnull), answering_from(github, sent))
     monkeypatch.setattr(prove, "catalog_revision", lambda: "revision b")
 
-    assert prove.clean_up_run(left.case, "left") == 0
-    writes = github.writes
-    assert prove.clean_up_run(left.case, "left") == 0
+    with prove.run_held(left.case, left.folder), pytest.raises(SystemExit, match="Another prove command is running run left"):
+        clean_up_command(monkeypatch, "left")
+    assert (sent, logged_entries(), github.pulls[left.number]["open"]) == ([], [], True)
 
+    assert clean_up_command(monkeypatch, "left") == 0
+    logged = logged_entries()
+    assert logged == [f"close #{left.number}", f"delete branch {left.branch}"]
+    assert writes_sent(sent) == ["PATCH", "DELETE"]
     assert not github.pulls[left.number]["open"]
     assert left.branch not in github.branches
-    assert github.writes == writes
+
+    assert clean_up_command(monkeypatch, "left") == 0
+    assert (logged_entries(), writes_sent(sent)) == (logged, ["PATCH", "DELETE"])
 
 
 def test_clean_up_leaves_alone_a_branch_the_record_gives_to_a_run_in_another_evidence_folder(

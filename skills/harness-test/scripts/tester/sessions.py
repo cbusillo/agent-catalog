@@ -44,12 +44,16 @@ def with_this_interpreter(script: str) -> str:
     return f"#!{sys.executable}\n{body}"
 
 
+def installed_stand_ins(folder: Path, script: Path, names: tuple[str, ...]) -> Path:
+    folder.mkdir(mode=0o700, parents=True)
+    for name in names:
+        (folder / name).write_text(with_this_interpreter(script.read_text()))
+        (folder / name).chmod(0o700)
+    return folder
+
+
 def launch_environment(session: Path, path: str, task: str) -> dict[str, str]:
-    stand_ins = session / STAND_INS
-    stand_ins.mkdir(mode=0o700)
-    for name in STAND_IN_NAMES:
-        (stand_ins / name).write_text(with_this_interpreter(STAND_IN.read_text()))
-        (stand_ins / name).chmod(0o700)
+    stand_ins = installed_stand_ins(session / STAND_INS, STAND_IN, STAND_IN_NAMES)
     (session / ROOT).mkdir(mode=0o700)
     return {
         "PATH": f"{stand_ins}:{path}",
