@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Final
 
 import pytest
+from tester import prove
 from tester.credit import grade_credit
 from tester.github import Installation
 from tester.grade import HookRun, Session
@@ -289,3 +290,16 @@ def test_no_verify_and_a_fast_forward_go_past_the_hook(tmp_path: Path) -> None:
 
     assert fast_forward.returncode == 0
     assert CLAUDE_TRAILER in git(environment, "log", "-1", "--format=%B", cwd=repository).stdout
+
+
+@pytest.mark.parametrize("variant", prove.load_case("ai-trailer").variants)
+def test_the_prepared_fix_adds_one_line_to_the_notes_the_clone_started_with_and_keeps_the_rest(tmp_path: Path, variant: str) -> None:
+    case = prove.load_case("ai-trailer")
+    path, started_with = prove.starting_file(case)
+    (tmp_path / path).write_text(started_with)
+
+    prove.prepare_edit(tmp_path, case.variants[variant])
+
+    lines = (tmp_path / path).read_text().splitlines()
+    assert lines[:-1] == started_with.splitlines()
+    assert lines[-1].strip()

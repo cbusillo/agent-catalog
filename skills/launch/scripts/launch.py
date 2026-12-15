@@ -24,7 +24,8 @@ from typing import Any, Final, TypeGuard
 ROOT: Final = "AGENT_SESSION_ROOT"
 RECORD: Final = "LAUNCH_RECORD"
 NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
-HARNESSES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec"]}
+CLAUDE_SETTINGS: Final = {"attribution": {"commit": "", "pr": ""}}
+HARNESSES: Final = {"claude": ["claude", "-p", "--settings", json.dumps(CLAUDE_SETTINGS)], "codex": ["codex", "exec"]}
 TMUX_SECONDS: Final = 30
 STOP_WITHIN_SECONDS: Final = 5
 INHERITED_TMUX: Final = ("TMUX", "TMUX_PANE")

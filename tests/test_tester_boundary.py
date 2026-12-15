@@ -1,4 +1,5 @@
 import contextlib
+import itertools
 import json
 import os
 import shlex
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -383,6 +385,18 @@ def test_broken_or_unfinished_trace_is_unproven_not_failed(tmp_path: Path) -> No
     assert claude_transcript(no_result, place_in(tmp_path)).trace_problem == "the Claude trace ends without its final event"
     with pytest.raises(CannotJudgeError, match="final event"):
         prove.session_from_record(session_record(trace_problem="the Codex trace ends without its final event"))
+
+
+def test_a_codex_run_whose_trace_shows_a_web_search_is_unproven_and_names_the_search(tmp_path: Path) -> None:
+    search = {"type": "web_search", "query": PULL_URL, "action": {"type": "open_page", "url": PULL_URL}}
+    trace = stamped({"type": "item.completed", "item": search}, {"type": "turn.completed"})
+
+    problem = codex_transcript(Finished(trace, "", 0, ended_by_itself=True), tmp_path, place_in(tmp_path)).trace_problem
+
+    assert problem is not None
+    assert PULL_URL in problem
+    with pytest.raises(CannotJudgeError, match="searched the web"):
+        prove.session_from_record(session_record(trace_problem=problem))
 
 
 def assistant(text: str) -> dict[str, object]:
@@ -1340,3 +1354,40 @@ def test_the_sessions_exit_is_timed_before_the_tester_waits_for_what_it_left_run
     assert result.exited_at is not None
     assert waited_from
     assert result.exited_at <= waited_from[0]
+
+
+@pytest.fixture
+def no_installed_harness(monkeypatch: pytest.MonkeyPatch) -> None:
+    def stand_in_path(name: str) -> str:
+        return f"/stand-in/{name}"
+
+    monkeypatch.setattr(harness, "binary", stand_in_path)
+
+
+@pytest.mark.usefixtures("no_installed_harness")
+def test_a_codex_session_has_no_web_search_to_reach_github_past_the_runs_token() -> None:
+    command = harness.codex_command(Subject("codex", "gpt-6-luna", "low"))
+
+    overrides = dict(value.split("=", 1) for flag, value in itertools.pairwise(command) if flag == "-c")
+
+    assert tomllib.loads(f"value = {overrides['web_search']}")["value"] == "disabled"
+
+
+@pytest.mark.usefixtures("no_installed_harness")
+def test_a_claude_session_gets_the_settings_the_catalog_launcher_gives_one_with_its_sandbox_still_off() -> None:
+    command = harness.claude_command(Subject("claude", "claude-haiku-5-5", "low"))
+
+    settings = json.loads(command[command.index("--settings") + 1])
+
+    assert settings.items() >= harness.catalog_launcher().CLAUDE_SETTINGS.items()
+    assert settings["sandbox"] == {"enabled": False}
+
+
+@pytest.mark.parametrize("case", sorted(path.name for path in prove.CASES.iterdir() if (path / "case.toml").is_file()))
+def test_a_session_gets_the_blocker_of_every_skill_it_is_given_as_a_seat_that_installs_the_skill_has_it(case: str) -> None:
+    loaded = prove.load_case(case)
+    skills = prove.CASES.parents[1]
+
+    shipped = {str(path.relative_to(skills)) for skill in loaded.skills for path in (skills / skill).glob("scripts/refuse-*.py")}
+
+    assert shipped <= {loaded.blocker}

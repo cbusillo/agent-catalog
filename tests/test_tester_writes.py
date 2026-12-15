@@ -2,6 +2,7 @@ import fcntl
 import json
 import os
 import shutil
+import subprocess
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -945,3 +946,64 @@ def test_the_apps_name_and_its_bot_are_read_again_after_github_drops_the_connect
         "7+tester-app[bot]@users.noreply.github.com",
     )
     assert [request.url.path for request in sent] == ["/app", "/app", "/users/tester-app[bot]", "/users/tester-app[bot]"]
+
+
+def at(remote: Path) -> Callable[[str], str]:
+    def clone_address(_: str) -> str:
+        return str(remote)
+
+    return clone_address
+
+
+def published(tmp_path: Path, marker: bytes | None) -> Path:
+    work, remote = tmp_path / "work", tmp_path / "tester.git"
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+    git = ["git", *identity]
+    subprocess.run([*git, "init", "-q", "-b", "trunk", str(work)], check=True)  # noqa: S603 git from the test's PATH on its own folders
+    if marker is not None:
+        (work / github_module.TESTER_MARKER).write_bytes(marker)
+    subprocess.run([*git, "-C", str(work), "add", "-A"], check=True)  # noqa: S603 git from the test's PATH on its own folders
+    subprocess.run([*git, "-C", str(work), "commit", "-q", "--allow-empty", "-m", "Start"], check=True)  # noqa: S603 git from the test's PATH on its own folders
+    subprocess.run([*git, "clone", "-q", "--bare", str(work), str(remote)], check=True)  # noqa: S603 git from the test's PATH on its own folders
+    return remote
+
+
+@pytest.fixture
+def no_github_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refused(*_: object, **__: object) -> None:
+        pytest.fail("the marker read used GitHub's API, which spends the host's anonymous limit")
+
+    monkeypatch.setattr(github_module, "GitHub", refused)
+
+
+@pytest.mark.usefixtures("no_github_api")
+def test_the_marker_read_finds_the_default_branch_without_signing_in_or_using_githubs_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote = published(tmp_path, b"owner/tester\n")
+    monkeypatch.setattr(github_module, "clone_address", at(remote))
+
+    assert github_module.marked_default_branch("owner/tester") == "trunk"
+
+
+@pytest.mark.usefixtures("no_github_api")
+@pytest.mark.parametrize("marker", [None, b"owner/other\n", b"\xff\xfeowner/tester\n"], ids=["none", "other", "undecodable"])
+def test_a_repository_without_its_own_name_in_the_marker_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: bytes | None
+) -> None:
+    remote = published(tmp_path, marker)
+    monkeypatch.setattr(github_module, "clone_address", at(remote))
+
+    with pytest.raises(SystemExit, match="owner/tester is not a tester repository"):
+        github_module.marked_default_branch("owner/tester")
+
+
+@pytest.mark.usefixtures("no_github_api")
+def test_a_marker_read_that_git_does_not_finish_in_time_is_the_plain_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    def stalled(command: list[str], **_: object) -> None:
+        raise subprocess.TimeoutExpired(command, 60)
+
+    monkeypatch.setattr(github_module.subprocess, "run", stalled)
+
+    with pytest.raises(SystemExit, match="owner/tester is not a tester repository"):
+        github_module.marked_default_branch("owner/tester")

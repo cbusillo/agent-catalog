@@ -20,6 +20,7 @@ REFUSED = 1
 GONE_WITHIN_SECONDS = 10
 AGENT = """#!/bin/sh
 printf '%s' "${TMUX-unset}" > "$AGENT_SAW"
+printf '%s\n' "$@" > "$AGENT_SAW.arguments"
 cat > "$AGENT_SAW.brief"
 while [ ! -e "$AGENT_MAY_END" ]; do sleep 0.05; done
 echo "Done. Result: RESULT-1234"
@@ -132,6 +133,19 @@ def test_a_launched_agent_sees_no_tmux_variable_pointing_at_any_server(seat: Sea
         time.sleep(0.05)
 
     assert (seat.folder / "agent-saw").read_text() == "unset"
+
+
+@needs_tmux
+def test_a_launched_claude_session_adds_no_co_author_trailer_or_pull_request_credit(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md")
+    arguments = seat.folder / "agent-saw.arguments"
+    deadline = time.monotonic() + GONE_WITHIN_SECONDS
+    while not arguments.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    given = arguments.read_text().splitlines()
+    settings = json.loads(given[given.index("--settings") + 1])
+    assert settings["attribution"] == {"commit": "", "pr": ""}
 
 
 @needs_tmux

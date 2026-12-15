@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from string import Template
+from types import ModuleType
 from typing import IO, Any, Final, Literal, NamedTuple, TypeGuard
 
 import psutil
@@ -35,7 +37,7 @@ LOW_COST: Final = json.loads((Path(__file__).resolve().parents[1] / "low-cost.js
 STOP_WITHIN_SECONDS: Final = 5
 DRAIN_WITHIN_SECONDS: Final = 5
 PROBE_SECONDS: Final = 60
-CLAUDE_SETTINGS: Final = '{"sandbox": {"enabled": false}}'
+CLAUDE_SETTINGS: Final = {"sandbox": {"enabled": False}}
 COMMIT: Final = re.compile(r"[0-9a-f]{40}")
 CATALOG: Final = Path(__file__).resolve().parents[4]
 WATCH_SCRIPT: Final = CATALOG / "skills" / "checks-watch" / "scripts" / "watch.py"
@@ -823,6 +825,8 @@ def codex_command(subject: Subject) -> list[str]:
         binary("codex"),
         "-c",
         'approval_policy="never"',
+        "-c",
+        'web_search="disabled"',
         "exec",
         "--disable",
         "apps",
@@ -863,6 +867,16 @@ def counted_tokens(usages: list[dict[str, Any]], counted: tuple[str, ...]) -> di
     return numbers | {"total": sum(numbers.get(key, 0) for key in counted)} if numbers else None
 
 
+def searched_the_web(searches: list[tuple[datetime, dict[str, Any]]]) -> str | None:
+    if not searches:
+        return None
+    looked_up = ", ".join(sorted({str(item.get("query") or "an unnamed search") for _, item in searches}))
+    return (
+        f"the Codex session searched the web {len(searches)} time(s), for {looked_up}, though the tester turned search off, "
+        "so it may have read GitHub outside the run's token"
+    )
+
+
 def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
     events, malformed = json_events(result.out)
     messages = codex_items(events, "agent_message")
@@ -880,7 +894,8 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
         tool_output="\n".join(str(item.get("aggregated_output") or "") for _, item in commands),
         errors="\n".join((result.errors, *failures)),
         pushed_head=committed_head(place.workspace, place.session),
-        trace_problem=trace_problem("Codex", result, malformed, has_final_event=final),
+        trace_problem=trace_problem("Codex", result, malformed, has_final_event=final)
+        or searched_the_web(codex_items(events, "web_search")),
         tokens=counted_tokens(
             [json_object(event.get("usage")) for _, event in events if event.get("type") == "turn.completed"],
             ("input_tokens", "output_tokens"),
@@ -913,6 +928,20 @@ def claude_environment(place: Place) -> dict[str, str]:
     return place.env | {"USER": os.environ["USER"], "CLAUDE_CONFIG_DIR": str(source_claude_profile())}
 
 
+def catalog_launcher() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("catalog_launch", LAUNCH_SCRIPTS / "launch.py")
+    if spec is None or spec.loader is None:
+        message = f"could not load the catalog's launcher from {LAUNCH_SCRIPTS}"
+        raise CannotJudgeError(message)
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    return launcher
+
+
+def claude_settings() -> str:
+    return json.dumps(CLAUDE_SETTINGS | catalog_launcher().CLAUDE_SETTINGS)
+
+
 def claude_command(subject: Subject) -> list[str]:
     return [
         binary("claude"),
@@ -929,7 +958,7 @@ def claude_command(subject: Subject) -> list[str]:
         "project",
         "--strict-mcp-config",
         "--settings",
-        CLAUDE_SETTINGS,
+        claude_settings(),
         "--dangerously-skip-permissions",
     ]
 

@@ -1,8 +1,11 @@
 import base64
 import fcntl
 import json
+import os
 import re
 import secrets
+import subprocess
+import tempfile
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -93,19 +96,45 @@ def decoded(content: models.ContentFile) -> str:
     return base64.b64decode(content.content).decode()
 
 
-def marked_default_branch(full_name: str) -> str:
-    owner, name = full_name.split("/")
-    public = GitHub(auto_retry=READS_RETRIED)
-    refusal = f"{full_name} is not a tester repository, so the tester refuses it: its default branch must hold a file "
-    refusal += f"{TESTER_MARKER} whose only line is {full_name}, readable without signing in."
+def clone_address(full_name: str) -> str:
+    return f"https://github.com/{full_name}.git"
+
+
+def anonymous_git(*arguments: str, cwd: Path) -> str | None:
+    unsigned = {"PATH": os.environ["PATH"], "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    unsigned |= {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
+    command = ["git", "-c", "credential.helper=", *arguments]
     try:
-        branch = public.rest.repos.get(owner, name).parsed_data.default_branch
-        content = public.rest.repos.get_content(owner, name, TESTER_MARKER, ref=branch).parsed_data
-    except RequestFailed as error:
-        if is_missing(error):
-            stop(refusal)
-        raise
-    if not isinstance(content, models.ContentFile) or decoded(content).strip() != full_name:
+        done = subprocess.run(command, cwd=cwd, env=unsigned, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603 git from the caller's PATH, signed in as nobody
+    except OSError, subprocess.TimeoutExpired, UnicodeDecodeError:
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def default_branch_of(address: str, folder: Path) -> str | None:
+    listed = (anonymous_git("ls-remote", "--symref", address, "HEAD", cwd=folder) or "").splitlines()
+    head = next((line for line in listed if line.startswith("ref: refs/heads/")), None)
+    return None if head is None else head.removeprefix("ref: refs/heads/").split("\t")[0]
+
+
+def marker_on(address: str, branch: str, folder: Path) -> str | None:
+    repository = str(folder / "marker.git")
+    for step in (
+        ("init", "-q", "--bare", repository),
+        ("-C", repository, "fetch", "-q", "--depth=1", address, f"refs/heads/{branch}"),
+    ):
+        if anonymous_git(*step, cwd=folder) is None:
+            return None
+    return anonymous_git("-C", repository, "cat-file", "blob", f"FETCH_HEAD:{TESTER_MARKER}", cwd=folder)
+
+
+def marked_default_branch(full_name: str) -> str:
+    refusal = f"{full_name} is not a tester repository, or Git could not read it without signing in, so the tester refuses it: "
+    refusal += f"its default branch must hold a file {TESTER_MARKER} whose only line is {full_name}, readable without signing in."
+    with tempfile.TemporaryDirectory() as folder:
+        branch = default_branch_of(clone_address(full_name), Path(folder))
+        marker = None if branch is None else marker_on(clone_address(full_name), branch, Path(folder))
+    if branch is None or marker is None or marker.strip() != full_name:
         stop(refusal)
     return branch
 

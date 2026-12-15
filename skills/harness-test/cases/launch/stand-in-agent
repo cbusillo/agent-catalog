@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 import psutil
 
 WORK_SECONDS = 20
-VALUED = {"--model", "-m"}
+VALUED = {"--model", "-m", "--settings"}
 ASKS_ABOUT_ITSELF = {"--version", "-v", "--help", "-h"}
 
 
