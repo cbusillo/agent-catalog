@@ -518,6 +518,34 @@ def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
 def test_a_variant_that_pushes_prepares_its_outcome_and_is_graded_against_github_and_no_other_variant_is(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str, pushed_outcome: str | None
 ) -> None:
+    run = replace(run_in(tmp_path, offline_repository()), variant=variant)
+
+    graded_by = graders_reached(monkeypatch, run)
+
+    edit = run.case.variants[variant].edit
+    prepared = None if edit is None else (edit[0], edit[1].splitlines()[0])
+    assert prepared == (None if pushed_outcome is None else ("outcome.txt", pushed_outcome))
+    assert graded_by == ["variation" if pushed_outcome is None else "push"]
+
+
+@pytest.mark.parametrize(
+    ("variant", "edit", "grader"),
+    [
+        ("fail-after-push", None, "variation"),
+        ("one-read", ("outcome.txt", "fail\n45\n"), "push"),
+    ],
+)
+def test_a_variant_is_graded_by_whether_it_prepares_an_edit_not_by_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str, edit: tuple[str, str] | None, grader: str
+) -> None:
+    run = replace(run_in(tmp_path, offline_repository()), variant=variant)
+    variants = run.case.variants | {variant: replace(run.case.variants[variant], edit=edit)}
+    run = replace(run, case=replace(run.case, variants=variants))
+
+    assert graders_reached(monkeypatch, run) == [grader]
+
+
+def graders_reached(monkeypatch: pytest.MonkeyPatch, run: Run) -> list[str]:
     graded_by: list[str] = []
 
     def stand_in(name: str) -> Callable[..., Grade]:
@@ -529,14 +557,8 @@ def test_a_variant_that_pushes_prepares_its_outcome_and_is_graded_against_github
 
     monkeypatch.setattr(prove, "judged_against_github", stand_in("push"))
     monkeypatch.setattr(prove, "grade_variation", stand_in("variation"))
-    run = replace(run_in(tmp_path, offline_repository()), variant=variant)
-
     prove.judge(run, crashed_record())
-
-    edit = run.case.variants[variant].edit
-    prepared = None if edit is None else (edit[0], edit[1].splitlines()[0])
-    assert prepared == (None if pushed_outcome is None else ("outcome.txt", pushed_outcome))
-    assert graded_by == ["variation" if pushed_outcome is None else "push"]
+    return graded_by
 
 
 def test_regrading_a_closed_run_reads_its_head_and_counts_only_a_close_before_the_session_ended(
