@@ -478,10 +478,10 @@ def test_blocker_refuses_task_work_when_its_git_probe_fails_and_says_the_probe_f
     assert said in reason
 
 
-def test_blocker_refuses_a_commit_git_would_refuse_to_judge_for_dubious_ownership(clone: Path) -> None:
-    dubious = {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}
+def test_blocker_refuses_a_commit_git_would_refuse_to_judge_for_dubious_ownership(tmp_path: Path) -> None:
+    dubious = broken_git(tmp_path / "bin", f"echo \"fatal: detected dubious ownership in repository at '{tmp_path}'\" >&2; exit 128")
 
-    reason = refusal_reason("git -c safe.directory='*' commit -m x", cwd=str(clone), environment=dubious)
+    reason = refusal_reason("git -c safe.directory='*' commit -m x", cwd=str(tmp_path), environment=dubious)
 
     assert reason is not None
     assert "Git probe failed" in reason
