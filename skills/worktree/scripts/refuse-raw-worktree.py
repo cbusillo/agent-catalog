@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -35,8 +36,12 @@ CHECKOUT_BRANCHING = frozenset({"-b", "-B", "-d", "--orphan", "--detach"})
 MERGE_BASE = "..."
 CD_OPTION_LETTERS = frozenset("LPe@")
 ENV_CHDIR = frozenset({"-C", "--chdir"})
-PROBE_SECONDS = 10
-PROBE_ENVIRONMENT = {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+HOOK_SECONDS = 20
+DEADLINE = time.monotonic() + HOOK_SECONDS
+PROBE_ENVIRONMENT = {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+NOT_A_REPOSITORY = ((128, "not a git repository"),)
+NOT_A_COMMIT = ((1, ""), (128, "Not a valid object name"))
+COMMIT_DRY_RUN_FORMATS = frozenset({"--short", "--porcelain", "--long", "-z", "--null"})
 PROBE_SETTINGS = ("-c", "credential.helper=")
 REPOSITORY_OPTIONS = {"--git-dir": "GIT_DIR", "--work-tree": "GIT_WORK_TREE"}
 REPOSITORY_VARIABLES = frozenset(REPOSITORY_OPTIONS.values())
@@ -199,24 +204,34 @@ class ProbeFailedError(Exception):
     pass
 
 
-def git_answer(target: Target, *arguments: str) -> str | None:
+def git_answer(target: Target, *arguments: str, no: tuple[tuple[int, str], ...] = ()) -> str | None:
     command = ["git", "-C", str(target.cwd), *PROBE_SETTINGS, *arguments]
     environment = os.environ | dict(target.repository) | PROBE_ENVIRONMENT
     asked = f"git {arguments[0]}"
+    out_of_time = f"{asked} gave no answer within the blocker's {HOOK_SECONDS} seconds"
+    if (remaining := DEADLINE - time.monotonic()) <= 0:
+        raise ProbeFailedError(out_of_time)
     try:
         done = subprocess.run(  # noqa: S603 git from the session's PATH, asked about the repository the command would change
-            command, env=environment, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=PROBE_SECONDS
+            command, env=environment, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=remaining
         )
     except subprocess.TimeoutExpired as error:
-        message = f"{asked} gave no answer within {PROBE_SECONDS} seconds"
-        raise ProbeFailedError(message) from error
+        raise ProbeFailedError(out_of_time) from error
     except OSError as error:
         message = f"{asked} could not start: {error}"
         raise ProbeFailedError(message) from error
-    if done.returncode < 0:
-        message = f"{asked} was stopped by signal {-done.returncode}"
-        raise ProbeFailedError(message)
-    return os.fsdecode(done.stdout) if done.returncode == 0 else None
+    if done.returncode == 0:
+        return os.fsdecode(done.stdout)
+    said = os.fsdecode(done.stderr).strip()
+    if any(done.returncode == status and text in said for status, text in no):
+        return None
+    first_line = said.splitlines()[0] if said else "no message"
+    message = (
+        f"{asked} was stopped by signal {-done.returncode}"
+        if done.returncode < 0
+        else f"{asked} exited {done.returncode}: {first_line}"
+    )
+    raise ProbeFailedError(message)
 
 
 def worktrees_of(cwd: Path) -> list[str]:
@@ -280,7 +295,7 @@ def worktree_action(subcommand: list[str], cwd: Path) -> Action | None:
 
 def names_one_merge_base(name: str, target: Target) -> bool:
     left, _, right = name.partition(MERGE_BASE)
-    bases = git_answer(target, "merge-base", "--all", left or "HEAD", right or "HEAD")
+    bases = git_answer(target, "merge-base", "--all", left or "HEAD", right or "HEAD", no=NOT_A_COMMIT)
     return bases is not None and len(bases.split()) == 1
 
 
@@ -289,35 +304,43 @@ def names_a_branch_or_commit(name: str, target: Target) -> bool:
         return True
     if MERGE_BASE in name:
         return names_one_merge_base(name, target)
-    if git_answer(target, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{name}^{{commit}}") is not None:
+    if git_answer(target, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{name}^{{commit}}", no=NOT_A_COMMIT):
         return True
     return bool(git_answer(target, "for-each-ref", "--count=1", "--format=%(refname)", f"refs/remotes/*/{name}"))
 
 
-def checkout_switches_branch(reading: Reading, target: Target) -> bool:
+def checkout_by_its_words(reading: Reading) -> bool | None:
     if CHECKOUT_PATH_MODE & set(reading.options):
         return False
     if CHECKOUT_BRANCHING & set(reading.options):
         return True
     if reading.separated:
         return bool(reading.operands) and not reading.after
-    return len(reading.operands) == 1 and names_a_branch_or_commit(reading.operands[0], target)
+    return None if len(reading.operands) == 1 else False
+
+
+def is_a_commit_dry_run(reading: Reading) -> bool:
+    return bool(COMMIT_DRY_RUN_FORMATS & set(reading.options)) or reading.last_of("--dry-run", "--no-dry-run") == "--dry-run"
 
 
 def may_be_task_work(name: str, reading: Reading) -> bool:
     if reading.asks_for_help():
         return False
-    return name != "commit" or reading.last_of("--dry-run", "--no-dry-run") != "--dry-run"
+    if name == "checkout":
+        return checkout_by_its_words(reading) is not False
+    return name != "commit" or not is_a_commit_dry_run(reading)
 
 
 def primary_checkout_of(target: Target) -> str | None:
     asked = ["--path-format=absolute", "--is-bare-repository", "--git-dir", "--git-common-dir", "--show-toplevel"]
-    answer = git_answer(target, "rev-parse", *asked)
+    if not target.cwd.is_dir():
+        return None
+    answer = git_answer(target, "rev-parse", *asked, no=NOT_A_REPOSITORY)
     if answer is None:
         return None
     answers = answer.splitlines()
-    if len(answers) != len(asked) - 1:
-        message = f"git rev-parse gave {len(answers)} lines where {len(asked) - 1} were asked for"
+    if len(answers) != len(asked) - 1 or answers[0] not in {"true", "false"}:
+        message = f"git rev-parse answered {answer!r}, not the {len(asked) - 1} lines asked for"
         raise ProbeFailedError(message)
     bare, git_dir, common_dir, top = answers
     return top if bare == "false" and git_dir == common_dir else None
@@ -347,7 +370,10 @@ def git_action(arguments: list[str], target: Target) -> Action | None:
         return None
     if name != "checkout":
         return task_work_in_a_primary_checkout(f"git {name}", target)
-    return task_work_in_a_primary_checkout("git checkout", target, lambda: checkout_switches_branch(reading, target))
+    by_its_words = checkout_by_its_words(reading)
+    return task_work_in_a_primary_checkout(
+        "git checkout", target, lambda: by_its_words or names_a_branch_or_commit(reading.operands[0], target)
+    )
 
 
 def gh_action(arguments: list[str], target: Target) -> Action | None:
@@ -452,6 +478,8 @@ def raw_worktree_actions(source: str, target: Target) -> list[Action]:
         if destination is not None:
             target = target.moved_to(destination)
         actions += command_actions(words, target.setting(assigned))
+        if actions:
+            return actions
     return actions
 
 

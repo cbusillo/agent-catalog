@@ -1472,6 +1472,7 @@ def session_details(folder: Path, version: str | None) -> dict[str, Any]:
         "harness_version": version,
         "harness_reported_model": record.get("harness_reported_model"),
         "tokens": record.get("tokens"),
+        "web_search": record.get("web_search"),
         "boundary": record.get("boundary") or saved_json(folder / "boundary.json") or None,
     }
 

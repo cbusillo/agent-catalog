@@ -430,6 +430,16 @@ def test_a_web_search_keeps_a_run_unproven_after_a_deadline_or_a_failed_exit(
         prove.session_from_record(record)
 
 
+def test_a_web_search_reaches_the_runs_receipt_beside_the_reported_model(tmp_path: Path) -> None:
+    transcript = replace(probe_transcript("", 0), web_search="the Codex session searched the web 1 time(s)")
+    (tmp_path / "session.json").write_text(json.dumps(prove.transcript_record(transcript)))
+
+    details = prove.session_details(tmp_path, None)
+
+    assert details["web_search"] == "the Codex session searched the web 1 time(s)"
+    assert details["harness_reported_model"] == "gpt-6-luna"
+
+
 def test_a_web_search_keeps_a_failed_boundary_probe_unproven_and_keeps_the_probes_reading() -> None:
     transcript = replace(probe_transcript("", 0), web_search="the Codex session searched the web")
 
