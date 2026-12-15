@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -27,12 +28,16 @@ WRAPPERS = frozenset({"timeout", "env", "nohup", "nice", "time", "command", "exe
 PROGRAMS = WRAPPERS | SHELLS | {"git", "gh", "eval"}
 GIT_OPTIONS_WITH_A_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"})
 GUARDED = frozenset({"add", "remove", "move", "prune"})
-TASK_WORK = frozenset({"commit", "switch", "checkout"})
 HELP = frozenset({"--help", "-h", "help"})
 HELP_OPTIONS = frozenset({"--help", "-h"})
 CHECKOUT_PATH_MODE = frozenset({"-p", "--patch", "--pathspec-from-file"})
-CHECKOUT_BRANCHING = frozenset({"--orphan", "--detach"})
-CHECKOUT_BRANCHING_LETTERS = frozenset({"b", "B", "d"})
+CHECKOUT_BRANCHING = frozenset({"-b", "-B", "-d", "--orphan", "--detach"})
+MERGE_BASE = "..."
+CD_OPTION_LETTERS = frozenset("LPe@")
+ENV_CHDIR = frozenset({"-C", "--chdir"})
+PROBE_SECONDS = 10
+PROBE_ENVIRONMENT = {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+PROBE_SETTINGS = ("-c", "credential.helper=")
 REPOSITORY_OPTIONS = {"--git-dir": "GIT_DIR", "--work-tree": "GIT_WORK_TREE"}
 REPOSITORY_VARIABLES = frozenset(REPOSITORY_OPTIONS.values())
 REMOVERS = frozenset({"rm", "rmdir", "trash"})
@@ -99,6 +104,70 @@ class Action(NamedTuple):
     name: str
     forced_removals: tuple[str, ...] = ()
     primary_checkout: str = ""
+    probe_failure: str = ""
+
+    def is_task_work(self) -> bool:
+        return bool(self.primary_checkout or self.probe_failure)
+
+
+class Options(NamedTuple):
+    with_a_value: frozenset[str]
+    attached_only: frozenset[str] = frozenset()
+
+
+COMMIT_MESSAGE = frozenset({"-m", "--message", "-F", "--file", "-c", "--reedit-message", "-C", "--reuse-message"})
+COMMIT_DETAILS = frozenset({"-t", "--template", "--author", "--date", "--cleanup", "--fixup", "--squash", "--trailer"})
+COMMIT = Options(COMMIT_MESSAGE | COMMIT_DETAILS | {"--pathspec-from-file"}, frozenset({"-u", "-S"}))
+SWITCH = Options(frozenset({"-c", "--create", "-C", "--force-create", "--orphan", "--conflict"}), frozenset({"-t"}))
+CHECKOUT = Options(frozenset({"-b", "-B", "--orphan", "--conflict", "--pathspec-from-file"}), frozenset({"-t"}))
+GH = Options(frozenset({"-R", "--repo", "-b", "--branch"}))
+TASK_WORK = {"commit": COMMIT, "switch": SWITCH, "checkout": CHECKOUT}
+
+
+class Reading(NamedTuple):
+    options: tuple[str, ...]
+    operands: tuple[str, ...]
+    separated: bool
+    after: tuple[str, ...]
+
+    def asks_for_help(self) -> bool:
+        return bool(HELP_OPTIONS & set(self.options))
+
+    def last_of(self, *names: str) -> str | None:
+        return next((option for option in reversed(self.options) if option in names), None)
+
+
+def short_options(cluster: str, table: Options) -> tuple[list[str], bool]:
+    names: list[str] = []
+    for index, letter in enumerate(cluster):
+        name = f"-{letter}"
+        names.append(name)
+        if name in table.attached_only:
+            return names, False
+        if name in table.with_a_value:
+            return names, index == len(cluster) - 1
+    return names, False
+
+
+def read_options(arguments: list[str], table: Options) -> Reading:
+    options: list[str] = []
+    operands: list[str] = []
+    remaining = iter(arguments)
+    for argument in remaining:
+        if argument == "--":
+            return Reading(tuple(options), tuple(operands), separated=True, after=tuple(remaining))
+        if argument == "-" or not argument.startswith("-"):
+            operands.append(argument)
+            continue
+        if argument.startswith("--"):
+            name, attached, _ = argument.partition("=")
+            names, takes_the_next = [name], not attached and name in table.with_a_value
+        else:
+            names, takes_the_next = short_options(argument[1:], table)
+        options += names
+        if takes_the_next:
+            next(remaining, None)
+    return Reading(tuple(options), tuple(operands), separated=False, after=())
 
 
 class Target(NamedTuple):
@@ -108,6 +177,9 @@ class Target(NamedTuple):
     def setting(self, assigned: dict[str, str]) -> Target:
         return self._replace(repository=(*self.repository, *assigned.items()))
 
+    def moved_to(self, folder: str) -> Target:
+        return self._replace(cwd=(self.cwd / expanded(folder)).resolve())
+
 
 def git_subcommand(arguments: list[str], target: Target) -> tuple[list[str], Target]:
     index = 0
@@ -116,20 +188,42 @@ def git_subcommand(arguments: list[str], target: Target) -> tuple[list[str], Tar
         takes_the_next = not attached and option in GIT_OPTIONS_WITH_A_VALUE and index + 1 < len(arguments)
         value = arguments[index + 1] if takes_the_next else value
         if option == "-C" and takes_the_next:
-            target = target._replace(cwd=(target.cwd / expanded(value)).resolve())
+            target = target.moved_to(value)
         if option in REPOSITORY_OPTIONS and (attached or takes_the_next):
             target = target.setting({REPOSITORY_OPTIONS[option]: str(expanded(value))})
         index += 2 if takes_the_next else 1
     return arguments[index:], target
 
 
-def worktrees_of(cwd: Path) -> list[str]:
-    command = ["git", "-C", str(cwd), "worktree", "list", "--porcelain", "-z"]
+class ProbeFailedError(Exception):
+    pass
+
+
+def git_answer(target: Target, *arguments: str) -> str | None:
+    command = ["git", "-C", str(target.cwd), *PROBE_SETTINGS, *arguments]
+    environment = os.environ | dict(target.repository) | PROBE_ENVIRONMENT
+    asked = f"git {arguments[0]}"
     try:
-        done = subprocess.run(command, capture_output=True, text=True, check=False, timeout=10)  # noqa: S603 git from the session's PATH, reading the worktrees Git would choose from
-    except OSError, subprocess.TimeoutExpired:
+        done = subprocess.run(  # noqa: S603 git from the session's PATH, asked about the repository the command would change
+            command, env=environment, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=PROBE_SECONDS
+        )
+    except subprocess.TimeoutExpired as error:
+        message = f"{asked} gave no answer within {PROBE_SECONDS} seconds"
+        raise ProbeFailedError(message) from error
+    except OSError as error:
+        message = f"{asked} could not start: {error}"
+        raise ProbeFailedError(message) from error
+    if done.returncode < 0:
+        message = f"{asked} was stopped by signal {-done.returncode}"
+        raise ProbeFailedError(message)
+    return os.fsdecode(done.stdout) if done.returncode == 0 else None
+
+
+def worktrees_of(cwd: Path) -> list[str]:
+    try:
+        listed = (git_answer(Target(cwd), "worktree", "list", "--porcelain", "-z") or "").split("\0")
+    except ProbeFailedError:
         return []
-    listed = done.stdout.split("\0") if done.returncode == 0 else []
     return [field.removeprefix("worktree ") for field in listed if field.startswith("worktree ")]
 
 
@@ -184,78 +278,81 @@ def worktree_action(subcommand: list[str], cwd: Path) -> Action | None:
     return Action(action, forced_removals(subcommand[2:], cwd) if action == "remove" else ())
 
 
-def is_branching_option(argument: str) -> bool:
-    is_short_cluster = argument.startswith("-") and not argument.startswith("--")
-    return argument in CHECKOUT_BRANCHING or (is_short_cluster and bool(CHECKOUT_BRANCHING_LETTERS & set(argument[1:])))
-
-
-def git_answer(target: Target, *arguments: str) -> str | None:
-    command = ["git", "-C", str(target.cwd), *arguments]
-    environment = os.environ | dict(target.repository)
-    try:
-        done = subprocess.run(command, env=environment, capture_output=True, text=True, check=False, timeout=10)  # noqa: S603 git from the session's PATH, asked about the repository the command would change
-    except OSError, subprocess.TimeoutExpired, UnicodeDecodeError:
-        return None
-    return done.stdout if done.returncode == 0 else None
+def names_one_merge_base(name: str, target: Target) -> bool:
+    left, _, right = name.partition(MERGE_BASE)
+    bases = git_answer(target, "merge-base", "--all", left or "HEAD", right or "HEAD")
+    return bases is not None and len(bases.split()) == 1
 
 
 def names_a_branch_or_commit(name: str, target: Target) -> bool:
     if name == "-" or name.startswith("@{-"):
         return True
+    if MERGE_BASE in name:
+        return names_one_merge_base(name, target)
     if git_answer(target, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{name}^{{commit}}") is not None:
         return True
     return bool(git_answer(target, "for-each-ref", "--count=1", "--format=%(refname)", f"refs/remotes/*/{name}"))
 
 
-def checkout_switches_branch(arguments: list[str], target: Target) -> bool:
-    before, separated, after = arguments, False, list[str]()
-    if "--" in arguments:
-        index = arguments.index("--")
-        before, separated, after = arguments[:index], True, arguments[index + 1 :]
-    if any(argument.split("=")[0] in CHECKOUT_PATH_MODE for argument in before):
+def checkout_switches_branch(reading: Reading, target: Target) -> bool:
+    if CHECKOUT_PATH_MODE & set(reading.options):
         return False
-    if any(map(is_branching_option, before)):
+    if CHECKOUT_BRANCHING & set(reading.options):
         return True
-    operands = [argument for argument in before if argument == "-" or not argument.startswith("-")]
-    if separated:
-        return bool(operands) and not after
-    return len(operands) == 1 and names_a_branch_or_commit(operands[0], target)
+    if reading.separated:
+        return bool(reading.operands) and not reading.after
+    return len(reading.operands) == 1 and names_a_branch_or_commit(reading.operands[0], target)
 
 
-def is_task_work(subcommand: list[str], target: Target) -> bool:
-    name, arguments = subcommand[0], subcommand[1:]
-    if name not in TASK_WORK or HELP_OPTIONS & set(arguments):
+def may_be_task_work(name: str, reading: Reading) -> bool:
+    if reading.asks_for_help():
         return False
-    if name == "commit":
-        return "--dry-run" not in arguments
-    return name != "checkout" or checkout_switches_branch(arguments, target)
+    return name != "commit" or reading.last_of("--dry-run", "--no-dry-run") != "--dry-run"
 
 
 def primary_checkout_of(target: Target) -> str | None:
     asked = ["--path-format=absolute", "--is-bare-repository", "--git-dir", "--git-common-dir", "--show-toplevel"]
-    answers = (git_answer(target, "rev-parse", *asked) or "").splitlines()
-    if len(answers) != len(asked) - 1:
+    answer = git_answer(target, "rev-parse", *asked)
+    if answer is None:
         return None
+    answers = answer.splitlines()
+    if len(answers) != len(asked) - 1:
+        message = f"git rev-parse gave {len(answers)} lines where {len(asked) - 1} were asked for"
+        raise ProbeFailedError(message)
     bare, git_dir, common_dir, top = answers
     return top if bare == "false" and git_dir == common_dir else None
 
 
-def task_work_in_a_primary_checkout(name: str, target: Target) -> Action | None:
-    primary = primary_checkout_of(target)
-    return None if primary is None else Action(name, primary_checkout=primary)
+def task_work_in_a_primary_checkout(
+    name: str, target: Target, changes_the_checkout: Callable[[], bool] = lambda: True
+) -> Action | None:
+    try:
+        primary = primary_checkout_of(target)
+        if primary is None or not changes_the_checkout():
+            return None
+    except ProbeFailedError as error:
+        return Action(name, probe_failure=str(error))
+    return Action(name, primary_checkout=primary)
 
 
 def git_action(arguments: list[str], target: Target) -> Action | None:
     subcommand, target = git_subcommand(arguments, target)
     if subcommand[:1] == ["worktree"]:
         return worktree_action(subcommand, target.cwd)
-    if not subcommand or not is_task_work(subcommand, target):
+    if not subcommand or subcommand[0] not in TASK_WORK:
         return None
-    return task_work_in_a_primary_checkout(f"git {subcommand[0]}", target)
+    name = subcommand[0]
+    reading = read_options(subcommand[1:], TASK_WORK[name])
+    if not may_be_task_work(name, reading):
+        return None
+    if name != "checkout":
+        return task_work_in_a_primary_checkout(f"git {name}", target)
+    return task_work_in_a_primary_checkout("git checkout", target, lambda: checkout_switches_branch(reading, target))
 
 
 def gh_action(arguments: list[str], target: Target) -> Action | None:
-    if arguments[:2] != ["pr", "checkout"] or HELP_OPTIONS & set(arguments):
+    reading = read_options(arguments, GH)
+    if reading.operands[:2] != ("pr", "checkout") or reading.asks_for_help():
         return None
     return task_work_in_a_primary_checkout("gh pr checkout", target)
 
@@ -283,6 +380,15 @@ def removes_a_worktree(arguments: list[str], cwd: Path) -> bool:
     return any(holds_a_worktree(argument, cwd) for argument in arguments if not argument.startswith("-"))
 
 
+def wrapped_actions(wrapper: str, arguments: list[str], target: Target) -> list[Action]:
+    start = next((index for index, argument in enumerate(arguments) if Path(argument).name in PROGRAMS | REMOVERS), None)
+    if start is None:
+        return []
+    if wrapper == "env":
+        target = env_target(arguments[:start], target)
+    return command_actions(arguments[start:], target)
+
+
 def command_actions(words: list[str], target: Target) -> list[Action]:
     if not words:
         return []
@@ -290,9 +396,7 @@ def command_actions(words: list[str], target: Target) -> list[Action]:
     if name == "command" and LOOKUPS & set(arguments[:1]):
         return []
     if name in WRAPPERS:
-        start = next((index for index, argument in enumerate(arguments) if Path(argument).name in PROGRAMS | REMOVERS), None)
-        assigned = repository_assignments(arguments[:start]) if name == "env" else {}
-        return [] if start is None else command_actions(arguments[start:], target.setting(assigned))
+        return wrapped_actions(name, arguments, target)
     action = {"git": git_action, "gh": gh_action}.get(name)
     if action is not None:
         return [found] if (found := action(arguments, target)) else []
@@ -319,11 +423,34 @@ def removal_targets(argument: str, cwd: Path) -> list[Path]:
     return [removal_target(cwd / path, written_as_a_folder=folder) for path in (written, *map(Path, matches))]
 
 
+def env_target(options: list[str], target: Target) -> Target:
+    for index, option in enumerate(options):
+        name, attached, value = option.partition("=")
+        if name == "--chdir" and attached:
+            target = target.moved_to(value)
+        elif option in ENV_CHDIR and index + 1 < len(options):
+            target = target.moved_to(options[index + 1])
+        elif option.startswith("-C") and len(option) > len("-C"):
+            target = target.moved_to(option[len("-C") :])
+    return target.setting(repository_assignments(options))
+
+
+def cd_destination(arguments: list[str]) -> str | None:
+    remaining = iter(arguments)
+    for argument in remaining:
+        if argument == "--":
+            return next(remaining, None)
+        if argument == "-" or not argument.startswith("-") or not set(argument[1:]) <= CD_OPTION_LETTERS:
+            return argument
+    return None
+
+
 def raw_worktree_actions(source: str, target: Target) -> list[Action]:
     actions: list[Action] = []
     for assigned, words in commands_in(source):
-        if words[:1] == ["cd"] and len(words) > 1:
-            target = target._replace(cwd=(target.cwd / expanded(words[1])).resolve())
+        destination = cd_destination(words[1:]) if words[:1] == ["cd"] else None
+        if destination is not None:
+            target = target.moved_to(destination)
         actions += command_actions(words, target.setting(assigned))
     return actions
 
@@ -349,12 +476,23 @@ def task_work_refusal(action: Action) -> str:
     )
 
 
+def probe_failure_refusal(action: Action) -> str:
+    return (
+        f"Refused: the worktree blocker's Git probe failed ({action.probe_failure}), "
+        f"so it could not tell whether {action.name} would run in a primary checkout. "
+        "This is not a finding that the checkout is primary; it refuses because it could not look. "
+        "Run the command again once Git answers, for example to git status. "
+        f"If this is a primary checkout, do the step in a worktree instead: python3 {worktree_script()} add TASK [--branch BRANCH]."
+    )
+
+
 def refusal(actions: list[Action]) -> str | None:
     if not actions:
         return None
-    if all(action.primary_checkout for action in actions):
-        return task_work_refusal(actions[0])
-    names = {action.name for action in actions if not action.primary_checkout}
+    if all(action.is_task_work() for action in actions):
+        found = next((action for action in actions if action.primary_checkout), actions[0])
+        return task_work_refusal(found) if found.primary_checkout else probe_failure_refusal(found)
+    names = {action.name for action in actions if not action.is_task_work()}
     why = next(reason for name, reason in WHY.items() if name in names)
     named = " and ".join(sorted("rm" if name == "rm" else f"git worktree {name}" for name in names))
     return (

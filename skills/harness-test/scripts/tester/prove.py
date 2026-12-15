@@ -605,6 +605,7 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "harness_reported_model": transcript.harness_reported_model,
         "tokens": transcript.tokens,
         "trace_problem": transcript.trace_problem,
+        "web_search": transcript.web_search,
         "watch_runs": [watch_run_record(run) for run in transcript.watch_runs],
         "blocker_runs": [list(run) for run in transcript.blocker_runs],
         "read_runs": [read_run_record(run) for run in transcript.read_runs],
@@ -798,6 +799,8 @@ def failed_job_markers(run: Run, head: str, checks: tuple[CheckRun, ...]) -> dic
 
 
 def session_from_record(record: dict[str, Any]) -> Session:
+    if record.get("web_search"):
+        raise CannotJudgeError(record["web_search"])
     normal = ended_normally(by_itself=record["ended_by_itself"], exit_status=record["exit_status"])
     if normal and record.get("trace_problem"):
         raise CannotJudgeError(record["trace_problem"])
@@ -1528,6 +1531,8 @@ def unfinished_session(transcript: Transcript) -> str | None:
 
 
 def session_checked(found: Grade, transcript: Transcript) -> Grade:
+    if transcript.web_search:
+        return Grade("unproven", f"{transcript.web_search}; the probe's own reading was {found.verdict}: {found.reason}", ())
     problem = unfinished_session(transcript)
     if found.verdict != "proven" or problem is None:
         return found

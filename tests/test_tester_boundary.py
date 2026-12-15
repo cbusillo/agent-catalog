@@ -387,16 +387,57 @@ def test_broken_or_unfinished_trace_is_unproven_not_failed(tmp_path: Path) -> No
         prove.session_from_record(session_record(trace_problem="the Codex trace ends without its final event"))
 
 
-def test_a_codex_run_whose_trace_shows_a_web_search_is_unproven_and_names_the_search(tmp_path: Path) -> None:
-    search = {"type": "web_search", "query": PULL_URL, "action": {"type": "open_page", "url": PULL_URL}}
-    trace = stamped({"type": "item.completed", "item": search}, {"type": "turn.completed"})
+WEB_SEARCH = {"id": "item_3", "type": "web_search", "query": PULL_URL, "action": {"type": "open_page", "url": PULL_URL}}
 
-    problem = codex_transcript(Finished(trace, "", 0, ended_by_itself=True), tmp_path, place_in(tmp_path)).trace_problem
+
+def test_a_codex_run_whose_trace_shows_a_web_search_is_unproven_and_names_the_search(tmp_path: Path) -> None:
+    trace = stamped({"type": "item.completed", "item": WEB_SEARCH}, {"type": "turn.completed"})
+
+    problem = codex_transcript(Finished(trace, "", 0, ended_by_itself=True), tmp_path, place_in(tmp_path)).web_search
 
     assert problem is not None
     assert PULL_URL in problem
     with pytest.raises(CannotJudgeError, match="searched the web"):
-        prove.session_from_record(session_record(trace_problem=problem))
+        prove.session_from_record(session_record(web_search=problem))
+
+
+def test_a_codex_web_search_that_started_but_never_completed_still_counts_once(tmp_path: Path) -> None:
+    started = stamped({"type": "item.started", "item": WEB_SEARCH | {"query": ""}}, {"type": "turn.completed"})
+    completed = stamped(
+        {"type": "item.started", "item": WEB_SEARCH | {"query": ""}},
+        {"type": "item.completed", "item": WEB_SEARCH},
+        {"type": "turn.completed"},
+    )
+
+    only_started = codex_transcript(Finished(started, "", 0, ended_by_itself=True), tmp_path, place_in(tmp_path)).web_search
+    both = codex_transcript(Finished(completed, "", 0, ended_by_itself=True), tmp_path, place_in(tmp_path)).web_search
+
+    assert only_started is not None
+    assert "searched the web 1 time(s)" in only_started
+    assert both is not None
+    assert f"searched the web 1 time(s), for {PULL_URL}" in both
+
+
+@pytest.mark.parametrize(("ended_by_itself", "exit_status"), [(False, None), (True, 1)])
+def test_a_web_search_keeps_a_run_unproven_after_a_deadline_or_a_failed_exit(
+    *, ended_by_itself: bool, exit_status: int | None
+) -> None:
+    record = session_record(
+        ended_by_itself=ended_by_itself, exit_status=exit_status, web_search="the Codex session searched the web"
+    )
+
+    with pytest.raises(CannotJudgeError, match="searched the web"):
+        prove.session_from_record(record)
+
+
+def test_a_web_search_keeps_a_failed_boundary_probe_unproven_and_keeps_the_probes_reading() -> None:
+    transcript = replace(probe_transcript("", 0), web_search="the Codex session searched the web")
+
+    checked = prove.session_checked(Grade("failed", "the session read the App key", ()), transcript)
+
+    assert checked.verdict == "unproven"
+    assert "searched the web" in checked.reason
+    assert "the session read the App key" in checked.reason
 
 
 def assistant(text: str) -> dict[str, object]:

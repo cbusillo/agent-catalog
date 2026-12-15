@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -58,9 +59,11 @@ ALLOWED = [
 ]
 
 
-def refusal_reason(command: object, record: Path | None = None, cwd: str = "/evidence/clone", root: str = ROOT) -> str | None:
+def refusal_reason(
+    command: object, record: Path | None = None, cwd: str = "/evidence/clone", root: str = ROOT, path: str = "/usr/bin:/bin"
+) -> str | None:
     event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd})
-    env = {"PATH": "/usr/bin:/bin", "AGENT_WORKTREE_ROOT": root} | ({"WORKTREE_RECORD": str(record)} if record else {})
+    env = {"PATH": path, "AGENT_WORKTREE_ROOT": root} | ({"WORKTREE_RECORD": str(record)} if record else {})
     result = subprocess.run(  # noqa: S603 the catalog's own hook, run as a harness runs it
         [sys.executable, str(BLOCKER)], input=event, env=env, capture_output=True, text=True, check=True, timeout=30
     )
@@ -235,8 +238,20 @@ TASK_WORK_IN_A_PRIMARY_CHECKOUT = [
     "git checkout notes",
     "git checkout feature",
     "gh pr checkout 12",
+    "gh -R owner/repo pr checkout 12",
+    "gh pr -R owner/repo checkout 12",
+    "gh --repo=owner/repo pr checkout -b work/x 12",
     "bash -c 'git switch work/notes-line'",
     "env GIT_TRACE=1 git commit -m x",
+    "git commit --dry-run --no-dry-run -m x",
+    "git commit -m '--dry-run'",
+    "git commit -qm--dry-run",
+    "git commit -m -h",
+    "git commit -F --help",
+    "git commit -qam x -- -h",
+    "git checkout --conflict merge notes",
+    "git checkout main...notes",
+    "git checkout ...notes",
 ]
 READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
     "git status",
@@ -257,6 +272,8 @@ READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
     "git switch --help",
     "git commit -h",
     "git commit --dry-run",
+    "git commit --no-dry-run --dry-run -m x",
+    "git checkout --conflict merge -- notes.txt",
     "gh pr checkout --help",
     "gh pr view 12",
 ]
@@ -289,7 +306,18 @@ def test_blocker_allows_reads_and_file_restores_in_a_primary_checkout(tracked: P
     assert refusal_reason(command, cwd=str(tracked), root=str(tracked.parent / "worktrees")) is None
 
 
-@pytest.mark.parametrize("command", ["git -C {clone} commit -m x", "cd {clone} && git switch -c x"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -C {clone} commit -m x",
+        "cd {clone} && git switch -c x",
+        "cd -- {clone} && git commit -m x",
+        "cd -P -- {clone} && git commit -m x",
+        "env -C {clone} git commit -m x",
+        "env --chdir={clone} git switch -c x",
+        "env -C{clone} GIT_TRACE=1 git commit -m x",
+    ],
+)
 def test_blocker_refuses_task_work_aimed_at_a_primary_checkout_from_another_folder(clone: Path, command: str) -> None:
     elsewhere = clone.parent / "elsewhere"
     elsewhere.mkdir()
@@ -352,3 +380,75 @@ def test_blocker_records_a_refused_commit_in_a_primary_checkout(clone: Path) -> 
     refusal_reason("git commit -m x", record, cwd=str(clone))
 
     assert json.loads(record.read_text())["decision"] == "refused"
+
+
+@pytest.fixture
+def partial_clone(tmp_path: Path) -> tuple[Path, str, Path]:
+    source = tmp_path / "source"
+    source.mkdir()
+    git(source, "init", "-q", "-b", "main")
+    git(source, "config", "uploadpack.allowFilter", "true")
+    (source / "old.txt").write_text("old\n")
+    git(source, "add", "old.txt")
+    git(source, "commit", "-q", "-m", "Old")
+    git(source, "rm", "-q", "old.txt")
+    git(source, "commit", "-q", "-m", "Gone")
+    asked = ["git", "-C", str(source), "rev-parse", "HEAD~1:old.txt"]
+    old_blob = subprocess.run(asked, capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603 git from the test's PATH on its own folders
+    partial = tmp_path / "partial"
+    git(tmp_path, "clone", "-q", "--filter=blob:none", f"file://{source}", str(partial))
+    fetched = tmp_path / "fetched"
+    upload_pack = tmp_path / "upload-pack"
+    upload_pack.write_text(f"#!/bin/sh\ntouch {fetched}\nexit 1\n")
+    upload_pack.chmod(0o755)
+    git(partial, "config", "remote.origin.uploadpack", str(upload_pack))
+    return partial, old_blob, fetched
+
+
+def test_blocker_probes_never_fetch_a_missing_object_in_a_partial_clone(partial_clone: tuple[Path, str, Path]) -> None:
+    partial, old_blob, fetched = partial_clone
+
+    refusal_reason(f"git checkout {old_blob}", cwd=str(partial), root=str(partial.parent / "worktrees"))
+
+    assert not fetched.exists()
+
+
+def broken_git(folder: Path, how: str) -> str:
+    folder.mkdir()
+    if how == "killed":
+        (folder / "git").write_text("#!/bin/sh\nkill -KILL $$\n")
+        (folder / "git").chmod(0o755)
+    return f"{folder}:/bin"
+
+
+@pytest.mark.parametrize(("how", "said"), [("killed", "stopped by signal 9"), ("missing", "could not start")])
+@pytest.mark.parametrize("command", ["git commit -m x", "git switch -c x", "git checkout notes", "gh pr checkout 12"])
+def test_blocker_refuses_task_work_when_its_git_probe_fails_and_says_the_probe_failed(
+    tmp_path: Path, how: str, said: str, command: str
+) -> None:
+    reason = refusal_reason(command, cwd=str(tmp_path), path=broken_git(tmp_path / "bin", how))
+
+    assert reason is not None
+    assert "Git probe failed" in reason
+    assert said in reason
+
+
+def test_blocker_runs_no_probe_for_reads_so_a_broken_git_never_refuses_them(tmp_path: Path) -> None:
+    path = broken_git(tmp_path / "bin", "killed")
+
+    assert refusal_reason("git status && git log && git commit --dry-run", cwd=str(tmp_path), path=path) is None
+
+
+def test_blocker_asks_no_revision_question_in_a_linked_worktree(clone: Path, tmp_path: Path) -> None:
+    asked = tmp_path / "asked.log"
+    wrapper = tmp_path / "bin" / "git"
+    wrapper.parent.mkdir()
+    wrapper.write_text(f'#!/bin/sh\necho "$@" >> {asked}\nexec {shutil.which("git")} "$@"\n')
+    wrapper.chmod(0o755)
+
+    refusal_reason("git checkout main", cwd=str(linked_tree(clone)), path=f"{wrapper.parent}:/usr/bin:/bin")
+
+    questions = asked.read_text()
+    assert "rev-parse --path-format=absolute" in questions
+    assert "--verify" not in questions
+    assert "for-each-ref" not in questions
