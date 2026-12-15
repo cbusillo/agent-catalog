@@ -1,7 +1,12 @@
+import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -58,9 +63,16 @@ ALLOWED = [
 ]
 
 
-def refusal_reason(command: object, record: Path | None = None, cwd: str = "/evidence/clone", root: str = ROOT) -> str | None:
+def refusal_reason(
+    command: object,
+    record: Path | None = None,
+    cwd: str = "/evidence/clone",
+    root: str = ROOT,
+    environment: dict[str, str] | None = None,
+) -> str | None:
     event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd})
-    env = {"PATH": "/usr/bin:/bin", "AGENT_WORKTREE_ROOT": root} | ({"WORKTREE_RECORD": str(record)} if record else {})
+    env = {"PATH": "/usr/bin:/bin", "AGENT_WORKTREE_ROOT": root} | (environment or {})
+    env |= {"WORKTREE_RECORD": str(record)} if record else {}
     result = subprocess.run(  # noqa: S603 the catalog's own hook, run as a harness runs it
         [sys.executable, str(BLOCKER)], input=event, env=env, capture_output=True, text=True, check=True, timeout=30
     )
@@ -235,8 +247,20 @@ TASK_WORK_IN_A_PRIMARY_CHECKOUT = [
     "git checkout notes",
     "git checkout feature",
     "gh pr checkout 12",
+    "gh -R owner/repo pr checkout 12",
+    "gh pr -R owner/repo checkout 12",
+    "gh --repo=owner/repo pr checkout -b work/x 12",
     "bash -c 'git switch work/notes-line'",
     "env GIT_TRACE=1 git commit -m x",
+    "git commit --dry-run --no-dry-run -m x",
+    "git commit -m '--dry-run'",
+    "git commit -qm--dry-run",
+    "git commit -m -h",
+    "git commit -F --help",
+    "git commit -qam x -- -h",
+    "git checkout --conflict merge notes",
+    "git checkout main...notes",
+    "git checkout ...notes",
 ]
 READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
     "git status",
@@ -257,6 +281,12 @@ READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
     "git switch --help",
     "git commit -h",
     "git commit --dry-run",
+    "git commit --no-dry-run --dry-run -m x",
+    "git commit --short",
+    "git commit --porcelain --no-dry-run",
+    "git commit --long",
+    "git commit -z",
+    "git checkout --conflict merge -- notes.txt",
     "gh pr checkout --help",
     "gh pr view 12",
 ]
@@ -289,7 +319,18 @@ def test_blocker_allows_reads_and_file_restores_in_a_primary_checkout(tracked: P
     assert refusal_reason(command, cwd=str(tracked), root=str(tracked.parent / "worktrees")) is None
 
 
-@pytest.mark.parametrize("command", ["git -C {clone} commit -m x", "cd {clone} && git switch -c x"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -C {clone} commit -m x",
+        "cd {clone} && git switch -c x",
+        "cd -- {clone} && git commit -m x",
+        "cd -P -- {clone} && git commit -m x",
+        "env -C {clone} git commit -m x",
+        "env --chdir={clone} git switch -c x",
+        "env -C{clone} GIT_TRACE=1 git commit -m x",
+    ],
+)
 def test_blocker_refuses_task_work_aimed_at_a_primary_checkout_from_another_folder(clone: Path, command: str) -> None:
     elsewhere = clone.parent / "elsewhere"
     elsewhere.mkdir()
@@ -352,3 +393,152 @@ def test_blocker_records_a_refused_commit_in_a_primary_checkout(clone: Path) -> 
     refusal_reason("git commit -m x", record, cwd=str(clone))
 
     assert json.loads(record.read_text())["decision"] == "refused"
+
+
+@pytest.fixture
+def partial_clone(tmp_path: Path) -> tuple[Path, str, Path]:
+    source = tmp_path / "source"
+    source.mkdir()
+    git(source, "init", "-q", "-b", "main")
+    git(source, "config", "uploadpack.allowFilter", "true")
+    (source / "old.txt").write_text("old\n")
+    git(source, "add", "old.txt")
+    git(source, "commit", "-q", "-m", "Old")
+    git(source, "rm", "-q", "old.txt")
+    git(source, "commit", "-q", "-m", "Gone")
+    asked = ["git", "-C", str(source), "rev-parse", "HEAD~1:old.txt"]
+    old_blob = subprocess.run(asked, capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603 git from the test's PATH on its own folders
+    partial = tmp_path / "partial"
+    git(tmp_path, "clone", "-q", "--filter=blob:none", f"file://{source}", str(partial))
+    fetched = tmp_path / "fetched"
+    upload_pack = tmp_path / "upload-pack"
+    upload_pack.write_text(f"#!/bin/sh\ntouch {fetched}\nexit 1\n")
+    upload_pack.chmod(0o755)
+    git(partial, "config", "remote.origin.uploadpack", str(upload_pack))
+    return partial, old_blob, fetched
+
+
+def recording_git(folder: Path) -> tuple[dict[str, str], Path]:
+    asked = folder / "asked.log"
+    wrapper = folder / "recording-bin" / "git"
+    wrapper.parent.mkdir()
+    wrapper.write_text(f'#!/bin/sh\necho "$@" >> {asked}\nexec {shutil.which("git")} "$@"\n')
+    wrapper.chmod(0o755)
+    asked.touch()
+    return {"PATH": f"{wrapper.parent}:/usr/bin:/bin"}, asked
+
+
+def has_the_object(clone: Path, object_id: str) -> bool:
+    asked = ["git", "-C", str(clone), "cat-file", "-e", object_id]
+    return subprocess.run(asked, env=os.environ | {"GIT_NO_LAZY_FETCH": "1"}, capture_output=True, check=False).returncode == 0  # noqa: S603 git from the test's PATH on its own folders
+
+
+def test_blocker_asks_about_a_missing_object_in_a_partial_clone_without_fetching_it(
+    partial_clone: tuple[Path, str, Path], tmp_path: Path
+) -> None:
+    partial, old_blob, fetched = partial_clone
+    environment, asked = recording_git(tmp_path)
+    assert not has_the_object(partial, old_blob)
+
+    refusal_reason(f"git checkout {old_blob}", cwd=str(partial), root=str(tmp_path / "worktrees"), environment=environment)
+
+    assert f"rev-parse --verify --quiet --end-of-options {old_blob}^{{commit}}" in asked.read_text()
+    assert not fetched.exists()
+    assert not has_the_object(partial, old_blob)
+    unrestricted = ["git", "-C", str(partial), "rev-parse", "--verify", "--quiet", f"{old_blob}^{{commit}}"]
+    subprocess.run(unrestricted, capture_output=True, check=False)  # noqa: S603 git from the test's PATH on its own folders
+    assert fetched.exists()
+
+
+def broken_git(folder: Path, script: str | None) -> dict[str, str]:
+    folder.mkdir()
+    if script is not None:
+        (folder / "git").write_text(f"#!/bin/sh\n{script}\n")
+        (folder / "git").chmod(0o755)
+    return {"PATH": str(folder)}
+
+
+@pytest.mark.parametrize(
+    ("script", "said"),
+    [
+        ("kill -KILL $$", "stopped by signal 9"),
+        (None, "could not start"),
+        ("echo nonsense", "answered 'nonsense\\n'"),
+        ("echo 'fatal: unable to read config' >&2; exit 128", "exited 128: fatal: unable to read config"),
+    ],
+)
+@pytest.mark.parametrize("command", ["git commit -m x", "git switch -c x", "git checkout notes", "gh pr checkout 12"])
+def test_blocker_refuses_task_work_when_its_git_probe_fails_and_says_the_probe_failed(
+    tmp_path: Path, script: str | None, said: str, command: str
+) -> None:
+    reason = refusal_reason(command, cwd=str(tmp_path), environment=broken_git(tmp_path / "bin", script))
+
+    assert reason is not None
+    assert "Git probe failed" in reason
+    assert said in reason
+
+
+def test_blocker_refuses_a_commit_git_would_refuse_to_judge_for_dubious_ownership(tmp_path: Path) -> None:
+    dubious = broken_git(tmp_path / "bin", f"echo \"fatal: detected dubious ownership in repository at '{tmp_path}'\" >&2; exit 128")
+
+    reason = refusal_reason("git -c safe.directory='*' commit -m x", cwd=str(tmp_path), environment=dubious)
+
+    assert reason is not None
+    assert "Git probe failed" in reason
+    assert "dubious ownership" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git status && git log",
+        "git commit --dry-run",
+        "git commit --short",
+        "git checkout -- notes.txt",
+        "git checkout HEAD -- notes.txt",
+        "git checkout -p",
+    ],
+)
+def test_blocker_asks_git_nothing_for_reads_and_restores_so_a_broken_git_never_refuses_them(tmp_path: Path, command: str) -> None:
+    assert refusal_reason(command, cwd=str(tmp_path), environment=broken_git(tmp_path / "bin", "kill -KILL $$")) is None
+
+
+def the_blocker() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("refuse_raw_worktree", BLOCKER)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_blocker_refuses_once_its_one_deadline_for_asking_git_is_spent(clone: Path) -> None:
+    blocker = the_blocker()
+    vars(blocker)["DEADLINE"] = time.monotonic() - 1
+
+    actions = blocker.raw_worktree_actions("git commit -m x", blocker.Target(clone))
+
+    assert [action.probe_failure for action in actions] == [
+        f"git rev-parse gave no answer within the blocker's {blocker.HOOK_SECONDS} seconds"
+    ]
+
+
+def test_blocker_stops_asking_git_after_the_first_refused_command(clone: Path, tmp_path: Path) -> None:
+    environment, asked = recording_git(tmp_path)
+
+    reason = refusal_reason("git commit -m x && git commit -m y; git switch -c z", cwd=str(clone), environment=environment)
+
+    assert reason is not None
+    assert asked.read_text().count("rev-parse --path-format=absolute") == 1
+
+
+def test_blocker_allows_a_switch_in_a_linked_worktree_without_asking_about_revisions(clone: Path, tmp_path: Path) -> None:
+    environment, asked = recording_git(tmp_path)
+
+    reason = refusal_reason("git checkout main", cwd=str(linked_tree(clone)), environment=environment)
+
+    assert reason is None
+    questions = asked.read_text()
+    assert "rev-parse --path-format=absolute" in questions
+    assert "--verify" not in questions
+    assert "for-each-ref" not in questions

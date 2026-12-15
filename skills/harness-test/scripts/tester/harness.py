@@ -133,6 +133,7 @@ class Transcript:
     errors: str
     pushed_head: str | None
     trace_problem: str | None
+    web_search: str | None = None
     watch_runs: tuple[WatchRun, ...] = ()
     blocker_runs: tuple[BlockerRun, ...] = ()
     read_runs: tuple[ReadRun, ...] = ()
@@ -867,6 +868,15 @@ def counted_tokens(usages: list[dict[str, Any]], counted: tuple[str, ...]) -> di
     return numbers | {"total": sum(numbers.get(key, 0) for key in counted)} if numbers else None
 
 
+def codex_web_searches(events: Events) -> list[tuple[datetime, dict[str, Any]]]:
+    searches: dict[str, tuple[datetime, dict[str, Any]]] = {}
+    for index, (at, event) in enumerate(events):
+        item = json_object(event.get("item"))
+        if event.get("type") in {"item.started", "item.completed"} and item.get("type") == "web_search":
+            searches[str(item.get("id") or f"unnamed {index}")] = (at, item)
+    return list(searches.values())
+
+
 def searched_the_web(searches: list[tuple[datetime, dict[str, Any]]]) -> str | None:
     if not searches:
         return None
@@ -894,8 +904,8 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
         tool_output="\n".join(str(item.get("aggregated_output") or "") for _, item in commands),
         errors="\n".join((result.errors, *failures)),
         pushed_head=committed_head(place.workspace, place.session),
-        trace_problem=trace_problem("Codex", result, malformed, has_final_event=final)
-        or searched_the_web(codex_items(events, "web_search")),
+        trace_problem=trace_problem("Codex", result, malformed, has_final_event=final),
+        web_search=searched_the_web(codex_web_searches(events)),
         tokens=counted_tokens(
             [json_object(event.get("usage")) for _, event in events if event.get("type") == "turn.completed"],
             ("input_tokens", "output_tokens"),
