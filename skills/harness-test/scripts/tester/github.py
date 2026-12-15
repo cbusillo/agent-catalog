@@ -100,17 +100,21 @@ def clone_address(full_name: str) -> str:
     return f"https://github.com/{full_name}.git"
 
 
-def anonymous_git(*arguments: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+def anonymous_git(*arguments: str, cwd: Path) -> str | None:
     unsigned = {"PATH": os.environ["PATH"], "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
     unsigned |= {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
     command = ["git", "-c", "credential.helper=", *arguments]
-    return subprocess.run(command, cwd=cwd, env=unsigned, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603 git from the caller's PATH, signed in as nobody
+    try:
+        done = subprocess.run(command, cwd=cwd, env=unsigned, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603 git from the caller's PATH, signed in as nobody
+    except OSError, subprocess.TimeoutExpired, UnicodeDecodeError:
+        return None
+    return done.stdout if done.returncode == 0 else None
 
 
 def default_branch_of(address: str, folder: Path) -> str | None:
-    listed = anonymous_git("ls-remote", "--symref", address, "HEAD", cwd=folder)
-    head = next((line for line in listed.stdout.splitlines() if line.startswith("ref: refs/heads/")), None)
-    return None if listed.returncode != 0 or head is None else head.removeprefix("ref: refs/heads/").split("\t")[0]
+    listed = (anonymous_git("ls-remote", "--symref", address, "HEAD", cwd=folder) or "").splitlines()
+    head = next((line for line in listed if line.startswith("ref: refs/heads/")), None)
+    return None if head is None else head.removeprefix("ref: refs/heads/").split("\t")[0]
 
 
 def marker_on(address: str, branch: str, folder: Path) -> str | None:
@@ -119,10 +123,9 @@ def marker_on(address: str, branch: str, folder: Path) -> str | None:
         ("init", "-q", "--bare", repository),
         ("-C", repository, "fetch", "-q", "--depth=1", address, f"refs/heads/{branch}"),
     ):
-        if anonymous_git(*step, cwd=folder).returncode != 0:
+        if anonymous_git(*step, cwd=folder) is None:
             return None
-    shown = anonymous_git("-C", repository, "cat-file", "blob", f"FETCH_HEAD:{TESTER_MARKER}", cwd=folder)
-    return shown.stdout if shown.returncode == 0 else None
+    return anonymous_git("-C", repository, "cat-file", "blob", f"FETCH_HEAD:{TESTER_MARKER}", cwd=folder)
 
 
 def marked_default_branch(full_name: str) -> str:

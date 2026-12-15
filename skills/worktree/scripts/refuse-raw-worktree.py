@@ -24,7 +24,7 @@ GLOB_CHARACTER = re.compile(r"[*?\[]")
 ESCAPED_CHARACTER = re.compile(r"\\.")
 SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
 WRAPPERS = frozenset({"timeout", "env", "nohup", "nice", "time", "command", "exec", "xargs", "stdbuf", "sudo"})
-PROGRAMS = WRAPPERS | SHELLS | {"git", "eval"}
+PROGRAMS = WRAPPERS | SHELLS | {"git", "gh", "eval"}
 GIT_OPTIONS_WITH_A_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"})
 GUARDED = frozenset({"add", "remove", "move", "prune"})
 TASK_WORK = frozenset({"commit", "switch", "checkout"})
@@ -32,6 +32,9 @@ HELP = frozenset({"--help", "-h", "help"})
 HELP_OPTIONS = frozenset({"--help", "-h"})
 CHECKOUT_PATH_MODE = frozenset({"-p", "--patch", "--pathspec-from-file"})
 CHECKOUT_BRANCHING = frozenset({"--orphan", "--detach"})
+CHECKOUT_BRANCHING_LETTERS = frozenset({"b", "B", "d"})
+REPOSITORY_OPTIONS = {"--git-dir": "GIT_DIR", "--work-tree": "GIT_WORK_TREE"}
+REPOSITORY_VARIABLES = frozenset(REPOSITORY_OPTIONS.values())
 REMOVERS = frozenset({"rm", "rmdir", "trash"})
 LOOKUPS = frozenset({"-v", "-V"})
 WORKTREE_DEPTH = 2
@@ -77,9 +80,19 @@ def words_of(command: Node) -> list[str]:
     return words
 
 
-def commands_in(source: str) -> list[list[str]]:
+def repository_assignments(words: list[str]) -> dict[str, str]:
+    pairs = (word.partition("=") for word in words)
+    return {name: str(expanded(value)) for name, sign, value in pairs if sign and name in REPOSITORY_VARIABLES}
+
+
+def assignments_of(command: Node) -> dict[str, str]:
+    assigned = [word for node in command.named_children if node.type == "variable_assignment" for word in unquoted(node)]
+    return repository_assignments(assigned)
+
+
+def commands_in(source: str) -> list[tuple[dict[str, str], list[str]]]:
     found = QueryCursor(COMMANDS).captures(PARSER.parse(source.encode()).root_node).get("command", [])
-    return [words_of(command) for command in found]
+    return [(assignments_of(command), words_of(command)) for command in found]
 
 
 class Action(NamedTuple):
@@ -88,13 +101,26 @@ class Action(NamedTuple):
     primary_checkout: str = ""
 
 
-def git_subcommand(arguments: list[str], cwd: Path) -> tuple[list[str], Path]:
+class Target(NamedTuple):
+    cwd: Path
+    repository: tuple[tuple[str, str], ...] = ()
+
+    def setting(self, assigned: dict[str, str]) -> Target:
+        return self._replace(repository=(*self.repository, *assigned.items()))
+
+
+def git_subcommand(arguments: list[str], target: Target) -> tuple[list[str], Target]:
     index = 0
     while index < len(arguments) and arguments[index].startswith("-"):
-        if arguments[index] == "-C" and index + 1 < len(arguments):
-            cwd = (cwd / expanded(arguments[index + 1])).resolve()
-        index += 2 if arguments[index] in GIT_OPTIONS_WITH_A_VALUE else 1
-    return arguments[index:], cwd
+        option, attached, value = arguments[index].partition("=")
+        takes_the_next = not attached and option in GIT_OPTIONS_WITH_A_VALUE and index + 1 < len(arguments)
+        value = arguments[index + 1] if takes_the_next else value
+        if option == "-C" and takes_the_next:
+            target = target._replace(cwd=(target.cwd / expanded(value)).resolve())
+        if option in REPOSITORY_OPTIONS and (attached or takes_the_next):
+            target = target.setting({REPOSITORY_OPTIONS[option]: str(expanded(value))})
+        index += 2 if takes_the_next else 1
+    return arguments[index:], target
 
 
 def worktrees_of(cwd: Path) -> list[str]:
@@ -160,51 +186,78 @@ def worktree_action(subcommand: list[str], cwd: Path) -> Action | None:
 
 def is_branching_option(argument: str) -> bool:
     is_short_cluster = argument.startswith("-") and not argument.startswith("--")
-    return argument in CHECKOUT_BRANCHING or (is_short_cluster and bool({"b", "B"} & set(argument[1:])))
+    return argument in CHECKOUT_BRANCHING or (is_short_cluster and bool(CHECKOUT_BRANCHING_LETTERS & set(argument[1:])))
 
 
-def checkout_switches_branch(arguments: list[str], cwd: Path) -> bool:
-    before, separated, after = (arguments, False, list[str]())
+def git_answer(target: Target, *arguments: str) -> str | None:
+    command = ["git", "-C", str(target.cwd), *arguments]
+    environment = os.environ | dict(target.repository)
+    try:
+        done = subprocess.run(command, env=environment, capture_output=True, text=True, check=False, timeout=10)  # noqa: S603 git from the session's PATH, asked about the repository the command would change
+    except OSError, subprocess.TimeoutExpired, UnicodeDecodeError:
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def names_a_branch_or_commit(name: str, target: Target) -> bool:
+    if name == "-" or name.startswith("@{-"):
+        return True
+    if git_answer(target, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{name}^{{commit}}") is not None:
+        return True
+    return bool(git_answer(target, "for-each-ref", "--count=1", "--format=%(refname)", f"refs/remotes/*/{name}"))
+
+
+def checkout_switches_branch(arguments: list[str], target: Target) -> bool:
+    before, separated, after = arguments, False, list[str]()
     if "--" in arguments:
         index = arguments.index("--")
         before, separated, after = arguments[:index], True, arguments[index + 1 :]
-    if (separated and after) or any(argument.split("=")[0] in CHECKOUT_PATH_MODE for argument in before):
+    if any(argument.split("=")[0] in CHECKOUT_PATH_MODE for argument in before):
         return False
     if any(map(is_branching_option, before)):
         return True
     operands = [argument for argument in before if argument == "-" or not argument.startswith("-")]
-    return bool(operands) and (separated or not (cwd / expanded(operands[0])).exists())
+    if separated:
+        return bool(operands) and not after
+    return len(operands) == 1 and names_a_branch_or_commit(operands[0], target)
 
 
-def is_task_work(subcommand: list[str], cwd: Path) -> bool:
+def is_task_work(subcommand: list[str], target: Target) -> bool:
     name, arguments = subcommand[0], subcommand[1:]
     if name not in TASK_WORK or HELP_OPTIONS & set(arguments):
         return False
-    return name != "checkout" or checkout_switches_branch(arguments, cwd)
+    if name == "commit":
+        return "--dry-run" not in arguments
+    return name != "checkout" or checkout_switches_branch(arguments, target)
 
 
-def primary_checkout_of(cwd: Path) -> str | None:
-    asked = ["--path-format=absolute", "--is-inside-work-tree", "--git-dir", "--git-common-dir", "--show-toplevel"]
-    command = ["git", "-C", str(cwd), "rev-parse", *asked]
-    try:
-        done = subprocess.run(command, capture_output=True, text=True, check=False, timeout=10)  # noqa: S603 git from the session's PATH, reading which checkout the command would change
-    except OSError, subprocess.TimeoutExpired:
+def primary_checkout_of(target: Target) -> str | None:
+    asked = ["--path-format=absolute", "--is-bare-repository", "--git-dir", "--git-common-dir", "--show-toplevel"]
+    answers = (git_answer(target, "rev-parse", *asked) or "").splitlines()
+    if len(answers) != len(asked) - 1:
         return None
-    answers = done.stdout.splitlines()
-    if done.returncode != 0 or len(answers) != len(asked) - 1:
-        return None
-    inside, git_dir, common_dir, top = answers
-    return top if inside == "true" and git_dir == common_dir else None
+    bare, git_dir, common_dir, top = answers
+    return top if bare == "false" and git_dir == common_dir else None
 
 
-def git_action(arguments: list[str], cwd: Path) -> Action | None:
-    subcommand, cwd = git_subcommand(arguments, cwd)
+def task_work_in_a_primary_checkout(name: str, target: Target) -> Action | None:
+    primary = primary_checkout_of(target)
+    return None if primary is None else Action(name, primary_checkout=primary)
+
+
+def git_action(arguments: list[str], target: Target) -> Action | None:
+    subcommand, target = git_subcommand(arguments, target)
     if subcommand[:1] == ["worktree"]:
-        return worktree_action(subcommand, cwd)
-    if not subcommand or not is_task_work(subcommand, cwd):
+        return worktree_action(subcommand, target.cwd)
+    if not subcommand or not is_task_work(subcommand, target):
         return None
-    primary = primary_checkout_of(cwd)
-    return None if primary is None else Action(subcommand[0], primary_checkout=primary)
+    return task_work_in_a_primary_checkout(f"git {subcommand[0]}", target)
+
+
+def gh_action(arguments: list[str], target: Target) -> Action | None:
+    if arguments[:2] != ["pr", "checkout"] or HELP_OPTIONS & set(arguments):
+        return None
+    return task_work_in_a_primary_checkout("gh pr checkout", target)
 
 
 def shell_script(arguments: list[str]) -> str | None:
@@ -230,7 +283,7 @@ def removes_a_worktree(arguments: list[str], cwd: Path) -> bool:
     return any(holds_a_worktree(argument, cwd) for argument in arguments if not argument.startswith("-"))
 
 
-def command_actions(words: list[str], cwd: Path) -> list[Action]:
+def command_actions(words: list[str], target: Target) -> list[Action]:
     if not words:
         return []
     name, arguments = Path(words[0]).name, words[1:]
@@ -238,13 +291,15 @@ def command_actions(words: list[str], cwd: Path) -> list[Action]:
         return []
     if name in WRAPPERS:
         start = next((index for index, argument in enumerate(arguments) if Path(argument).name in PROGRAMS | REMOVERS), None)
-        return [] if start is None else command_actions(arguments[start:], cwd)
-    if name == "git":
-        return [action] if (action := git_action(arguments, cwd)) else []
+        assigned = repository_assignments(arguments[:start]) if name == "env" else {}
+        return [] if start is None else command_actions(arguments[start:], target.setting(assigned))
+    action = {"git": git_action, "gh": gh_action}.get(name)
+    if action is not None:
+        return [found] if (found := action(arguments, target)) else []
     if name in REMOVERS:
-        return [Action("rm")] if removes_a_worktree(arguments, cwd) else []
+        return [Action("rm")] if removes_a_worktree(arguments, target.cwd) else []
     script = shell_script(arguments) if name in SHELLS else " ".join(arguments) if name == "eval" else None
-    return [] if script is None else raw_worktree_actions(script, cwd)
+    return [] if script is None else raw_worktree_actions(script, target)
 
 
 def expanded(argument: str) -> Path:
@@ -264,12 +319,12 @@ def removal_targets(argument: str, cwd: Path) -> list[Path]:
     return [removal_target(cwd / path, written_as_a_folder=folder) for path in (written, *map(Path, matches))]
 
 
-def raw_worktree_actions(source: str, cwd: Path) -> list[Action]:
+def raw_worktree_actions(source: str, target: Target) -> list[Action]:
     actions: list[Action] = []
-    for words in commands_in(source):
+    for assigned, words in commands_in(source):
         if words[:1] == ["cd"] and len(words) > 1:
-            cwd = (cwd / expanded(words[1])).resolve()
-        actions += command_actions(words, cwd)
+            target = target._replace(cwd=(target.cwd / expanded(words[1])).resolve())
+        actions += command_actions(words, target.setting(assigned))
     return actions
 
 
@@ -283,7 +338,7 @@ def script_command() -> str:
 
 
 def task_work_refusal(action: Action) -> str:
-    named = "a commit" if action.name == "commit" else f"a branch switch (git {action.name})"
+    named = "a commit" if action.name == "git commit" else f"a branch switch ({action.name})"
     return (
         f"Refused: {named} in {action.primary_checkout}, a primary checkout, not a linked worktree: "
         "task work there changes the checkout you were given, which stays on its branch for whoever uses it next. "
@@ -338,7 +393,7 @@ def record(command: str, actions: list[Action]) -> None:
 def main() -> int:
     event = json.load(sys.stdin)
     command = command_in(event)
-    actions = raw_worktree_actions(command, Path(str(event.get("cwd") or Path.cwd())))
+    actions = raw_worktree_actions(command, Target(Path(str(event.get("cwd") or Path.cwd()))))
     reason = refusal(actions)
     record(command, actions)
     if reason is not None:

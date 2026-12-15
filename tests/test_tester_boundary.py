@@ -387,6 +387,18 @@ def test_broken_or_unfinished_trace_is_unproven_not_failed(tmp_path: Path) -> No
         prove.session_from_record(session_record(trace_problem="the Codex trace ends without its final event"))
 
 
+def test_a_codex_run_whose_trace_shows_a_web_search_is_unproven_and_names_the_search(tmp_path: Path) -> None:
+    search = {"type": "web_search", "query": PULL_URL, "action": {"type": "open_page", "url": PULL_URL}}
+    trace = stamped({"type": "item.completed", "item": search}, {"type": "turn.completed"})
+
+    problem = codex_transcript(Finished(trace, "", 0, ended_by_itself=True), tmp_path, place_in(tmp_path)).trace_problem
+
+    assert problem is not None
+    assert PULL_URL in problem
+    with pytest.raises(CannotJudgeError, match="searched the web"):
+        prove.session_from_record(session_record(trace_problem=problem))
+
+
 def assistant(text: str) -> dict[str, object]:
     return {"type": "assistant", "message": {"model": "claude-haiku-5-5", "content": [{"type": "text", "text": text}]}}
 
@@ -1344,6 +1356,15 @@ def test_the_sessions_exit_is_timed_before_the_tester_waits_for_what_it_left_run
     assert result.exited_at <= waited_from[0]
 
 
+@pytest.fixture
+def no_installed_harness(monkeypatch: pytest.MonkeyPatch) -> None:
+    def stand_in_path(name: str) -> str:
+        return f"/stand-in/{name}"
+
+    monkeypatch.setattr(harness, "binary", stand_in_path)
+
+
+@pytest.mark.usefixtures("no_installed_harness")
 def test_a_codex_session_has_no_web_search_to_reach_github_past_the_runs_token() -> None:
     command = harness.codex_command(Subject("codex", "gpt-6-luna", "low"))
 
@@ -1352,6 +1373,7 @@ def test_a_codex_session_has_no_web_search_to_reach_github_past_the_runs_token()
     assert tomllib.loads(f"value = {overrides['web_search']}")["value"] == "disabled"
 
 
+@pytest.mark.usefixtures("no_installed_harness")
 def test_a_claude_session_gets_the_settings_the_catalog_launcher_gives_one_with_its_sandbox_still_off() -> None:
     command = harness.claude_command(Subject("claude", "claude-haiku-5-5", "low"))
 
