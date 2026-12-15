@@ -44,6 +44,7 @@ COMPARED: Final = 250
 HOUR: Final = timedelta(hours=1)
 LAST_EDITED: Final = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on Comment { lastEditedAt } } }"
 DROPPED_CONNECTION_RETRIES: Final = 3
+JUST_OPENED_RETRIES: Final = 5
 
 
 class Item(NamedTuple):
@@ -90,6 +91,13 @@ def retry_dropped_connection(error: GitHubException, retry_count: int) -> RetryO
 
 
 READS_RETRIED: Final = RetryChainDecision(RETRY_RATE_LIMIT, RETRY_SERVER_ERROR, retry_dropped_connection)
+
+
+def missing_pull_request(error: GitHubException, full_name: str) -> int | None:
+    if not isinstance(error, RequestFailed) or not is_missing(error):
+        return None
+    read = re.fullmatch(rf"/repos/{re.escape(full_name)}/(?:pulls|issues)/(\d+)(?:/.*)?", error.response.raw_request.url.path)
+    return None if read is None else int(read.group(1))
 
 
 def decoded(content: models.ContentFile) -> str:
@@ -329,9 +337,15 @@ class Repository:
         self.owner, self.name = full_name.split("/")
         self.base = base
         self.bot_login = installation.bot_login
-        self.github = GitHub(installation.token, auto_retry=READS_RETRIED)
+        self.opened: set[int] = set()
+        self.github = GitHub(installation.token, auto_retry=RetryChainDecision(READS_RETRIED, self.retry_just_opened))
         self.retried_only_when_refused = GitHub(installation.token, auto_retry=RETRY_RATE_LIMIT)
         self.reservation: Reservation | None = None
+
+    def retry_just_opened(self, error: GitHubException, retry_count: int) -> RetryOption:
+        if retry_count < JUST_OPENED_RETRIES and missing_pull_request(error, self.full_name) in self.opened:
+            return RetryOption(do_retry=True, retry_after=timedelta(seconds=retry_count + 1))
+        return RetryOption(do_retry=False)
 
     def budget_refusal(self, needed: int) -> str | None:
         if needed > WRITES_PER_HOUR:
@@ -440,6 +454,7 @@ class Repository:
         writer = self.retried_only_when_refused
         self.count_writes(1, f"open a pull request from {branch}")
         pull = writer.rest.pulls.create(self.owner, self.name, title=title, head=branch, base=self.base, body=body)
+        self.opened.add(pull.parsed_data.number)
         return pull.parsed_data.number
 
     def comment(self, number: int, body: str) -> str:

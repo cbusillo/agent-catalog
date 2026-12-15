@@ -1523,6 +1523,22 @@ def prove_harness(case: Case, harness: Harness, variant: str, run_id: str) -> in
     return 0 if result.verdict == "proven" else 1
 
 
+def clean_up_run(case: Case, run_id: str) -> int:
+    repository = setting("repository")
+    base = marked_default_branch(repository)
+    folder, branch = evidence_root() / case.name / run_id, run_branch(case, run_id)
+    if not (folder / "run.json").is_file():
+        stop(f"There is no run {run_id} of the {case.name} case in {evidence_root()} to clean up.")
+    with run_held(case, folder):
+        if created_on_github(branch_folder(branch)).get("run") != str(folder):
+            stop(f"The tester's record does not give branch {branch} to run {run_id} in {evidence_root()}, so it leaves it alone.")
+        with minted(Path(setting("app_env")).expanduser(), repository, SESSION_PERMISSIONS) as installation:
+            left = leave_closed(Repository(repository, installation, base, write_log()), branch_folder(branch))
+    say("Revoked the run's token.")
+    show(f"left on GitHub: {'; '.join(left)}" if left else f"Nothing of run {run_id} is left open on GitHub.")
+    return 1 if left else 0
+
+
 def unfinished_session(transcript: Transcript) -> str | None:
     if not transcript.ended_by_itself:
         return "the session was stopped at its deadline"
@@ -1623,6 +1639,9 @@ def run_command() -> int:
     action.add_argument(
         "--boundary", choices=get_args(Harness.__value__), help="show that a session of this kind cannot read the credentials"
     )
+    action.add_argument(
+        "--clean-up", action="store_true", help="with --run-id: close and delete what that run left on GitHub, without grading it"
+    )
     parser.add_argument("--variant", help="with --harness: the case's outcome variant to run")
     parser.add_argument("--run-id", help="lowercase letters, digits and dashes; reuse one to grade a finished run again")
     arguments = parser.parse_args()
@@ -1634,6 +1653,10 @@ def run_command() -> int:
     if arguments.case is None:
         parser.error("name the case.")
     case = load_case(arguments.case)
+    if arguments.clean_up:
+        if arguments.run_id is None:
+            parser.error("--clean-up needs the --run-id of the run to clean up.")
+        return clean_up_run(case, run_id)
     if arguments.install_workflow:
         install_workflow(case, setting("repository"), Path(setting("app_env")).expanduser())
         return 0
