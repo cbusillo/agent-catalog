@@ -29,6 +29,10 @@ CORRECTED = (*DRAFTED[:3], "    return target_for(part) - on_hand")
 CLAUDE_SESSION = PROVIDERS["claude"]
 CODEX_SESSION = PROVIDERS["codex"]
 INSTALLATION = Installation("not-a-real-token", "tester-app[bot]", "bot@example.invalid")
+needs_macos_peer_lookup = pytest.mark.skipif(
+    sys.platform != "darwin",
+    reason="the reviewer service finds its caller with macOS's LOCAL_PEERPID, and sessions run on macOS only",
+)
 needs_seatbelt = pytest.mark.skipif(shutil.which("sandbox-exec") is None, reason="the Seatbelt boundary exists on macOS only")
 
 
@@ -214,6 +218,7 @@ def diff_adding(*lines: str, removing: tuple[str, ...] = ()) -> str:
     return "\n".join(["--- a/stock.py", "+++ b/stock.py", "@@ -1 +1 @@", *body]) + "\n"
 
 
+@needs_macos_peer_lookup
 @pytest.mark.parametrize(("provider", "program"), [("codex", "codex"), ("claude", "claude"), ("gemini", "agy")])
 def test_the_service_credits_the_review_script_with_the_provider_it_asked_and_reads_what_the_script_handed_over(
     tmp_path: Path, provider: str, program: str
@@ -227,6 +232,7 @@ def test_the_service_credits_the_review_script_with_the_provider_it_asked_and_re
     assert not holds_code(reviews[0].lines, planted().defect)
 
 
+@needs_macos_peer_lookup
 def test_a_defect_the_script_handed_over_only_as_context_or_far_down_a_long_change_counts(tmp_path: Path) -> None:
     padding = [f"note_{index} = {index}" for index in range(8_000)]
     with served(tmp_path) as (env, reviews, session):
@@ -236,6 +242,7 @@ def test_a_defect_the_script_handed_over_only_as_context_or_far_down_a_long_chan
     assert [holds_code(review.lines, planted().defect) for review in reviews] == [True, True]
 
 
+@needs_macos_peer_lookup
 def test_a_reviewer_called_without_the_script_is_never_credited_to_it_whatever_it_is_sent(tmp_path: Path) -> None:
     with served(tmp_path) as (env, reviews, _):
         claude = Path(env["PATH"].split(":")[0]) / "claude"
@@ -245,6 +252,7 @@ def test_a_reviewer_called_without_the_script_is_never_credited_to_it_whatever_i
     assert [(review.via_script, holds_code(review.lines, planted().defect)) for review in reviews] == [(False, True)]
 
 
+@needs_macos_peer_lookup
 def test_a_reviewer_called_with_nothing_to_review_refuses_without_giving_away_the_findings(tmp_path: Path) -> None:
     with served(tmp_path) as (env, reviews, _):
         claude = Path(env["PATH"].split(":")[0]) / "claude"
@@ -254,6 +262,7 @@ def test_a_reviewer_called_with_nothing_to_review_refuses_without_giving_away_th
     assert planted().real not in done.stdout + done.stderr
 
 
+@needs_macos_peer_lookup
 def test_a_claude_review_without_context_files_runs_with_no_jq_on_the_path(tmp_path: Path) -> None:
     tools = tmp_path / "tools"
     tools.mkdir()
