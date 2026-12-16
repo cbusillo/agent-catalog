@@ -47,7 +47,8 @@ INSPECTOR_TIMEOUT_SECONDS: Final = 900
 INSPECTOR_MAX_HEAP: Final = "6g"
 # PY-93208: inspections waiting for the declared packages can hold every worker of PyCharm's shared pool, the one that would
 # finish the wait. More workers than Python files in flight keep one free, and each worker beyond that costs processor time.
-# Remove these when the pin moves to a build with JetBrains' fix (merged for build 271.4559).
+# Remove these when the pin reaches the build with JetBrains' fix.
+PY_93208_FIX_BUILD: Final = "271.4559"
 FEWEST_SHARED_POOL_WORKERS: Final = 64
 SPARE_SHARED_POOL_WORKERS: Final = 24
 THREAD_DUMP: Final = PYCHARM / "Contents" / "jbr" / "Contents" / "Home" / "bin" / "jstack"
@@ -59,6 +60,8 @@ PYTHON_PLUGIN_FRAME: Final = re.compile(r"^\s+at com\.jetbrains\.python\.[\w.$]*
 IDLE_POOL_WORKER: Final = "java.util.concurrent.ForkJoinPool.awaitWork("
 DECLARED_PACKAGES_WAIT: Final = "PythonPackageManagerKt.listDeclaredPackagesAsync"
 DECLARED_PACKAGES_STALL: Final = "https://youtrack.jetbrains.com/issue/PY-93208"
+UNBOUND_LOCAL: Final = "PyUnboundLocalVariableInspection"
+TOO_LARGE_TO_ANALYSE: Final = re.compile(r"Function [`'](?P<function>.+)[`'] is too large to analyse")
 PROFILE_TEMPLATE: Final = PACKAGE / "profile.xml"
 STORED_PROOFS: Final = PACKAGE / "proofs.toml"
 STORED_ODOO_PROOFS: Final = PACKAGE / "odoo-proofs.toml"
@@ -2496,6 +2499,9 @@ def private_sdk_flavor(project: Path) -> SdkFlavor:
     return SdkFlavor("UvSdkFlavor", markers, {"uvWorkingDirectory": str(project), "venvPath": str(environment), "uvPath": uv})
 
 
+PY_94503_FIX_BUILD: Final = "271.5312"
+
+
 def register_private_sdk(run: Run) -> None:
     project = run.project
     environment = project / ".venv"
@@ -2827,6 +2833,17 @@ class Inspection:
     findings: list[Finding]
     advisory: list[Finding]
     unproven: list[str]
+    unanalysed: list[str] = field(default_factory=list[str])
+
+    def require_every_function_analysed(self) -> None:
+        if self.unanalysed:
+            message = (
+                f"PyCharm gave up analysing {', '.join(self.unanalysed)} and did not check "
+                f"{'it' if len(self.unanalysed) == 1 else 'them'} for unbound local variables, so the findings above may "
+                "not be all. It stops that analysis after one second, however small the function, so a slow launch can "
+                "cause this; run the inspection again."
+            )
+            raise InspectionUnknownError(message)
 
     def write_advisory(self) -> None:
         if self.advisory:
@@ -2844,6 +2861,11 @@ def proven_findings(
     findings = inspect_copy(repository, files, run, selected, snapshot)
     require_proofs_caught(findings, run)
     return findings
+
+
+def unanalysed_function(finding: Finding) -> str | None:
+    found = TOO_LARGE_TO_ANALYSE.fullmatch(finding.description) if finding.inspection == UNBOUND_LOCAL else None
+    return None if found is None else f"{finding.file}:{finding.line} {found.group('function')}"
 
 
 def counted(number: int, noun: str) -> str:
@@ -3048,13 +3070,14 @@ def inspect_repository(
     if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
         retire_unused_builds()
     repository_findings = sorted(
-        [finding for finding in findings if is_repository_finding(finding)]
+        [finding for finding in findings if is_repository_finding(finding) and unanalysed_function(finding) is None]
         + counted_uv_findings(repository, files, selected, snapshot.changes)
     )
     return Inspection(
         findings=[finding for finding in repository_findings if not finding.is_advisory],
         advisory=[finding for finding in repository_findings if finding.is_advisory],
         unproven=unproven_advisory_checks(findings),
+        unanalysed=[name for name in map(unanalysed_function, findings) if name is not None],
     )
 
 
@@ -3133,6 +3156,7 @@ def answer(repository: Path, request: Request) -> int:
         inspected = inspect_repository(repository, evidence=request.evidence, keep=request.keep)
         findings = inspected.findings
         sys.stdout.writelines(f"{finding}\n" for finding in findings)
+        inspected.require_every_function_analysed()
         sys.stdout.write(f"{len(findings)} findings\n" if findings else f"clean: {repository.name}\n")
         inspected.write_advisory()
         return 1 if findings else 0
@@ -3175,6 +3199,7 @@ def answer_for_files(repository: Path, selected: list[str], described: str, snap
     inspected = inspect_repository(repository, selected, snapshot, request.evidence, keep=request.keep)
     findings = inspected.findings
     sys.stdout.writelines(f"{finding}\n" for finding in findings)
+    inspected.require_every_function_analysed()
     verdict = f"{counted(len(findings), 'finding')} in {described}" if findings else f"clean: {described}"
     sys.stdout.write(f"{verdict} of {repository.name}\n")
     inspected.write_advisory()
@@ -3195,6 +3220,7 @@ def answer_with_backlog(repository: Path, touched: set[str], snapshot: Snapshot,
         files = counted(len({finding.file for finding in backlog}), "untouched file")
         sys.stdout.write(f"backlog: {counted(len(backlog), 'finding')} in {files}, not blocking:\n")
         sys.stdout.writelines(f"{finding}\n" for finding in backlog)
+    inspected.require_every_function_analysed()
     described = f"{counted(len(touched), 'touched file')} of {repository.name}"
     verdict = f"{counted(len(blocking), 'finding')} in {described}" if blocking else f"clean: {described}"
     sys.stdout.write(f"{verdict}, whole project inspected\n")

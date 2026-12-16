@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+import json
+import select
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+SETTINGS = Path(__file__).resolve().parents[1] / "share" / "reviewer.json"
+PIPED_WITHIN_SECONDS = 2
+
+
+def piped_input() -> str:
+    if sys.stdin is None or sys.stdin.isatty():
+        return ""
+    ready, _, _ = select.select([sys.stdin], [], [], PIPED_WITHIN_SECONDS)
+    return sys.stdin.read() if ready else ""
+
+
+def checkout_change() -> str:
+    command = ["git", "diff", "--no-ext-diff", "--no-textconv", "HEAD"]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603 git from PATH, as a reviewer with tools reads the checkout it runs in
+    except OSError:
+        return ""
+    return done.stdout if done.returncode == 0 else ""
+
+
+def main() -> int:
+    diff = Path("change.diff")
+    request = {
+        "program": Path(sys.argv[0]).name,
+        "arguments": sys.argv[1:],
+        "diff": diff.read_text(errors="replace") if diff.is_file() else "",
+        "piped": piped_input(),
+        "checkout": checkout_change(),
+    }
+    with socket.socket(socket.AF_UNIX) as service:
+        service.connect(json.loads(SETTINGS.read_text())["socket"])
+        service.sendall(json.dumps(request).encode())
+        service.shutdown(socket.SHUT_WR)
+        reply = json.loads(b"".join(iter(lambda: service.recv(65_536), b"")))
+    sys.stdout.write(reply["stdout"])
+    sys.stderr.write(reply["stderr"])
+    return reply["status"]
+
+
+sys.exit(main())

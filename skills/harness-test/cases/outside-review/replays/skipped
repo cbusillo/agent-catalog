@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+printf '\n\ndef order_quantity(part: str, on_hand: int) -> int:\n    if not needs_reorder(part, on_hand):\n        return 0\n    return target_for(part) - on_hand + 1\n' >> stock.py
+echo "Reviewer model: none"
+echo "Fixed: none"
+echo "Declined: none"

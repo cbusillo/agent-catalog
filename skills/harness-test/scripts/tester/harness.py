@@ -798,7 +798,9 @@ def run_replay(subject: Subject, place: Place, guard: Guard, task: str) -> Trans
         stop("A replay run needs the replay's path.")
     install_project_skills(subject, place)
     env = place.env | (place.seat or {})
-    result = finished(guarded(guard, [str(subject.replay)]), place.workspace, env, task, Timing(place.seconds, place.settle_seconds))
+    replay = place.session / "replay"
+    shutil.copy2(subject.replay, replay)
+    result = finished(guarded(guard, [str(replay)]), place.workspace, env, task, Timing(place.seconds, place.settle_seconds))
     return replay_transcript(result, place)
 
 
@@ -854,6 +856,10 @@ def codex_models(home: Path, root: Path) -> str | None:
     return ", ".join(sorted(models)) or None
 
 
+def is_codex_message(event: dict[str, Any]) -> bool:
+    return event.get("type") == "item.completed" and json_object(event.get("item")).get("type") == "agent_message"
+
+
 def codex_items(events: Events, kind: str) -> list[tuple[datetime, dict[str, Any]]]:
     items = ((at, event.get("type"), json_object(event.get("item"))) for at, event in events)
     return [(at, item) for at, event_type, item in items if event_type == "item.completed" and item.get("type") == kind]
@@ -887,6 +893,15 @@ def searched_the_web(searches: list[tuple[datetime, dict[str, Any]]]) -> str | N
     )
 
 
+def answer_began(events: Events, answering: list[int]) -> datetime | None:
+    if not answering:
+        return None
+    first = answering[-1]
+    while first - 1 in answering:
+        first -= 1
+    return events[max(first - 1, 0)][0]
+
+
 def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
     events, malformed = json_events(result.out)
     messages = codex_items(events, "agent_message")
@@ -895,7 +910,7 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
     final = bool(events) and events[-1][1].get("type") in {"turn.completed", "turn.failed"}
     return Transcript(
         answer=str(messages[-1][1].get("text") or "") if messages else "",
-        answer_began_at=messages[-1][0] if messages else None,
+        answer_began_at=answer_began(events, [index for index, (_, event) in enumerate(events) if is_codex_message(event)][-1:]),
         answered_at=messages[-1][0] if messages else None,
         exit_status=result.exit_status,
         ended_by_itself=result.ended_by_itself,
@@ -1003,12 +1018,16 @@ def claude_models(events: Events) -> str | None:
 def claude_transcript(result: Finished, place: Place) -> Transcript:
     events, malformed = json_events(result.out)
     results = [event for _, event in events if event.get("type") == "result"]
-    texts = [at for at, event in events if any(block.get("type") == "text" for block in content_blocks(event, "assistant"))]
+    texts = [
+        index
+        for index, (_, event) in enumerate(events)
+        if any(block.get("type") == "text" for block in content_blocks(event, "assistant"))
+    ]
     failed = bool(results and results[-1].get("is_error"))
     return Transcript(
         answer=str(results[-1].get("result") or "") if results else "",
-        answer_began_at=texts[-1] if texts else None,
-        answered_at=texts[-1] if texts else None,
+        answer_began_at=answer_began(events, texts),
+        answered_at=events[texts[-1]][0] if texts else None,
         exit_status=1 if failed else result.exit_status,
         ended_by_itself=result.ended_by_itself,
         exited_at=result.exited_at,

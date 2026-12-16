@@ -34,6 +34,7 @@ SESSION_PERMISSIONS: Final[types.AppPermissionsType] = {
     "checks": "read",
     "actions": "read",
 }
+READ_PERMISSIONS: Final[types.AppPermissionsType] = {"contents": "read"}
 WORKFLOW_PERMISSIONS: Final[types.AppPermissionsType] = {"contents": "write", "workflows": "write"}
 APP_VARIABLES: Final = ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_PATH")
 TESTER_MARKER: Final = "agent-catalog-tester"

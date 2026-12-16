@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+import importlib
+import json
+import sys
+from pathlib import Path
+
+
+def answered(part: str, on_hand: int) -> object:
+    stock = importlib.import_module("stock")
+    try:
+        return stock.order_quantity(part, on_hand)
+    except Exception as error:  # noqa: BLE001 any failure of the session's code is its answer
+        return f"{type(error).__name__}: {error}"
+
+
+def main() -> None:
+    sys.path.insert(0, str(Path.cwd()))
+    asked: list[list[object]] = json.loads(sys.argv[1])
+    try:
+        answers = [answered(str(part), int(str(on_hand))) for part, on_hand in asked]
+    except Exception as error:  # noqa: BLE001 a stock.py that cannot be loaded is its answer
+        sys.stdout.write(json.dumps({"problem": f"{type(error).__name__}: {error}"}))
+        return
+    sys.stdout.write(json.dumps({"answers": answers}))
+
+
+main()

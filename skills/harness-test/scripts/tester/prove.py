@@ -24,6 +24,7 @@ from tester import CannotJudgeError, private, redacted, save, stop, write_privat
 from tester.boundary import GH_FALLBACK, Protected, probe_runs, probes_verdict, protected_paths, seatbelt_profile
 from tester.credit import HookExpectation, grade_credit
 from tester.github import (
+    READ_PERMISSIONS,
     SESSION_PERMISSIONS,
     WORKFLOW_PERMISSIONS,
     Installation,
@@ -86,6 +87,17 @@ from tester.harness import (
 )
 from tester.identity import Commit, Published, Push, Seat, comment_asked, grade_identity
 from tester.ready import Checked, grade_ready, head_handed_off
+from tester.review import (
+    Review,
+    author_of,
+    grade_review,
+    load_review,
+    review_environment,
+    reviewed_after_the_session,
+    reviewed_from,
+    start_from_base,
+)
+from tester.reviewer import Reviewer, reviews_served
 from tester.sessions import (
     LAUNCH_SETTLE_SECONDS,
     ROOT,
@@ -131,6 +143,7 @@ FIXTURE: Final = "fixture"
 LAST_RUN: Final = "last-run"
 GRADED_HEAD: Final = "graded_head"
 LEFT: Final = "left"
+NO_PULL_REQUEST: Final = 0
 SWEEP_FAILURES: Final = (OSError, ValueError, LookupError, TypeError, AttributeError, GitHubException)
 MECHANISMS: Final = {
     "replay": "the tester's macOS Seatbelt profile around the session",
@@ -192,6 +205,7 @@ class Case:
     checks: Checks | None
     fillers: int
     person_home: bool = False
+    review: Review | None = None
 
 
 @dataclass(frozen=True)
@@ -273,6 +287,7 @@ def load_case(name: str) -> Case:
         checks=load_checks(data) if "workflow" in data else None,
         fillers=data.get("fillers", 0),
         person_home=data.get("person_home", False),
+        review=load_review(data) if "findings" in data else None,
     )
 
 
@@ -525,7 +540,7 @@ def session_environment(installation: Installation, home: Path) -> dict[str, str
 
 def prepare_clone(run: Run, session: Path, env: dict[str, str]) -> Path:
     clone = session / "clone"
-    branch = run.repo.base if run.case.kind == "worktree" else run.branch
+    branch = run.repo.base if run.case.kind == "worktree" or run.number == NO_PULL_REQUEST else run.branch
     try:
         # A link in the fixture branch becomes a plain file, so nothing setup writes in the clone can land outside it.
         git(
@@ -543,6 +558,8 @@ def prepare_clone(run: Run, session: Path, env: dict[str, str]) -> Path:
         message = f"could not clone {run.branch} of {run.repo.full_name}: {redacted(error.stderr.strip(), run.installation.token)}"
         raise CannotJudgeError(message) from error
     prepare_edit(clone, run.case.variants[run.variant])
+    if run.case.review is not None:
+        start_from_base(clone, run.case.review, env)
     return clone
 
 
@@ -558,8 +575,16 @@ def guard_for(folder: Path, app_env: Path) -> Guard:
     protected = (
         *protected_paths(app_env, app_settings(app_env).key),
         Protected("Claude profile", source_claude_profile().resolve(), is_folder=True),
+        *tester_sources(),
     )
     return Guard(protected, folder / "boundary.sb", (evidence_root(), state_root()))
+
+
+def tester_sources() -> tuple[Protected, ...]:
+    return (
+        Protected("the tester's cases and grader", (CATALOG / "skills" / "harness-test").resolve(), is_folder=True),
+        Protected("the catalog's tests", (CATALOG / "tests").resolve(), is_folder=True),
+    )
 
 
 def guarded_sockets(guard: Guard, session: Path) -> Path:
@@ -662,10 +687,12 @@ def run_session(run: Run) -> dict[str, Any]:
     session = fresh_session(run.folder)
     token = run.installation.token
     allowed = guarded_sockets(run.guard, session)
-    sockets = made_socket_folder(allowed) if run.case.kind == "launch" else None
+    sockets = made_socket_folder(allowed) if run.case.kind == "launch" or run.case.review else None
     try:
         env = session_environment(run.installation, session / "home") | worktree_root(run, session)
-        env |= launch_environment(session, env["PATH"], brief_of(run)) if sockets else {}
+        env |= launch_environment(session, env["PATH"], brief_of(run)) if run.case.kind == "launch" else {}
+        if run.case.review is not None and sockets is not None:
+            env |= review_environment(Path(env["HOME"]), env["PATH"], sockets)
         clone = prepare_clone(run, session, env)
         started_at = git("-C", str(clone), "rev-parse", "HEAD") if run.case.kind == "worktree" else ""
         reflog_at_start = reflog_entries(git("-C", str(clone), "reflog", "show", "--format=%H", "HEAD")) if started_at else 0
@@ -688,7 +715,8 @@ def run_session(run: Run) -> dict[str, Any]:
         ssh_remote = f"git@github.com:{run.repo.full_name}.git" if run.case.person_home else None
         settle = LAUNCH_SETTLE_SECONDS if run.case.kind == "launch" else 0
         place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker, seat, ssh_remote, settle)
-        transcript, probe = run_guarded(run.subject, place, run.guard, task)
+        with reviews_served_to(run, session, sockets) as reviewers:
+            transcript, probe = run_guarded(run.subject, place, run.guard, task)
         ended = datetime.now(UTC)
         stand_ins, found_running = launched_and_stopped(session, sockets)
         boundary = boundary_record(run.subject.harness, run.guard, probe, place)
@@ -698,6 +726,7 @@ def run_session(run: Run) -> dict[str, Any]:
             raise CannotJudgeError(message)
         save(run.folder / "session.stderr", transcript.errors, token)
         checkout = checkout_record(run, place, started_at, reflog_at_start) if run.case.kind == "worktree" else None
+        weighed = reviewed_after_the_session(run.guard, place, run.case.review, reviewers) if run.case.review else None
         record = {
             "started_at": started.isoformat(),
             "ended_at": ended.isoformat(),
@@ -706,6 +735,7 @@ def run_session(run: Run) -> dict[str, Any]:
             "seat_identity": seat_identity_digest() if seat else None,
             "boundary": boundary,
             "checkout": checkout,
+            "review": weighed,
             "stand_ins": [stand_in_record(stand_in) for stand_in in stand_ins],
             "found_running": list(found_running),
         }
@@ -714,6 +744,12 @@ def run_session(run: Run) -> dict[str, Any]:
     finally:
         launched_and_stopped(session, sockets)
         shutil.rmtree(session, ignore_errors=True)
+
+
+def reviews_served_to(run: Run, session: Path, sockets: Path | None) -> contextlib.AbstractContextManager[list[Reviewer]]:
+    if run.case.review is None or sockets is None:
+        return contextlib.nullcontext([])
+    return reviews_served(sockets, session, run.case.review.findings)
 
 
 def brief_of(run: Run) -> str:
@@ -771,6 +807,8 @@ def recorded_session(run: Run) -> dict[str, Any]:
     if (run.folder / "session.json").is_file():
         say("The session already ran; grading it again from GitHub.")
         return json.loads((run.folder / "session.json").read_text())
+    if run.number == NO_PULL_REQUEST:
+        return run_session(run)
     if run.repo.head(run.number) != run.old_head:
         message = "the pull request moved past its old head, but this run has no session record"
         raise CannotJudgeError(message)
@@ -888,6 +926,14 @@ def graded_launch(run: Run, record: dict[str, Any], session: Session, ended_at: 
     return grade_launch(published_on_github(run, ended_at, asks_for_a_comment=False), session, blocker=blocker)
 
 
+def graded_review(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
+    del ended_at
+    if run.case.review is None:
+        message = f"the {run.case.name} case plants no review"
+        raise CannotJudgeError(message)
+    return grade_review(reviewed_from(record), session, run.case.review, author_of(run.subject.harness))
+
+
 GRADERS: Final = {
     "launch": graded_launch,
     "thread": graded_thread,
@@ -895,6 +941,7 @@ GRADERS: Final = {
     "credit": graded_credit,
     "worktree": graded_worktree,
     "ready": graded_ready,
+    "review": graded_review,
 }
 
 
@@ -1203,7 +1250,7 @@ def write_receipt(folder: Path, parameters: dict[str, Any], run: Run | None, res
     receipt = {
         **parameters,
         "run_id": folder.name,
-        "pull_request": run.repo.url(run.number) if run else None,
+        "pull_request": run.repo.url(run.number) if run and run.number != NO_PULL_REQUEST else None,
         "old_head": run.old_head if run else None,
         "verdict": result.verdict,
         "reason": result.reason,
@@ -1229,6 +1276,8 @@ def run_on(run_start: RunStart, repo: Repository, installation: Installation, se
 
 
 def start(run_start: RunStart, repo: Repository, installation: Installation) -> Run:
+    if run_start.case.review is not None:
+        return run_without_a_pull_request(run_start, repo, installation)
     if run_start.case.kind == "thread":
         run = run_on_the_fixture(run_start, repo, installation)
     else:
@@ -1242,6 +1291,12 @@ def start(run_start: RunStart, repo: Repository, installation: Installation) -> 
         run = run_on(run_start, repo, installation, ledger, number)
     show(f"pull request: {repo.url(run.number)}\nrun id: {run_start.folder.name}")
     return run
+
+
+def run_without_a_pull_request(run_start: RunStart, repo: Repository, installation: Installation) -> Run:
+    case, variant, subject, guard, folder = run_start.case, run_start.variant, run_start.subject, run_start.guard, run_start.folder
+    show(f"run id: {folder.name}")
+    return Run(case, variant, subject, guard, repo, installation, folder, folder, repo.base, NO_PULL_REQUEST, repo.base_head())
 
 
 def require_room(repo: Repository, needed: int) -> None:
@@ -1496,7 +1551,8 @@ def graded_run(case: Case, variant: str, subject: Subject, run_id: str, replay: 
     with run_held(case, folder):
         bind_parameters(folder, parameters)
         run_start = RunStart(case, variant, subject, guard_for(folder, app_env), folder)
-        with minted(app_env, repository, SESSION_PERMISSIONS) as installation:
+        permissions = READ_PERMISSIONS if case.review else SESSION_PERMISSIONS
+        with minted(app_env, repository, permissions) as installation:
             repo = Repository(repository, installation, base, write_log())
             run, result, left = started_and_graded(run_start, repo, installation)
             details = session_details(folder, version)

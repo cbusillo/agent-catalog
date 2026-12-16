@@ -16,7 +16,7 @@ import threading
 import time
 import tomllib
 import venv
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, suppress
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
@@ -129,8 +129,8 @@ extra_names = json.loads(extra_analysis.read_text()) if extra_analysis.exists() 
 print("".join(f"Analyzing code in {{name}}\\n" for name in extra_names))
 problems = [
     dict(file=path if path.startswith("/") else "file://$PROJECT_DIR$/" + path, line=line, offset=0,
-         problem_class=dict(id=check, severity=levels.get(check, "WARNING")), description=check)
-    for path, line, check, plugin in json.loads(pathlib.Path({reports!r}).read_text())
+         problem_class=dict(id=check, severity=levels.get(check, "WARNING")), description=(said or [check])[0])
+    for path, line, check, plugin, *said in json.loads(pathlib.Path({reports!r}).read_text())
     if (path.startswith("/") or (project / path).is_file()) and (plugin is None or plugin in loaded) and in_scope(path)
     and check not in turned_off
 ]
@@ -175,7 +175,7 @@ def planted_reports(proofs: dict[str, tuple[str, int, str]] = PROOFS) -> list[tu
     ]
 
 
-def set_reports(home: Path, reports: list[tuple[str, int, str, str | None]]) -> None:
+def set_reports(home: Path, reports: Sequence[tuple[str, int, str, str | None] | tuple[str, int, str, str | None, str]]) -> None:
     (home / "reports.json").write_text(json.dumps(reports))
 
 
@@ -5226,3 +5226,64 @@ def test_a_size_du_cannot_read_in_time_is_reported_as_unread_and_the_sweep_goes_
         (stuck / "unreadable").chmod(0o755)
 
     assert f"their size could not be read within {inspection.HOUSEKEEPING_SECONDS} seconds" in capsys.readouterr().err
+
+
+def build_numbers(build: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in build.split("."))
+
+
+@pytest.mark.parametrize(
+    ("fix_build", "issue", "workaround"),
+    [
+        (
+            inspection.PY_93208_FIX_BUILD,
+            "PY-93208",
+            "the shared pool sizing, FEWEST_SHARED_POOL_WORKERS and SPARE_SHARED_POOL_WORKERS",
+        ),
+        (inspection.PY_94503_FIX_BUILD, "PY-94503", "the interpreter registered before launch, register_private_sdk"),
+    ],
+)
+def test_the_pinned_pycharm_predates_each_fix_a_workaround_waits_for(fix_build: str, issue: str, workaround: str) -> None:
+    assert build_numbers(inspection.PYCHARM_BUILD) < build_numbers(fix_build), (
+        f"The PyCharm pin {inspection.PYCHARM_BUILD} has reached build {fix_build}, which holds JetBrains' fix for {issue}. "
+        f"Remove {workaround} in this pull request, and verify that inspections still answer without it."
+    )
+
+
+MAIN_AT_017C3BE = (
+    "skills/harness-test/scripts/tester/harness.py:416:5: Function 'recorded_runs' is too large to analyse "
+    "[PyUnboundLocalVariableInspection]"
+)
+
+
+def test_the_function_main_reported_too_large_at_017c3be_is_named_as_unchecked_not_reported_as_a_finding(tmp_path: Path) -> None:
+    problem = pycharm_problem("skills/harness-test/scripts/tester/harness.py", 416, inspection.UNBOUND_LOCAL)
+    problem |= {"offset": 4, "description": "Function 'recorded_runs' is too large to analyse"}
+    findings = read_findings(write_pycharm_results(tmp_path, [problem]))
+
+    assert [str(finding) for finding in findings] == [MAIN_AT_017C3BE]
+    assert [inspection.unanalysed_function(finding) for finding in findings] == [
+        "skills/harness-test/scripts/tester/harness.py:416 recorded_runs"
+    ]
+
+
+def test_a_run_with_a_function_pycharm_gave_up_on_prints_its_other_findings_and_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    gave_up = ("app.py", 1, inspection.UNBOUND_LOCAL, None, "Function `build` is too large to analyse")
+    set_reports(tmp_path, [*planted_reports(), gave_up, ("app.py", 2, "ExampleInspection", None)])
+    monkeypatch.chdir(make_repository(tmp_path / "repo", {"app.py": "def build() -> None:\n    pass\n"}))
+
+    exit_code = inspection.main([])
+    said = capsys.readouterr()
+
+    assert exit_code == inspection.UNKNOWN_EXIT
+    assert said.out.splitlines() == ["app.py:2:1: ExampleInspection [ExampleInspection]"]
+    assert "UNKNOWN: PyCharm gave up analysing app.py:1 build and did not check it" in said.err
+
+
+def test_an_unbound_local_variable_pycharm_did_find_stays_a_finding() -> None:
+    found = Finding("app.py", 3, 5, inspection.UNBOUND_LOCAL, "Local variable 'total' might be referenced before assignment")
+
+    assert inspection.unanalysed_function(found) is None
