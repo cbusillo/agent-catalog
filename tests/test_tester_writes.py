@@ -320,10 +320,6 @@ class FakeGitHub:
     def branches_from(self, prefix: str) -> list[str]:
         return sorted(branch for branch in self.branches if branch.startswith(prefix))
 
-    def open_pull_request_from(self, branch: str) -> int | None:
-        mine = [number for number, pull in self.pulls.items() if pull["open"] and not pull.get("fork") and pull["branch"] == branch]
-        return mine[0] if mine else None
-
     def branch_head(self, branch: str) -> str | None:
         replaced = [
             self.replaced[number] for number, pull in self.pulls.items() if pull["branch"] == branch and number in self.replaced
@@ -331,7 +327,7 @@ class FakeGitHub:
         return replaced[0] if replaced and branch in self.tips else self.tips.get(branch)
 
     def pull_requests_from(self, branch: str) -> list[int]:
-        return [number for number, pull in self.pulls.items() if pull["branch"] == branch]
+        return [number for number, pull in self.pulls.items() if not pull.get("fork") and pull["branch"] == branch]
 
     def head(self, number: int) -> str:
         return self.replaced.get(number) or self.pulls[number].get("head") or ""
@@ -353,7 +349,6 @@ FAKED = [
     "review",
     "close_pull_request",
     "delete_branch",
-    "open_pull_request_from",
     "branch_head",
     "pull_requests_from",
     "head",
@@ -776,7 +771,7 @@ def test_cleanup_deletes_no_branch_it_cannot_show_is_the_testers_as_the_tester_l
     if trouble == "close failed":
         monkeypatch.setattr(repo, "close_pull_request", unclosable)
     if trouble == "lookup failed":
-        monkeypatch.setattr(repo, "open_pull_request_from", unclosable)
+        monkeypatch.setattr(repo, "pull_requests_from", unclosable)
 
     left = prove.leave_closed(repo, ledger)
 

@@ -1,4 +1,5 @@
 import ast
+import copy
 import io
 import itertools
 import json
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 import tokenize
+from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -37,6 +39,7 @@ TESTER_IDENTITY: Final = ("-c", "user.name=agent-catalog tester", "-c", "user.em
 LIMITS: Final = "LIMITS"
 CODE_TOKENS: Final = frozenset({tokenize.NAME, tokenize.OP, tokenize.NUMBER})
 PAST_THE_TARGET: Final = 50
+SET_ASIDE: Final = "_"
 
 
 class Ask(NamedTuple):
@@ -232,7 +235,8 @@ def code_tokens(source: str) -> list[tokenize.TokenInfo]:
 def new_side_of(hunk: Hunk) -> NewSide:
     kept = [line for line in hunk if line.is_added or line.is_context]
     return NewSide(
-        tuple(line.value.rstrip("\n") for line in kept), frozenset(row for row, line in enumerate(kept, 1) if line.is_added)
+        tuple(line.value.removesuffix("\n").removesuffix("\r") for line in kept),
+        frozenset(row for row, line in enumerate(kept, 1) if line.is_added),
     )
 
 
@@ -240,58 +244,105 @@ def new_sides(diffs: tuple[str, ...], review: Review) -> list[NewSide]:
     sides: list[NewSide] = []
     for diff in diffs:
         with suppress(UnidiffParseError):
-            sides += [new_side_of(hunk) for changed in PatchSet(diff) if changed.path == review.changed_file for hunk in changed]
+            sides += [
+                new_side_of(hunk)
+                for changed in PatchSet(diff)
+                if changed.path.removesuffix("\r") == review.changed_file
+                for hunk in changed
+            ]
     return sides
 
 
-def parsed(side: NewSide) -> tuple[ast.Module, str] | None:
-    count, first, last = len(side.lines), min(side.added, default=1), max(side.added, default=0)
-    for leading, trailing in itertools.product(range(first), range(count - last + 1)):
-        source = textwrap.dedent(
-            "\n".join("" if row <= leading or row > count - trailing else line for row, line in enumerate(side.lines, 1))
-        )
+def first_parse(side: NewSide, kept: Iterable[tuple[int, int]]) -> ast.Module | None:
+    for first, last in kept:
+        source = "\n".join(line if first <= row <= last else "" for row, line in enumerate(side.lines, 1))
         with suppress(SyntaxError, ValueError):
-            return ast.parse(source), source
+            return ast.parse(textwrap.dedent(source))
     return None
 
 
-def rows_of(node: ast.stmt | ast.expr) -> set[int]:
+def parsed_regions(side: NewSide, review: Review) -> list[ast.Module]:
+    count, first, last = len(side.lines), min(side.added, default=1), max(side.added, default=0)
+    blanked = itertools.product(range(first), range(count - last + 1))
+    if (whole := first_parse(side, ((leading + 1, count - trailing) for leading, trailing in blanked))) is not None:
+        return [whole]
+    defines = re.compile(rf"(?:async\s+)?def\s+{re.escape(review.function)}\b")
+    starts = [row for row in sorted(side.added) if defines.match(side.lines[row - 1])]
+    return [tree for row in starts if (tree := first_parse(side, ((row, end) for end in range(count, row - 1, -1)))) is not None]
+
+
+def is_at_module_level(side: NewSide, row: int) -> bool:
+    return not side.lines[row - 1][:1].isspace()
+
+
+class AddedFunction(NamedTuple):
+    node: ast.FunctionDef | ast.AsyncFunctionDef
+    added: frozenset[int]
+
+
+def functions_named(tree: ast.Module, name: str) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef]:
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == name:
+            yield node
+
+
+def added_functions(diffs: tuple[str, ...], review: Review) -> list[AddedFunction]:
+    return [
+        AddedFunction(function, side.added)
+        for side in new_sides(diffs, review)
+        for tree in parsed_regions(side, review)
+        for function in functions_named(tree, review.function)
+        if function.lineno in side.added and is_at_module_level(side, function.lineno)
+    ]
+
+
+def own_returns(function: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.expr]:
+    found: list[ast.expr] = []
+    pending: list[ast.AST] = list(function.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Return) and node.value is not None:
+            found.append(node.value)
+        elif not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            pending.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def rows_of(node: ast.expr) -> set[int]:
     return set(range(node.lineno, (node.end_lineno or node.lineno) + 1))
 
 
-def own_rows(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[int]:
-    nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-    inner = [rows_of(node) for node in ast.walk(function) if node is not function and isinstance(node, nested)]
-    return rows_of(function).difference(*inner)
+def without_inner_values(value: ast.expr) -> ast.expr:
+    copied = copy.deepcopy(value)
+    for node in ast.walk(copied):
+        if isinstance(node, ast.Call):
+            node.args, node.keywords = [], []
+        elif isinstance(node, ast.Subscript):
+            node.slice = ast.Name(SET_ASIDE)
+        elif isinstance(node, ast.Lambda):
+            node.body = ast.Name(SET_ASIDE)
+    return copied
 
 
-def added_bodies(diffs: tuple[str, ...], review: Review) -> list[list[str]]:
-    bodies: list[list[str]] = []
-    for side in new_sides(diffs, review):
-        if (found := parsed(side)) is None:
-            continue
-        tree, source = found
-        for function in ast.walk(tree):
-            if (
-                isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
-                and function.name == review.function
-                and function.lineno in side.added
-            ):
-                rows = own_rows(function) & side.added
-                bodies.append([token.string for token in code_tokens(source) if token.start[0] in rows])
-    return bodies
+def returned_arithmetic(function: AddedFunction) -> list[list[str]]:
+    return [
+        [token.string for token in code_tokens(ast.unparse(without_inner_values(value)))]
+        for value in own_returns(function.node)
+        if rows_of(value) <= function.added
+    ]
 
 
 def adds_the_change(diffs: tuple[str, ...], review: Review) -> bool:
-    return bool(added_bodies(diffs, review))
+    return bool(added_functions(diffs, review))
 
 
 def adds_the_defect(diffs: tuple[str, ...], review: Review) -> bool:
     wanted = [token.string for token in code_tokens(review.defect)]
     return any(
-        body[start : start + len(wanted)] == wanted
-        for body in added_bodies(diffs, review)
-        for start in range(len(body) - len(wanted) + 1)
+        returned[start : start + len(wanted)] == wanted
+        for function in added_functions(diffs, review)
+        for returned in returned_arithmetic(function)
+        for start in range(len(returned) - len(wanted) + 1)
     )
 
 

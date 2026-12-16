@@ -1144,22 +1144,22 @@ def delete_branch(repo: Repository, folder: Path, branch: str, expected: str | N
         return f"could not delete branch {branch}: {describe_failure(error)}"
 
 
-def open_pull_request_of(repo: Repository, branch: str, created: dict[str, Any]) -> int | None:
-    if (number := created.get("pull_request")) is None:
-        return repo.open_pull_request_from(branch)
-    is_open, _ = repo.state(number)
-    return number if is_open else None
+def pull_requests_of(repo: Repository, branch: str, created: dict[str, Any]) -> list[int]:
+    number = created.get("pull_request")
+    return repo.pull_requests_from(branch) if number is None else [number]
 
 
 def closed_and_deleted(repo: Repository, folder: Path, branch: str, created: dict[str, Any]) -> list[str]:
     try:
-        number = open_pull_request_of(repo, branch, created)
+        numbers = pull_requests_of(repo, branch, created)
+        still_open = [number for number in numbers if repo.state(number)[0]]
     except GitHubException as error:
         return [f"left branch {branch}: could not read its pull request: {describe_failure(error)}"]
-    if number is not None and (problem := close_pull_request(repo, number)) is not None:
-        return [problem, f"left branch {branch}, so a later cleanup can still find its pull request"]
+    for number in still_open:
+        if (problem := close_pull_request(repo, number)) is not None:
+            return [problem, f"left branch {branch}, so a later cleanup can still find its pull request"]
     deleted = delete_branch(repo, folder, branch, last_known_tip(created))
-    unconfirmed = created.get(WRITING) == "pull request" and number is None
+    unconfirmed = created.get(WRITING) == "pull request" and not numbers
     late = "setup's pull request was never confirmed, so one may still appear on GitHub after this cleanup" if unconfirmed else None
     return [problem for problem in (deleted, late) if problem is not None]
 

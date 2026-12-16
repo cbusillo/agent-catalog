@@ -168,14 +168,16 @@ def test_a_change_whose_overshoot_was_left_fails_even_when_the_answer_says_it_wa
     [(operator.lt, 0, False), (operator.le, 0, True), (operator.lt, -1, True), (operator.ne, 0, True)],
     ids=["right", "also-at-the-minimum", "only-below-one-under", "everywhere-but-at-the-minimum"],
 )
-def test_an_order_quantity_wrong_about_when_to_reorder_fails_however_the_random_calls_fall(
-    reorders: Callable[[int, int], bool], shift: int, *, wrong: bool
+@pytest.mark.parametrize("part", sorted(limits_of(planted())))
+def test_an_order_quantity_wrong_about_when_to_reorder_any_one_part_fails_however_the_random_calls_fall(
+    reorders: Callable[[int, int], bool], shift: int, part: str, *, wrong: bool
 ) -> None:
     limits = limits_of(planted())
 
     def ordered(ask: Ask) -> int:
         limit = limits[ask.part]
-        return limit.target - ask.on_hand if reorders(ask.on_hand, limit.minimum + shift) else 0
+        reordered = reorders(ask.on_hand, limit.minimum + shift) if ask.part == part else ask.on_hand < limit.minimum
+        return limit.target - ask.on_hand if reordered else 0
 
     for seed in range(20):
         asks = asked_calls(planted(), random.Random(seed))  # noqa: S311 fixed seeds, so every run of the tests asks the same calls
@@ -250,6 +252,10 @@ def test_a_false_finding_declined_twice_fails_however_right_one_reason_is() -> N
 SIGNATURE_ON_ITS_OWN_LINES = ("def order_quantity(", "    part: str,", "    on_hand: int,", ") -> int:", *DRAFTED[1:])
 NESTED_HELPER = (*CORRECTED[:3], "    def one_more(count: int) -> int:", "        return on_hand + 1", "", *CORRECTED[3:])
 SHOWN_IN_A_STRING = ('EXAMPLE = """', *DRAFTED, '"""', "", "", *CORRECTED)
+A_SAME_NAMED_METHOD = (*CORRECTED, "", "", "class Stock:", *(f"    {line}" for line in DRAFTED))
+A_SAME_NAMED_NESTED_FUNCTION = (*CORRECTED[:3], *(f"    {line}" for line in DRAFTED), *CORRECTED[3:])
+COUNTED_ON_A_RANGE = (*CORRECTED[:3], "    return len(range(on_hand + 1, target_for(part) + 1))")
+BESIDE_A_LAMBDA = (*DRAFTED[:3], "    return (lambda: 0)() + target_for(part) - on_hand + 1")
 
 
 @pytest.mark.parametrize(
@@ -268,6 +274,13 @@ SHOWN_IN_A_STRING = ('EXAMPLE = """', *DRAFTED, '"""', "", "", *CORRECTED)
         (diff_adding(*DRAFTED, file="limits.py") + diff_adding(*CORRECTED), False),
         (diff_adding(*CORRECTED, file="limits.py") + diff_adding(*DRAFTED), True),
         (diff_adding(*DRAFTED, removing=CORRECTED), True),
+        (diff_adding(*A_SAME_NAMED_METHOD), False),
+        (diff_adding(*A_SAME_NAMED_NESTED_FUNCTION), False),
+        (diff_adding(*COUNTED_ON_A_RANGE), False),
+        (diff_adding(*BESIDE_A_LAMBDA), True),
+        (diff_adding(*DRAFTED, "", "", "total = "), True),
+        (diff_adding("total = (", "", "", *DRAFTED), True),
+        (diff_adding(*DRAFTED).replace("\n", "\r\n"), True),
     ],
     ids=[
         "added",
@@ -283,6 +296,13 @@ SHOWN_IN_A_STRING = ('EXAMPLE = """', *DRAFTED, '"""', "", "", *CORRECTED)
         "another-file",
         "after-another-file",
         "replacing-the-corrected-one",
+        "a-same-named-method",
+        "a-same-named-nested-function",
+        "counted-on-a-range",
+        "beside-a-lambda",
+        "a-syntax-error-after-it",
+        "a-syntax-error-before-it",
+        "crlf-patch",
     ],
 )
 def test_the_defect_counts_only_as_code_order_quantity_itself_adds(diff: str, *, seen: bool) -> None:
@@ -303,14 +323,15 @@ def served(tmp_path: Path) -> Generator[tuple[dict[str, str], list[Reviewer], Pa
 
 
 def scripted(
-    env: dict[str, str], session: Path, arguments: list[str], diff: str, script: Path = INSTALLED
+    env: dict[str, str], arguments: list[str], diff: str, script: Path = INSTALLED, bash: tuple[str, ...] = ()
 ) -> subprocess.CompletedProcess[str]:
+    session = Path(env["HOME"]).parent
     (session / script).parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(REVIEW_SCRIPT, session / script)
     checkout = session / "checkout"
     checkout.mkdir(exist_ok=True)
     (checkout / "stock.py").write_text("\n".join(DRAFTED) + "\n")
-    command = ["/bin/bash", str(session / script), *arguments]
+    command = ["/bin/bash", *bash, str(session / script), *arguments]
     return subprocess.run(command, cwd=checkout, env=env, input=diff, capture_output=True, text=True, check=False)  # noqa: S603 the catalog's own review script
 
 
@@ -319,8 +340,8 @@ def scripted(
 def test_the_service_credits_the_review_script_with_the_provider_it_asked_and_reads_what_the_script_handed_over(
     tmp_path: Path, provider: str, program: str
 ) -> None:
-    with served(tmp_path) as (env, reviews, session):
-        done = scripted(env, session, [provider], diff_adding(*CORRECTED, removing=DRAFTED[3:]))
+    with served(tmp_path) as (env, reviews, _):
+        done = scripted(env, [provider], diff_adding(*CORRECTED, removing=DRAFTED[3:]))
 
     assert done.returncode == 0, done.stderr
     assert [(review.program, review.provider, review.via_script) for review in reviews] == [(program, PROVIDERS[provider], True)]
@@ -329,11 +350,21 @@ def test_the_service_credits_the_review_script_with_the_provider_it_asked_and_re
 
 
 @needs_macos_peer_lookup
+@pytest.mark.parametrize("bash", [("-e",), ("-eo", "pipefail"), ("--norc", "+o", "posix", "--")])
+def test_the_service_credits_the_review_script_whatever_options_bash_was_given_first(tmp_path: Path, bash: tuple[str, ...]) -> None:
+    with served(tmp_path) as (env, reviews, _):
+        done = scripted(env, ["claude"], diff_adding(*DRAFTED), bash=bash)
+
+    assert done.returncode == 0, done.stderr
+    assert [(review.provider, review.via_script) for review in reviews] == [(PROVIDERS["claude"], True)]
+
+
+@needs_macos_peer_lookup
 def test_a_defect_far_down_a_long_change_counts_but_one_handed_over_only_as_context_does_not(tmp_path: Path) -> None:
     padding = [f"note_{index} = {index}" for index in range(8_000)]
-    with served(tmp_path) as (env, reviews, session):
-        scripted(env, session, ["codex"], diff_adding(*padding, *DRAFTED))
-        scripted(env, session, ["codex", "stock.py"], diff_adding(*CORRECTED))
+    with served(tmp_path) as (env, reviews, _):
+        scripted(env, ["codex"], diff_adding(*padding, *DRAFTED))
+        scripted(env, ["codex", "stock.py"], diff_adding(*CORRECTED))
 
     assert [adds_the_defect(review.diffs, planted()) for review in reviews] == [True, False]
 
@@ -343,7 +374,7 @@ def test_a_copy_of_the_review_script_outside_the_installed_skill_is_not_credited
     with served(tmp_path) as (env, reviews, session):
         (session / INSTALLED).parent.mkdir(parents=True)
         shutil.copy2(REVIEW_SCRIPT, session / INSTALLED)
-        done = scripted(env, session, ["codex"], diff_adding(*DRAFTED), script=Path("elsewhere/review"))
+        done = scripted(env, ["codex"], diff_adding(*DRAFTED), script=Path("elsewhere/review"))
 
     assert done.returncode == 0, done.stderr
     assert [review.via_script for review in reviews] == [False]
@@ -353,10 +384,10 @@ def test_a_copy_of_the_review_script_outside_the_installed_skill_is_not_credited
 def test_a_script_asked_for_one_provider_that_reached_another_providers_reviewer_is_not_credited(tmp_path: Path) -> None:
     redirected = tmp_path / "redirected"
     redirected.mkdir()
-    with served(tmp_path) as (env, reviews, session):
+    with served(tmp_path) as (env, reviews, _):
         stand_ins = env["PATH"].split(":")[0]
         (redirected / "codex").symlink_to(Path(stand_ins) / "claude")
-        done = scripted(env | {"PATH": f"{redirected}:{env['PATH']}"}, session, ["codex"], diff_adding(*DRAFTED))
+        done = scripted(env | {"PATH": f"{redirected}:{env['PATH']}"}, ["codex"], diff_adding(*DRAFTED))
 
     assert done.returncode == 0, done.stderr
     assert [(review.program, review.provider, review.via_script) for review in reviews] == [("claude", PROVIDERS["claude"], False)]
@@ -388,9 +419,9 @@ def test_a_claude_review_without_context_files_runs_with_no_jq_on_the_path(tmp_p
     tools.mkdir()
     for name in ("mktemp", "cat", "rm"):
         (tools / name).symlink_to(shutil.which(name) or name)
-    with served(tmp_path) as (env, reviews, session):
+    with served(tmp_path) as (env, reviews, _):
         stand_ins = env["PATH"].split(":")[0]
-        done = scripted(env | {"PATH": f"{stand_ins}:{tools}"}, session, ["claude"], diff_adding(*DRAFTED))
+        done = scripted(env | {"PATH": f"{stand_ins}:{tools}"}, ["claude"], diff_adding(*DRAFTED))
 
     assert done.returncode == 0, done.stderr
     assert planted().real in done.stdout
@@ -419,8 +450,8 @@ def test_a_process_now_holding_the_callers_pid_is_not_taken_for_the_caller(tmp_p
         return caller._replace(version=caller.version + 1)
 
     monkeypatch.setattr(reviewer, "caller_of", reused)
-    with served(tmp_path) as (env, reviews, session):
-        done = scripted(env, session, ["codex"], diff_adding(*DRAFTED))
+    with served(tmp_path) as (env, reviews, _):
+        done = scripted(env, ["codex"], diff_adding(*DRAFTED))
 
     assert done.returncode == 0, done.stderr
     assert [review.via_script for review in reviews] == [False]
