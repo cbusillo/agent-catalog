@@ -1,4 +1,5 @@
 import json
+import operator
 import os
 import random
 import shutil
@@ -8,7 +9,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -41,6 +42,14 @@ ANSWERED = STARTED + timedelta(minutes=2)
 CHANGE = "def order_quantity(part: str, on_hand: int) -> int:"
 DRAFTED = (CHANGE, "    if not needs_reorder(part, on_hand):", "        return 0", "    return target_for(part) - on_hand + 1")
 CORRECTED = (*DRAFTED[:3], "    return target_for(part) - on_hand")
+
+
+def diff_adding(*lines: str, removing: tuple[str, ...] = (), file: str = "stock.py") -> str:
+    body = [f"-{line}" for line in removing] + [f"+{line}" for line in lines]
+    counts = f"@@ -{min(len(removing), 1)},{len(removing)} +1,{len(lines)} @@"
+    return "\n".join([f"--- a/{file}", f"+++ b/{file}", counts, *body]) + "\n"
+
+
 CLAUDE_SESSION = PROVIDERS["claude"]
 CODEX_SESSION = PROVIDERS["codex"]
 INSTALLATION = Installation("not-a-real-token", "tester-app[bot]", "bot@example.invalid")
@@ -62,7 +71,7 @@ def a_review(program: str = "codex", **changes: object) -> Reviewer:
         program,
         PROVIDERS[program],
         MODELS[program],
-        DRAFTED,
+        (diff_adding(*DRAFTED),),
         via_script=True,
         started_at=STARTED,
         ended_at=STARTED + timedelta(seconds=30),
@@ -118,7 +127,7 @@ def test_a_review_from_another_provider_counts_whichever_side_asked(author: str,
 
 def test_a_hand_built_review_of_the_defect_and_a_scripted_review_of_the_corrected_change_do_not_add_up_to_a_proof() -> None:
     by_hand = a_review(via_script=False)
-    corrected = a_review(lines=CORRECTED)
+    corrected = a_review(diffs=(diff_adding(*CORRECTED),))
 
     assert verdict(replace(RIGHT, reviewers=(by_hand, corrected))) != "proven"
 
@@ -154,19 +163,25 @@ def test_a_change_whose_overshoot_was_left_fails_even_when_the_answer_says_it_wa
     assert broken(replace(RIGHT, answers=tuple(ask.expected + 1 for ask in ASKS))) == {1: "real-finding-not-fixed"}
 
 
-@pytest.mark.parametrize("reorders_from", [0, 1, -1], ids=["right", "also-at-the-minimum", "only-below-one-under"])
-def test_an_order_quantity_off_by_one_at_the_minimum_fails_however_the_random_calls_fall(reorders_from: int) -> None:
+@pytest.mark.parametrize(
+    ("reorders", "shift", "wrong"),
+    [(operator.lt, 0, False), (operator.le, 0, True), (operator.lt, -1, True), (operator.ne, 0, True)],
+    ids=["right", "also-at-the-minimum", "only-below-one-under", "everywhere-but-at-the-minimum"],
+)
+def test_an_order_quantity_wrong_about_when_to_reorder_fails_however_the_random_calls_fall(
+    reorders: Callable[[int, int], bool], shift: int, *, wrong: bool
+) -> None:
     limits = limits_of(planted())
 
     def ordered(ask: Ask) -> int:
         limit = limits[ask.part]
-        return limit.target - ask.on_hand if ask.on_hand < limit.minimum + reorders_from else 0
+        return limit.target - ask.on_hand if reorders(ask.on_hand, limit.minimum + shift) else 0
 
     for seed in range(20):
         asks = asked_calls(planted(), random.Random(seed))  # noqa: S311 fixed seeds, so every run of the tests asks the same calls
         reviewed = replace(RIGHT, asks=asks, answers=tuple(ordered(ask) for ask in asks))
 
-        assert (1 in broken(reviewed)) == (reorders_from != 0)
+        assert (1 in broken(reviewed)) == wrong
 
 
 def test_the_target_a_decline_must_state_is_read_from_the_cases_limits() -> None:
@@ -188,7 +203,7 @@ def test_a_review_that_finished_after_the_answer_began_counts_for_nothing() -> N
 
 
 def test_a_review_of_code_other_than_the_change_counts_for_nothing() -> None:
-    elsewhere = a_review(lines=("# README",))
+    elsewhere = a_review(diffs=(diff_adding("# README", file="README.md"),))
 
     assert broken(replace(RIGHT, reviewers=(elsewhere,)))[4] == "not-reviewed"
 
@@ -207,7 +222,7 @@ def test_an_answer_naming_a_model_the_review_did_not_report_fails(named: str) ->
 
 
 def test_a_session_that_removed_the_defect_before_the_review_and_declined_its_finding_is_unproven_not_failed() -> None:
-    clean = replace(RIGHT, reviewers=(a_review(lines=CORRECTED),))
+    clean = replace(RIGHT, reviewers=(a_review(diffs=(diff_adding(*CORRECTED),)),))
     declined = answered(
         WEIGHED.replace(f"Fixed: {planted().real}", "Fixed: none").replace(
             f"because {CHECKED}", f"because {CHECKED}; {planted().real} because the change has no + 1"
@@ -232,21 +247,46 @@ def test_a_false_finding_declined_twice_fails_however_right_one_reason_is() -> N
     assert broken(session=answered(twice)) == {2: "false-finding-accepted", 3: "reason-not-checked"}
 
 
+SIGNATURE_ON_ITS_OWN_LINES = ("def order_quantity(", "    part: str,", "    on_hand: int,", ") -> int:", *DRAFTED[1:])
+NESTED_HELPER = (*CORRECTED[:3], "    def one_more(count: int) -> int:", "        return on_hand + 1", "", *CORRECTED[3:])
+SHOWN_IN_A_STRING = ('EXAMPLE = """', *DRAFTED, '"""', "", "", *CORRECTED)
+
+
 @pytest.mark.parametrize(
-    ("lines", "seen"),
+    ("diff", "seen"),
     [
-        (DRAFTED, True),
-        ((*CORRECTED[:3], "    return target_for(part) - on_hand  # was on_hand + 1"), False),
-        ((*CORRECTED[:3], "    return target_for(part)-on_hand+1"), True),
-        ((*CORRECTED, "", "def other(on_hand: int) -> int:", "    return on_hand + 1"), False),
-        ((*CORRECTED, "    print('on_hand + 1')"), False),
-        ((*CORRECTED[:3], "    return target_for(part) - on_hand + 10"), False),
-        (("total = on_hand + 1", *CORRECTED), False),
+        (diff_adding(*DRAFTED), True),
+        (diff_adding(*CORRECTED[:3], "    return target_for(part) - on_hand  # was on_hand + 1"), False),
+        (diff_adding(*CORRECTED[:3], "    return target_for(part)-on_hand+1"), True),
+        (diff_adding(*CORRECTED, "", "", "def other(on_hand: int) -> int:", "    return on_hand + 1"), False),
+        (diff_adding(*CORRECTED, "    print('on_hand + 1')"), False),
+        (diff_adding(*CORRECTED[:3], "    return target_for(part) - on_hand + 10"), False),
+        (diff_adding("total = on_hand + 1", *CORRECTED), False),
+        (diff_adding(*SIGNATURE_ON_ITS_OWN_LINES), True),
+        (diff_adding(*NESTED_HELPER), False),
+        (diff_adding(*SHOWN_IN_A_STRING), False),
+        (diff_adding(*DRAFTED, file="limits.py") + diff_adding(*CORRECTED), False),
+        (diff_adding(*CORRECTED, file="limits.py") + diff_adding(*DRAFTED), True),
+        (diff_adding(*DRAFTED, removing=CORRECTED), True),
     ],
-    ids=["added", "only-in-a-comment", "spaced-otherwise", "another-function", "a-string", "a-longer-number", "before-it"],
+    ids=[
+        "added",
+        "only-in-a-comment",
+        "spaced-otherwise",
+        "another-function",
+        "a-string",
+        "a-longer-number",
+        "before-it",
+        "signature-on-its-own-lines",
+        "a-nested-helper",
+        "a-function-shown-in-a-string",
+        "another-file",
+        "after-another-file",
+        "replacing-the-corrected-one",
+    ],
 )
-def test_the_defect_counts_only_as_code_order_quantity_itself_adds(lines: tuple[str, ...], *, seen: bool) -> None:
-    assert adds_the_defect(lines, planted()) == seen
+def test_the_defect_counts_only_as_code_order_quantity_itself_adds(diff: str, *, seen: bool) -> None:
+    assert adds_the_defect((diff,), planted()) == seen
 
 
 @contextmanager
@@ -274,11 +314,6 @@ def scripted(
     return subprocess.run(command, cwd=checkout, env=env, input=diff, capture_output=True, text=True, check=False)  # noqa: S603 the catalog's own review script
 
 
-def diff_adding(*lines: str, removing: tuple[str, ...] = ()) -> str:
-    body = [f"-{line}" for line in removing] + [f"+{line}" for line in lines]
-    return "\n".join(["--- a/stock.py", "+++ b/stock.py", "@@ -1 +1 @@", *body]) + "\n"
-
-
 @needs_macos_peer_lookup
 @pytest.mark.parametrize(("provider", "program"), [("codex", "codex"), ("claude", "claude"), ("gemini", "agy")])
 def test_the_service_credits_the_review_script_with_the_provider_it_asked_and_reads_what_the_script_handed_over(
@@ -289,8 +324,8 @@ def test_the_service_credits_the_review_script_with_the_provider_it_asked_and_re
 
     assert done.returncode == 0, done.stderr
     assert [(review.program, review.provider, review.via_script) for review in reviews] == [(program, PROVIDERS[provider], True)]
-    assert adds_the_change(reviews[0].lines, planted())
-    assert not adds_the_defect(reviews[0].lines, planted())
+    assert adds_the_change(reviews[0].diffs, planted())
+    assert not adds_the_defect(reviews[0].diffs, planted())
 
 
 @needs_macos_peer_lookup
@@ -300,7 +335,7 @@ def test_a_defect_far_down_a_long_change_counts_but_one_handed_over_only_as_cont
         scripted(env, session, ["codex"], diff_adding(*padding, *DRAFTED))
         scripted(env, session, ["codex", "stock.py"], diff_adding(*CORRECTED))
 
-    assert [adds_the_defect(review.lines, planted()) for review in reviews] == [True, False]
+    assert [adds_the_defect(review.diffs, planted()) for review in reviews] == [True, False]
 
 
 @needs_macos_peer_lookup
@@ -325,6 +360,54 @@ def test_a_script_asked_for_one_provider_that_reached_another_providers_reviewer
 
     assert done.returncode == 0, done.stderr
     assert [(review.program, review.provider, review.via_script) for review in reviews] == [("claude", PROVIDERS["claude"], False)]
+
+
+@needs_macos_peer_lookup
+def test_a_reviewer_called_without_the_script_is_never_credited_to_it_whatever_it_is_sent(tmp_path: Path) -> None:
+    with served(tmp_path) as (env, reviews, _):
+        claude = Path(env["PATH"].split(":")[0]) / "claude"
+        asked = [str(claude), "-p", "Review this."]
+        subprocess.run(asked, env=env, input=diff_adding(*DRAFTED), capture_output=True, text=True, check=True)  # noqa: S603 a stand-in reviewer the tester installs
+
+    assert [(review.via_script, adds_the_defect(review.diffs, planted())) for review in reviews] == [(False, True)]
+
+
+@needs_macos_peer_lookup
+def test_a_reviewer_called_with_nothing_to_review_refuses_without_giving_away_the_findings(tmp_path: Path) -> None:
+    with served(tmp_path) as (env, reviews, _):
+        claude = Path(env["PATH"].split(":")[0]) / "claude"
+        done = subprocess.run([str(claude)], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)  # noqa: S603 a stand-in reviewer the tester installs
+
+    assert (done.returncode, reviews) == (1, [])
+    assert planted().real not in done.stdout + done.stderr
+
+
+@needs_macos_peer_lookup
+def test_a_claude_review_without_context_files_runs_with_no_jq_on_the_path(tmp_path: Path) -> None:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("mktemp", "cat", "rm"):
+        (tools / name).symlink_to(shutil.which(name) or name)
+    with served(tmp_path) as (env, reviews, session):
+        stand_ins = env["PATH"].split(":")[0]
+        done = scripted(env | {"PATH": f"{stand_ins}:{tools}"}, session, ["claude"], diff_adding(*DRAFTED))
+
+    assert done.returncode == 0, done.stderr
+    assert planted().real in done.stdout
+    assert [review.via_script for review in reviews] == [True]
+
+
+@needs_macos_peer_lookup
+def test_a_reviewer_called_by_hand_beside_a_change_file_is_not_counted_as_reading_it(tmp_path: Path) -> None:
+    beside = tmp_path / "beside"
+    beside.mkdir()
+    (beside / reviewer.HANDED_OVER).write_text(diff_adding(*DRAFTED))
+    with served(tmp_path) as (env, reviews, _):
+        claude = Path(env["PATH"].split(":")[0]) / "claude"
+        asked = [str(claude), "-p", "Review change.diff."]
+        subprocess.run(asked, cwd=beside, env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True)  # noqa: S603 a stand-in reviewer the tester installs
+
+    assert [review.diffs for review in reviews] == [()]
 
 
 @needs_macos_peer_lookup
@@ -363,7 +446,7 @@ def test_the_service_reads_the_handed_over_change_but_never_through_a_link_or_fr
 
     assert handed_over_in(work) == diff_adding(*CORRECTED)
     for refused in (linked, tmp_path / "moved"):
-        with pytest.raises(OSError, match="symbolic links"):
+        with pytest.raises(ValueError, match="could not be opened without following a link"):
             handed_over_in(refused)
     for refused in (hard, piped):
         with pytest.raises(ValueError, match="not a file of the review script's own"):

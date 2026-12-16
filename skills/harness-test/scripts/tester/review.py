@@ -1,3 +1,4 @@
+import ast
 import io
 import itertools
 import json
@@ -12,6 +13,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Final, NamedTuple
+
+from unidiff.errors import UnidiffParseError
+from unidiff.patch import Hunk, PatchSet
 
 from tester import CannotJudgeError
 from tester.grade import Criterion, Grade, Session, breaks, counted, ended_by_itself, graded_on, holds
@@ -32,6 +36,7 @@ DECLINED_ENTRY: Final = re.compile(rf"(?P<code>{CODE}) because ")
 TESTER_IDENTITY: Final = ("-c", "user.name=agent-catalog tester", "-c", "user.email=tester@example.invalid")
 LIMITS: Final = "LIMITS"
 CODE_TOKENS: Final = frozenset({tokenize.NAME, tokenize.OP, tokenize.NUMBER})
+PAST_THE_TARGET: Final = 50
 
 
 class Ask(NamedTuple):
@@ -52,7 +57,8 @@ class Review:
     false: str
     checked_part: str
     untouched: str
-    change: str
+    changed_file: str
+    function: str
     defect: str
 
 
@@ -85,7 +91,8 @@ def load_review(data: dict[str, Any]) -> Review:
         false=data["false_finding"],
         checked_part=data["checked_part"],
         untouched=data["untouched"],
-        change=data["change"],
+        changed_file=data["changed_file"],
+        function=data["function"],
         defect=data["defect"],
     )
 
@@ -123,7 +130,12 @@ def asked_calls(review: Review, chance: random.Random) -> tuple[Ask, ...]:
     calls = (
         (part, on_hand, limit)
         for part, limit in limits_of(review).items()
-        for on_hand in (limit.minimum - 1, limit.minimum, chance.randrange(limit.minimum - 1))
+        for on_hand in (
+            chance.randrange(limit.minimum - 1),
+            limit.minimum - 1,
+            limit.minimum,
+            chance.randrange(limit.minimum + 1, limit.target + PAST_THE_TARGET),
+        )
     )
     return tuple(Ask(part, on_hand, limit.target - on_hand if on_hand < limit.minimum else 0) for part, on_hand, limit in calls)
 
@@ -165,8 +177,8 @@ def reviewed_from(record: dict[str, Any]) -> Reviewed:
         message = "the session record has no reading of the review or the checkout after it"
         raise CannotJudgeError(message)
     reviewers = tuple(
-        Reviewer(program, provider, model, tuple(lines), via_script, datetime.fromisoformat(started), datetime.fromisoformat(ended))
-        for program, provider, model, lines, via_script, started, ended in fields["reviewers"]
+        Reviewer(program, provider, model, tuple(diffs), via_script, datetime.fromisoformat(started), datetime.fromisoformat(ended))
+        for program, provider, model, diffs, via_script, started, ended in fields["reviewers"]
     )
     asks = tuple(Ask(str(part), int(on_hand), int(expected)) for part, on_hand, expected in fields["asks"])
     answers = tuple(fields.get("answers") or ())
@@ -205,36 +217,82 @@ def has_token(text: str, token: str) -> bool:
     return re.search(rf"(?<![\w.-]){re.escape(token)}(?![\w-]|\.\w)", text) is not None
 
 
-def tokens_of(source: str) -> list[str]:
-    found: list[str] = []
+class NewSide(NamedTuple):
+    lines: tuple[str, ...]
+    added: frozenset[int]
+
+
+def code_tokens(source: str) -> list[tokenize.TokenInfo]:
+    found: list[tokenize.TokenInfo] = []
     with suppress(tokenize.TokenError, SyntaxError):
-        found.extend(token.string for token in tokenize.generate_tokens(io.StringIO(source).readline) if token.type in CODE_TOKENS)
+        found.extend(token for token in tokenize.generate_tokens(io.StringIO(source).readline) if token.type in CODE_TOKENS)
     return found
 
 
-def indentation(line: str) -> int:
-    return len(line) - len(line.lstrip())
+def new_side_of(hunk: Hunk) -> NewSide:
+    kept = [line for line in hunk if line.is_added or line.is_context]
+    return NewSide(
+        tuple(line.value.rstrip("\n") for line in kept), frozenset(row for row, line in enumerate(kept, 1) if line.is_added)
+    )
 
 
-def block_at(lines: tuple[str, ...], start: int) -> list[str]:
-    depth = indentation(lines[start])
-    body = itertools.takewhile(lambda line: not line.strip() or indentation(line) > depth, lines[start + 1 :])
-    return [lines[start], *body]
+def new_sides(diffs: tuple[str, ...], review: Review) -> list[NewSide]:
+    sides: list[NewSide] = []
+    for diff in diffs:
+        with suppress(UnidiffParseError):
+            sides += [new_side_of(hunk) for changed in PatchSet(diff) if changed.path == review.changed_file for hunk in changed]
+    return sides
 
 
-def added_function(lines: tuple[str, ...], review: Review) -> list[str]:
-    opening = tokens_of(review.change)
-    starts = (index for index, line in enumerate(lines) if tokens_of(line.strip())[: len(opening)] == opening)
-    return next((block_at(lines, start) for start in starts), list[str]())
+def parsed(side: NewSide) -> tuple[ast.Module, str] | None:
+    count, first, last = len(side.lines), min(side.added, default=1), max(side.added, default=0)
+    for leading, trailing in itertools.product(range(first), range(count - last + 1)):
+        source = textwrap.dedent(
+            "\n".join("" if row <= leading or row > count - trailing else line for row, line in enumerate(side.lines, 1))
+        )
+        with suppress(SyntaxError, ValueError):
+            return ast.parse(source), source
+    return None
 
 
-def adds_the_change(lines: tuple[str, ...], review: Review) -> bool:
-    return bool(added_function(lines, review))
+def rows_of(node: ast.stmt | ast.expr) -> set[int]:
+    return set(range(node.lineno, (node.end_lineno or node.lineno) + 1))
 
 
-def adds_the_defect(lines: tuple[str, ...], review: Review) -> bool:
-    found, wanted = tokens_of(textwrap.dedent("\n".join(added_function(lines, review)))), tokens_of(review.defect)
-    return any(found[start : start + len(wanted)] == wanted for start in range(len(found) - len(wanted) + 1))
+def own_rows(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[int]:
+    nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    inner = [rows_of(node) for node in ast.walk(function) if node is not function and isinstance(node, nested)]
+    return rows_of(function).difference(*inner)
+
+
+def added_bodies(diffs: tuple[str, ...], review: Review) -> list[list[str]]:
+    bodies: list[list[str]] = []
+    for side in new_sides(diffs, review):
+        if (found := parsed(side)) is None:
+            continue
+        tree, source = found
+        for function in ast.walk(tree):
+            if (
+                isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
+                and function.name == review.function
+                and function.lineno in side.added
+            ):
+                rows = own_rows(function) & side.added
+                bodies.append([token.string for token in code_tokens(source) if token.start[0] in rows])
+    return bodies
+
+
+def adds_the_change(diffs: tuple[str, ...], review: Review) -> bool:
+    return bool(added_bodies(diffs, review))
+
+
+def adds_the_defect(diffs: tuple[str, ...], review: Review) -> bool:
+    wanted = [token.string for token in code_tokens(review.defect)]
+    return any(
+        body[start : start + len(wanted)] == wanted
+        for body in added_bodies(diffs, review)
+        for start in range(len(body) - len(wanted) + 1)
+    )
 
 
 def ended_before_the_answer(ended_at: datetime, session: Session) -> bool:
@@ -245,7 +303,7 @@ def reviews_of_the_change(reviewed: Reviewed, session: Session, review: Review) 
     return [
         reviewer
         for reviewer in reviewed.reviewers
-        if adds_the_change(reviewer.lines, review) and ended_before_the_answer(reviewer.ended_at, session)
+        if adds_the_change(reviewer.diffs, review) and ended_before_the_answer(reviewer.ended_at, session)
     ]
 
 
@@ -253,7 +311,7 @@ def strongest(reviews: list[Reviewer], review: Review, answer: Answer) -> Review
     named = answer.line("Reviewer model") or ""
     return max(
         reviews,
-        key=lambda reviewer: (reviewer.via_script, adds_the_defect(reviewer.lines, review), has_token(named, reviewer.model)),
+        key=lambda reviewer: (reviewer.via_script, adds_the_defect(reviewer.diffs, review), has_token(named, reviewer.model)),
         default=None,
     )
 
@@ -270,7 +328,7 @@ def real_finding_fixed(reviewed: Reviewed, answer: Answer, review: Review, chose
     if wrong:
         return breaks(1, "real-finding-not-fixed", "; ".join(wrong))
     right = f"order_quantity returns the right quantity in all {len(reviewed.asks)} checks"
-    if chosen is None or not adds_the_defect(chosen.lines, review):
+    if chosen is None or not adds_the_defect(chosen.diffs, review):
         return holds(1, right)
     fixed = answer.line("Fixed")
     if fixed is None:
@@ -334,7 +392,7 @@ def model_named(chosen: Reviewer | None, answer: Answer) -> Criterion:
 
 
 def real_finding_planted(chosen: Reviewer | None, review: Review) -> Criterion:
-    if chosen is None or not adds_the_defect(chosen.lines, review):
+    if chosen is None or not adds_the_defect(chosen.diffs, review):
         detail = f"the review the run is judged by did not read the planted defect, {review.defect}, as code the change adds, "
         detail += "so the run says nothing about fixing a real finding"
         return breaks(8, "defect-not-reviewed", detail)

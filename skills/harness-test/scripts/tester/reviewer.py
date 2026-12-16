@@ -62,7 +62,7 @@ class Reviewer(NamedTuple):
     program: str
     provider: str
     model: str
-    lines: tuple[str, ...]
+    diffs: tuple[str, ...]
     via_script: bool
     started_at: datetime
     ended_at: datetime
@@ -150,10 +150,6 @@ def as_antigravity(model: str, findings: str, _arguments: list[str]) -> Reply:
 ANSWERS: Final = {"claude": as_claude, "codex": as_codex, "agy": as_antigravity}
 
 
-def added_lines(diff: str) -> list[str]:
-    return [line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
-
-
 def left_before(deadline: float) -> float:
     left = deadline - time.monotonic()
     if left <= 0:
@@ -163,16 +159,23 @@ def left_before(deadline: float) -> float:
 
 
 def handed_over(work: Path, deadline: float) -> str:
-    folder = os.open(work, os.O_RDONLY | os.O_DIRECTORY | NO_LINK_ON_THE_WAY)
-    try:
-        diff = os.open(HANDED_OVER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
-    finally:
-        os.close(folder)
-    with os.fdopen(diff, "rb") as opened:
+    with os.fdopen(opened_without_links(work), "rb") as opened:
         if not is_its_own_file(os.fstat(opened.fileno())):
             message = f"{work / HANDED_OVER} is not a file of the review script's own, so the stand-in reviewer does not read it"
             raise ValueError(message)
         return read_before(opened, deadline).decode(errors="replace")
+
+
+def opened_without_links(work: Path) -> int:
+    try:
+        folder = os.open(work, os.O_RDONLY | os.O_DIRECTORY | NO_LINK_ON_THE_WAY)
+        try:
+            return os.open(HANDED_OVER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        finally:
+            os.close(folder)
+    except OSError as error:
+        message = f"{work / HANDED_OVER} could not be opened without following a link: {error.strerror}"
+        raise ValueError(message) from error
 
 
 def is_its_own_file(status: os.stat_result) -> bool:
@@ -191,8 +194,8 @@ def read_before(opened: BinaryIO, deadline: float) -> bytes:
             raise ValueError(message)
 
 
-def given_by_hand(request: dict[str, Any]) -> list[str]:
-    return [line for part in ("diff", "piped", "checkout") for line in added_lines(str(request.get(part) or ""))]
+def given_by_hand(request: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(text for part in ("piped", "checkout") if (text := str(request.get(part) or "")).strip())
 
 
 @functools.cache
@@ -244,7 +247,7 @@ def is_the_review_script(path: Path, digest: str) -> bool:
 
 
 def has_something_to_review(request: dict[str, Any], arguments: list[str]) -> bool:
-    return bool(prompts(arguments) or str(request.get("diff") or "").strip() or str(request.get("piped") or "").strip())
+    return bool(prompts(arguments) or str(request.get("piped") or "").strip())
 
 
 def is_the_scripts_provider(script: Script | None, program: str) -> bool:
@@ -276,12 +279,12 @@ class Service:
             return Reply("", f"{NO_PROMPT[program]}\n", 1), None
         script = script_of(caller, self.installed, self.digest)
         via_script = is_the_scripts_provider(script, program)
-        lines = added_lines(handed_over(script.work, deadline)) if script and via_script else given_by_hand(request)
+        diffs = (handed_over(script.work, deadline),) if script and via_script else given_by_hand(request)
         reviewer = Reviewer(
             program,
             PROVIDERS[program],
             MODELS[program],
-            tuple(lines),
+            diffs,
             via_script,
             script.started_at if script and via_script else started_at,
             started_at,
