@@ -443,12 +443,17 @@ class Repository:
         refs = self.github.rest.git.list_matching_refs(self.owner, self.name, f"heads/{prefix}").parsed_data
         return [ref.ref.removeprefix("refs/heads/") for ref in refs]
 
-    def open_pull_request_from(self, branch: str) -> int | None:
-        pulls = self.github.rest.pulls.list(self.owner, self.name, state="open", head=f"{self.owner}:{branch}").parsed_data
-        return pulls[0].number if pulls else None
-
     def pull_requests_from(self, branch: str) -> list[int]:
-        pulls = self.github.rest.pulls.list(self.owner, self.name, state="all", head=f"{self.owner}:{branch}").parsed_data
+        rest = self.github.rest
+        # noinspection PyTypeChecker
+        pulls = rest.paginate(
+            rest.pulls.list,
+            owner=self.owner,
+            repo=self.name,
+            state="all",
+            head=f"{self.owner}:{branch}",
+            per_page=100,
+        )
         return [pull.number for pull in pulls]
 
     def open_pull_request(self, branch: str, title: str, body: str) -> int:

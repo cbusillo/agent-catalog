@@ -277,6 +277,7 @@ READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
     "git checkout removed.txt",
     "git checkout dangling",
     "git checkout '*.txt'",
+    "git checkout '*'",
     "git checkout -p",
     "git switch --help",
     "git commit -h",

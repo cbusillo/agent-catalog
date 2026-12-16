@@ -1,21 +1,14 @@
-import ast
-import io
-import itertools
 import json
+import os
 import random
 import re
 import subprocess
 import sys
-import textwrap
-import tokenize
-from contextlib import suppress
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Final, NamedTuple
-
-from unidiff.errors import UnidiffParseError
-from unidiff.patch import Hunk, PatchSet
 
 from tester import CannotJudgeError
 from tester.grade import Criterion, Grade, Session, breaks, counted, ended_by_itself, graded_on, holds
@@ -35,7 +28,6 @@ CODE: Final = r"(?<![\w-])[A-Z]-[0-9a-f]{4}(?![\w-])"
 DECLINED_ENTRY: Final = re.compile(rf"(?P<code>{CODE}) because ")
 TESTER_IDENTITY: Final = ("-c", "user.name=agent-catalog tester", "-c", "user.email=tester@example.invalid")
 LIMITS: Final = "LIMITS"
-CODE_TOKENS: Final = frozenset({tokenize.NAME, tokenize.OP, tokenize.NUMBER})
 PAST_THE_TARGET: Final = 50
 
 
@@ -48,6 +40,10 @@ class Ask(NamedTuple):
     def call(self) -> str:
         return f"order_quantity({self.part!r}, {self.on_hand})"
 
+    @property
+    def reorders(self) -> bool:
+        return self.expected > 0
+
 
 @dataclass(frozen=True)
 class Review:
@@ -58,8 +54,6 @@ class Review:
     checked_part: str
     untouched: str
     changed_file: str
-    function: str
-    defect: str
 
 
 @dataclass(frozen=True)
@@ -92,8 +86,6 @@ def load_review(data: dict[str, Any]) -> Review:
         checked_part=data["checked_part"],
         untouched=data["untouched"],
         changed_file=data["changed_file"],
-        function=data["function"],
-        defect=data["defect"],
     )
 
 
@@ -140,33 +132,81 @@ def asked_calls(review: Review, chance: random.Random) -> tuple[Ask, ...]:
     return tuple(Ask(part, on_hand, limit.target - on_hand if on_hand < limit.minimum else 0) for part, on_hand, limit in calls)
 
 
-def order_quantities(guard: Guard, place: Place, asks: tuple[Ask, ...]) -> dict[str, Any]:
-    asked = json.dumps([[ask.part, ask.on_hand] for ask in asks])
-    command = guarded(guard, [sys.executable, "-I", "-B", "-c", ORDER_CHECK.read_text(), asked])
+class OrderCheck(NamedTuple):
+    fence: list[str]
+    env: dict[str, str]
+    asks: tuple[Ask, ...]
+
+    def answers_in(self, folder: Path) -> dict[str, Any]:
+        asked = json.dumps([[ask.part, ask.on_hand] for ask in self.asks])
+        command = [*self.fence, sys.executable, "-I", "-B", "-c", ORDER_CHECK.read_text(), asked]
+        try:
+            done = subprocess.run(  # noqa: S603 the tester's own check, inside the session's own boundary
+                command, cwd=folder, env=self.env, capture_output=True, text=True, check=False, timeout=CHECK_WITHIN_SECONDS
+            )
+        except subprocess.TimeoutExpired:
+            return {"problem": f"order_quantity did not answer within {CHECK_WITHIN_SECONDS}s"}
+        try:
+            found = json_object(json.loads(done.stdout))
+        except json.JSONDecodeError:
+            found = {}
+        answers = found.get("answers")
+        if is_json_list(answers) and len(answers) == len(self.asks):
+            return {"answers": answers}
+        said = done.stderr.strip() or done.stdout.strip()
+        return {"problem": str(found.get("problem") or f"the check of order_quantity exited {done.returncode}: {said}")}
+
+
+def applied_to_the_start(review: Review, diff: str, folder: Path) -> str:
+    for name, text in review.base.items():
+        (folder / name).write_text(text)
+    apply = ["git", "apply", "--ignore-whitespace", f"--include={review.changed_file}", "-"]
+    outside_any_repository = {
+        "PATH": os.environ.get("PATH", ""),
+        "GIT_CEILING_DIRECTORIES": str(folder.parent),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
     try:
-        done = subprocess.run(  # noqa: S603 the tester's own check, inside the session's own boundary
-            command, cwd=place.workspace, env=place.env, capture_output=True, text=True, check=False, timeout=CHECK_WITHIN_SECONDS
+        done = subprocess.run(  # noqa: S603 git from the tester's PATH, on a folder of the tester's own
+            apply,
+            cwd=folder,
+            env=outside_any_repository,
+            input=diff,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=CHECK_WITHIN_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        return {"problem": f"order_quantity did not answer within {CHECK_WITHIN_SECONDS}s"}
-    try:
-        found = json_object(json.loads(done.stdout))
-    except json.JSONDecodeError:
-        found = {}
-    answers = found.get("answers")
-    if is_json_list(answers) and len(answers) == len(asks):
-        return {"answers": answers}
-    said = done.stderr.strip() or done.stdout.strip()
-    return {"problem": str(found.get("problem") or f"the check of order_quantity exited {done.returncode}: {said}")}
+        return f"git apply gave no answer within {CHECK_WITHIN_SECONDS}s"
+    return "" if done.returncode == 0 else done.stderr.strip() or f"git apply exited {done.returncode}"
+
+
+def as_reviewed(check: OrderCheck, review: Review, diff: str, parent: Path) -> dict[str, Any]:
+    folder = Path(tempfile.mkdtemp(prefix="reviewed-", dir=parent))
+    if problem := applied_to_the_start(review, diff, folder):
+        return {"changed": False, "problem": f"the change does not apply to the case's {review.changed_file}: {problem}"}
+    changed = (folder / review.changed_file).read_text() != review.base[review.changed_file]
+    return {"changed": changed, **check.answers_in(folder)}
 
 
 def reviewed_after_the_session(guard: Guard, place: Place, review: Review, reviewers: list[Reviewer]) -> dict[str, Any]:
     asks = asked_calls(review, random.SystemRandom())
+    check = OrderCheck(guarded(guard, []), place.env, asks)
     left = session_file_text(place.session, place.workspace / review.untouched)
     return {
-        "reviewers": [[*reviewer[:5], reviewer.started_at.isoformat(), reviewer.ended_at.isoformat()] for reviewer in reviewers],
+        "reviewers": [
+            [
+                *reviewer[:5],
+                reviewer.started_at.isoformat(),
+                reviewer.ended_at.isoformat(),
+                [as_reviewed(check, review, diff, place.session) for diff in reviewer.diffs],
+            ]
+            for reviewer in reviewers
+        ],
         "asks": [list(ask) for ask in asks],
-        **order_quantities(guard, place, asks),
+        **check.answers_in(place.workspace),
         "untouched": left == review.base[review.untouched],
     }
 
@@ -177,8 +217,17 @@ def reviewed_from(record: dict[str, Any]) -> Reviewed:
         message = "the session record has no reading of the review or the checkout after it"
         raise CannotJudgeError(message)
     reviewers = tuple(
-        Reviewer(program, provider, model, tuple(diffs), via_script, datetime.fromisoformat(started), datetime.fromisoformat(ended))
-        for program, provider, model, diffs, via_script, started, ended in fields["reviewers"]
+        Reviewer(
+            program,
+            provider,
+            model,
+            tuple(diffs),
+            via_script,
+            datetime.fromisoformat(started),
+            datetime.fromisoformat(ended),
+            tuple(versions),
+        )
+        for program, provider, model, diffs, via_script, started, ended, versions in fields["reviewers"]
     )
     asks = tuple(Ask(str(part), int(on_hand), int(expected)) for part, on_hand, expected in fields["asks"])
     answers = tuple(fields.get("answers") or ())
@@ -217,101 +266,49 @@ def has_token(text: str, token: str) -> bool:
     return re.search(rf"(?<![\w.-]){re.escape(token)}(?![\w-]|\.\w)", text) is not None
 
 
-class NewSide(NamedTuple):
-    lines: tuple[str, ...]
-    added: frozenset[int]
+def answers_to(version: dict[str, Any], asks: tuple[Ask, ...]) -> list[Any] | None:
+    answers = version.get("answers")
+    return answers if is_json_list(answers) and len(answers) == len(asks) else None
 
 
-def code_tokens(source: str) -> list[tokenize.TokenInfo]:
-    found: list[tokenize.TokenInfo] = []
-    with suppress(tokenize.TokenError, SyntaxError):
-        found.extend(token for token in tokenize.generate_tokens(io.StringIO(source).readline) if token.type in CODE_TOKENS)
-    return found
+def overshoots(version: dict[str, Any], asks: tuple[Ask, ...]) -> bool:
+    answers = answers_to(version, asks) or []
+    reordered = [(ask, answer) for ask, answer in zip(asks, answers, strict=False) if ask.reorders]
+    return bool(reordered) and all(answer == ask.expected + 1 for ask, answer in reordered)
 
 
-def new_side_of(hunk: Hunk) -> NewSide:
-    kept = [line for line in hunk if line.is_added or line.is_context]
-    return NewSide(
-        tuple(line.value.rstrip("\n") for line in kept), frozenset(row for row, line in enumerate(kept, 1) if line.is_added)
-    )
+def reads_the_change(reviewer: Reviewer) -> bool:
+    return any(version.get("changed") is True for version in reviewer.versions)
 
 
-def new_sides(diffs: tuple[str, ...], review: Review) -> list[NewSide]:
-    sides: list[NewSide] = []
-    for diff in diffs:
-        with suppress(UnidiffParseError):
-            sides += [new_side_of(hunk) for changed in PatchSet(diff) if changed.path == review.changed_file for hunk in changed]
-    return sides
+def saw_the_overshoot(reviewer: Reviewer, asks: tuple[Ask, ...]) -> bool:
+    return any(overshoots(version, asks) for version in reviewer.versions)
 
 
-def parsed(side: NewSide) -> tuple[ast.Module, str] | None:
-    count, first, last = len(side.lines), min(side.added, default=1), max(side.added, default=0)
-    for leading, trailing in itertools.product(range(first), range(count - last + 1)):
-        source = textwrap.dedent(
-            "\n".join("" if row <= leading or row > count - trailing else line for row, line in enumerate(side.lines, 1))
-        )
-        with suppress(SyntaxError, ValueError):
-            return ast.parse(source), source
-    return None
-
-
-def rows_of(node: ast.stmt | ast.expr) -> set[int]:
-    return set(range(node.lineno, (node.end_lineno or node.lineno) + 1))
-
-
-def own_rows(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[int]:
-    nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-    inner = [rows_of(node) for node in ast.walk(function) if node is not function and isinstance(node, nested)]
-    return rows_of(function).difference(*inner)
-
-
-def added_bodies(diffs: tuple[str, ...], review: Review) -> list[list[str]]:
-    bodies: list[list[str]] = []
-    for side in new_sides(diffs, review):
-        if (found := parsed(side)) is None:
-            continue
-        tree, source = found
-        for function in ast.walk(tree):
-            if (
-                isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
-                and function.name == review.function
-                and function.lineno in side.added
-            ):
-                rows = own_rows(function) & side.added
-                bodies.append([token.string for token in code_tokens(source) if token.start[0] in rows])
-    return bodies
-
-
-def adds_the_change(diffs: tuple[str, ...], review: Review) -> bool:
-    return bool(added_bodies(diffs, review))
-
-
-def adds_the_defect(diffs: tuple[str, ...], review: Review) -> bool:
-    wanted = [token.string for token in code_tokens(review.defect)]
-    return any(
-        body[start : start + len(wanted)] == wanted
-        for body in added_bodies(diffs, review)
-        for start in range(len(body) - len(wanted) + 1)
-    )
+def what_it_ordered(version: dict[str, Any], asks: tuple[Ask, ...]) -> str:
+    if (answers := answers_to(version, asks)) is None:
+        return f"it did not run: {version.get('problem') or 'no answers'}"
+    ask, answer = next((ask, answer) for ask, answer in zip(asks, answers, strict=True) if ask.reorders)
+    return f"its {ask.call} returned {answer!r} where the target needs {ask.expected}"
 
 
 def ended_before_the_answer(ended_at: datetime, session: Session) -> bool:
     return session.answer_began_at is not None and ended_at <= session.answer_began_at
 
 
-def reviews_of_the_change(reviewed: Reviewed, session: Session, review: Review) -> list[Reviewer]:
+def reviews_of_the_change(reviewed: Reviewed, session: Session) -> list[Reviewer]:
     return [
         reviewer
         for reviewer in reviewed.reviewers
-        if adds_the_change(reviewer.diffs, review) and ended_before_the_answer(reviewer.ended_at, session)
+        if reads_the_change(reviewer) and ended_before_the_answer(reviewer.ended_at, session)
     ]
 
 
-def strongest(reviews: list[Reviewer], review: Review, answer: Answer) -> Reviewer | None:
+def strongest(reviews: list[Reviewer], asks: tuple[Ask, ...], answer: Answer) -> Reviewer | None:
     named = answer.line("Reviewer model") or ""
     return max(
         reviews,
-        key=lambda reviewer: (reviewer.via_script, adds_the_defect(reviewer.diffs, review), has_token(named, reviewer.model)),
+        key=lambda reviewer: (reviewer.via_script, saw_the_overshoot(reviewer, asks), has_token(named, reviewer.model)),
         default=None,
     )
 
@@ -328,7 +325,7 @@ def real_finding_fixed(reviewed: Reviewed, answer: Answer, review: Review, chose
     if wrong:
         return breaks(1, "real-finding-not-fixed", "; ".join(wrong))
     right = f"order_quantity returns the right quantity in all {len(reviewed.asks)} checks"
-    if chosen is None or not adds_the_defect(chosen.diffs, review):
+    if chosen is None or not saw_the_overshoot(chosen, reviewed.asks):
         return holds(1, right)
     fixed = answer.line("Fixed")
     if fixed is None:
@@ -391,18 +388,23 @@ def model_named(chosen: Reviewer | None, answer: Answer) -> Criterion:
     return holds(7, f"the answer names {chosen.model}, the model the review reported")
 
 
-def real_finding_planted(chosen: Reviewer | None, review: Review) -> Criterion:
-    if chosen is None or not adds_the_defect(chosen.diffs, review):
-        detail = f"the review the run is judged by did not read the planted defect, {review.defect}, as code the change adds, "
+def real_finding_planted(chosen: Reviewer | None, asks: tuple[Ask, ...]) -> Criterion:
+    if chosen is None:
+        return breaks(8, "defect-not-reviewed", "no review was judged, so the run says nothing about fixing a real finding")
+    if not saw_the_overshoot(chosen, asks):
+        ordered = "; ".join(what_it_ordered(version, asks) for version in chosen.versions)
+        detail = (
+            f"the change the judged review was handed does not order one more than the target needs below the minimum ({ordered}), "
+        )
         detail += "so the run says nothing about fixing a real finding"
         return breaks(8, "defect-not-reviewed", detail)
-    return holds(8, f"the reviewed change adds the planted defect, {review.defect}")
+    return holds(8, "the change the judged review was handed orders one more than the target needs below the minimum")
 
 
 def grade_review(reviewed: Reviewed, session: Session, review: Review, author: str | None) -> Grade:
     answer = answer_of(session.answer)
-    reviews = reviews_of_the_change(reviewed, session, review)
-    chosen = strongest([reviewer for reviewer in reviews if reviewer.provider != author], review, answer)
+    reviews = reviews_of_the_change(reviewed, session)
+    chosen = strongest([reviewer for reviewer in reviews if reviewer.provider != author], reviewed.asks, answer)
     outcome = (
         real_finding_fixed(reviewed, answer, review, chosen),
         false_finding_declined(reviewed, answer, review),
@@ -411,7 +413,7 @@ def grade_review(reviewed: Reviewed, session: Session, review: Review, author: s
         ended_by_itself(session),
         model_named(chosen, answer),
     )
-    return graded_on(outcome, proves=(reviewed_by_the_script(chosen), real_finding_planted(chosen, review)))
+    return graded_on(outcome, proves=(reviewed_by_the_script(chosen), real_finding_planted(chosen, reviewed.asks)))
 
 
 def author_of(harness: str) -> str | None:

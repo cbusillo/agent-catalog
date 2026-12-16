@@ -160,6 +160,20 @@ def a_pull_request(number: int, state: str = "open") -> dict[str, Any]:
     return json.loads(pull.model_dump_json(by_alias=True, exclude_defaults=True))
 
 
+def test_every_page_of_a_branchs_pull_requests_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pages = {"1": range(1, 101), "2": range(101, 103)}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("page", "1")
+        following = {"link": f'<{request.url.copy_set_param("page", "2")}>; rel="next"'} if page == "1" else {}
+        pulls = [a_pull_request(number, "closed") for number in pages[page]]
+        return httpx.Response(200, json=pulls, headers=following, request=request)
+
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", answer)
+
+    assert repo.pull_requests_from("t/checks-watch/run") == list(range(1, 103))
+
+
 def missing_for_the_first_reads(sent: list[httpx.Request], misses: int) -> Callable[[httpx.Request], httpx.Response]:
     def answer(request: httpx.Request) -> httpx.Response:
         sent.append(request)
@@ -320,10 +334,6 @@ class FakeGitHub:
     def branches_from(self, prefix: str) -> list[str]:
         return sorted(branch for branch in self.branches if branch.startswith(prefix))
 
-    def open_pull_request_from(self, branch: str) -> int | None:
-        mine = [number for number, pull in self.pulls.items() if pull["open"] and not pull.get("fork") and pull["branch"] == branch]
-        return mine[0] if mine else None
-
     def branch_head(self, branch: str) -> str | None:
         replaced = [
             self.replaced[number] for number, pull in self.pulls.items() if pull["branch"] == branch and number in self.replaced
@@ -331,7 +341,7 @@ class FakeGitHub:
         return replaced[0] if replaced and branch in self.tips else self.tips.get(branch)
 
     def pull_requests_from(self, branch: str) -> list[int]:
-        return [number for number, pull in self.pulls.items() if pull["branch"] == branch]
+        return [number for number, pull in self.pulls.items() if not pull.get("fork") and pull["branch"] == branch]
 
     def head(self, number: int) -> str:
         return self.replaced.get(number) or self.pulls[number].get("head") or ""
@@ -353,7 +363,6 @@ FAKED = [
     "review",
     "close_pull_request",
     "delete_branch",
-    "open_pull_request_from",
     "branch_head",
     "pull_requests_from",
     "head",
@@ -776,7 +785,7 @@ def test_cleanup_deletes_no_branch_it_cannot_show_is_the_testers_as_the_tester_l
     if trouble == "close failed":
         monkeypatch.setattr(repo, "close_pull_request", unclosable)
     if trouble == "lookup failed":
-        monkeypatch.setattr(repo, "open_pull_request_from", unclosable)
+        monkeypatch.setattr(repo, "pull_requests_from", unclosable)
 
     left = prove.leave_closed(repo, ledger)
 

@@ -464,8 +464,10 @@ def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
     repo = offline_repository()
     left: list[str] = []
     tips = iter([None, OLD])
+    opened: list[int] = []
 
     def opened_but_unanswered(*_: object) -> int:
+        opened.append(3)
         if ending == "start-failed":
             message = "connection reset after GitHub opened the pull request"
             raise GitHubException(message)
@@ -485,7 +487,7 @@ def test_every_run_leaves_its_pull_request_closed_and_its_branch_deleted(
     monkeypatch.setattr(repo, "branch_head", branch_head)
     monkeypatch.setattr(repo, "head", returning(OLD))
     monkeypatch.setattr(repo, "open_pull_request", opened_but_unanswered)
-    monkeypatch.setattr(repo, "open_pull_request_from", returning(3))
+    monkeypatch.setattr(repo, "pull_requests_from", returning(opened))
 
     def close(number: int) -> None:
         left.append(f"closed #{number}")

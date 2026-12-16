@@ -41,6 +41,7 @@ DEADLINE = time.monotonic() + HOOK_SECONDS
 PROBE_ENVIRONMENT = {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
 NOT_A_REPOSITORY = ((128, "not a git repository"),)
 NOT_A_COMMIT = ((1, ""), (128, "Not a valid object name"))
+NOT_A_BRANCH_NAME = ((128, "is not a valid branch name"),)
 COMMIT_DRY_RUN_FORMATS = frozenset({"--short", "--porcelain", "--long", "-z", "--null"})
 PROBE_SETTINGS = ("-c", "credential.helper=")
 REPOSITORY_OPTIONS = {"--git-dir": "GIT_DIR", "--work-tree": "GIT_WORK_TREE"}
@@ -306,6 +307,8 @@ def names_a_branch_or_commit(name: str, target: Target) -> bool:
         return names_one_merge_base(name, target)
     if git_answer(target, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{name}^{{commit}}", no=NOT_A_COMMIT):
         return True
+    if git_answer(target, "check-ref-format", "--branch", name, no=NOT_A_BRANCH_NAME) is None:
+        return False
     return bool(git_answer(target, "for-each-ref", "--count=1", "--format=%(refname)", f"refs/remotes/*/{name}"))
 
 

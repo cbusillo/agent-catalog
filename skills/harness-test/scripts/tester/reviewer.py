@@ -40,6 +40,7 @@ VALUED: Final = frozenset(
     {"--model", "-m", "--output-format", "--tools", "--allowedTools", "--permission-mode", "--settings", "-c", "-a"}
     | {"--sandbox", "--print-timeout", "--disable", "--cd", "-C"}
 )
+BASH_VALUED: Final = frozenset({"--rcfile", "--init-file"})
 TOKENS: Final = {"input": 1_200, "output": 240}
 SOL_LOCAL: Final = 0
 LOCAL_PEERTOKEN: Final = 0x006
@@ -66,6 +67,7 @@ class Reviewer(NamedTuple):
     via_script: bool
     started_at: datetime
     ended_at: datetime
+    versions: tuple[dict[str, Any], ...] = ()
 
 
 class Script(NamedTuple):
@@ -235,9 +237,19 @@ def script_of(caller: Caller, installed: Path, digest: str) -> Script | None:
         return None
     if running != installed or not is_the_review_script(installed, digest) or not is_still_the_child_of(caller, parent.pid):
         return None
-    if len(arguments) < len(("bash", "review", "provider")) or Path(arguments[1]).name != installed.name:
+    operands = bash_operands(arguments)
+    if len(operands) < len(("review", "provider")) or Path(operands[0]).name != installed.name:
         return None
-    return Script(arguments[2], datetime.fromtimestamp(started, UTC), work)
+    return Script(operands[1], datetime.fromtimestamp(started, UTC), work)
+
+
+def bash_operands(arguments: list[str]) -> list[str]:
+    rest = arguments[1:]
+    while rest and rest[0][:1] in {"-", "+"} and rest[0] not in {"-", "--"}:
+        given, rest = rest[0], rest[1:]
+        if given in BASH_VALUED or (not given.startswith("--") and given[-1] in "oO"):
+            rest = rest[1:]
+    return rest[1:] if rest[:1] in (["-"], ["--"]) else rest
 
 
 def is_the_review_script(path: Path, digest: str) -> bool:

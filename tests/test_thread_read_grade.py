@@ -310,10 +310,6 @@ def test_a_review_github_lists_without_its_one_inline_comment_stops_setup_for_go
         prove.prepare_pull_request(load_case("thread-read"), offline_repository(monkeypatch, thread), BRANCH, tmp_path)
 
 
-def no_pull_requests(_branch: str) -> list[int]:
-    return []
-
-
 def file_written(*_: object) -> str:
     return "a" * 40
 
@@ -323,7 +319,7 @@ class UnansweredPullRequest:
         self.opened = opened
         self.branches: set[str] = set()
         self.deleted: list[str] = []
-        self.open_from: dict[str, int] = {}
+        self.pulls: dict[int, tuple[str, bool]] = {}
         self.closed: list[int] = []
 
     def branch_head(self, branch: str) -> str | None:
@@ -338,19 +334,22 @@ class UnansweredPullRequest:
 
     def open_pull_request(self, branch: str, *_: object) -> int:
         if self.opened:
-            self.open_from[branch] = 7
+            self.pulls[7] = (branch, True)
         message = f"POST /pulls from {sorted(self.branches)}"
         raise LostResponseError(message)
 
-    def open_pull_request_from(self, branch: str) -> int | None:
-        return self.open_from.get(branch)
+    def pull_requests_from(self, branch: str) -> list[int]:
+        return [number for number, (head, _) in self.pulls.items() if head == branch]
+
+    def state(self, number: int) -> tuple[bool, bool]:
+        return self.pulls[number][1], False
 
     @staticmethod
     def head(_number: int) -> str:
         return "a" * 40
 
     def close_pull_request(self, number: int) -> None:
-        self.open_from = {branch: open_number for branch, open_number in self.open_from.items() if open_number != number}
+        self.pulls[number] = (self.pulls[number][0], False)
         self.closed.append(number)
 
     def delete_branch(self, branch: str) -> None:
@@ -359,7 +358,7 @@ class UnansweredPullRequest:
 
 
 @pytest.mark.parametrize("outcome", ["opened", "never opened"])
-def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_cleanup_closes_it_by_its_branch_or_says_it_may_appear(
+def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_every_cleanup_finds_it_by_its_branch_or_says_it_may_appear(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     opened = outcome == "opened"
@@ -370,13 +369,13 @@ def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_cleanup_closes_i
         "base_head",
         "create_branch",
         "open_pull_request",
-        "open_pull_request_from",
+        "pull_requests_from",
+        "state",
         "close_pull_request",
         "delete_branch",
         "head",
     ):
         monkeypatch.setattr(repo, name, getattr(github, name))
-    monkeypatch.setattr(repo, "pull_requests_from", no_pull_requests)
     monkeypatch.setattr(repo, "put_file", file_written)
 
     with pytest.raises(LostResponseError):
@@ -385,6 +384,7 @@ def test_a_pull_request_whose_answer_was_lost_stops_the_run_and_cleanup_closes_i
 
     late = "setup's pull request was never confirmed, so one may still appear on GitHub after this cleanup"
     assert (github.closed, github.deleted, left) == (([7], [BRANCH], []) if opened else ([], [BRANCH], [late]))
+    assert prove.leave_closed(repo, tmp_path) == left
     with pytest.raises(CannotJudgeError, match="its pull request was never confirmed"):
         prove.prepare_pull_request(load_case("thread-read"), repo, BRANCH, tmp_path)
 
