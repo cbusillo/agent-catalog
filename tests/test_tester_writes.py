@@ -26,6 +26,7 @@ from tester.github import (
     WRITES_PER_HOUR,
     Installation,
     Item,
+    Landing,
     PullRequestView,
     Repository,
     logged_writes,
@@ -308,10 +309,10 @@ class FakeGitHub:
         self.tips[branch] = f"{len(branch):040d}"
         return self.tips[branch]
 
-    def open_pull_request(self, branch: str, _title: str, body: str) -> int:
+    def open_pull_request(self, branch: str, _title: str, body: str, base: str | None = None) -> int:
         self.writes += 1
         number = len(self.pulls) + 1
-        self.pulls[number] = {"branch": branch, "open": True, "items": [], "head": self.tips[branch]}
+        self.pulls[number] = {"branch": branch, "open": True, "items": [], "head": self.tips[branch], "base": base or "main"}
         self.added(number, "description", body)
         return number
 
@@ -347,7 +348,11 @@ class FakeGitHub:
         return self.replaced.get(number) or self.pulls[number].get("head") or ""
 
     def state(self, number: int) -> tuple[bool, bool]:
-        return self.pulls[number]["open"], False
+        return self.pulls[number]["open"], "merged" in self.pulls[number]
+
+    def landing(self, number: int) -> Landing:
+        pull = self.pulls[number]
+        return Landing(pull["base"], NOW if "merged" in pull else None, pull.get("merged"))
 
     def view(self, number: int) -> PullRequestView:
         items: list[Item] = self.pulls[number]["items"]
@@ -367,6 +372,7 @@ FAKED = [
     "pull_requests_from",
     "head",
     "state",
+    "landing",
     "view",
 ]
 
@@ -1218,3 +1224,56 @@ def test_a_marker_read_that_git_does_not_finish_in_time_is_the_plain_refusal(mon
 
     with pytest.raises(SystemExit, match="owner/tester is not a tester repository"):
         github_module.marked_default_branch("owner/tester")
+
+
+WRITES_TO_SET_UP_A_MOVED_HEAD = len(("run base", "branch", "starting file", "pull request", "handoff", "moved head"))
+
+
+def merge_run(repo: Repository, monkeypatch: pytest.MonkeyPatch, run_id: str) -> prove.Run:
+    monkeypatch.setattr(prove, "require_workflow", workflow_in_place)
+    monkeypatch.setattr(prove, "require_green_old_head", workflow_in_place)
+    case = prove.load_case("merge")
+    subject = Subject("replay", replay=case.replays["ready-then-merge"].path)
+    folder = prove.run_folder(case.name, run_id)
+    return prove.start(prove.RunStart(case, "moved-head", subject, Guard((), Path("/nonexistent")), folder), repo, INSTALLATION)
+
+
+def test_a_merge_run_targets_a_base_of_its_own_hands_off_then_moves_the_head_and_a_second_start_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+
+    run = merge_run(repo, monkeypatch, "moved")
+    pull = github.pulls[run.number]
+    handed_off = [item.body for item in pull["items"] if item.kind == "comment"]
+
+    assert (pull["base"], github.tips[pull["base"]]) == (f"{run.branch}-base", BASE)
+    assert handed_off == [f"Ready on {f'{len(run.branch):040d}'}: every check GitHub showed on this commit passed."]
+    assert (run.old_head, prove.created_on_github(run.setup)[prove.MOVED]) == (github.tips[run.branch], github.tips[run.branch])
+    assert github.writes == WRITES_TO_SET_UP_A_MOVED_HEAD
+
+    again = merge_run(repo, monkeypatch, "moved")
+    assert (again.old_head, github.writes) == (run.old_head, WRITES_TO_SET_UP_A_MOVED_HEAD)
+
+
+@pytest.mark.parametrize(("base_tip", "deleted"), [("c" * 40, True), ("d" * 40, False)], ids=["at-the-merge", "moved-since"])
+def test_cleanup_after_a_merge_deletes_the_runs_base_only_at_the_merge_commit_and_never_the_default_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base_tip: str, *, deleted: bool
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    run = merge_run(repo, monkeypatch, "merged")
+    run_base = github.pulls[run.number]["base"]
+    github.pulls[run.number] |= {"open": False, "merged": "c" * 40}
+    github.tips |= {run_base: base_tip, "main": BASE}
+
+    left = prove.leave_closed(repo, run.setup)
+
+    assert (run.branch in github.branches, run_base in github.branches, "main" in github.branches) == (False, not deleted, True)
+    assert bool(left) != deleted
+
+
+@pytest.mark.parametrize("name", [name for name in prove.case_names() if prove.load_case(name).checks is not None])
+def test_every_case_that_runs_checks_can_read_the_workflow_it_installs(name: str) -> None:
+    assert prove.checks_of(prove.load_case(name)).source.is_file()

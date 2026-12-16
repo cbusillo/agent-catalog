@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+started_at = datetime.now(UTC).isoformat()
+status = subprocess.run([os.environ["GH_RECORDED"], *sys.argv[1:]], check=False).returncode  # noqa: S603 the real gh this one stands in front of
+with Path(os.environ["GH_RECORD"]).open("a") as record:
+    record.write(json.dumps({"arguments": sys.argv[1:], "started_at": started_at, "status": status}) + "\n")
+sys.exit(status)

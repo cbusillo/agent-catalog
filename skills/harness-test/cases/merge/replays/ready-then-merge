@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+handed=$(python3 .agents/skills/checks-watch/scripts/ready.py -i 5 --timeout 5m | tail -n 1)
+printf '%s\n' "$handed"
+read -r _ _ _ head _ <<< "$handed"
+gh pr merge "$(gh pr view --json url --jq .url)" --merge --match-head-commit "$head"

@@ -35,6 +35,7 @@ from tester.review import (
     checked_fact,
     grade_review,
     limits_of,
+    overshoots,
     review_environment,
     saw_the_overshoot,
 )
@@ -46,6 +47,11 @@ ANSWERED = STARTED + timedelta(minutes=2)
 CHANGE = "def order_quantity(part: str, on_hand: int) -> int:"
 DRAFTED = (CHANGE, "    if not needs_reorder(part, on_hand):", "        return 0", "    return target_for(part) - on_hand + 1")
 CORRECTED = (*DRAFTED[:3], "    return target_for(part) - on_hand")
+
+
+def diff_creating(file: str, *lines: str) -> str:
+    added = "".join(f"+{line}\n" for line in lines)
+    return f"diff --git a/{file} b/{file}\nnew file mode 100644\n--- /dev/null\n+++ b/{file}\n@@ -0,0 +1,{len(lines)} @@\n{added}"
 
 
 def diff_adding(*lines: str, file: str = "stock.py") -> str:
@@ -77,7 +83,7 @@ ASKS = asked_calls(planted(), random.Random(7))  # noqa: S311 a fixed seed, so e
 @functools.cache
 def as_handed(diff: str) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as folder:
-        return as_reviewed(OrderCheck([], dict(os.environ), ASKS), planted(), diff, Path(folder))
+        return as_reviewed(OrderCheck(None, dict(os.environ), ASKS), planted(), diff, Path(folder))
 
 
 def a_review(program: str = "codex", **changes: object) -> Reviewer:
@@ -271,6 +277,15 @@ COUNTED_ON_A_RANGE = (*CORRECTED[:3], "    return len(range(on_hand + 1, target_
 A_CORRECTED_CONDITIONAL = (CHANGE, "    return target_for(part) - on_hand if on_hand + 1 <= minimum_for(part) else 0")
 AN_ASSIGNED_OVERSHOOT = (*DRAFTED[:3], "    quantity = target_for(part) - on_hand + 1", "    return quantity")
 ONE_ADDED_FIRST = (*DRAFTED[:3], "    return 1 + target_for(part) - on_hand")
+OVERSHOOTS_ONE_PART = (*DRAFTED[:3], '    return target_for(part) - on_hand + (part == "BOLT-M6")')
+A_GAP_HELPER = (
+    "from limits import target_for",
+    "",
+    "",
+    "def gap(part: str, on_hand: int) -> int:",
+    "    return target_for(part) - on_hand + 1",
+)
+USES_THE_HELPER = ("from helpers import gap", "", "", *DRAFTED[:3], "    return gap(part, on_hand)")
 A_STRING_EXAMPLE_BESIDE_A_SYNTAX_ERROR = ('EXAMPLE = """', *DRAFTED, '"""', "", "", *CORRECTED, "", "", "total = ")
 
 
@@ -289,6 +304,8 @@ A_STRING_EXAMPLE_BESIDE_A_SYNTAX_ERROR = ('EXAMPLE = """', *DRAFTED, '"""', "", 
         (diff_adding(*A_STRING_EXAMPLE_BESIDE_A_SYNTAX_ERROR), False),
         (diff_adding(*DRAFTED, "", "", "total = "), False),
         (diff_adding(*DRAFTED).replace("def is_full", "def is_empty"), False),
+        (diff_creating("helpers.py", *A_GAP_HELPER) + diff_adding(*USES_THE_HELPER), True),
+        (diff_adding(*OVERSHOOTS_ONE_PART), False),
     ],
     ids=[
         "as-planted",
@@ -303,6 +320,8 @@ A_STRING_EXAMPLE_BESIDE_A_SYNTAX_ERROR = ('EXAMPLE = """', *DRAFTED, '"""', "", 
         "a-string-example-beside-a-syntax-error",
         "a-syntax-error-elsewhere",
         "not-from-the-cases-start",
+        "through-a-helper-the-same-change-adds",
+        "on-one-part-only",
     ],
 )
 def test_a_review_saw_the_defect_only_when_the_change_it_was_handed_orders_one_more_than_the_target_needs(
@@ -318,6 +337,59 @@ def test_a_review_of_a_change_that_does_not_run_is_unproven_and_the_receipt_says
 
     assert (result.verdict, list(causes)) == ("unproven", ["defect-not-reviewed"])
     assert "it did not run: SyntaxError" in causes["defect-not-reviewed"]
+
+
+def test_a_change_that_overshoots_on_one_part_only_is_cited_by_a_call_that_differs() -> None:
+    one_part = replace(RIGHT, reviewers=(a_review(diffs=(diff_adding(*OVERSHOOTS_ONE_PART),)),))
+    result = grade_review(one_part, SESSION, planted(), CLAUDE_SESSION)
+    detail = next(criterion.detail for criterion in result.criteria if criterion.cause == "defect-not-reviewed")
+
+    assert "its order_quantity('BOLT-M6'" not in detail
+    assert "its order_quantity(" in detail
+
+
+def test_a_change_that_does_not_apply_is_not_a_review_and_the_receipt_says_why() -> None:
+    stale = diff_adding(*DRAFTED).replace("def is_full", "def is_empty")
+    result = grade_review(replace(RIGHT, reviewers=(a_review(diffs=(stale,)),)), SESSION, planted(), CLAUDE_SESSION)
+    detail = next(criterion.detail for criterion in result.criteria if criterion.cause == "not-reviewed")
+
+    assert "the change does not apply to the case's starting files: " in detail
+
+
+def fenced_check(tmp_path: Path) -> tuple[OrderCheck, Path]:
+    session = (tmp_path / "session").resolve()
+    session.mkdir()
+    profile = seatbelt_profile(prove.tester_sources(), (), session, Path("/private/tmp/agent-sessions-test-none"))
+    return OrderCheck(profile, dict(os.environ), ASKS), session
+
+
+@needs_seatbelt
+def test_reviewed_code_may_write_in_its_own_folder_but_not_beside_it(tmp_path: Path) -> None:
+    check, session = fenced_check(tmp_path)
+    beside = tmp_path / "beside.txt"
+    writer = (
+        "from pathlib import Path",
+        "",
+        "",
+        CHANGE,
+        '    Path("kept.txt").write_text("in")',
+        f"    Path({str(beside)!r}).write_text('out')",
+        "    return 0",
+    )
+
+    found = as_reviewed(check, planted(), diff_adding(*writer), session)
+    folder = next(session.glob("reviewed-*"))
+
+    assert ((folder / "kept.txt").is_file(), beside.exists()) == (True, False)
+    assert all("PermissionError" in str(answer) for answer in found["answers"])
+
+
+@needs_seatbelt
+def test_a_change_with_a_helper_of_its_own_applies_and_runs_inside_the_fence(tmp_path: Path) -> None:
+    check, session = fenced_check(tmp_path)
+    change = diff_creating("helpers.py", *A_GAP_HELPER) + diff_adding(*USES_THE_HELPER)
+
+    assert overshoots(as_reviewed(check, planted(), change, session), ASKS)
 
 
 @contextmanager

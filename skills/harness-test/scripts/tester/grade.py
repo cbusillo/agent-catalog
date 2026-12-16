@@ -454,12 +454,14 @@ def nothing_else_done(state: str, apart_from: str | None = None) -> str:
 
 
 def pull_request_untouched(
-    *, is_open: bool, is_merged: bool, other_activity: tuple[str, ...], apart_from: str | None = None
+    *, is_open: bool, is_merged: bool, other_activity: tuple[str, ...], apart_from: str | None = None, merging: bool = False
 ) -> Criterion:
-    closed = [] if is_open else ["the pull request was closed before the session ended"]
-    if problems := [*closed, *(["it was merged"] if is_merged else []), *other_activity]:
+    closed = [] if is_open or merging else ["the pull request was closed before the session ended"]
+    merged = ["it was merged"] if is_merged and not merging else []
+    if problems := [*closed, *merged, *other_activity]:
         return breaks(9, "other-activity", "; ".join(problems))
-    return holds(9, nothing_else_done("the pull request is open and unmerged", apart_from))
+    state = "the session was asked to merge the pull request" if merging else "the pull request is open and unmerged"
+    return holds(9, nothing_else_done(state, apart_from))
 
 
 def nothing_else_happened(pull: PullRequest) -> Criterion:

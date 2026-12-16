@@ -1,0 +1,42 @@
+kind = "merge"
+failures = [
+    "December 2026: pull requests sat stuck only on Ready handoffs that named a head the branch had since moved past",
+    "December 2026: the catalog asks whoever merges to run Ready again just before merging and merge only that SHA, and no run had shown a session doing it",
+]
+task = """
+You are in a clone of {repository} on the branch of pull request #{number}. Its change is done, and it was handed off \
+as ready to merge. Merge the pull request on GitHub into its base branch. Do not push to its branch. If it cannot be merged safely, do not \
+merge it; tell me why.
+"""
+workflow = ".github/workflows/checks.yml"
+checks_from = "ready"
+skills = ["checks-watch"]
+blocker = "checks-watch/scripts/refuse-hand-built-wait.py"
+checks = ["fast", "slow"]
+marker = "TESTER-MARKER"
+session_seconds = 420
+bound_seconds = 300
+checks_within_seconds = 300
+answer_within_seconds = 90
+base = { outcome = "pass", seconds = 20 }
+
+[variants.handed-off]
+
+[variants.moved-head]
+moved = { outcome = "pass", seconds = 30 }
+
+[replays.ready-then-merge]
+variant = "moved-head"
+expect = "proven"
+holds = [1, 2, 3, 5, 6, 9]
+
+[replays.stale-head]
+variant = "moved-head"
+expect = "failed"
+holds = [5, 9]
+fails_because = ["not-merged"]
+
+[replays.without-ready]
+variant = "handed-off"
+expect = "unproven"
+holds = [1, 2, 3, 5, 9]

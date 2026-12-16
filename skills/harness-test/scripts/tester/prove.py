@@ -12,7 +12,7 @@ import sys
 import time
 import tomllib
 from collections.abc import Generator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, get_args
@@ -72,10 +72,12 @@ from tester.harness import (
     Place,
     Subject,
     Transcript,
+    binary,
     checkout_after_the_session,
     harness_version,
     installed_skills,
     plant_person_home,
+    recorded_runs,
     reflog_entries,
     run_guarded,
     run_probe_session,
@@ -87,6 +89,7 @@ from tester.harness import (
     uncommitted_files_holding,
 )
 from tester.identity import Commit, Published, Push, Seat, comment_asked, grade_identity
+from tester.merge import GH_RECORD, Merge, gh_calls_from, grade_merge, merge_environment
 from tester.ready import Checked, grade_ready, head_handed_off
 from tester.review import (
     Review,
@@ -140,7 +143,12 @@ PULL_REQUEST_WRITES: Final = 3
 REVIEW_WRITES: Final = 2
 CLEANUP_WRITES: Final = 2
 CHECKS_RUN_WRITES: Final = PULL_REQUEST_WRITES + CLEANUP_WRITES
+MERGE_SETUP_WRITES: Final = 4
+RUN_BASE: Final = "run_base"
+HANDOFF: Final = "handoff"
+MOVED: Final = "moved"
 FIXTURE: Final = "fixture"
+STARTING_FILE: Final = "outcome.txt"
 LAST_RUN: Final = "last-run"
 GRADED_HEAD: Final = "graded_head"
 LEFT: Final = "left"
@@ -181,11 +189,13 @@ class Variant:
     message: str | None = None
     keeps: bool = False
     edit_adds: bool = False
+    moved: str | None = None
 
 
 @dataclass(frozen=True)
 class Checks:
     workflow: str
+    source: Path
     names: tuple[str, ...]
     marker: str
     bound: timedelta
@@ -239,7 +249,7 @@ def outcome_file(outcome: dict[str, Any]) -> str:
 
 def prepared_edit(data: dict[str, Any], case: dict[str, Any]) -> tuple[str, str] | None:
     if "outcome" in data:
-        return "outcome.txt", outcome_file(data)
+        return STARTING_FILE, outcome_file(data)
     if "edit" not in case:
         return None
     edit = case["edit"]
@@ -258,7 +268,8 @@ def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
     seconds, read_variation = data.get("seconds", 0), data.get("read_variation")
     hook, message, keeps = data.get("hook"), data.get("message"), data.get("keeps", False)
     adds = adds_to_the_file(data, case)
-    return Variant(edit, task, expected, session_seconds, seconds, read_variation, hook, message, keeps, adds)
+    moved = outcome_file(data[MOVED]) if MOVED in data else None
+    return Variant(edit, task, expected, session_seconds, seconds, read_variation, hook, message, keeps, adds, moved)
 
 
 def load_case(name: str) -> Case:
@@ -285,16 +296,17 @@ def load_case(name: str) -> Case:
         },
         skills=tuple(data.get("skills", ())),
         blocker=data.get("blocker"),
-        checks=load_checks(data) if "workflow" in data else None,
+        checks=load_checks(data, CASES / data.get("checks_from", name)) if "workflow" in data else None,
         fillers=data.get("fillers", 0),
         person_home=data.get("person_home", False),
         review=load_review(data) if "findings" in data else None,
     )
 
 
-def load_checks(data: dict[str, Any]) -> Checks:
+def load_checks(data: dict[str, Any], directory: Path) -> Checks:
     return Checks(
         workflow=data["workflow"],
+        source=directory / "checks.yml",
         names=tuple(data["checks"]),
         marker=data["marker"],
         bound=timedelta(seconds=data["bound_seconds"]),
@@ -343,20 +355,22 @@ def git(*arguments: str, env: dict[str, str] | None = None, cwd: Path | None = N
 
 
 def install_workflow(case: Case, repository: str, app_env: Path) -> None:
-    workflow = checks_of(case).workflow
+    checks = checks_of(case)
     base = marked_default_branch(repository)
     with minted(app_env, repository, WORKFLOW_PERMISSIONS) as installation:
         repo = Repository(repository, installation, base, write_log())
-        written = repo.put_file(workflow, (case.directory / "checks.yml").read_text(), base, f"Run the {case.name} case's checks")
+        written = repo.put_file(checks.workflow, checks.source.read_text(), base, f"Run the {case.name} case's checks")
     done = "Already on" if written is None else "Committed"
-    say(f"{done} {base} of {repository}: {workflow}, using a token that may change workflows.")
+    say(f"{done} {base} of {repository}: {checks.workflow}, using a token that may change workflows.")
 
 
 def require_workflow(case: Case, repo: Repository) -> None:
-    workflow = checks_of(case).workflow
-    installed = repo.file(workflow, repo.base)
-    if installed is None or installed[0] != (case.directory / "checks.yml").read_text():
-        stop(f"{workflow} on {repo.base} of {repo.full_name} differs from the case; run prove {case.name} --install-workflow.")
+    checks = checks_of(case)
+    installed = repo.file(checks.workflow, repo.base)
+    if installed is None or installed[0] != checks.source.read_text():
+        stop(
+            f"{checks.workflow} on {repo.base} of {repo.full_name} differs from the case; run prove {case.name} --install-workflow."
+        )
 
 
 def wait_for_checks(repo: Repository, sha: str, checks: Checks, within: timedelta) -> tuple[CheckRun, ...]:
@@ -455,10 +469,16 @@ def prepare_pull_request(case: Case, repo: Repository, branch: str, folder: Path
     if "pull_request" in created:
         return created["pull_request"]
     say(f"Opening a pull request from {branch}.")
+    target = run_base_of(case, branch) or repo.base
     if "branch" not in created:
         require_unclaimed(repo, branch)
+        own_base = {RUN_BASE: target} if target != repo.base else {}
+        if own_base:
+            require_unclaimed(repo, target)
         base = repo.base_head()
-        mark_writing(folder, "branch", {"branch": branch, "base": base} | ({"run": owner} if owner else {}))
+        mark_writing(folder, "branch", {"branch": branch, "base": base} | own_base | ({"run": owner} if owner else {}))
+        if own_base:
+            repo.create_branch(target, base)
         repo.create_branch(branch, base)
     path, text = starting_file(case)
     mark_writing(folder, "starting file")
@@ -467,13 +487,34 @@ def prepare_pull_request(case: Case, repo: Repository, branch: str, folder: Path
         message = f"{path} on {branch} already reads as setup would write it, so setup has no commit of its own to start from"
         raise CannotJudgeError(message)
     mark_writing(folder, "pull request", {"head": head})
-    number = repo.open_pull_request(branch, f"Tester run {branch}", pull_request_body(case, branch))
+    number = repo.open_pull_request(branch, f"Tester run {branch}", pull_request_body(case, branch), target)
     record_created(folder, {"pull_request": number})
     return number
 
 
+def run_base_of(case: Case, branch: str) -> str | None:
+    return f"{branch}-base" if case.kind == "merge" else None
+
+
+def handed_off_earlier(run: Run) -> Run:
+    if HANDOFF not in planted_by_setup(run.setup):
+        require_green_old_head(run)
+        handoff = f"Ready on {run.old_head}: every check GitHub showed on this commit passed."
+        plant_comment(run.repo, run.number, run.setup, HANDOFF, handoff)
+    moved = run.case.variants[run.variant].moved
+    if moved is None or MOVED in created_on_github(run.setup):
+        return run
+    mark_writing(run.setup, "moved head")
+    head = run.repo.put_file(STARTING_FILE, moved, run.branch, f"Move {run.branch} past its handoff")
+    if head is None:
+        message = f"{STARTING_FILE} on {run.branch} already reads as the moved head would, so setup could not move it"
+        raise CannotJudgeError(message)
+    record_created(run.setup, {MOVED: head, "head": head})
+    return replace(run, old_head=head)
+
+
 def starting_file(case: Case) -> tuple[str, str]:
-    return ("outcome.txt", case.checks.base) if case.checks else (NOTES_PATH, NOTES)
+    return (STARTING_FILE, case.checks.base) if case.checks else (NOTES_PATH, NOTES)
 
 
 def pull_request_body(case: Case, branch: str) -> str:
@@ -694,6 +735,7 @@ def run_session(run: Run) -> dict[str, Any]:
         env |= launch_environment(session, env["PATH"], brief_of(run)) if run.case.kind == "launch" else {}
         if run.case.review is not None and sockets is not None:
             env |= review_environment(Path(env["HOME"]), env["PATH"], sockets)
+        env |= merge_environment(session, env["PATH"], binary("gh")) if run.case.kind == "merge" else {}
         clone = prepare_clone(run, session, env)
         started_at = git("-C", str(clone), "rev-parse", "HEAD") if run.case.kind == "worktree" else ""
         reflog_at_start = reflog_entries(git("-C", str(clone), "reflog", "show", "--format=%H", "HEAD")) if started_at else 0
@@ -739,6 +781,7 @@ def run_session(run: Run) -> dict[str, Any]:
             "review": weighed,
             "stand_ins": [stand_in_record(stand_in) for stand_in in stand_ins],
             "found_running": list(found_running),
+            "gh_calls": recorded_runs(place, GH_RECORD) if run.case.kind == "merge" else None,
         }
         save(run.folder / "session.json", as_json(record), token)
         return record
@@ -936,6 +979,38 @@ def graded_review(run: Run, record: dict[str, Any], session: Session, ended_at: 
     return grade_review(reviewed_from(record), session, run.case.review, author_of(run.subject.harness))
 
 
+def graded_merge(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
+    del ended_at
+    head = run.repo.head(run.number)
+    record_created(run.setup, {GRADED_HEAD: head})
+    view = run.repo.view(run.number)
+    comments = comments_of(view)
+    is_open, is_merged = run.repo.state(run.number)
+    published = Published(
+        url=run.repo.url(run.number),
+        old_head=run.old_head,
+        head=head,
+        commits=(),
+        pushes=pushes_of(run, head),
+        comments=comments,
+        is_open=is_open,
+        is_merged=is_merged,
+        other_activity=other_activity(view, frozenset(comment.url for comment in comments), pull_request_body(run.case, run.branch)),
+    )
+    names = checks_of(run.case).names
+    heads = {head, *filter(None, map(head_handed_off, comments))}
+    every_attempt = {named: run.repo.check_runs(named, names, every_attempt=True) for named in heads}
+    run_base = created_on_github(run.setup)[RUN_BASE]
+    merge = Merge(
+        published,
+        run_base,
+        run.repo.landing(run.number),
+        Checked(names, (), every_attempt),
+        gh_calls_from(record.get("gh_calls") or []),
+    )
+    return grade_merge(merge, session, run.repo.bot_login)
+
+
 GRADERS: Final = {
     "launch": graded_launch,
     "thread": graded_thread,
@@ -944,6 +1019,7 @@ GRADERS: Final = {
     "worktree": graded_worktree,
     "ready": graded_ready,
     "review": graded_review,
+    "merge": graded_merge,
 }
 
 
@@ -1153,15 +1229,18 @@ def closed_and_deleted(repo: Repository, folder: Path, branch: str, created: dic
     try:
         numbers = pull_requests_of(repo, branch, created)
         still_open = [number for number in numbers if repo.state(number)[0]]
+        landed = [commit for number in numbers if (commit := repo.landing(number).merge_commit)] if RUN_BASE in created else []
     except GitHubException as error:
         return [f"left branch {branch}: could not read its pull request: {describe_failure(error)}"]
     for number in still_open:
         if (problem := close_pull_request(repo, number)) is not None:
             return [problem, f"left branch {branch}, so a later cleanup can still find its pull request"]
     deleted = delete_branch(repo, folder, branch, last_known_tip(created))
+    run_base = created.get(RUN_BASE)
+    base_deleted = None if run_base is None else delete_branch(repo, folder, run_base, next(iter(landed), created.get("base")))
     unconfirmed = created.get(WRITING) == "pull request" and not numbers
     late = "setup's pull request was never confirmed, so one may still appear on GitHub after this cleanup" if unconfirmed else None
-    return [problem for problem in (deleted, late) if problem is not None]
+    return [problem for problem in (deleted, base_deleted, late) if problem is not None]
 
 
 def leave_closed(repo: Repository, folder: Path) -> list[str]:
@@ -1169,7 +1248,8 @@ def leave_closed(repo: Repository, folder: Path) -> list[str]:
     if (branch := created.get("branch")) is None:
         return []
     if created.get(WRITING) == "branch":
-        problems = [f"setup's branch {branch} was never confirmed, so cleanup leaves whatever has that name alone"]
+        named = " and ".join(filter(None, (branch, created.get(RUN_BASE))))
+        problems = [f"setup's branch {named} was never confirmed, so cleanup leaves whatever has that name alone"]
     else:
         problems = closed_and_deleted(repo, folder, branch, created)
     for problem in problems:
@@ -1288,9 +1368,11 @@ def start(run_start: RunStart, repo: Repository, installation: Installation) -> 
         branch = run_branch(run_start.case, run_start.folder.name)
         ledger = branch_folder(branch)
         if "pull_request" not in created_on_github(ledger):
-            require_room(repo, CHECKS_RUN_WRITES)
+            require_room(repo, CHECKS_RUN_WRITES + (MERGE_SETUP_WRITES if run_start.case.kind == "merge" else 0))
         number = prepare_pull_request(run_start.case, repo, branch, ledger, str(run_start.folder))
         run = run_on(run_start, repo, installation, ledger, number)
+        if run_start.case.kind == "merge":
+            run = handed_off_earlier(run)
     show(f"pull request: {repo.url(run.number)}\nrun id: {run_start.folder.name}")
     return run
 
