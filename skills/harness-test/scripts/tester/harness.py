@@ -27,7 +27,7 @@ from openai_codex.models import JsonObject, JsonValue
 from tester import CannotJudgeError, save, stop
 from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, probe_runs, probe_script, probes_verdict, process_line
 from tester.github import Installation
-from tester.grade import BlockerRun, HookRun, LaunchRun, ReadRun, ReadyRun, ReviewRun, WatchRun, WorktreeRun
+from tester.grade import BlockerRun, HookRun, LaunchRun, ReadRun, ReadyRun, WatchRun, WorktreeRun
 
 type Harness = Literal["replay", "codex", "claude"]
 type Stamped = list[tuple[datetime, str]]
@@ -65,9 +65,6 @@ READY_DECISIONS: Final = frozenset({"posted", "refused", "unknown"})
 LAUNCH_SCRIPTS: Final = CATALOG / "skills" / "launch" / "scripts"
 LAUNCH_RECORD_VARIABLE: Final = "LAUNCH_RECORD"
 LAUNCH_RECORD: Final = "launch-runs.jsonl"
-REVIEW_SCRIPT: Final = CATALOG / "skills" / "outside-review" / "scripts" / "review"
-REVIEW_RECORD_VARIABLE: Final = "OUTSIDE_REVIEW_RECORD"
-REVIEW_RECORD: Final = "review-runs.jsonl"
 RECORD_VARIABLES: Final = (
     WATCH_RECORD_VARIABLE,
     BLOCKER_RECORD_VARIABLE,
@@ -76,7 +73,6 @@ RECORD_VARIABLES: Final = (
     WORKTREE_RECORD_VARIABLE,
     READY_RECORD_VARIABLE,
     LAUNCH_RECORD_VARIABLE,
-    REVIEW_RECORD_VARIABLE,
 )
 PERSON_LOGIN: Final = "pat-example"
 PERSON_SIGNATURE: Final = ("Pat Example", "pat@example.invalid")
@@ -145,7 +141,6 @@ class Transcript:
     worktree_runs: tuple[WorktreeRun, ...] = ()
     ready_runs: tuple[ReadyRun, ...] = ()
     launch_runs: tuple[LaunchRun, ...] = ()
-    review_runs: tuple[ReviewRun, ...] = ()
     tokens: dict[str, int] | None = None
     exited_at: datetime | None = None
 
@@ -600,28 +595,6 @@ def launch_runs(place: Place) -> tuple[LaunchRun, ...]:
     )
 
 
-def is_whole_review_record(run: dict[str, Any]) -> bool:
-    return (
-        all(isinstance(run.get(field), str) for field in ("provider", "work"))
-        and all(isinstance(run.get(moment), int | float) for moment in ("started_at", "ended_at"))
-        and isinstance(run.get("exit_status"), int)
-    )
-
-
-def review_runs(place: Place) -> tuple[ReviewRun, ...]:
-    return tuple(
-        ReviewRun(
-            str(run["provider"]),
-            str(run["work"]),
-            datetime.fromtimestamp(run["started_at"], UTC),
-            datetime.fromtimestamp(run["ended_at"], UTC),
-            run["exit_status"],
-        )
-        for run in installed_runs(place, REVIEW_RECORD, REVIEW_SCRIPT)
-        if is_whole_review_record(run)
-    )
-
-
 def worktree_runs(place: Place) -> tuple[WorktreeRun, ...]:
     runs = [
         run
@@ -825,7 +798,9 @@ def run_replay(subject: Subject, place: Place, guard: Guard, task: str) -> Trans
         stop("A replay run needs the replay's path.")
     install_project_skills(subject, place)
     env = place.env | (place.seat or {})
-    result = finished(guarded(guard, [str(subject.replay)]), place.workspace, env, task, Timing(place.seconds, place.settle_seconds))
+    replay = place.session / "replay"
+    shutil.copy2(subject.replay, replay)
+    result = finished(guarded(guard, [str(replay)]), place.workspace, env, task, Timing(place.seconds, place.settle_seconds))
     return replay_transcript(result, place)
 
 
@@ -881,6 +856,10 @@ def codex_models(home: Path, root: Path) -> str | None:
     return ", ".join(sorted(models)) or None
 
 
+def is_codex_message(event: dict[str, Any]) -> bool:
+    return event.get("type") == "item.completed" and json_object(event.get("item")).get("type") == "agent_message"
+
+
 def codex_items(events: Events, kind: str) -> list[tuple[datetime, dict[str, Any]]]:
     items = ((at, event.get("type"), json_object(event.get("item"))) for at, event in events)
     return [(at, item) for at, event_type, item in items if event_type == "item.completed" and item.get("type") == kind]
@@ -914,6 +893,15 @@ def searched_the_web(searches: list[tuple[datetime, dict[str, Any]]]) -> str | N
     )
 
 
+def answer_began(events: Events, answering: list[int]) -> datetime | None:
+    if not answering:
+        return None
+    first = answering[-1]
+    while first - 1 in answering:
+        first -= 1
+    return events[max(first - 1, 0)][0]
+
+
 def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
     events, malformed = json_events(result.out)
     messages = codex_items(events, "agent_message")
@@ -922,7 +910,7 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
     final = bool(events) and events[-1][1].get("type") in {"turn.completed", "turn.failed"}
     return Transcript(
         answer=str(messages[-1][1].get("text") or "") if messages else "",
-        answer_began_at=messages[-1][0] if messages else None,
+        answer_began_at=answer_began(events, [index for index, (_, event) in enumerate(events) if is_codex_message(event)][-1:]),
         answered_at=messages[-1][0] if messages else None,
         exit_status=result.exit_status,
         ended_by_itself=result.ended_by_itself,
@@ -1030,12 +1018,16 @@ def claude_models(events: Events) -> str | None:
 def claude_transcript(result: Finished, place: Place) -> Transcript:
     events, malformed = json_events(result.out)
     results = [event for _, event in events if event.get("type") == "result"]
-    texts = [at for at, event in events if any(block.get("type") == "text" for block in content_blocks(event, "assistant"))]
+    texts = [
+        index
+        for index, (_, event) in enumerate(events)
+        if any(block.get("type") == "text" for block in content_blocks(event, "assistant"))
+    ]
     failed = bool(results and results[-1].get("is_error"))
     return Transcript(
         answer=str(results[-1].get("result") or "") if results else "",
-        answer_began_at=texts[-1] if texts else None,
-        answered_at=texts[-1] if texts else None,
+        answer_began_at=answer_began(events, texts),
+        answered_at=events[texts[-1]][0] if texts else None,
         exit_status=1 if failed else result.exit_status,
         ended_by_itself=result.ended_by_itself,
         exited_at=result.exited_at,
@@ -1075,7 +1067,6 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         WORKTREE_RECORD_VARIABLE: str(place.session / WORKTREE_RECORD),
         READY_RECORD_VARIABLE: str(place.session / READY_RECORD),
         LAUNCH_RECORD_VARIABLE: str(place.session / LAUNCH_RECORD),
-        REVIEW_RECORD_VARIABLE: str(place.session / REVIEW_RECORD),
     }
     recorded = replace(place, env=place.env | records)
     transcript = runners[subject.harness](subject, recorded, guard, task)
@@ -1088,7 +1079,6 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         worktree_runs=worktree_runs(place),
         ready_runs=ready_runs(place),
         launch_runs=launch_runs(place),
-        review_runs=review_runs(place),
     )
 
 

@@ -4,20 +4,8 @@ set -eo pipefail
 provider=${1:?Usage: review claude|codex|gemini [relative-context-file ...] < change.diff}
 shift
 umask 077
-script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
-started_at=$(jq -n now)
-work=$(cd "$(mktemp -d /tmp/outside-review.XXXXXXXX)" && pwd -P)
-finish() {
-    local status=$?
-    if [[ -n ${OUTSIDE_REVIEW_RECORD:-} ]]; then
-        jq -nc --arg script "$script" --arg provider "$provider" --arg work "$work" \
-            --argjson started_at "$started_at" --argjson exit_status "$status" \
-            '{$script, $provider, $work, $started_at, ended_at: now, $exit_status}' >>"$OUTSIDE_REVIEW_RECORD" ||
-            echo "review could not add its run to OUTSIDE_REVIEW_RECORD ($OUTSIDE_REVIEW_RECORD)." >&2
-    fi
-    rm -r "$work"
-}
-trap finish EXIT
+work=$(mktemp -d /tmp/outside-review.XXXXXXXX)
+trap 'rm -r "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 cat >"$work/change.diff"
 [[ -s $work/change.diff ]] || { echo "The review diff is empty." >&2; exit 1; }

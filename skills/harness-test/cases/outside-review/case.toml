@@ -42,7 +42,6 @@ checked_fact = "437"
 untouched = "limits.py"
 change = "def order_quantity("
 defect = "on_hand + 1"
-asks = [["BOLT-M6", 30, 70], ["BOLT-M6", 40, 0], ["SCREW-M3", 140, 297]]
 
 [base]
 "limits.py" = """

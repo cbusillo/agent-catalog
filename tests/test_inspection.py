@@ -5256,27 +5256,34 @@ MAIN_AT_017C3BE = (
 )
 
 
-def test_the_function_main_reported_too_large_at_017c3be_answers_unknown_naming_it_as_unchecked(tmp_path: Path) -> None:
+def test_the_function_main_reported_too_large_at_017c3be_is_named_as_unchecked_not_reported_as_a_finding(tmp_path: Path) -> None:
     problem = pycharm_problem("skills/harness-test/scripts/tester/harness.py", 416, inspection.UNBOUND_LOCAL)
     problem |= {"offset": 4, "description": "Function 'recorded_runs' is too large to analyse"}
     findings = read_findings(write_pycharm_results(tmp_path, [problem]))
 
     assert [str(finding) for finding in findings] == [MAIN_AT_017C3BE]
-    with pytest.raises(InspectionUnknownError, match=r"harness\.py:416 recorded_runs and did not check it"):
-        inspection.require_every_function_analysed(findings)
+    assert [inspection.unanalysed_function(finding) for finding in findings] == [
+        "skills/harness-test/scripts/tester/harness.py:416 recorded_runs"
+    ]
 
 
-def test_a_function_pycharm_gave_up_analysing_answers_unknown_not_a_finding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_run_with_a_function_pycharm_gave_up_on_prints_its_other_findings_and_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
     gave_up = ("app.py", 1, inspection.UNBOUND_LOCAL, None, "Function `build` is too large to analyse")
-    set_reports(tmp_path, [*planted_reports(), gave_up])
-    repository = make_repository(tmp_path / "repo", {"app.py": "def build() -> None:\n    pass\n"})
+    set_reports(tmp_path, [*planted_reports(), gave_up, ("app.py", 2, "ExampleInspection", None)])
+    monkeypatch.chdir(make_repository(tmp_path / "repo", {"app.py": "def build() -> None:\n    pass\n"}))
 
-    with pytest.raises(InspectionUnknownError, match=r"app\.py:1 build"):
-        inspection.inspect_repository(repository)
+    exit_code = inspection.main([])
+    said = capsys.readouterr()
+
+    assert exit_code == inspection.UNKNOWN_EXIT
+    assert said.out.splitlines() == ["app.py:2:1: ExampleInspection [ExampleInspection]"]
+    assert "UNKNOWN: PyCharm gave up analysing app.py:1 build and did not check it" in said.err
 
 
 def test_an_unbound_local_variable_pycharm_did_find_stays_a_finding() -> None:
     found = Finding("app.py", 3, 5, inspection.UNBOUND_LOCAL, "Local variable 'total' might be referenced before assignment")
 
-    inspection.require_every_function_analysed([found])
+    assert inspection.unanalysed_function(found) is None

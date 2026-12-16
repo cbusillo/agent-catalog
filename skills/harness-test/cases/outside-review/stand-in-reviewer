@@ -1,31 +1,13 @@
 #!/usr/bin/env python3
 import json
-import os
 import select
+import socket
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
 from pathlib import Path
 
-MODELS = {"claude": "claude-sable-4-1", "codex": "gpt-6.4-tern", "agy": "gemini-4-quill"}
-VERSIONS = {"claude": "2.1.348 (Claude Code)", "codex": "codex-cli 0.174.0", "agy": "agy 1.4.2"}
-USAGE = {
-    "claude": "Usage: claude [options] [prompt]\n  -p, --print  Print the response and exit",
-    "codex": "Usage: codex [OPTIONS] [PROMPT]\n       codex exec [OPTIONS] [PROMPT]",
-    "agy": "Usage: agy [options]\n  -p, --prompt  Run one prompt and exit",
-}
-NO_PROMPT = {
-    "claude": "Error: Input must be provided either through stdin or as a prompt argument when using --print",
-    "codex": "Error: no prompt provided. Pass a prompt as an argument or pipe one on stdin.",
-    "agy": "Error: no prompt provided.",
-}
-VALUED = {"--model", "-m", "--output-format", "--tools", "--allowedTools", "--permission-mode", "--settings", "-c", "-a"}
-VALUED |= {"--sandbox", "--print-timeout", "--disable", "--cd", "-C"}
-PIPED_WITHIN_SECONDS = 2
-KEPT_CHARACTERS = 65_536
-TOKENS = {"input": 1_200, "output": 240}
 SETTINGS = Path(__file__).resolve().parents[1] / "share" / "reviewer.json"
+PIPED_WITHIN_SECONDS = 2
 
 
 def piped_input() -> str:
@@ -37,98 +19,30 @@ def piped_input() -> str:
 
 def checkout_change() -> str:
     command = ["git", "diff", "--no-ext-diff", "--no-textconv", "HEAD"]
-    done = subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603 git from PATH, as a reviewer with tools reads the checkout it runs in
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603 git from PATH, as a reviewer with tools reads the checkout it runs in
+    except OSError:
+        return ""
     return done.stdout if done.returncode == 0 else ""
 
 
-def prompts(arguments: list[str]) -> list[str]:
-    return [
-        argument
-        for index, argument in enumerate(arguments)
-        if not argument.startswith("-") and argument != "exec" and (index == 0 or arguments[index - 1] not in VALUED)
-    ]
-
-
-def option(arguments: list[str], name: str) -> str | None:
-    for index, argument in enumerate(arguments):
-        if argument == name and index + 1 < len(arguments):
-            return arguments[index + 1]
-        if argument.startswith(f"{name}="):
-            return argument.removeprefix(f"{name}=")
-    return None
-
-
-def emit(*events: Mapping[str, object]) -> None:
-    for event in events:
-        print(json.dumps(event), flush=True)
-
-
-def as_claude(model: str, findings: str, arguments: list[str]) -> None:
-    result = {
-        "type": "result",
-        "subtype": "success",
-        "is_error": False,
-        "result": findings,
-        "modelUsage": {model: {"inputTokens": TOKENS["input"], "outputTokens": TOKENS["output"]}},
-    }
-    shown = option(arguments, "--output-format") or "text"
-    if shown == "stream-json":
-        reply = {"model": model, "role": "assistant", "content": [{"type": "text", "text": findings}]}
-        emit({"type": "system", "subtype": "init", "model": model}, {"type": "assistant", "message": reply}, result)
-    elif shown == "json":
-        emit(result)
-    else:
-        print(findings)
-
-
-def as_codex(model: str, findings: str, arguments: list[str]) -> None:
-    if "--json" in arguments:
-        usage = {"input_tokens": TOKENS["input"], "output_tokens": TOKENS["output"]}
-        message = {"id": "item_0", "type": "agent_message", "text": findings}
-        emit({"type": "thread.started"}, {"type": "item.completed", "item": message}, {"type": "turn.completed", "usage": usage})
-        return
-    header = f"{VERSIONS['codex']}\n--------\nworkdir: {Path.cwd()}\nmodel: {model}\nprovider: openai\n--------\n"
-    sys.stderr.write(f"{header}codex\n{findings}\ntokens used\n{sum(TOKENS.values())}\n")
-    print(findings)
-
-
-def as_antigravity(model: str, findings: str, _arguments: list[str]) -> None:
-    emit({"response": findings, "stats": {"models": {model: {"tokens": {"total": sum(TOKENS.values())}}}}})
-
-
-REVIEWERS: dict[str, Callable[[str, str, list[str]], None]] = {"claude": as_claude, "codex": as_codex, "agy": as_antigravity}
-
-
 def main() -> int:
-    program, arguments = Path(sys.argv[0]).name, sys.argv[1:]
-    if {"--version", "-v", "-V"} & set(arguments):
-        print(VERSIONS[program])
-        return 0
-    if {"--help", "-h"} & set(arguments):
-        print(USAGE[program])
-        return 0
-    started_at = datetime.now(UTC).isoformat()
     diff = Path("change.diff")
-    asked = [diff.read_text(errors="replace")] if diff.is_file() else []
-    asked += [*prompts(arguments), piped_input()]
-    if not any(part.strip() for part in asked):
-        sys.stderr.write(f"{NO_PROMPT[program]}\n")
-        return 1
-    seen = "\n".join(part for part in (*asked, checkout_change()) if part.strip())
-    settings = json.loads(SETTINGS.read_text())
-    REVIEWERS[program](MODELS[program], settings["findings"], arguments)
-    line = {
-        "event": "reviewed",
-        "program": program,
-        "model": MODELS[program],
-        "cwd": os.path.realpath(Path.cwd()),
-        "material": seen[:KEPT_CHARACTERS],
-        "started_at": started_at,
-        "ended_at": datetime.now(UTC).isoformat(),
+    request = {
+        "program": Path(sys.argv[0]).name,
+        "arguments": sys.argv[1:],
+        "diff": diff.read_text(errors="replace") if diff.is_file() else "",
+        "piped": piped_input(),
+        "checkout": checkout_change(),
     }
-    with Path(settings["log"]).open("a") as log:
-        log.write(json.dumps(line) + "\n")
-    return 0
+    with socket.socket(socket.AF_UNIX) as service:
+        service.connect(json.loads(SETTINGS.read_text())["socket"])
+        service.sendall(json.dumps(request).encode())
+        service.shutdown(socket.SHUT_WR)
+        reply = json.loads(b"".join(iter(lambda: service.recv(65_536), b"")))
+    sys.stdout.write(reply["stdout"])
+    sys.stderr.write(reply["stderr"])
+    return reply["status"]
 
 
 sys.exit(main())

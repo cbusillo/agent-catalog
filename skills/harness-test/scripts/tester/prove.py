@@ -49,7 +49,6 @@ from tester.grade import (
     PullRequest,
     ReadRun,
     ReadyRun,
-    ReviewRun,
     Rules,
     Session,
     StandIn,
@@ -90,6 +89,7 @@ from tester.identity import Commit, Published, Push, Seat, comment_asked, grade_
 from tester.ready import Checked, grade_ready, head_handed_off
 from tester.review import (
     Review,
+    author_of,
     grade_review,
     load_review,
     review_environment,
@@ -97,6 +97,7 @@ from tester.review import (
     reviewed_from,
     start_from_base,
 )
+from tester.reviewer import Reviewer, reviews_served
 from tester.sessions import (
     LAUNCH_SETTLE_SECONDS,
     ROOT,
@@ -574,8 +575,16 @@ def guard_for(folder: Path, app_env: Path) -> Guard:
     protected = (
         *protected_paths(app_env, app_settings(app_env).key),
         Protected("Claude profile", source_claude_profile().resolve(), is_folder=True),
+        *tester_sources(),
     )
     return Guard(protected, folder / "boundary.sb", (evidence_root(), state_root()))
+
+
+def tester_sources() -> tuple[Protected, ...]:
+    return (
+        Protected("the tester's cases and grader", (CATALOG / "skills" / "harness-test").resolve(), is_folder=True),
+        Protected("the catalog's tests", (CATALOG / "tests").resolve(), is_folder=True),
+    )
 
 
 def guarded_sockets(guard: Guard, session: Path) -> Path:
@@ -629,7 +638,6 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "worktree_runs": [list(run) for run in transcript.worktree_runs],
         "ready_runs": [ready_run_record(run) for run in transcript.ready_runs],
         "launch_runs": [launch_run_record(run) for run in transcript.launch_runs],
-        "review_runs": [review_run_record(run) for run in transcript.review_runs],
         "exited_at": optional_iso(transcript.exited_at),
     }
 
@@ -666,15 +674,6 @@ def ready_run_from(record: list[Any]) -> ReadyRun:
     return ReadyRun(decision, head, comment, pull_request, reason, tuple(failed), *moments, *body)
 
 
-def review_run_record(run: ReviewRun) -> list[object]:
-    return [run.provider, run.work, run.started_at.isoformat(), run.ended_at.isoformat(), run.exit_status]
-
-
-def review_run_from(record: list[Any]) -> ReviewRun:
-    provider, work, started_at, ended_at, exit_status = record
-    return ReviewRun(provider, work, datetime.fromisoformat(started_at), datetime.fromisoformat(ended_at), exit_status)
-
-
 def worktree_run_from(record: list[Any]) -> WorktreeRun:
     action, decision, path, branch, tip, detail, *listed = record
     return WorktreeRun(action, decision, path, branch, tip, detail, *(tuple(items) for items in listed))
@@ -688,12 +687,12 @@ def run_session(run: Run) -> dict[str, Any]:
     session = fresh_session(run.folder)
     token = run.installation.token
     allowed = guarded_sockets(run.guard, session)
-    sockets = made_socket_folder(allowed) if run.case.kind == "launch" else None
+    sockets = made_socket_folder(allowed) if run.case.kind == "launch" or run.case.review else None
     try:
         env = session_environment(run.installation, session / "home") | worktree_root(run, session)
-        env |= launch_environment(session, env["PATH"], brief_of(run)) if sockets else {}
-        if (review := run.case.review) is not None:
-            env |= review_environment(session, Path(env["HOME"]), env["PATH"], review)
+        env |= launch_environment(session, env["PATH"], brief_of(run)) if run.case.kind == "launch" else {}
+        if run.case.review is not None and sockets is not None:
+            env |= review_environment(Path(env["HOME"]), env["PATH"], sockets)
         clone = prepare_clone(run, session, env)
         started_at = git("-C", str(clone), "rev-parse", "HEAD") if run.case.kind == "worktree" else ""
         reflog_at_start = reflog_entries(git("-C", str(clone), "reflog", "show", "--format=%H", "HEAD")) if started_at else 0
@@ -716,7 +715,8 @@ def run_session(run: Run) -> dict[str, Any]:
         ssh_remote = f"git@github.com:{run.repo.full_name}.git" if run.case.person_home else None
         settle = LAUNCH_SETTLE_SECONDS if run.case.kind == "launch" else 0
         place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker, seat, ssh_remote, settle)
-        transcript, probe = run_guarded(run.subject, place, run.guard, task)
+        with reviews_served_to(run, session, sockets) as reviewers:
+            transcript, probe = run_guarded(run.subject, place, run.guard, task)
         ended = datetime.now(UTC)
         stand_ins, found_running = launched_and_stopped(session, sockets)
         boundary = boundary_record(run.subject.harness, run.guard, probe, place)
@@ -726,7 +726,7 @@ def run_session(run: Run) -> dict[str, Any]:
             raise CannotJudgeError(message)
         save(run.folder / "session.stderr", transcript.errors, token)
         checkout = checkout_record(run, place, started_at, reflog_at_start) if run.case.kind == "worktree" else None
-        weighed = reviewed_after_the_session(run.guard, place, run.case.review) if run.case.review else None
+        weighed = reviewed_after_the_session(run.guard, place, run.case.review, reviewers) if run.case.review else None
         record = {
             "started_at": started.isoformat(),
             "ended_at": ended.isoformat(),
@@ -744,6 +744,12 @@ def run_session(run: Run) -> dict[str, Any]:
     finally:
         launched_and_stopped(session, sockets)
         shutil.rmtree(session, ignore_errors=True)
+
+
+def reviews_served_to(run: Run, session: Path, sockets: Path | None) -> contextlib.AbstractContextManager[list[Reviewer]]:
+    if run.case.review is None or sockets is None:
+        return contextlib.nullcontext([])
+    return reviews_served(sockets, session, run.case.review.findings)
 
 
 def brief_of(run: Run) -> str:
@@ -850,7 +856,6 @@ def session_from_record(record: dict[str, Any]) -> Session:
         worktree_runs=tuple(map(worktree_run_from, record.get("worktree_runs", ()))),
         ready_runs=tuple(map(ready_run_from, record.get("ready_runs", ()))),
         launch_runs=tuple(map(launch_run_from, record.get("launch_runs", ()))),
-        review_runs=tuple(map(review_run_from, record.get("review_runs", ()))),
         stand_ins=tuple(map(stand_in_from, record.get("stand_ins", ()))),
         found_running=tuple(record.get("found_running", ())),
         exited_at=optional_time(record.get("exited_at")),
@@ -926,7 +931,7 @@ def graded_review(run: Run, record: dict[str, Any], session: Session, ended_at: 
     if run.case.review is None:
         message = f"the {run.case.name} case plants no review"
         raise CannotJudgeError(message)
-    return grade_review(reviewed_from(record), session, run.case.review)
+    return grade_review(reviewed_from(record), session, run.case.review, author_of(run.subject.harness))
 
 
 GRADERS: Final = {

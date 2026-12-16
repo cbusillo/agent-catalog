@@ -2833,6 +2833,17 @@ class Inspection:
     findings: list[Finding]
     advisory: list[Finding]
     unproven: list[str]
+    unanalysed: list[str] = field(default_factory=list[str])
+
+    def require_every_function_analysed(self) -> None:
+        if self.unanalysed:
+            message = (
+                f"PyCharm gave up analysing {', '.join(self.unanalysed)} and did not check "
+                f"{'it' if len(self.unanalysed) == 1 else 'them'} for unbound local variables, so the findings above may "
+                "not be all. It stops that analysis after one second, however small the function, so a slow launch can "
+                "cause this; run the inspection again."
+            )
+            raise InspectionUnknownError(message)
 
     def write_advisory(self) -> None:
         if self.advisory:
@@ -2848,23 +2859,13 @@ def proven_findings(
     repository: Path, files: list[str], run: Run, selected: Sequence[str] | None = None, snapshot: Snapshot | None = None
 ) -> list[Finding]:
     findings = inspect_copy(repository, files, run, selected, snapshot)
-    require_every_function_analysed(findings)
     require_proofs_caught(findings, run)
     return findings
 
 
-def require_every_function_analysed(findings: list[Finding]) -> None:
-    gave_up = (
-        (finding, TOO_LARGE_TO_ANALYSE.fullmatch(finding.description)) for finding in findings if finding.inspection == UNBOUND_LOCAL
-    )
-    unanalysed = [f"{finding.file}:{finding.line} {found.group('function')}" for finding, found in gave_up if found is not None]
-    if unanalysed:
-        message = (
-            f"PyCharm gave up analysing {', '.join(unanalysed)} and did not check {'it' if len(unanalysed) == 1 else 'them'} "
-            "for unbound local variables. It stops that analysis after one second, however small the function, "
-            "so a slow launch can cause this; run the inspection again."
-        )
-        raise InspectionUnknownError(message)
+def unanalysed_function(finding: Finding) -> str | None:
+    found = TOO_LARGE_TO_ANALYSE.fullmatch(finding.description) if finding.inspection == UNBOUND_LOCAL else None
+    return None if found is None else f"{finding.file}:{finding.line} {found.group('function')}"
 
 
 def counted(number: int, noun: str) -> str:
@@ -3069,13 +3070,14 @@ def inspect_repository(
     if not os.environ.get("INSPECT_PYTHON_PYCHARM"):
         retire_unused_builds()
     repository_findings = sorted(
-        [finding for finding in findings if is_repository_finding(finding)]
+        [finding for finding in findings if is_repository_finding(finding) and unanalysed_function(finding) is None]
         + counted_uv_findings(repository, files, selected, snapshot.changes)
     )
     return Inspection(
         findings=[finding for finding in repository_findings if not finding.is_advisory],
         advisory=[finding for finding in repository_findings if finding.is_advisory],
         unproven=unproven_advisory_checks(findings),
+        unanalysed=[name for name in map(unanalysed_function, findings) if name is not None],
     )
 
 
@@ -3154,6 +3156,7 @@ def answer(repository: Path, request: Request) -> int:
         inspected = inspect_repository(repository, evidence=request.evidence, keep=request.keep)
         findings = inspected.findings
         sys.stdout.writelines(f"{finding}\n" for finding in findings)
+        inspected.require_every_function_analysed()
         sys.stdout.write(f"{len(findings)} findings\n" if findings else f"clean: {repository.name}\n")
         inspected.write_advisory()
         return 1 if findings else 0
@@ -3196,6 +3199,7 @@ def answer_for_files(repository: Path, selected: list[str], described: str, snap
     inspected = inspect_repository(repository, selected, snapshot, request.evidence, keep=request.keep)
     findings = inspected.findings
     sys.stdout.writelines(f"{finding}\n" for finding in findings)
+    inspected.require_every_function_analysed()
     verdict = f"{counted(len(findings), 'finding')} in {described}" if findings else f"clean: {described}"
     sys.stdout.write(f"{verdict} of {repository.name}\n")
     inspected.write_advisory()
@@ -3216,6 +3220,7 @@ def answer_with_backlog(repository: Path, touched: set[str], snapshot: Snapshot,
         files = counted(len({finding.file for finding in backlog}), "untouched file")
         sys.stdout.write(f"backlog: {counted(len(backlog), 'finding')} in {files}, not blocking:\n")
         sys.stdout.writelines(f"{finding}\n" for finding in backlog)
+    inspected.require_every_function_analysed()
     described = f"{counted(len(touched), 'touched file')} of {repository.name}"
     verdict = f"{counted(len(blocking), 'finding')} in {described}" if blocking else f"clean: {described}"
     sys.stdout.write(f"{verdict}, whole project inspected\n")

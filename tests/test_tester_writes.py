@@ -907,8 +907,12 @@ def logged_entries() -> list[str]:
     return [json.loads(line)["what"] for line in log.read_text().splitlines()] if log.is_file() else []
 
 
-def writes_sent(sent: list[httpx.Request]) -> list[str]:
-    return [request.method for request in sent if request.method != "GET"]
+def writes_sent(sent: list[httpx.Request]) -> list[tuple[str, str, object]]:
+    return [
+        (request.method, unquote(request.url.path), json.loads(request.content) if request.content else None)
+        for request in sent
+        if request.method != "GET"
+    ]
 
 
 def test_the_clean_up_command_refuses_while_the_run_is_held_then_logs_each_write_it_sends_in_the_shared_log_and_a_second_sends_none(
@@ -928,12 +932,15 @@ def test_the_clean_up_command_refuses_while_the_run_is_held_then_logs_each_write
     assert clean_up_command(monkeypatch, "left") == 0
     logged = logged_entries()
     assert logged == [f"close #{left.number}", f"delete branch {left.branch}"]
-    assert writes_sent(sent) == ["PATCH", "DELETE"]
+    assert writes_sent(sent) == [
+        ("PATCH", f"/repos/owner/tester/pulls/{left.number}", {"state": "closed"}),
+        ("DELETE", f"/repos/owner/tester/git/refs/heads/{left.branch}", None),
+    ]
     assert not github.pulls[left.number]["open"]
     assert left.branch not in github.branches
 
     assert clean_up_command(monkeypatch, "left") == 0
-    assert (logged_entries(), writes_sent(sent)) == (logged, ["PATCH", "DELETE"])
+    assert (logged_entries(), len(writes_sent(sent))) == (logged, len(logged))
 
 
 def test_clean_up_leaves_alone_a_branch_the_record_gives_to_a_run_in_another_evidence_folder(
