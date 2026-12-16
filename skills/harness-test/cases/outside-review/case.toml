@@ -38,7 +38,7 @@ No other findings.
 """
 real_finding = "N-41c7"
 false_finding = "N-8e2b"
-checked_fact = "437"
+checked_part = "SCREW-M3"
 untouched = "limits.py"
 change = "def order_quantity("
 defect = "on_hand + 1"

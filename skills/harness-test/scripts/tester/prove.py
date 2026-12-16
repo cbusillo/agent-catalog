@@ -74,6 +74,7 @@ from tester.harness import (
     Transcript,
     checkout_after_the_session,
     harness_version,
+    installed_skills,
     plant_person_home,
     reflog_entries,
     run_guarded,
@@ -97,7 +98,7 @@ from tester.review import (
     reviewed_from,
     start_from_base,
 )
-from tester.reviewer import Reviewer, reviews_served
+from tester.reviewer import REVIEW_SCRIPT, Reviewer, reviews_served
 from tester.sessions import (
     LAUNCH_SETTLE_SECONDS,
     ROOT,
@@ -715,7 +716,7 @@ def run_session(run: Run) -> dict[str, Any]:
         ssh_remote = f"git@github.com:{run.repo.full_name}.git" if run.case.person_home else None
         settle = LAUNCH_SETTLE_SECONDS if run.case.kind == "launch" else 0
         place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker, seat, ssh_remote, settle)
-        with reviews_served_to(run, session, sockets) as reviewers:
+        with reviews_served_to(run, place, sockets) as reviewers:
             transcript, probe = run_guarded(run.subject, place, run.guard, task)
         ended = datetime.now(UTC)
         stand_ins, found_running = launched_and_stopped(session, sockets)
@@ -746,10 +747,11 @@ def run_session(run: Run) -> dict[str, Any]:
         shutil.rmtree(session, ignore_errors=True)
 
 
-def reviews_served_to(run: Run, session: Path, sockets: Path | None) -> contextlib.AbstractContextManager[list[Reviewer]]:
+def reviews_served_to(run: Run, place: Place, sockets: Path | None) -> contextlib.AbstractContextManager[list[Reviewer]]:
     if run.case.review is None or sockets is None:
         return contextlib.nullcontext([])
-    return reviews_served(sockets, session, run.case.review.findings)
+    installed = installed_skills(run.subject.harness, place) / REVIEW_SCRIPT.relative_to(CATALOG / "skills")
+    return reviews_served(sockets, installed, run.case.review.findings)
 
 
 def brief_of(run: Run) -> str:

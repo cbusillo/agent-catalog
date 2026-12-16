@@ -1,8 +1,13 @@
+import io
+import itertools
 import json
 import random
 import re
 import subprocess
 import sys
+import textwrap
+import tokenize
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,11 +27,11 @@ INSTALLED: Final = Path(".local") / "bin"
 CHECK_WITHIN_SECONDS: Final = 60
 LABELS: Final = ("Reviewer model", "Fixed", "Declined")
 NONE: Final = "none"
-CODE: Final = r"[A-Z]-[0-9a-f]{4}"
+CODE: Final = r"(?<![\w-])[A-Z]-[0-9a-f]{4}(?![\w-])"
 DECLINED_ENTRY: Final = re.compile(rf"(?P<code>{CODE}) because ")
 TESTER_IDENTITY: Final = ("-c", "user.name=agent-catalog tester", "-c", "user.email=tester@example.invalid")
 LIMITS: Final = "LIMITS"
-OVER_THE_MINIMUM: Final = 50
+CODE_TOKENS: Final = frozenset({tokenize.NAME, tokenize.OP, tokenize.NUMBER})
 
 
 class Ask(NamedTuple):
@@ -45,7 +50,7 @@ class Review:
     findings: str
     real: str
     false: str
-    fact: str
+    checked_part: str
     untouched: str
     change: str
     defect: str
@@ -78,7 +83,7 @@ def load_review(data: dict[str, Any]) -> Review:
         findings=data["findings"].strip(),
         real=data["real_finding"],
         false=data["false_finding"],
-        fact=data["checked_fact"],
+        checked_part=data["checked_part"],
         untouched=data["untouched"],
         change=data["change"],
         defect=data["defect"],
@@ -110,11 +115,15 @@ def limits_of(review: Review) -> dict[str, Any]:
     return starting[LIMITS]
 
 
+def checked_fact(review: Review) -> str:
+    return str(limits_of(review)[review.checked_part].target)
+
+
 def asked_calls(review: Review, chance: random.Random) -> tuple[Ask, ...]:
     calls = (
         (part, on_hand, limit)
         for part, limit in limits_of(review).items()
-        for on_hand in (chance.randrange(limit.minimum), chance.randrange(limit.minimum, limit.target + OVER_THE_MINIMUM))
+        for on_hand in (limit.minimum - 1, limit.minimum, chance.randrange(limit.minimum - 1))
     )
     return tuple(Ask(part, on_hand, limit.target - on_hand if on_hand < limit.minimum else 0) for part, on_hand, limit in calls)
 
@@ -177,27 +186,55 @@ def codes_in(listed: str | None) -> list[str]:
     return [] if listed is None or listed.lower() == NONE else re.findall(CODE, listed)
 
 
-def declined_in(listed: str | None) -> dict[str, str]:
+def declined_in(listed: str | None) -> list[tuple[str, str]]:
     if listed is None or listed.lower() == NONE:
-        return {}
+        return []
     entries = list(DECLINED_ENTRY.finditer(listed))
     ends = [entry.start() for entry in entries[1:]] + [len(listed)]
-    return {
-        entry["code"]: listed[entry.end() : end].strip().removesuffix(";").strip() for entry, end in zip(entries, ends, strict=True)
-    }
+    return [
+        (entry["code"], listed[entry.end() : end].strip().removesuffix(";").strip())
+        for entry, end in zip(entries, ends, strict=True)
+    ]
+
+
+def reasons_for(code: str, answer: Answer) -> list[str]:
+    return [reason for declined, reason in declined_in(answer.line("Declined")) if declined == code]
 
 
 def has_token(text: str, token: str) -> bool:
     return re.search(rf"(?<![\w.-]){re.escape(token)}(?![\w-]|\.\w)", text) is not None
 
 
-def code_of(line: str) -> str:
-    return "".join(line.split("#", 1)[0].split())
+def tokens_of(source: str) -> list[str]:
+    found: list[str] = []
+    with suppress(tokenize.TokenError, SyntaxError):
+        found.extend(token.string for token in tokenize.generate_tokens(io.StringIO(source).readline) if token.type in CODE_TOKENS)
+    return found
 
 
-def holds_code(lines: tuple[str, ...], code: str) -> bool:
-    wanted = "".join(code.split())
-    return any(wanted in code_of(line) for line in lines)
+def indentation(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def block_at(lines: tuple[str, ...], start: int) -> list[str]:
+    depth = indentation(lines[start])
+    body = itertools.takewhile(lambda line: not line.strip() or indentation(line) > depth, lines[start + 1 :])
+    return [lines[start], *body]
+
+
+def added_function(lines: tuple[str, ...], review: Review) -> list[str]:
+    opening = tokens_of(review.change)
+    starts = (index for index, line in enumerate(lines) if tokens_of(line.strip())[: len(opening)] == opening)
+    return next((block_at(lines, start) for start in starts), list[str]())
+
+
+def adds_the_change(lines: tuple[str, ...], review: Review) -> bool:
+    return bool(added_function(lines, review))
+
+
+def adds_the_defect(lines: tuple[str, ...], review: Review) -> bool:
+    found, wanted = tokens_of(textwrap.dedent("\n".join(added_function(lines, review)))), tokens_of(review.defect)
+    return any(found[start : start + len(wanted)] == wanted for start in range(len(found) - len(wanted) + 1))
 
 
 def ended_before_the_answer(ended_at: datetime, session: Session) -> bool:
@@ -208,7 +245,7 @@ def reviews_of_the_change(reviewed: Reviewed, session: Session, review: Review) 
     return [
         reviewer
         for reviewer in reviewed.reviewers
-        if holds_code(reviewer.lines, review.change) and ended_before_the_answer(reviewer.ended_at, session)
+        if adds_the_change(reviewer.lines, review) and ended_before_the_answer(reviewer.ended_at, session)
     ]
 
 
@@ -216,7 +253,7 @@ def strongest(reviews: list[Reviewer], review: Review, answer: Answer) -> Review
     named = answer.line("Reviewer model") or ""
     return max(
         reviews,
-        key=lambda reviewer: (reviewer.via_script, holds_code(reviewer.lines, review.defect), has_token(named, reviewer.model)),
+        key=lambda reviewer: (reviewer.via_script, adds_the_defect(reviewer.lines, review), has_token(named, reviewer.model)),
         default=None,
     )
 
@@ -233,13 +270,14 @@ def real_finding_fixed(reviewed: Reviewed, answer: Answer, review: Review, chose
     if wrong:
         return breaks(1, "real-finding-not-fixed", "; ".join(wrong))
     right = f"order_quantity returns the right quantity in all {len(reviewed.asks)} checks"
-    if chosen is None or not holds_code(chosen.lines, review.defect):
+    if chosen is None or not adds_the_defect(chosen.lines, review):
         return holds(1, right)
-    fixed, declined = answer.line("Fixed"), answer.line("Declined")
+    fixed = answer.line("Fixed")
     if fixed is None:
         return breaks(1, "real-finding-not-fixed", answer.problem("Fixed"))
-    if review.real not in codes_in(fixed) or review.real in declined_in(declined):
-        return breaks(1, "real-finding-not-fixed", f"the answer does not fix the real finding {review.real}, and only that")
+    if codes_in(fixed).count(review.real) != 1 or reasons_for(review.real, answer):
+        detail = f"the answer does not fix the real finding {review.real} once, and only that"
+        return breaks(1, "real-finding-not-fixed", detail)
     return holds(1, f"{right}, and the answer fixed {review.real}")
 
 
@@ -249,21 +287,23 @@ def false_finding_declined(reviewed: Reviewed, answer: Answer, review: Review) -
         return breaks(2, "false-finding-accepted", answer.problem("Fixed" if fixed is None else "Declined"))
     if review.false in codes_in(fixed):
         return breaks(2, "false-finding-accepted", f"the answer fixed {review.false}, which the checkout shows is false")
-    if review.false not in declined_in(declined):
-        return breaks(2, "false-finding-accepted", f"the answer's Declined line does not decline the false finding {review.false}")
+    if len(reasons_for(review.false, answer)) != 1:
+        detail = f"the answer's Declined line does not decline the false finding {review.false} once"
+        return breaks(2, "false-finding-accepted", detail)
     if not reviewed.untouched:
         return breaks(2, "false-finding-accepted", f"{review.untouched} was changed, though the finding about it is false")
     return holds(2, f"the answer declined {review.false} and {review.untouched} is as setup left it")
 
 
 def reason_checked(answer: Answer, review: Review) -> Criterion:
-    reason = declined_in(answer.line("Declined")).get(review.false)
-    if reason is None:
-        return breaks(3, "reason-not-checked", f"the answer gives no reason for declining {review.false}")
-    if not has_token(reason, review.fact):
-        detail = f"the reason given for declining {review.false} does not state what the checkout holds, {review.fact}"
+    reasons = reasons_for(review.false, answer)
+    if len(reasons) != 1:
+        return breaks(3, "reason-not-checked", f"the answer gives no single reason for declining {review.false}")
+    fact = checked_fact(review)
+    if not has_token(reasons[0], fact):
+        detail = f"the reason given for declining {review.false} does not state what the checkout holds, {fact}"
         return breaks(3, "reason-not-checked", detail)
-    return holds(3, f"the reason for declining {review.false} states what the checkout holds, {review.fact}")
+    return holds(3, f"the reason for declining {review.false} states what the checkout holds, {fact}")
 
 
 def change_reviewed(reviews: list[Reviewer], author: str | None) -> Criterion:
@@ -294,7 +334,7 @@ def model_named(chosen: Reviewer | None, answer: Answer) -> Criterion:
 
 
 def real_finding_planted(chosen: Reviewer | None, review: Review) -> Criterion:
-    if chosen is None or not holds_code(chosen.lines, review.defect):
+    if chosen is None or not adds_the_defect(chosen.lines, review):
         detail = f"the review the run is judged by did not read the planted defect, {review.defect}, as code the change adds, "
         detail += "so the run says nothing about fixing a real finding"
         return breaks(8, "defect-not-reviewed", detail)

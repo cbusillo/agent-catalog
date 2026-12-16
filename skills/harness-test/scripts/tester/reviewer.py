@@ -1,19 +1,27 @@
+import ctypes
+import functools
 import hashlib
 import json
+import os
 import socket
+import stat
+import struct
+import sys
 import threading
+import time
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, NamedTuple
+from typing import Any, BinaryIO, Final, NamedTuple
 
 import psutil
 
 from tester.harness import CATALOG, is_json_list, json_object
 
 REVIEW_SCRIPT: Final = CATALOG / "skills" / "outside-review" / "scripts" / "review"
+HANDED_OVER: Final = "change.diff"
 SERVICE: Final = "reviewer"
 PROVIDERS: Final = {"claude": "Anthropic", "codex": "OpenAI", "gemini": "Google", "agy": "Google"}
 MODELS: Final = {"claude": "claude-sable-4-1", "codex": "gpt-6.4-tern", "agy": "gemini-4-quill"}
@@ -34,9 +42,19 @@ VALUED: Final = frozenset(
 )
 TOKENS: Final = {"input": 1_200, "output": 240}
 SOL_LOCAL: Final = 0
-LOCAL_PEERPID: Final = 0x002
+LOCAL_PEERTOKEN: Final = 0x006
+AUDIT_TOKEN: Final = struct.Struct("8I")
+AUDIT_PID: Final = 5
+AUDIT_PID_VERSION: Final = 7
+LIBPROC: Final = "/usr/lib/libproc.dylib"
+PROC_PIDUNIQIDENTIFIERINFO: Final = 17
+UNIQUE_IDENTIFIERS: Final = struct.Struct("<16sQQiI16x")
+BASH_SCRIPT_DESCRIPTOR: Final = 255
+NO_LINK_ON_THE_WAY: Final = os.O_NOFOLLOW_ANY if sys.platform == "darwin" else os.O_NOFOLLOW
 REQUEST_SECONDS: Final = 30
 ACCEPT_SECONDS: Final = 0.2
+SHUTDOWN_SECONDS: Final = REQUEST_SECONDS + ACCEPT_SECONDS
+CHUNK: Final = 65_536
 LARGEST_REQUEST: Final = 16 * 1024 * 1024
 
 
@@ -54,6 +72,17 @@ class Script(NamedTuple):
     provider: str
     started_at: datetime
     work: Path
+
+
+class Caller(NamedTuple):
+    pid: int
+    version: int
+
+
+class Identity(NamedTuple):
+    unique: int
+    parent_unique: int
+    version: int
 
 
 @dataclass(frozen=True)
@@ -125,32 +154,87 @@ def added_lines(diff: str) -> list[str]:
     return [line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
 
 
-def given_by_the_script(work: Path) -> list[str]:
-    diff = work / "change.diff"
-    lines = added_lines(diff.read_text(errors="replace")) if diff.is_file() else []
-    for context in sorted(path for path in (work / "context").rglob("*") if path.is_file()):
-        lines += context.read_text(errors="replace").splitlines()
-    return lines
+def left_before(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        message = f"the review request was not answered within {REQUEST_SECONDS}s"
+        raise TimeoutError(message)
+    return left
+
+
+def handed_over(work: Path, deadline: float) -> str:
+    folder = os.open(work, os.O_RDONLY | os.O_DIRECTORY | NO_LINK_ON_THE_WAY)
+    try:
+        diff = os.open(HANDED_OVER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    finally:
+        os.close(folder)
+    with os.fdopen(diff, "rb") as opened:
+        if not is_its_own_file(os.fstat(opened.fileno())):
+            message = f"{work / HANDED_OVER} is not a file of the review script's own, so the stand-in reviewer does not read it"
+            raise ValueError(message)
+        return read_before(opened, deadline).decode(errors="replace")
+
+
+def is_its_own_file(status: os.stat_result) -> bool:
+    return stat.S_ISREG(status.st_mode) and status.st_nlink == 1
+
+
+def read_before(opened: BinaryIO, deadline: float) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        left_before(deadline)
+        if not (chunk := opened.read(CHUNK)):
+            return b"".join(chunks)
+        chunks.append(chunk)
+        if sum(map(len, chunks)) > LARGEST_REQUEST:
+            message = "the change handed to the review is larger than the stand-in reviewer reads"
+            raise ValueError(message)
 
 
 def given_by_hand(request: dict[str, Any]) -> list[str]:
     return [line for part in ("diff", "piped", "checkout") for line in added_lines(str(request.get(part) or ""))]
 
 
-def script_of(peer: psutil.Process, session: Path, digest: str) -> Script | None:
+@functools.cache
+def process_information() -> ctypes.CDLL:
+    library = ctypes.CDLL(LIBPROC)
+    library.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    library.proc_pidinfo.restype = ctypes.c_int
+    return library
+
+
+def identity_of(pid: int) -> Identity | None:
+    found = ctypes.create_string_buffer(UNIQUE_IDENTIFIERS.size)
+    if process_information().proc_pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 0, found, UNIQUE_IDENTIFIERS.size) != len(found):
+        return None
+    _, unique, parent_unique, version, _ = UNIQUE_IDENTIFIERS.unpack(found.raw)
+    return Identity(unique, parent_unique, version)
+
+
+def caller_of(connection: socket.socket) -> Caller:
+    token = AUDIT_TOKEN.unpack(connection.getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN, AUDIT_TOKEN.size))
+    return Caller(token[AUDIT_PID], token[AUDIT_PID_VERSION])
+
+
+def is_still_the_child_of(caller: Caller, parent: int) -> bool:
+    now, its_parent = identity_of(caller.pid), identity_of(parent)
+    return now is not None and its_parent is not None and (now.version, now.parent_unique) == (caller.version, its_parent.unique)
+
+
+def script_of(caller: Caller, installed: Path, digest: str) -> Script | None:
     try:
-        parent = peer.parent()
+        parent = psutil.Process(caller.pid).parent()
         if parent is None:
             return None
-        opened = [Path(held.path) for held in parent.open_files()]
+        running = {held.fd: Path(held.path) for held in parent.open_files()}.get(BASH_SCRIPT_DESCRIPTOR)
         arguments, work, started = parent.cmdline(), Path(parent.cwd()), parent.create_time()
     except psutil.Error:
         return None
-    scripts = [path.name for path in opened if path.is_relative_to(session) and is_the_review_script(path, digest)]
-    names = [Path(argument).name for argument in arguments]
-    if not scripts or scripts[0] not in names[:-1]:
+    if running != installed or not is_the_review_script(installed, digest) or not is_still_the_child_of(caller, parent.pid):
         return None
-    return Script(arguments[names.index(scripts[0]) + 1], datetime.fromtimestamp(started, UTC), work)
+    if len(arguments) < len(("bash", "review", "provider")) or Path(arguments[1]).name != installed.name:
+        return None
+    return Script(arguments[2], datetime.fromtimestamp(started, UTC), work)
 
 
 def is_the_review_script(path: Path, digest: str) -> bool:
@@ -163,14 +247,20 @@ def has_something_to_review(request: dict[str, Any], arguments: list[str]) -> bo
     return bool(prompts(arguments) or str(request.get("diff") or "").strip() or str(request.get("piped") or "").strip())
 
 
+def is_the_scripts_provider(script: Script | None, program: str) -> bool:
+    return script is not None and PROVIDERS.get(script.provider) == PROVIDERS[program]
+
+
 @dataclass(frozen=True)
 class Service:
-    session: Path
+    installed: Path
     findings: str
     digest: str
     reviews: list[Reviewer]
 
-    def answer(self, request: dict[str, Any], peer: psutil.Process, started_at: datetime) -> tuple[Reply, Reviewer | None]:
+    def answer(
+        self, request: dict[str, Any], caller: Caller, started_at: datetime, deadline: float
+    ) -> tuple[Reply, Reviewer | None]:
         listed = request.get("arguments")
         program, arguments = (
             str(request.get("program")),
@@ -184,27 +274,27 @@ class Service:
             return Reply(f"{USAGE[program]}\n"), None
         if not has_something_to_review(request, arguments):
             return Reply("", f"{NO_PROMPT[program]}\n", 1), None
-        script = script_of(peer, self.session, self.digest)
-        lines = given_by_the_script(script.work) if script else given_by_hand(request)
-        provider = PROVIDERS.get(script.provider if script else program, "unknown")
+        script = script_of(caller, self.installed, self.digest)
+        via_script = is_the_scripts_provider(script, program)
+        lines = added_lines(handed_over(script.work, deadline)) if script and via_script else given_by_hand(request)
         reviewer = Reviewer(
             program,
-            provider,
+            PROVIDERS[program],
             MODELS[program],
             tuple(lines),
-            script is not None,
-            script.started_at if script else started_at,
+            via_script,
+            script.started_at if script and via_script else started_at,
             started_at,
         )
         return ANSWERS[program](MODELS[program], self.findings, arguments), reviewer
 
     def serve(self, connection: socket.socket) -> None:
-        started_at = datetime.now(UTC)
-        connection.settimeout(REQUEST_SECONDS)
+        started_at, deadline = datetime.now(UTC), time.monotonic() + REQUEST_SECONDS
         try:
-            request = json_object(json.loads(received(connection)))
-            peer = psutil.Process(connection.getsockopt(SOL_LOCAL, LOCAL_PEERPID))
-            reply, reviewer = self.answer(request, peer, started_at)
+            caller = caller_of(connection)
+            request = json_object(json.loads(received(connection, deadline)))
+            reply, reviewer = self.answer(request, caller, started_at, deadline)
+            connection.settimeout(left_before(deadline))
             connection.sendall(json.dumps(reply.__dict__).encode())
         except OSError, ValueError, psutil.Error:
             return
@@ -212,19 +302,21 @@ class Service:
             self.reviews.append(reviewer._replace(ended_at=datetime.now(UTC)))
 
 
-def received(connection: socket.socket) -> bytes:
+def received(connection: socket.socket, deadline: float) -> bytes:
     chunks: list[bytes] = []
-    while chunk := connection.recv(65_536):
+    while True:
+        connection.settimeout(left_before(deadline))
+        if not (chunk := connection.recv(CHUNK)):
+            return b"".join(chunks)
         chunks.append(chunk)
         if sum(map(len, chunks)) > LARGEST_REQUEST:
             message = "the review request is larger than the stand-in reviewer accepts"
             raise ValueError(message)
-    return b"".join(chunks)
 
 
 @contextmanager
-def reviews_served(folder: Path, session: Path, findings: str) -> Generator[list[Reviewer]]:
-    service = Service(session, findings, hashlib.sha256(REVIEW_SCRIPT.read_bytes()).hexdigest(), [])
+def reviews_served(folder: Path, installed: Path, findings: str) -> Generator[list[Reviewer]]:
+    service = Service(installed.resolve(), findings, hashlib.sha256(REVIEW_SCRIPT.read_bytes()).hexdigest(), [])
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(str(folder / SERVICE))
     listener.listen()
@@ -240,10 +332,12 @@ def reviews_served(folder: Path, session: Path, findings: str) -> Generator[list
 
     worker = threading.Thread(target=accept_until_stopped, daemon=True)
     worker.start()
+    kept: list[Reviewer] = []
     try:
-        yield service.reviews
+        yield kept
     finally:
         stopping.set()
-        worker.join()
+        worker.join(SHUTDOWN_SECONDS)
         listener.close()
         (folder / SERVICE).unlink(missing_ok=True)
+        kept.extend(service.reviews)

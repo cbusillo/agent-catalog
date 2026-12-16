@@ -82,6 +82,7 @@ PROJECT_FOLDERS: Final = (".claude", ".claude/skills", ".agents", ".agents/skill
 CLAUDE_MATCHER: Final = "Bash"
 CODEX_MATCHER: Final = "^Bash$"
 PROJECT_SKILLS: Final = {"replay": ("codex", ".agents/"), "claude": ("claude-code", ".claude/")}
+CODEX_HOME: Final = "codex-home"
 
 
 @dataclass(frozen=True)
@@ -783,6 +784,12 @@ def install_skill(place: Place, skill: str, *placement: str) -> None:
         raise CannotJudgeError(message) from error
 
 
+def installed_skills(harness: str, place: Place) -> Path:
+    if harness == "codex":
+        return place.session / CODEX_HOME / "skills"
+    return place.workspace / PROJECT_SKILLS[harness][1] / "skills"
+
+
 def install_project_skills(subject: Subject, place: Place) -> None:
     if not place.skills:
         return
@@ -798,8 +805,9 @@ def run_replay(subject: Subject, place: Place, guard: Guard, task: str) -> Trans
         stop("A replay run needs the replay's path.")
     install_project_skills(subject, place)
     env = place.env | (place.seat or {})
-    replay = place.session / "replay"
-    shutil.copy2(subject.replay, replay)
+    replays = place.session / "replays"
+    shutil.copytree(subject.replay.parent, replays)
+    replay = replays / subject.replay.name
     result = finished(guarded(guard, [str(replay)]), place.workspace, env, task, Timing(place.seconds, place.settle_seconds))
     return replay_transcript(result, place)
 
@@ -812,7 +820,7 @@ def source_codex_home() -> Path:
 
 
 def fresh_codex_home(place: Place, guard: Guard) -> Path:
-    home = place.session / "codex-home"
+    home = place.session / CODEX_HOME
     home.mkdir(mode=0o700)
     (home / "auth.json").symlink_to(source_codex_home() / "auth.json")
     if place.seat:
