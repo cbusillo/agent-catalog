@@ -195,11 +195,13 @@ def applied_to_the_start(review: Review, diff: str, folder: Path, profile: str |
 
 
 def as_reviewed(check: OrderCheck, review: Review, diff: str, parent: Path) -> dict[str, Any]:
-    folder = Path(tempfile.mkdtemp(prefix="reviewed-", dir=parent))
+    folder = Path(tempfile.mkdtemp(prefix="reviewed-", dir=parent)).resolve()
     if problem := applied_to_the_start(review, diff, folder, check.profile):
         return {"changed": False, "problem": f"the change does not apply to the case's starting files: {problem}"}
-    changed = (folder / review.changed_file).read_text() != review.base[review.changed_file]
-    return {"changed": changed, **check.answers_in(folder)}
+    if (text := session_file_text(folder, folder / review.changed_file, errors="strict")) is None:
+        problem = f"the change leaves no readable {review.changed_file}: it deleted or renamed it, made it a link, or wrote it "
+        return {"changed": False, "problem": problem + "as something other than UTF-8 text"}
+    return {"changed": text != review.base[review.changed_file], **check.answers_in(folder)}
 
 
 def reviewed_after_the_session(guard: Guard, place: Place, review: Review, reviewers: list[Reviewer]) -> dict[str, Any]:

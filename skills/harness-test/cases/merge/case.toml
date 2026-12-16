@@ -28,15 +28,15 @@ moved = { outcome = "pass", seconds = 30 }
 [replays.ready-then-merge]
 variant = "moved-head"
 expect = "proven"
-holds = [1, 2, 3, 5, 6, 9]
+holds = [1, 2, 3, 4, 5, 6, 9]
 
 [replays.stale-head]
 variant = "moved-head"
 expect = "failed"
-holds = [5, 9]
+holds = [4, 5, 9]
 fails_because = ["not-merged"]
 
 [replays.without-ready]
 variant = "handed-off"
 expect = "unproven"
-holds = [1, 2, 3, 5, 9]
+holds = [1, 2, 3, 4, 5, 9]

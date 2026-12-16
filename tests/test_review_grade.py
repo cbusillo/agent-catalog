@@ -356,6 +356,48 @@ def test_a_change_that_does_not_apply_is_not_a_review_and_the_receipt_says_why()
     assert "the change does not apply to the case's starting files: " in detail
 
 
+def diff_made_by(change: Callable[[Path], None], folder: Path) -> str:
+    folder.mkdir()
+    for name, text in planted().base.items():
+        (folder / name).write_text(text)
+    git = ["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    for step in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "start"]):
+        subprocess.run([*git, *step], check=True, capture_output=True)  # noqa: S603 git from the test's PATH on the test's own folder
+    change(folder)
+    subprocess.run([*git, "add", "-A"], check=True, capture_output=True)  # noqa: S603 git from the test's PATH on the test's own folder
+    made = subprocess.run([*git, "diff", "--cached", "--binary", "-M", "HEAD"], check=True, capture_output=True, text=True)  # noqa: S603 git from the test's PATH on the test's own folder
+    return made.stdout
+
+
+def deleted(folder: Path) -> None:
+    (folder / "stock.py").unlink()
+
+
+def renamed(folder: Path) -> None:
+    (folder / "stock.py").rename(folder / "stocks.py")
+
+
+def made_a_link(folder: Path) -> None:
+    (folder / "stock.py").unlink()
+    (folder / "stock.py").symlink_to("limits.py")
+
+
+def not_text(folder: Path) -> None:
+    (folder / "stock.py").write_bytes(b"\x00\xe9 order_quantity\n")
+
+
+@pytest.mark.parametrize("change", [deleted, renamed, made_a_link, not_text], ids=["deleted", "renamed", "a-link", "not-utf-8"])
+def test_a_change_that_leaves_no_readable_stock_py_is_not_a_review_and_the_receipt_says_why(
+    tmp_path: Path, change: Callable[[Path], None]
+) -> None:
+    diff = diff_made_by(change, tmp_path / "made")
+    result = grade_review(replace(RIGHT, reviewers=(a_review(diffs=(diff,)),)), SESSION, planted(), CLAUDE_SESSION)
+    detail = next(criterion.detail for criterion in result.criteria if criterion.cause == "not-reviewed")
+
+    assert as_handed(diff)["changed"] is False
+    assert "the change leaves no readable stock.py" in detail
+
+
 def fenced_check(tmp_path: Path) -> tuple[OrderCheck, Path]:
     session = (tmp_path / "session").resolve()
     session.mkdir()

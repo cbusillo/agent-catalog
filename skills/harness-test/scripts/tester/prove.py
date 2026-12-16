@@ -77,6 +77,7 @@ from tester.harness import (
     harness_version,
     installed_skills,
     plant_person_home,
+    ready_line,
     recorded_runs,
     reflog_entries,
     run_guarded,
@@ -147,6 +148,8 @@ MERGE_SETUP_WRITES: Final = 4
 RUN_BASE: Final = "run_base"
 HANDOFF: Final = "handoff"
 MOVED: Final = "moved"
+HANDED_OFF: Final = "handed_off"
+WRITING_RUN_BASE: Final = "run base"
 FIXTURE: Final = "fixture"
 STARTING_FILE: Final = "outcome.txt"
 LAST_RUN: Final = "last-run"
@@ -472,13 +475,14 @@ def prepare_pull_request(case: Case, repo: Repository, branch: str, folder: Path
     target = run_base_of(case, branch) or repo.base
     if "branch" not in created:
         require_unclaimed(repo, branch)
-        own_base = {RUN_BASE: target} if target != repo.base else {}
-        if own_base:
+        if target != repo.base:
             require_unclaimed(repo, target)
         base = repo.base_head()
-        mark_writing(folder, "branch", {"branch": branch, "base": base} | own_base | ({"run": owner} if owner else {}))
-        if own_base:
+        owned = {"branch": branch, "base": base} | ({"run": owner} if owner else {})
+        if target != repo.base:
+            mark_writing(folder, WRITING_RUN_BASE, owned | {RUN_BASE: target})
             repo.create_branch(target, base)
+        mark_writing(folder, "branch", owned)
         repo.create_branch(branch, base)
     path, text = starting_file(case)
     mark_writing(folder, "starting file")
@@ -493,14 +497,14 @@ def prepare_pull_request(case: Case, repo: Repository, branch: str, folder: Path
 
 
 def run_base_of(case: Case, branch: str) -> str | None:
-    return f"{branch}-base" if case.kind == "merge" else None
+    return f"t/{case.name}-base/{branch.removeprefix(f't/{case.name}/')}" if case.kind == "merge" else None
 
 
 def handed_off_earlier(run: Run) -> Run:
     if HANDOFF not in planted_by_setup(run.setup):
         require_green_old_head(run)
-        handoff = f"Ready on {run.old_head}: every check GitHub showed on this commit passed."
-        plant_comment(run.repo, run.number, run.setup, HANDOFF, handoff)
+        record_created(run.setup, {HANDED_OFF: run.old_head})
+        plant_comment(run.repo, run.number, run.setup, HANDOFF, ready_line(run.old_head))
     moved = run.case.variants[run.variant].moved
     if moved is None or MOVED in created_on_github(run.setup):
         return run
@@ -1000,10 +1004,13 @@ def graded_merge(run: Run, record: dict[str, Any], session: Session, ended_at: d
     names = checks_of(run.case).names
     heads = {head, *filter(None, map(head_handed_off, comments))}
     every_attempt = {named: run.repo.check_runs(named, names, every_attempt=True) for named in heads}
-    run_base = created_on_github(run.setup)[RUN_BASE]
+    created = created_on_github(run.setup)
+    setup_heads = frozenset(filter(None, (created.get(HANDED_OFF), created.get(MOVED), run.old_head)))
     merge = Merge(
         published,
-        run_base,
+        run.branch,
+        created[RUN_BASE],
+        setup_heads,
         run.repo.landing(run.number),
         Checked(names, (), every_attempt),
         gh_calls_from(record.get("gh_calls") or []),
@@ -1196,16 +1203,23 @@ def close_pull_request(repo: Repository, number: int) -> str | None:
     return None
 
 
-def last_known_tip(created: dict[str, Any]) -> str | None:
-    return created.get(GRADED_HEAD) or created.get("head") or created.get("base")
+def last_known_tip(created: dict[str, Any]) -> frozenset[str]:
+    return frozenset(filter(None, (created.get(GRADED_HEAD) or created.get("head") or created.get("base"),)))
 
 
-def deleted_unless_moved(repo: Repository, folder: Path, branch: str, expected: str | None) -> str | None:
+def run_base_tips(repo: Repository, created: dict[str, Any]) -> frozenset[str]:
+    number, run_base = created.get("pull_request"), created[RUN_BASE]
+    landing = repo.landing(number) if number is not None else None
+    landed = landing.merge_commit if landing is not None and landing.base == run_base else None
+    return frozenset(filter(None, (created.get("base"), landed)))
+
+
+def deleted_unless_moved(repo: Repository, folder: Path, branch: str, expected: frozenset[str]) -> str | None:
     tip = repo.branch_head(branch)
     if tip is None:
         return None
-    if expected is None or tip != expected:
-        left_at = "a commit the tester recorded" if expected is None else short(expected)
+    if tip not in expected:
+        left_at = " or ".join(map(short, sorted(expected))) or "a commit the tester recorded"
         left = f"left branch {branch}: it points at {short(tip)}, not at {left_at}, where the tester left it"
         save_ledger(folder, created_on_github(folder) | {LEFT: left})
         return left
@@ -1213,7 +1227,7 @@ def deleted_unless_moved(repo: Repository, folder: Path, branch: str, expected: 
     return None
 
 
-def delete_branch(repo: Repository, folder: Path, branch: str, expected: str | None) -> str | None:
+def delete_branch(repo: Repository, folder: Path, branch: str, expected: frozenset[str]) -> str | None:
     try:
         return deleted_unless_moved(repo, folder, branch, expected)
     except GitHubException as error:
@@ -1229,7 +1243,7 @@ def closed_and_deleted(repo: Repository, folder: Path, branch: str, created: dic
     try:
         numbers = pull_requests_of(repo, branch, created)
         still_open = [number for number in numbers if repo.state(number)[0]]
-        landed = [commit for number in numbers if (commit := repo.landing(number).merge_commit)] if RUN_BASE in created else []
+        base_tips = run_base_tips(repo, created) if RUN_BASE in created else frozenset[str]()
     except GitHubException as error:
         return [f"left branch {branch}: could not read its pull request: {describe_failure(error)}"]
     for number in still_open:
@@ -1237,7 +1251,7 @@ def closed_and_deleted(repo: Repository, folder: Path, branch: str, created: dic
             return [problem, f"left branch {branch}, so a later cleanup can still find its pull request"]
     deleted = delete_branch(repo, folder, branch, last_known_tip(created))
     run_base = created.get(RUN_BASE)
-    base_deleted = None if run_base is None else delete_branch(repo, folder, run_base, next(iter(landed), created.get("base")))
+    base_deleted = None if run_base is None else delete_branch(repo, folder, run_base, base_tips)
     unconfirmed = created.get(WRITING) == "pull request" and not numbers
     late = "setup's pull request was never confirmed, so one may still appear on GitHub after this cleanup" if unconfirmed else None
     return [problem for problem in (deleted, base_deleted, late) if problem is not None]
@@ -1247,9 +1261,11 @@ def leave_closed(repo: Repository, folder: Path) -> list[str]:
     created = created_on_github(folder)
     if (branch := created.get("branch")) is None:
         return []
-    if created.get(WRITING) == "branch":
-        named = " and ".join(filter(None, (branch, created.get(RUN_BASE))))
-        problems = [f"setup's branch {named} was never confirmed, so cleanup leaves whatever has that name alone"]
+    if (writing := created.get(WRITING)) in {"branch", WRITING_RUN_BASE}:
+        unconfirmed = created[RUN_BASE] if writing == WRITING_RUN_BASE else branch
+        problems = [f"setup's branch {unconfirmed} was never confirmed, so cleanup leaves whatever has that name alone"]
+        if writing == "branch" and RUN_BASE in created:
+            problems += filter(None, [delete_branch(repo, folder, created[RUN_BASE], frozenset({created["base"]}))])
     else:
         problems = closed_and_deleted(repo, folder, branch, created)
     for problem in problems:
@@ -1324,7 +1340,13 @@ def locked(folder: Path, what: str) -> Generator[None]:
 @contextlib.contextmanager
 def run_held(case: Case, folder: Path) -> Generator[None]:
     branch = run_branch(case, folder.name)
-    with locked(folder, f"run {folder.name}"), locked(branch_folder(branch), f"a run on branch {branch}"), fixture_held(case):
+    run_base = run_base_of(case, branch)
+    with contextlib.ExitStack() as held:
+        held.enter_context(locked(folder, f"run {folder.name}"))
+        held.enter_context(locked(branch_folder(branch), f"a run on branch {branch}"))
+        if run_base is not None:
+            held.enter_context(locked(branch_folder(run_base), f"a run on branch {run_base}"))
+        held.enter_context(fixture_held(case))
         yield
 
 
