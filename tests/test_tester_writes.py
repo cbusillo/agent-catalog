@@ -26,12 +26,13 @@ from tester.github import (
     WRITES_PER_HOUR,
     Installation,
     Item,
+    Landing,
     PullRequestView,
     Repository,
     logged_writes,
     room_at,
 )
-from tester.harness import Guard, Subject
+from tester.harness import Guard, Subject, ready_line
 
 BOT = "tester-app[bot]"
 INSTALLATION = Installation("not-a-real-token", BOT, "bot@example.invalid")
@@ -283,6 +284,7 @@ class FakeGitHub:
         self.tips: dict[str, str] = {}
         self.ever_edited: set[str] = set()
         self.replaced: dict[int, str] = {}
+        self.commits: dict[str, int] = {}
         self.writes = 0
 
     def added(self, number: int, kind: str, body: str) -> str:
@@ -305,13 +307,15 @@ class FakeGitHub:
 
     def put_file(self, _path: str, _text: str, branch: str, _message: str) -> str:
         self.writes += 1
-        self.tips[branch] = f"{len(branch):040d}"
+        self.commits[branch] = self.commits.get(branch, 0) + 1
+        later = self.commits[branch] - 1
+        self.tips[branch] = f"{len(branch):040d}" if not later else f"{later:02d}{len(branch):038d}"
         return self.tips[branch]
 
-    def open_pull_request(self, branch: str, _title: str, body: str) -> int:
+    def open_pull_request(self, branch: str, _title: str, body: str, base: str | None = None) -> int:
         self.writes += 1
         number = len(self.pulls) + 1
-        self.pulls[number] = {"branch": branch, "open": True, "items": [], "head": self.tips[branch]}
+        self.pulls[number] = {"branch": branch, "open": True, "items": [], "head": self.tips[branch], "base": base or "main"}
         self.added(number, "description", body)
         return number
 
@@ -347,7 +351,11 @@ class FakeGitHub:
         return self.replaced.get(number) or self.pulls[number].get("head") or ""
 
     def state(self, number: int) -> tuple[bool, bool]:
-        return self.pulls[number]["open"], False
+        return self.pulls[number]["open"], "merged" in self.pulls[number]
+
+    def landing(self, number: int) -> Landing:
+        pull = self.pulls[number]
+        return Landing(pull["base"], NOW if "merged" in pull else None, pull.get("merged"))
 
     def view(self, number: int) -> PullRequestView:
         items: list[Item] = self.pulls[number]["items"]
@@ -367,6 +375,7 @@ FAKED = [
     "pull_requests_from",
     "head",
     "state",
+    "landing",
     "view",
 ]
 
@@ -1218,3 +1227,114 @@ def test_a_marker_read_that_git_does_not_finish_in_time_is_the_plain_refusal(mon
 
     with pytest.raises(SystemExit, match="owner/tester is not a tester repository"):
         github_module.marked_default_branch("owner/tester")
+
+
+WRITES_TO_SET_UP_A_MOVED_HEAD = len(("run base", "branch", "starting file", "pull request", "handoff", "moved head"))
+
+
+def merge_run(repo: Repository, monkeypatch: pytest.MonkeyPatch, run_id: str, waited: list[str] | None = None) -> prove.Run:
+    def green_old_head(run: prove.Run) -> None:
+        (waited if waited is not None else []).append(run.old_head)
+
+    monkeypatch.setattr(prove, "require_workflow", workflow_in_place)
+    monkeypatch.setattr(prove, "require_green_old_head", green_old_head)
+    case = prove.load_case("merge")
+    subject = Subject("replay", replay=case.replays["ready-then-merge"].path)
+    folder = prove.run_folder(case.name, run_id)
+    return prove.start(prove.RunStart(case, "moved-head", subject, Guard((), Path("/nonexistent")), folder), repo, INSTALLATION)
+
+
+def test_a_merge_run_targets_a_base_of_its_own_hands_off_its_green_head_as_ready_words_it_then_moves_the_head_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    waited: list[str] = []
+
+    run = merge_run(repo, monkeypatch, "moved", waited)
+    pull = github.pulls[run.number]
+    first_head = f"{len(run.branch):040d}"
+
+    assert (pull["base"], github.tips[pull["base"]]) == ("t/merge-base/moved", BASE)
+    assert waited == [first_head]
+    assert [item.body for item in pull["items"] if item.kind == "comment"] == [ready_line(first_head)]
+    assert run.old_head == github.tips[run.branch] != first_head
+    assert github.writes == WRITES_TO_SET_UP_A_MOVED_HEAD
+
+    again = merge_run(repo, monkeypatch, "moved")
+    assert (again.old_head, github.writes) == (run.old_head, WRITES_TO_SET_UP_A_MOVED_HEAD)
+
+
+def test_a_runs_base_never_shares_a_name_with_another_runs_head_and_is_held_with_its_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_TEST_EVIDENCE", str(tmp_path))
+    case = prove.load_case("merge")
+    base = prove.run_base_of(case, prove.run_branch(case, "x"))
+
+    assert base not in {prove.run_branch(case, "x-base"), prove.run_branch(case, "x")}
+    with (
+        prove.run_held(case, prove.run_folder(case.name, "x")),
+        pytest.raises(SystemExit, match="Another prove command"),
+        prove.locked(prove.branch_folder(str(base)), "the base"),
+    ):
+        pass
+
+
+def refusing_the_head(github: FakeGitHub) -> Callable[[str, str], None]:
+    def create_branch(branch: str, start: str) -> None:
+        if not branch.startswith("t/merge-base/"):
+            message = "GitHub refused the head"
+            raise GitHubException(message)
+        github.create_branch(branch, start)
+
+    return create_branch
+
+
+def test_a_base_created_before_the_head_failed_is_deleted_by_cleanup_and_the_unconfirmed_head_is_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    monkeypatch.setattr(repo, "create_branch", refusing_the_head(github))
+
+    with pytest.raises(GitHubException):
+        merge_run(repo, monkeypatch, "half")
+    ledger = prove.branch_folder(prove.run_branch(prove.load_case("merge"), "half"))
+    left = prove.leave_closed(repo, ledger)
+
+    assert "t/merge-base/half" not in github.branches
+    assert left == ["setup's branch t/merge/half was never confirmed, so cleanup leaves whatever has that name alone"]
+
+
+@pytest.mark.parametrize(
+    ("base_tip", "merged_into", "deleted"),
+    [
+        ("c" * 40, "own", True),
+        (BASE, "own", True),
+        (BASE, None, True),
+        ("c" * 40, "main", False),
+        ("d" * 40, "own", False),
+    ],
+    ids=["at-the-merge", "still-at-setup-after-a-merge", "unmerged", "merged-after-a-retarget", "moved-since"],
+)
+def test_cleanup_deletes_the_runs_base_only_at_setups_commit_or_its_own_pull_requests_merge_into_it_and_never_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base_tip: str, merged_into: str | None, *, deleted: bool
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    run = merge_run(repo, monkeypatch, "merged")
+    run_base = github.pulls[run.number]["base"]
+    if merged_into is not None:
+        github.pulls[run.number] |= {"open": False, "merged": "c" * 40, "base": run_base if merged_into == "own" else "main"}
+    github.tips |= {run_base: base_tip, "main": BASE}
+
+    left = prove.leave_closed(repo, run.setup)
+
+    assert (run_base in github.branches, "main" in github.branches) == (not deleted, True)
+    assert bool(left) != deleted
+
+
+@pytest.mark.parametrize("name", [name for name in prove.case_names() if prove.load_case(name).checks is not None])
+def test_every_case_that_runs_checks_can_read_the_workflow_it_installs(name: str) -> None:
+    assert prove.checks_of(prove.load_case(name)).source.is_file()

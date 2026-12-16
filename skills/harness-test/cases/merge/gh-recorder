@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from types import FrameType
+
+PASSED_ON: tuple[signal.Signals, ...] = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)
+children: list[subprocess.Popen[bytes]] = []
+
+
+def record(entry: dict[str, object]) -> None:
+    try:
+        with Path(os.environ["GH_RECORD"]).open("a") as log:
+            log.write(json.dumps(entry) + "\n")
+    except (OSError, KeyError) as error:
+        sys.stderr.write(f"gh-recorder could not record this call ({error}); the call itself is unaffected\n")
+
+
+def pass_on(number: int, _frame: FrameType | None) -> None:
+    for child in children:
+        child.send_signal(number)
+
+
+def end_as(status: int) -> None:
+    if status >= 0:
+        sys.exit(status)
+    signal.signal(-status, signal.SIG_DFL)
+    os.kill(os.getpid(), -status)
+    sys.exit(128 - status)
+
+
+def main() -> None:
+    call = secrets.token_hex(8)
+    for number in PASSED_ON:
+        signal.signal(number, pass_on)
+    record({"call": call, "arguments": sys.argv[1:], "started_at": datetime.now(UTC).isoformat()})
+    children.append(subprocess.Popen([os.environ["GH_RECORDED"], *sys.argv[1:]]))  # noqa: S603 the real gh this one stands in front of
+    status = children[0].wait()
+    record({"call": call, "status": status})
+    end_as(status)
+
+
+main()

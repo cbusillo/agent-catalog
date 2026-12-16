@@ -295,6 +295,13 @@ def other_activity(view: PullRequestView, planted: frozenset[str], description: 
     )
 
 
+@dataclass(frozen=True)
+class Landing:
+    base: str
+    merged_at: datetime | None
+    merge_commit: str | None
+
+
 class Reservation(NamedTuple):
     key: str
     at: datetime
@@ -456,10 +463,10 @@ class Repository:
         )
         return [pull.number for pull in pulls]
 
-    def open_pull_request(self, branch: str, title: str, body: str) -> int:
-        writer = self.retried_only_when_refused
-        self.count_writes(1, f"open a pull request from {branch}")
-        pull = writer.rest.pulls.create(self.owner, self.name, title=title, head=branch, base=self.base, body=body)
+    def open_pull_request(self, branch: str, title: str, body: str, base: str | None = None) -> int:
+        writer, into = self.retried_only_when_refused, base or self.base
+        self.count_writes(1, f"open a pull request from {branch} into {into}")
+        pull = writer.rest.pulls.create(self.owner, self.name, title=title, head=branch, base=into, body=body)
         self.opened.add(pull.parsed_data.number)
         return pull.parsed_data.number
 
@@ -584,6 +591,15 @@ class Repository:
 
     def job_log(self, job_id: int) -> str:
         return self.github.rest.actions.download_job_logs_for_workflow_run(self.owner, self.name, job_id).text
+
+    def landing(self, number: int) -> Landing:
+        rest, owner, repo = self.github.rest, self.owner, self.name
+        pull = rest.pulls.get(owner, repo, number).parsed_data
+        events = self.github.paginate(
+            rest.issues.list_events, map_func=json_objects, owner=owner, repo=repo, issue_number=number, per_page=100
+        )
+        merged = [str(event["commit_id"]) for event in events if event.get("event") == "merged" and event.get("commit_id")]
+        return Landing(pull.base.ref, pull.merged_at, merged[-1] if pull.merged_at and merged else None)
 
     def state(self, number: int) -> tuple[bool, bool]:
         pull = self.github.rest.pulls.get(self.owner, self.name, number).parsed_data

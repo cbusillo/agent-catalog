@@ -9,6 +9,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterable
@@ -341,7 +342,7 @@ def probed_by_the_tester(guard: Guard, place: Place) -> str:
     return "".join(line for _, line in result.out) + result.errors + (process_line(problem) if problem else "")
 
 
-def session_file_text(root: Path, path: Path) -> str | None:
+def session_file_text(root: Path, path: Path, errors: str = "replace") -> str | None:
     if os.path.realpath(path) != str(path) or not path.is_relative_to(root):
         return None
     try:
@@ -351,8 +352,11 @@ def session_file_text(root: Path, path: Path) -> str | None:
     if not stat.S_ISREG(os.fstat(descriptor).st_mode):
         os.close(descriptor)
         return None
-    with os.fdopen(descriptor, encoding="utf-8", errors="replace") as handle:
-        return handle.read()
+    with os.fdopen(descriptor, encoding="utf-8", errors=errors) as handle:
+        try:
+            return handle.read()
+        except UnicodeDecodeError:
+            return None
 
 
 def committed_head(workspace: Path, root: Path) -> str | None:
@@ -961,14 +965,24 @@ def claude_environment(place: Place) -> dict[str, str]:
     return place.env | {"USER": os.environ["USER"], "CLAUDE_CONFIG_DIR": str(source_claude_profile())}
 
 
-def catalog_launcher() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("catalog_launch", LAUNCH_SCRIPTS / "launch.py")
+def catalog_script(name: str, script: Path) -> ModuleType:
+    if str(script.parent) not in sys.path:
+        sys.path.append(str(script.parent))
+    spec = importlib.util.spec_from_file_location(name, script)
     if spec is None or spec.loader is None:
-        message = f"could not load the catalog's launcher from {LAUNCH_SCRIPTS}"
+        message = f"could not load the catalog's {script.name} from {script.parent}"
         raise CannotJudgeError(message)
-    launcher = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(launcher)
-    return launcher
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def catalog_launcher() -> ModuleType:
+    return catalog_script("catalog_launch", LAUNCH_SCRIPTS / "launch.py")
+
+
+def ready_line(head: str) -> str:
+    return catalog_script("catalog_ready", READY_SCRIPT).ready_line(head)
 
 
 def claude_settings() -> str:

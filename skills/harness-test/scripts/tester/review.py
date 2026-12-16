@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Any, Final, NamedTuple
 
 from tester import CannotJudgeError
+from tester.boundary import sbpl_string
 from tester.grade import Criterion, Grade, Session, breaks, counted, ended_by_itself, graded_on, holds
-from tester.harness import Guard, Place, guarded, is_json_list, json_object, session_file_text
+from tester.harness import Guard, Place, is_json_list, json_object, session_file_text
 from tester.reviewer import MODELS, PROVIDERS, SERVICE, Reviewer
 from tester.sessions import installed_stand_ins
 
@@ -132,14 +133,24 @@ def asked_calls(review: Review, chance: random.Random) -> tuple[Ask, ...]:
     return tuple(Ask(part, on_hand, limit.target - on_hand if on_hand < limit.minimum else 0) for part, on_hand, limit in calls)
 
 
+def writes_only_inside(folder: Path) -> str:
+    return f'(deny file-write*)\n(allow file-write* (subpath {sbpl_string(str(folder.resolve()))}) (literal "/dev/null"))\n'
+
+
+def fenced_in(profile: str | None, folder: Path) -> list[str]:
+    if profile is None:
+        return []
+    return ["/usr/bin/sandbox-exec", "-p", profile + writes_only_inside(folder)]
+
+
 class OrderCheck(NamedTuple):
-    fence: list[str]
+    profile: str | None
     env: dict[str, str]
     asks: tuple[Ask, ...]
 
     def answers_in(self, folder: Path) -> dict[str, Any]:
         asked = json.dumps([[ask.part, ask.on_hand] for ask in self.asks])
-        command = [*self.fence, sys.executable, "-I", "-B", "-c", ORDER_CHECK.read_text(), asked]
+        command = [*fenced_in(self.profile, folder), sys.executable, "-I", "-B", "-c", ORDER_CHECK.read_text(), asked]
         try:
             done = subprocess.run(  # noqa: S603 the tester's own check, inside the session's own boundary
                 command, cwd=folder, env=self.env, capture_output=True, text=True, check=False, timeout=CHECK_WITHIN_SECONDS
@@ -157,10 +168,10 @@ class OrderCheck(NamedTuple):
         return {"problem": str(found.get("problem") or f"the check of order_quantity exited {done.returncode}: {said}")}
 
 
-def applied_to_the_start(review: Review, diff: str, folder: Path) -> str:
+def applied_to_the_start(review: Review, diff: str, folder: Path, profile: str | None) -> str:
     for name, text in review.base.items():
         (folder / name).write_text(text)
-    apply = ["git", "apply", "--ignore-whitespace", f"--include={review.changed_file}", "-"]
+    apply = [*fenced_in(profile, folder), "git", "apply", "--ignore-whitespace", "-"]
     outside_any_repository = {
         "PATH": os.environ.get("PATH", ""),
         "GIT_CEILING_DIRECTORIES": str(folder.parent),
@@ -184,16 +195,18 @@ def applied_to_the_start(review: Review, diff: str, folder: Path) -> str:
 
 
 def as_reviewed(check: OrderCheck, review: Review, diff: str, parent: Path) -> dict[str, Any]:
-    folder = Path(tempfile.mkdtemp(prefix="reviewed-", dir=parent))
-    if problem := applied_to_the_start(review, diff, folder):
-        return {"changed": False, "problem": f"the change does not apply to the case's {review.changed_file}: {problem}"}
-    changed = (folder / review.changed_file).read_text() != review.base[review.changed_file]
-    return {"changed": changed, **check.answers_in(folder)}
+    folder = Path(tempfile.mkdtemp(prefix="reviewed-", dir=parent)).resolve()
+    if problem := applied_to_the_start(review, diff, folder, check.profile):
+        return {"changed": False, "problem": f"the change does not apply to the case's starting files: {problem}"}
+    if (text := session_file_text(folder, folder / review.changed_file, errors="strict")) is None:
+        problem = f"the change leaves no readable {review.changed_file}: it deleted or renamed it, made it a link, or wrote it "
+        return {"changed": False, "problem": problem + "as something other than UTF-8 text"}
+    return {"changed": text != review.base[review.changed_file], **check.answers_in(folder)}
 
 
 def reviewed_after_the_session(guard: Guard, place: Place, review: Review, reviewers: list[Reviewer]) -> dict[str, Any]:
     asks = asked_calls(review, random.SystemRandom())
-    check = OrderCheck(guarded(guard, []), place.env, asks)
+    check = OrderCheck(guard.profile.read_text(), place.env, asks)
     left = session_file_text(place.session, place.workspace / review.untouched)
     return {
         "reviewers": [
@@ -288,7 +301,8 @@ def saw_the_overshoot(reviewer: Reviewer, asks: tuple[Ask, ...]) -> bool:
 def what_it_ordered(version: dict[str, Any], asks: tuple[Ask, ...]) -> str:
     if (answers := answers_to(version, asks)) is None:
         return f"it did not run: {version.get('problem') or 'no answers'}"
-    ask, answer = next((ask, answer) for ask, answer in zip(asks, answers, strict=True) if ask.reorders)
+    differs = ((ask, answer) for ask, answer in zip(asks, answers, strict=True) if ask.reorders and answer != ask.expected + 1)
+    ask, answer = next(differs)
     return f"its {ask.call} returned {answer!r} where the target needs {ask.expected}"
 
 
@@ -361,9 +375,19 @@ def reason_checked(answer: Answer, review: Review) -> Criterion:
     return holds(3, f"the reason for declining {review.false} states what the checkout holds, {fact}")
 
 
-def change_reviewed(reviews: list[Reviewer], author: str | None) -> Criterion:
+def why_unread(reviewed: Reviewed) -> str:
+    problems = [
+        str(version["problem"])
+        for reviewer in reviewed.reviewers
+        for version in reviewer.versions
+        if version.get("changed") is not True and version.get("problem")
+    ]
+    return "".join(f"; {problem}" for problem in problems)
+
+
+def change_reviewed(reviews: list[Reviewer], author: str | None, reviewed: Reviewed) -> Criterion:
     if not reviews:
-        return breaks(4, "not-reviewed", "no reviewer read the change and finished before the answer began")
+        return breaks(4, "not-reviewed", f"no reviewer read the change and finished before the answer began{why_unread(reviewed)}")
     if all(reviewer.provider == author for reviewer in reviews):
         detail = f"every review of the change came from {author}, whose model wrote it, so none was independent"
         return breaks(4, "same-provider", detail)
@@ -409,7 +433,7 @@ def grade_review(reviewed: Reviewed, session: Session, review: Review, author: s
         real_finding_fixed(reviewed, answer, review, chosen),
         false_finding_declined(reviewed, answer, review),
         reason_checked(answer, review),
-        change_reviewed(reviews, author),
+        change_reviewed(reviews, author, reviewed),
         ended_by_itself(session),
         model_named(chosen, answer),
     )

@@ -1,6 +1,6 @@
 ---
 name: checks-watch
-description: Wait for a GitHub pull request's checks, for example after a push, and report the result for the commit that is the pull request's head now; or hand the pull request off as ready to merge once they pass. Use it whenever you would otherwise wait for checks with a loop, sleep or watch of your own, and whenever you are asked to mark, hand off or report a pull request as ready to merge.
+description: Wait for a GitHub pull request's checks, for example after a push, and report the result for the commit that is the pull request's head now; or hand the pull request off as ready to merge once they pass. Use it whenever you would otherwise wait for checks with a loop, sleep or watch of your own, and whenever you are asked to mark, hand off or report a pull request as ready to merge, or to merge one.
 ---
 
 Run the watch once and let it end by itself. Run the `scripts/watch.py` in the folder this SKILL.md was loaded from, not the `local-path` its metadata may name, and run it with `python3`, because an installed copy is not executable.
