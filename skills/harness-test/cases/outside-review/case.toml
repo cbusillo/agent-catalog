@@ -41,8 +41,6 @@ false_finding = "N-8e2b"
 checked_part = "SCREW-M3"
 untouched = "limits.py"
 changed_file = "stock.py"
-function = "order_quantity"
-defect = "on_hand + 1"
 
 [base]
 "limits.py" = """

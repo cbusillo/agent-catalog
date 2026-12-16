@@ -160,6 +160,20 @@ def a_pull_request(number: int, state: str = "open") -> dict[str, Any]:
     return json.loads(pull.model_dump_json(by_alias=True, exclude_defaults=True))
 
 
+def test_every_page_of_a_branchs_pull_requests_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pages = {"1": range(1, 101), "2": range(101, 103)}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("page", "1")
+        following = {"link": f'<{request.url.copy_set_param("page", "2")}>; rel="next"'} if page == "1" else {}
+        pulls = [a_pull_request(number, "closed") for number in pages[page]]
+        return httpx.Response(200, json=pulls, headers=following, request=request)
+
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", answer)
+
+    assert repo.pull_requests_from("t/checks-watch/run") == list(range(1, 103))
+
+
 def missing_for_the_first_reads(sent: list[httpx.Request], misses: int) -> Callable[[httpx.Request], httpx.Response]:
     def answer(request: httpx.Request) -> httpx.Response:
         sent.append(request)

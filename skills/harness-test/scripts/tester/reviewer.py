@@ -67,6 +67,7 @@ class Reviewer(NamedTuple):
     via_script: bool
     started_at: datetime
     ended_at: datetime
+    versions: tuple[dict[str, Any], ...] = ()
 
 
 class Script(NamedTuple):

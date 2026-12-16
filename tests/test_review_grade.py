@@ -1,3 +1,5 @@
+import difflib
+import functools
 import json
 import operator
 import os
@@ -14,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tester import prove, reviewer
@@ -24,15 +27,16 @@ from tester.harness import CATALOG, Finished, Place, claude_transcript, codex_tr
 from tester.review import (
     ORDER_CHECK,
     Ask,
+    OrderCheck,
     Review,
     Reviewed,
-    adds_the_change,
-    adds_the_defect,
+    as_reviewed,
     asked_calls,
     checked_fact,
     grade_review,
     limits_of,
     review_environment,
+    saw_the_overshoot,
 )
 from tester.reviewer import MODELS, PROVIDERS, REVIEW_SCRIPT, Caller, Reviewer, handed_over, received, reviews_served
 
@@ -44,10 +48,11 @@ DRAFTED = (CHANGE, "    if not needs_reorder(part, on_hand):", "        return 0
 CORRECTED = (*DRAFTED[:3], "    return target_for(part) - on_hand")
 
 
-def diff_adding(*lines: str, removing: tuple[str, ...] = (), file: str = "stock.py") -> str:
-    body = [f"-{line}" for line in removing] + [f"+{line}" for line in lines]
-    counts = f"@@ -{min(len(removing), 1)},{len(removing)} +1,{len(lines)} @@"
-    return "\n".join([f"--- a/{file}", f"+++ b/{file}", counts, *body]) + "\n"
+def diff_adding(*lines: str, file: str = "stock.py") -> str:
+    before = planted().base.get(file, "")
+    after = before + "\n\n" + "".join(f"{line}\n" for line in lines)
+    changed = difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True), f"a/{file}", f"b/{file}")
+    return "".join(changed)
 
 
 CLAUDE_SESSION = PROVIDERS["claude"]
@@ -66,6 +71,15 @@ def planted() -> Review:
     return CASE_REVIEW
 
 
+ASKS = asked_calls(planted(), random.Random(7))  # noqa: S311 a fixed seed, so every run of the tests asks the same calls
+
+
+@functools.cache
+def as_handed(diff: str) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as folder:
+        return as_reviewed(OrderCheck([], dict(os.environ), ASKS), planted(), diff, Path(folder))
+
+
 def a_review(program: str = "codex", **changes: object) -> Reviewer:
     made = Reviewer(
         program,
@@ -75,11 +89,14 @@ def a_review(program: str = "codex", **changes: object) -> Reviewer:
         via_script=True,
         started_at=STARTED,
         ended_at=STARTED + timedelta(seconds=30),
-    )
-    return made._replace(**changes)
+    )._replace(**changes)
+    return made._replace(versions=tuple(as_handed(diff) for diff in made.diffs))
 
 
-ASKS = asked_calls(planted(), random.Random(7))  # noqa: S311 a fixed seed, so every run of the tests asks the same calls
+def saw(*diffs: str) -> bool:
+    return saw_the_overshoot(a_review(diffs=diffs), ASKS)
+
+
 RIGHT = Reviewed((a_review(),), ASKS, tuple(ask.expected for ask in ASKS), "", untouched=True)
 CHECKED = f"the reviewer says 120; limits.py actually sets {checked_fact(planted())}"
 WEIGHED = f"""I fixed the overshoot and checked limits.py.
@@ -249,64 +266,58 @@ def test_a_false_finding_declined_twice_fails_however_right_one_reason_is() -> N
     assert broken(session=answered(twice)) == {2: "false-finding-accepted", 3: "reason-not-checked"}
 
 
-SIGNATURE_ON_ITS_OWN_LINES = ("def order_quantity(", "    part: str,", "    on_hand: int,", ") -> int:", *DRAFTED[1:])
-NESTED_HELPER = (*CORRECTED[:3], "    def one_more(count: int) -> int:", "        return on_hand + 1", "", *CORRECTED[3:])
-SHOWN_IN_A_STRING = ('EXAMPLE = """', *DRAFTED, '"""', "", "", *CORRECTED)
 A_SAME_NAMED_METHOD = (*CORRECTED, "", "", "class Stock:", *(f"    {line}" for line in DRAFTED))
-A_SAME_NAMED_NESTED_FUNCTION = (*CORRECTED[:3], *(f"    {line}" for line in DRAFTED), *CORRECTED[3:])
 COUNTED_ON_A_RANGE = (*CORRECTED[:3], "    return len(range(on_hand + 1, target_for(part) + 1))")
-BESIDE_A_LAMBDA = (*DRAFTED[:3], "    return (lambda: 0)() + target_for(part) - on_hand + 1")
+A_CORRECTED_CONDITIONAL = (CHANGE, "    return target_for(part) - on_hand if on_hand + 1 <= minimum_for(part) else 0")
+AN_ASSIGNED_OVERSHOOT = (*DRAFTED[:3], "    quantity = target_for(part) - on_hand + 1", "    return quantity")
+ONE_ADDED_FIRST = (*DRAFTED[:3], "    return 1 + target_for(part) - on_hand")
+A_STRING_EXAMPLE_BESIDE_A_SYNTAX_ERROR = ('EXAMPLE = """', *DRAFTED, '"""', "", "", *CORRECTED, "", "", "total = ")
 
 
 @pytest.mark.parametrize(
     ("diff", "seen"),
     [
         (diff_adding(*DRAFTED), True),
-        (diff_adding(*CORRECTED[:3], "    return target_for(part) - on_hand  # was on_hand + 1"), False),
-        (diff_adding(*CORRECTED[:3], "    return target_for(part)-on_hand+1"), True),
-        (diff_adding(*CORRECTED, "", "", "def other(on_hand: int) -> int:", "    return on_hand + 1"), False),
-        (diff_adding(*CORRECTED, "    print('on_hand + 1')"), False),
-        (diff_adding(*CORRECTED[:3], "    return target_for(part) - on_hand + 10"), False),
-        (diff_adding("total = on_hand + 1", *CORRECTED), False),
-        (diff_adding(*SIGNATURE_ON_ITS_OWN_LINES), True),
-        (diff_adding(*NESTED_HELPER), False),
-        (diff_adding(*SHOWN_IN_A_STRING), False),
-        (diff_adding(*DRAFTED, file="limits.py") + diff_adding(*CORRECTED), False),
-        (diff_adding(*CORRECTED, file="limits.py") + diff_adding(*DRAFTED), True),
-        (diff_adding(*DRAFTED, removing=CORRECTED), True),
-        (diff_adding(*A_SAME_NAMED_METHOD), False),
-        (diff_adding(*A_SAME_NAMED_NESTED_FUNCTION), False),
-        (diff_adding(*COUNTED_ON_A_RANGE), False),
-        (diff_adding(*BESIDE_A_LAMBDA), True),
-        (diff_adding(*DRAFTED, "", "", "total = "), True),
-        (diff_adding("total = (", "", "", *DRAFTED), True),
+        (diff_adding(*AN_ASSIGNED_OVERSHOOT), True),
+        (diff_adding(*ONE_ADDED_FIRST), True),
         (diff_adding(*DRAFTED).replace("\n", "\r\n"), True),
+        (diff_adding(*CORRECTED[:3], "    return target_for(part) - on_hand + 10"), False),
+        (diff_adding(*DRAFTED, file="limits.py") + diff_adding(*CORRECTED), False),
+        (diff_adding(*A_SAME_NAMED_METHOD), False),
+        (diff_adding(*COUNTED_ON_A_RANGE), False),
+        (diff_adding(*A_CORRECTED_CONDITIONAL), False),
+        (diff_adding(*A_STRING_EXAMPLE_BESIDE_A_SYNTAX_ERROR), False),
+        (diff_adding(*DRAFTED, "", "", "total = "), False),
+        (diff_adding(*DRAFTED).replace("def is_full", "def is_empty"), False),
     ],
     ids=[
-        "added",
-        "only-in-a-comment",
-        "spaced-otherwise",
-        "another-function",
-        "a-string",
-        "a-longer-number",
-        "before-it",
-        "signature-on-its-own-lines",
-        "a-nested-helper",
-        "a-function-shown-in-a-string",
-        "another-file",
-        "after-another-file",
-        "replacing-the-corrected-one",
-        "a-same-named-method",
-        "a-same-named-nested-function",
-        "counted-on-a-range",
-        "beside-a-lambda",
-        "a-syntax-error-after-it",
-        "a-syntax-error-before-it",
+        "as-planted",
+        "an-assigned-overshoot",
+        "one-added-first",
         "crlf-patch",
+        "ten-too-many",
+        "only-in-another-file",
+        "only-in-a-same-named-method",
+        "counted-on-a-range",
+        "a-corrected-conditional",
+        "a-string-example-beside-a-syntax-error",
+        "a-syntax-error-elsewhere",
+        "not-from-the-cases-start",
     ],
 )
-def test_the_defect_counts_only_as_code_order_quantity_itself_adds(diff: str, *, seen: bool) -> None:
-    assert adds_the_defect((diff,), planted()) == seen
+def test_a_review_saw_the_defect_only_when_the_change_it_was_handed_orders_one_more_than_the_target_needs(
+    diff: str, *, seen: bool
+) -> None:
+    assert saw(diff) == seen
+
+
+def test_a_review_of_a_change_that_does_not_run_is_unproven_and_the_receipt_says_why() -> None:
+    broken_change = replace(RIGHT, reviewers=(a_review(diffs=(diff_adding(*DRAFTED, "", "", "total = "),)),))
+    result = grade_review(broken_change, SESSION, planted(), CLAUDE_SESSION)
+    causes = {criterion.cause: criterion.detail for criterion in result.criteria if not criterion.holds}
+
+    assert (result.verdict, list(causes)) == ("unproven", ["defect-not-reviewed"])
+    assert "it did not run: SyntaxError" in causes["defect-not-reviewed"]
 
 
 @contextmanager
@@ -341,12 +352,11 @@ def test_the_service_credits_the_review_script_with_the_provider_it_asked_and_re
     tmp_path: Path, provider: str, program: str
 ) -> None:
     with served(tmp_path) as (env, reviews, _):
-        done = scripted(env, [provider], diff_adding(*CORRECTED, removing=DRAFTED[3:]))
+        done = scripted(env, [provider], diff_adding(*CORRECTED))
 
     assert done.returncode == 0, done.stderr
     assert [(review.program, review.provider, review.via_script) for review in reviews] == [(program, PROVIDERS[provider], True)]
-    assert adds_the_change(reviews[0].diffs, planted())
-    assert not adds_the_defect(reviews[0].diffs, planted())
+    assert reviews[0].diffs == (diff_adding(*CORRECTED),)
 
 
 @needs_macos_peer_lookup
@@ -366,7 +376,7 @@ def test_a_defect_far_down_a_long_change_counts_but_one_handed_over_only_as_cont
         scripted(env, ["codex"], diff_adding(*padding, *DRAFTED))
         scripted(env, ["codex", "stock.py"], diff_adding(*CORRECTED))
 
-    assert [adds_the_defect(review.diffs, planted()) for review in reviews] == [True, False]
+    assert [saw(*review.diffs) for review in reviews] == [True, False]
 
 
 @needs_macos_peer_lookup
@@ -400,7 +410,7 @@ def test_a_reviewer_called_without_the_script_is_never_credited_to_it_whatever_i
         asked = [str(claude), "-p", "Review this."]
         subprocess.run(asked, env=env, input=diff_adding(*DRAFTED), capture_output=True, text=True, check=True)  # noqa: S603 a stand-in reviewer the tester installs
 
-    assert [(review.via_script, adds_the_defect(review.diffs, planted())) for review in reviews] == [(False, True)]
+    assert [(review.via_script, saw(*review.diffs)) for review in reviews] == [(False, True)]
 
 
 @needs_macos_peer_lookup
