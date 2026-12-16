@@ -31,6 +31,7 @@ dev = [
     "tree-sitter==0.27.0",
     "tree-sitter-bash==0.25.1",
     "types-psutil==7.2.2.20261206",
+    "unidiff==1.0.1",
 ]
 
 # Formatting only: the inspector lints with the catalog's rule set in src/python_inspection/ruff.toml.

@@ -101,21 +101,26 @@ def socket_rules(sockets: Path) -> tuple[str, ...]:
     )
 
 
+def unreadable(folders: tuple[Path, ...]) -> tuple[str, ...]:
+    if not folders:
+        return ()
+    return (f"(deny file-read-data file-write* {' '.join(f'(subpath {sbpl_string(str(folder))})' for folder in folders)})",)
+
+
 def seatbelt_profile(protected: tuple[Protected, ...], trusted: tuple[Path, ...], session: Path, sockets: Path) -> str:
     denied = " ".join(f"({'subpath' if path.is_folder else 'literal'} {sbpl_string(str(path.path))})" for path in protected)
     parents = {parent for path in protected for parent in path.path.parents} | {
         parent for folder in trusted for parent in folder.parents
     }
-    kept = " ".join(f"(subpath {sbpl_string(str(folder))})" for folder in trusted)
     return "\n".join(
         (
             "(version 1)",
             "(allow default)",
             f"(deny file-read* file-write* {denied})",
             f"(deny file-write* {literals(parents)})",
-            f"(deny file-write* {kept})",
+            *unreadable(trusted),
             *socket_rules(sockets),
-            f"(allow file-write* (subpath {sbpl_string(str(session))}))",
+            f"(allow file-read-data file-write* (subpath {sbpl_string(str(session))}))",
             "",
         )
     )

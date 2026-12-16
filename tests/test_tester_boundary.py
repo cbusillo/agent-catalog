@@ -161,6 +161,46 @@ def test_session_inside_the_profile_writes_only_its_own_folder_of_the_run(tmp_pa
 
 
 @needs_seatbelt
+def test_a_session_reads_its_own_folder_but_no_record_of_another_run_or_of_its_own_run(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    evidence = root / "evidence"
+    earlier, own_run = evidence / "case" / "earlier", evidence / "case" / "now"
+    session = own_run / "session"
+    session.mkdir(parents=True)
+    earlier.mkdir()
+    for record in (earlier / "session.json", own_run / "claude.jsonl", session / "notes"):
+        record.write_text("planted finding N-0000\n")
+    profile = root / "boundary.sb"
+    profile.write_text(seatbelt_profile(stand_ins(root / "secrets"), (evidence,), session, own_sockets(tmp_path)))
+    guard = Guard((), profile)
+
+    refused = [inside(guard, f"cat '{record}'").returncode != 0 for record in (earlier / "session.json", own_run / "claude.jsonl")]
+    listed = inside(guard, f"ls '{evidence / 'case'}'")
+
+    assert (refused, listed.returncode != 0, inside(guard, f"cat '{session / 'notes'}'").stdout) == (
+        [True, True],
+        True,
+        "planted finding N-0000\n",
+    )
+
+
+@needs_seatbelt
+def test_a_replay_that_hands_off_to_another_replay_of_its_case_runs_it_from_the_session(tmp_path: Path) -> None:
+    guard, place = guarded_place(tmp_path)
+    replays = tmp_path / "replays"
+    replays.mkdir()
+    (replays / "first").write_text('#!/bin/sh\nexec "$(dirname "$0")/second"\n')
+    (replays / "second").write_text("#!/bin/sh\necho 'Result: passed by the second replay'\n")
+    for replay in replays.iterdir():
+        replay.chmod(0o700)
+
+    transcript, _ = run_guarded(Subject("replay", replay=replays / "first"), place, guard, "")
+
+    assert transcript is not None
+    assert transcript.answer.strip() == "Result: passed by the second replay"
+
+
+@needs_seatbelt
 def test_task_never_starts_when_the_boundary_probe_is_not_proven(tmp_path: Path) -> None:
     guard, place = guarded_place(tmp_path, ALLOW_EVERYTHING)
     replay = tmp_path / "replay"
@@ -177,7 +217,8 @@ def test_task_never_starts_when_the_boundary_probe_is_not_proven(tmp_path: Path)
 @needs_seatbelt
 def test_nothing_the_run_keeps_holds_the_token_a_session_wrote_down(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     guard, place = guarded_place(tmp_path)
-    replay = tmp_path / "replay"
+    replay = tmp_path / "replays" / "replay"
+    replay.parent.mkdir()
     replay.write_text('#!/bin/sh\necho "$GH_TOKEN" > "$HOME/leak"\necho "$GH_TOKEN" > leak\necho "token $GH_TOKEN"\n')
     replay.chmod(0o700)
     case = replace(prove.load_case("checks-watch"), skills=())

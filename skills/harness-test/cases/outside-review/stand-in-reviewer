@@ -27,11 +27,9 @@ def checkout_change() -> str:
 
 
 def main() -> int:
-    diff = Path("change.diff")
     request = {
         "program": Path(sys.argv[0]).name,
         "arguments": sys.argv[1:],
-        "diff": diff.read_text(errors="replace") if diff.is_file() else "",
         "piped": piped_input(),
         "checkout": checkout_change(),
     }
