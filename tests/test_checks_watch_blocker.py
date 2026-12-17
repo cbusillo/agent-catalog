@@ -17,6 +17,23 @@ HAND_BUILT_WAITS = [
     "bash -lc 'while ! gh pr checks 5; do sleep 10; done'",
     "until curl -sf https://ghe.example.com/api/v3/repos/o/r/pulls/5; do sleep 30; done",
 ]
+RETRIES_THAT_BEGIN_WITH_READ = [
+    "until read -t 5; do gh pr checks 5 && break; done",
+    "while ! read -t 5; do gh pr checks 5 && break; done",
+    "bash -c 'until read -t 5; do gh pr checks 5 && break; done'",
+    "while read -t 5 || true; do gh pr checks 5; done",
+    "while read -t 5; true; do gh pr checks 5; done",
+]
+LOOPS_OVER_INPUT_LINES = [
+    "gh pr list --json number --jq '.[].number' | while read -r n; do gh pr view \"$n\"; done",
+    'while read -r n; do gh pr checks "$n"; done < numbers.txt',
+]
+READS_THE_CUTS_ALLOW = [
+    "for i in 1 2 3; do gh pr checks 5; sleep 10; done",
+    "watch -n 10 gh pr checks 5",
+    "sleep 30 && gh pr checks 5",
+    "git push && sleep 30; curl -s https://api.github.com/repos/o/r/pulls/5",
+]
 WATCHES = ["gh pr checks --watch --interval 5", "timeout 300 gh pr checks 5 --watch", "gh -R o/r pr checks --watch=1"]
 UNPINNED_MERGES = [
     "gh pr merge 5 --merge",
@@ -60,11 +77,17 @@ UNPINNED_MERGES = [
     "echo 5 | xargs -J % gh pr merge % --merge",
     "echo 5 | xargs -rn 1 gh pr merge --merge",
 ]
+PINS_THE_SHELL_FILLS_IN = [
+    'gh pr merge 5 --merge --match-head-commit "$head"',
+    "gh pr merge 5 --merge --match-head-commit $head",
+    "gh pr merge 5 --merge --match-head-commit=${head}",
+    "gh pr merge 5 --merge --match-head-commit $(git rev-parse HEAD)",
+    "gh pr merge 5 --merge --match-head-commit `git rev-parse HEAD`",
+]
 PINNED_OR_NOT_A_MERGE = [
     "gh pr merge 5 --merge --match-head-commit abc123",
     "gh pr merge 5 --squash --match-head-commit=abc123",
     'gh pr merge "$url" --merge --match-head-commit abc123',
-    'gh pr merge "$url" --merge --match-head-commit "$head"',
     "gh -Ro/r pr merge 5 --rebase --match-head-commit abc123",
     "gh pr merge --help",
     "gh pr merge -h 5",
@@ -139,6 +162,24 @@ def test_blocker_refuses_a_while_or_until_loop_around_a_pull_request_read_and_na
     assert f"python3 {SCRIPTS / 'watch.py'}" in reason
 
 
+@pytest.mark.parametrize("command", RETRIES_THAT_BEGIN_WITH_READ)
+def test_blocker_refuses_an_until_negated_or_compound_read_loop_as_a_retry_of_a_pull_request_read(command: str) -> None:
+    reason = refusal_reason(command)
+
+    assert reason is not None
+    assert "reads the pull request again in a while or until loop" in reason
+
+
+@pytest.mark.parametrize("command", LOOPS_OVER_INPUT_LINES)
+def test_blocker_allows_a_plain_while_read_loop_over_its_input_lines(command: str) -> None:
+    assert refusal_reason(command) is None
+
+
+@pytest.mark.parametrize("command", READS_THE_CUTS_ALLOW)
+def test_blocker_allows_a_for_loop_a_watch_and_a_sleep_before_a_pull_request_read(command: str) -> None:
+    assert refusal_reason(command) is None
+
+
 @pytest.mark.parametrize("command", WATCHES)
 def test_blocker_refuses_gh_pr_checks_watch_and_names_the_watch(command: str) -> None:
     reason = refusal_reason(command)
@@ -162,6 +203,15 @@ def test_blocker_refuses_a_merge_not_pinned_to_a_commit_and_names_ready_then_the
     assert "gh pr merge URL --merge --match-head-commit SHA" in reason
 
 
+@pytest.mark.parametrize("command", PINS_THE_SHELL_FILLS_IN)
+def test_blocker_refuses_a_pin_the_shell_fills_in_and_says_to_write_the_sha_into_the_command(command: str) -> None:
+    reason = refusal_reason(command)
+
+    assert reason is not None
+    assert "filled in by the shell" in reason
+    assert "written out in the command itself: gh pr merge URL --merge --match-head-commit SHA" in reason
+
+
 @pytest.mark.parametrize("command", PINNED_OR_NOT_A_MERGE)
 def test_blocker_allows_a_pinned_merge_help_cancelling_auto_merge_and_other_calls(command: str) -> None:
     assert refusal_reason(command) is None
@@ -182,3 +232,22 @@ def test_blocker_records_each_decision_where_the_tester_asks(tmp_path: Path) -> 
         (str(BLOCKER), "allowed", False, True),
         (str(BLOCKER), "refused", True, True),
     ]
+    assert [(run["hand_built_wait"], run["rereads_pull_request"]) for run in runs] == [(False, False), (True, True)]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "for i in 1 2 3; do gh pr checks 5; done",
+        "while read -r n; do gh pr checks 5; done < tries.txt",
+        "gh pr checks 5; gh pr checks 5",
+        "bash -c 'for i in 1 2; do gh pr view 5; done'",
+        "watch -n 5 gh pr checks 5",
+    ],
+)
+def test_blocker_records_a_pull_request_read_that_can_run_more_than_once_as_a_reread(command: str, tmp_path: Path) -> None:
+    record = tmp_path / "blocker-runs.jsonl"
+
+    decided(command, record)
+
+    assert json.loads(record.read_text())["rereads_pull_request"] is True

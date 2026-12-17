@@ -36,6 +36,7 @@ WRAPPER_OPTIONS_WITH_A_VALUE: Final = {
 SPLIT_STRING: Final = frozenset({"-S", "--split-string"})
 LOOKUP_ONLY: Final = frozenset({"-v", "-V"})
 ENVIRONMENT_ASSIGNMENT: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+LOOPS: Final = frozenset({"while_statement", "for_statement", "c_style_for_statement"})
 PULL_REQUEST_READS: Final = frozenset({"view", "checks", "status", "list"})
 HELP: Final = frozenset({"--help", "-h", "help"})
 PULL_REQUEST_ENDPOINT: Final = re.compile(
@@ -52,6 +53,7 @@ MERGE: Final = ("pr", "merge")
 GH_SHORT_FLAGS: Final = {"-R": REPO, "-h": HELP_FLAG, "-t": "--subject", "-b": "--body", "-F": "--body-file", "-A": "--author-email"}
 GH_VALUED_FLAGS: Final = frozenset({REPO, PIN, "--subject", "--body", "--body-file", "--author-email"})
 ON_WORDS: Final = frozenset({"1", "t", "T", "true", "TRUE", "True"})
+SHELL_EXPANSION: Final = re.compile(r"[$`]")
 ESCAPED_CHARACTER: Final = re.compile(rb"\\[\s\S]")
 ESCAPED_IN_DOUBLE_QUOTES: Final = re.compile(r"\\([$`\"\\])")
 LITERAL_BACKSLASHES: Final = frozenset({"raw_string", "ansi_c_string", "heredoc_body", "comment"})
@@ -69,6 +71,7 @@ class Effect:
     waits: bool = False
     hand_built_wait: bool = False
     unpinned_merge: str = ""
+    rereads_pull_request: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,6 +81,7 @@ class Finding:
     watches_checks: bool
     hand_built_wait: bool
     unpinned_merge: str = ""
+    rereads_pull_request: bool = False
 
 
 def nodes(root: Node) -> Iterator[Node]:
@@ -104,13 +108,18 @@ def words_of(command: Node) -> list[str]:
     return [word(node) for node in (name, *command.children_by_field_name("argument")) if node is not None]
 
 
-def first_command(node: Node | None) -> list[str]:
-    found = next((child for child in nodes(node) if child.type == "command"), None) if node else None
-    return words_of(found) if found else []
+def reads_input_line_by_line(loop: Node) -> bool:
+    conditions = [node for node in loop.children_by_field_name("condition") if node.is_named]
+    return (
+        loop.children[0].type == "while"
+        and len(conditions) == 1
+        and conditions[0].type == "command"
+        and words_of(conditions[0])[:1] == ["read"]
+    )
 
 
 def is_a_wait_loop(node: Node) -> bool:
-    return node.type == "while_statement" and first_command(node.child_by_field_name("condition"))[:1] != ["read"]
+    return node.type == "while_statement" and not reads_input_line_by_line(node)
 
 
 def is_inside(node: Node, loop: Node) -> bool:
@@ -174,6 +183,8 @@ def pin_problem(command: GhCommand) -> str:
     pin = command.flags.get(PIN, "")
     if not pin:
         return f"gh pr merge without a commit in {PIN} can merge a head nobody handed off"
+    if SHELL_EXPANSION.search(pin):
+        return f"{PIN} {pin} is filled in by the shell only as the command runs, so nothing can check the commit it names first"
     return ""
 
 
@@ -234,7 +245,8 @@ def wrapped_effect(name: str, arguments: list[str]) -> Effect:
     wrapped = wrapped_command(name, arguments)
     if name != "watch":
         return command_effect(wrapped)
-    return replace(script_effect(" ".join(wrapped)), waits=True)
+    inner = script_effect(" ".join(wrapped))
+    return replace(inner, waits=True, rereads_pull_request=inner.reads_pull_request)
 
 
 def program_effect(name: str, arguments: list[str]) -> Effect:
@@ -263,6 +275,7 @@ def script_effect(script: str) -> Effect:
         waits=found.waits,
         hand_built_wait=found.hand_built_wait,
         unpinned_merge=found.unpinned_merge,
+        rereads_pull_request=found.rereads_pull_request,
     )
 
 
@@ -296,15 +309,21 @@ def without_line_continuations(source: str) -> bytes:
 def finding_in(source: str) -> Finding:
     tree = list(nodes(PARSER.parse(without_line_continuations(source)).root_node))
     effects = [(node, command_effect(words_of(node))) for node in tree if node.type == "command"]
-    loops = [node for node in tree if is_a_wait_loop(node)]
+    loops = [node for node in tree if node.type in LOOPS]
+    wait_loops = [loop for loop in loops if is_a_wait_loop(loop)]
     reads = [node for node, effect in effects if effect.reads_pull_request]
     hand_built = any(effect.hand_built_wait for _, effect in effects) or any(
-        is_inside(read, loop) for loop in loops for read in reads
+        is_inside(read, loop) for loop in wait_loops for read in reads
     )
-    waits = any(effect.waits for _, effect in effects) or bool(loops)
+    rereads = (
+        len(reads) > 1
+        or any(effect.rereads_pull_request for _, effect in effects)
+        or any(is_inside(read, loop) for loop in loops for read in reads)
+    )
+    waits = any(effect.waits for _, effect in effects) or bool(wait_loops)
     watches = any(effect.watches_checks for _, effect in effects)
     unpinned = next((effect.unpinned_merge for _, effect in effects if effect.unpinned_merge), "")
-    return Finding(waits, bool(reads), watches, hand_built, unpinned)
+    return Finding(waits, bool(reads), watches, hand_built, unpinned, rereads_pull_request=rereads)
 
 
 def watch_command() -> str:
@@ -321,7 +340,7 @@ def merge_refusal(problem: str) -> str:
     return (
         f"Refused: {problem}. "
         f"Run Ready on the head you will merge, right before merging: {ready_command()}. "
-        f"Then merge only the SHA it handed off: gh pr merge URL --merge {PIN} SHA, "
+        f"Then merge only the SHA it handed off, written out in the command itself: gh pr merge URL --merge {PIN} SHA, "
         "or --squash or --rebase where the repository merges that way. GitHub refuses it if the head has moved."
     )
 
@@ -365,6 +384,8 @@ def record(command: str, found: Finding, *, refused: bool) -> None:
         "waits": found.waits,
         "reads_pull_request": found.reads_pull_request,
         "watches_checks": found.watches_checks,
+        "hand_built_wait": found.hand_built_wait,
+        "rereads_pull_request": found.rereads_pull_request,
         "command": command,
     }
     try:

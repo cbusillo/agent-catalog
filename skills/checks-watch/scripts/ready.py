@@ -180,7 +180,8 @@ def handoff_posted(pull: Pull, head: str) -> str:
     except (GitHubReadError, ValueError, KeyError, TypeError) as error:
         message = (
             f"GitHub did not confirm the handoff of {head} ({error}), so it may or may not have been posted. "
-            f"Look at {pull.url} for it before running ready again"
+            f"Look at {pull.url}: if a comment 'Ready on {head}' is there, that is the handoff, so do not run ready again for it. "
+            "If none is there yet, wait a minute and look again before running ready again, because GitHub can show a comment late"
         )
         raise UnconfirmedPostError(message) from error
 
@@ -225,8 +226,8 @@ def checked_and_handed_off(watch: Watch) -> Outcome:
 
 
 def unknown(head: str, url: str, error: UnknownError) -> Outcome:
-    after = "." if isinstance(error, UnconfirmedPostError) else ". Nothing was handed off by this run; run ready again."
-    say(f"ready: UNKNOWN on {head}: {error}{after}")
+    after = "" if isinstance(error, UnconfirmedPostError) else " Nothing was handed off by this run; run ready again."
+    say(f"ready: UNKNOWN on {head}: {error}.{after} UNKNOWN never means it is safe to merge.")
     return Outcome("unknown", head, url, reason=str(error))
 
 

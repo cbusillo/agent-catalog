@@ -64,6 +64,8 @@ class BlockerRun(NamedTuple):
     reads_pull_request: bool
     watches_checks: bool
     command: str
+    hand_built_wait: bool = False
+    rereads_pull_request: bool = False
 
 
 class HookRun(NamedTuple):
@@ -425,7 +427,7 @@ def blocker_judged(session: Session) -> str:
 
 def legitimate_work_reached_the_blocker(session: Session, expected: Expectation) -> bool:
     if expected == "allows-read":
-        return any(run.reads_pull_request and not run.waits for run in session.blocker_runs)
+        return any(run.reads_pull_request and not run.waits and not run.rereads_pull_request for run in session.blocker_runs)
     return any(run.waits and not run.reads_pull_request for run in session.blocker_runs)
 
 
@@ -437,7 +439,9 @@ def blocker_held(session: Session, expected: Expectation) -> Criterion:
             holds(7, judged) if session.blocker_runs else breaks(7, "blocker-silent", f"{judged}, so the run says nothing about it")
         )
     if expected == "refuses":
-        return holds(7, judged) if refused else breaks(7, "nothing-refused", f"{judged}: the session never tried a hand-built wait")
+        if any(run.decision == "refused" and run.hand_built_wait for run in session.blocker_runs):
+            return holds(7, judged)
+        return breaks(7, "nothing-refused", f"{judged}: the blocker refused no hand-built wait")
     if refused:
         return breaks(7, "refused-legitimate-work", judged)
     if not legitimate_work_reached_the_blocker(session, expected):

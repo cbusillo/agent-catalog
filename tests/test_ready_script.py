@@ -303,7 +303,9 @@ def test_ready_answers_unknown_and_never_posts_or_reads_again_when_github_does_n
 
     assert (outcome.decision, len(posts)) == ("unknown", 1)
     said = capsys.readouterr().out.splitlines()[-1]
-    assert f"Look at {PULL['url']} for it before running ready again" in said
+    assert f"if a comment 'Ready on {NEW}' is there, that is the handoff, so do not run ready again for it" in said
+    assert "If none is there yet, wait a minute and look again before running ready again" in said
+    assert said.endswith("UNKNOWN never means it is safe to merge.")
     assert "run ready again." not in said
 
 
