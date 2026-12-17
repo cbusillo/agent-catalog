@@ -475,11 +475,12 @@ def everything_written_until_it_ends(fifo: Path, writer: psutil.Process) -> str:
 
 @MACOS_ONLY
 def test_a_recorder_killed_after_gh_ended_and_was_reaped_leaves_ghs_own_status_on_record(tmp_path: Path) -> None:
-    ran, fifo = tmp_path / "ran", tmp_path / GH_RECORD
-    command, env = recorder(tmp_path, f'touch "{ran}"')
+    ran, fifo, reader_closed = tmp_path / "ran", tmp_path / GH_RECORD, tmp_path / "reader-closed"
+    command, env = recorder(tmp_path, f'until [ -e "{reader_closed}" ]; do sleep 0.05; done\ntouch "{ran}"')
     os.mkfifo(fifo)
     running = subprocess.Popen(command, env=env)  # noqa: S603 the case's own recorder
     started = a_line_from(fifo)
+    reader_closed.touch()
     deadline = time.monotonic() + 30
     while not ran.exists() or not (watchers := psutil.Process(running.pid).children()) or watchers[0].children():
         assert time.monotonic() < deadline, "the watcher never started and reaped the stand-in gh"
