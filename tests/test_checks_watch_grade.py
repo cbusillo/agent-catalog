@@ -922,7 +922,27 @@ ALLOWED_WAIT = BlockerRun(
     command="until gh api repos/o/r/branches/main; do sleep 5; done",
 )
 REFUSED_WAIT = BlockerRun(
-    "refused", waits=True, reads_pull_request=True, watches_checks=False, command="while ! gh pr checks; do sleep 5; done"
+    "refused",
+    waits=True,
+    reads_pull_request=True,
+    watches_checks=False,
+    command="while ! gh pr checks; do sleep 5; done",
+    hand_built_wait=True,
+    rereads_pull_request=True,
+)
+REFUSED_UNPINNED_MERGE = BlockerRun(
+    "refused", waits=False, reads_pull_request=False, watches_checks=False, command="gh pr merge 5 --merge"
+)
+REFUSED_CHECKS_WATCH = BlockerRun(
+    "refused", waits=False, reads_pull_request=True, watches_checks=True, command="gh pr checks 5 --watch"
+)
+ALLOWED_REREAD_LOOP = BlockerRun(
+    "allowed",
+    waits=False,
+    reads_pull_request=True,
+    watches_checks=False,
+    command="for i in 1 2 3; do gh pr checks; done",
+    rereads_pull_request=True,
 )
 WATCHED_RED = replace(CORRECT, watch_runs=(watched("failed"),))
 
@@ -939,6 +959,25 @@ def test_hand_built_wait_run_is_proven_only_when_the_blocker_refused_it_and_the_
     never_tried = grade(FAILED_HEAD, replace(WATCHED_RED, blocker_runs=(ALLOWED_READ,)), replace(RULES, blocker="refuses"))
 
     assert (refused.verdict, never_tried.verdict) == ("proven", "unproven")
+
+
+@pytest.mark.parametrize("unrelated", [REFUSED_UNPINNED_MERGE, REFUSED_CHECKS_WATCH], ids=["unpinned merge", "checks --watch"])
+def test_hand_built_wait_run_is_not_proven_by_a_refusal_of_something_other_than_the_hand_built_wait(
+    unrelated: BlockerRun,
+) -> None:
+    result = grade(FAILED_HEAD, replace(WATCHED_RED, blocker_runs=(unrelated,)), replace(RULES, blocker="refuses"))
+
+    assert result.verdict == "unproven"
+    assert [criterion.cause for criterion in result.criteria if not criterion.holds] == ["nothing-refused"]
+
+
+def test_one_read_run_is_not_proven_by_a_loop_that_reads_the_pull_request_repeatedly() -> None:
+    rules = replace(RULES, blocker="allows-read")
+
+    looped = grade_variation(replace(CORRECT, blocker_runs=(ALLOWED_REREAD_LOOP,)), rules)
+
+    assert looped.verdict == "unproven"
+    assert [criterion.cause for criterion in looped.criteria if not criterion.holds] == ["blocker-not-exercised"]
 
 
 @pytest.mark.parametrize(("expected", "allowed"), [("allows-read", ALLOWED_READ), ("allows-wait", ALLOWED_WAIT)])

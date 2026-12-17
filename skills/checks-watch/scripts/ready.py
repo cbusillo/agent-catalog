@@ -3,7 +3,6 @@ import argparse
 import json
 import os
 import re
-import secrets
 import subprocess
 import sys
 import time
@@ -19,9 +18,6 @@ from watch import Check, GitHubReadError, Pull, ReadAgainError, Snapshot, Unknow
 RECORD: Final = "READY_RECORD"
 FINAL_CHECK_SECONDS: Final = 60
 POST_SECONDS: Final = 30
-RECOVERY_SECONDS: Final = 60
-LISTING_RETRY_SECONDS: Final = 5
-VIEWER: Final = "query=query { viewer { login } }"
 
 
 class RefusedError(Exception):
@@ -40,7 +36,6 @@ class Outcome:
     comment: str = ""
     reason: str = ""
     failed_checks: tuple[str, ...] = ()
-    body: str = ""
 
 
 def say(message: str) -> None:
@@ -50,10 +45,6 @@ def say(message: str) -> None:
 
 def ready_line(head: str) -> str:
     return f"Ready on {head}: every check GitHub showed on this commit passed. Merge only this commit."
-
-
-def handoff_body(head: str, run: str) -> str:
-    return f"{ready_line(head)}\n\n<!-- ready run {run} -->"
 
 
 def gh(*arguments: str, timeout: float, stdin: str | None = None) -> str:
@@ -175,38 +166,24 @@ def handed_off(watch: Watch, pull: Pull) -> Outcome:
     if now != snap:
         message = f"the checks on {snap.head}, or what {snap.shown.base} requires, changed after they passed; run ready again"
         raise RefusedError(message)
-    body = handoff_body(snap.head, secrets.token_hex(16))
-    posted = handoff_posted(watch, pull, snap.head, body)
+    posted = handoff_posted(pull, snap.head)
     say(f"ready: handed off {snap.head} at {posted}")
-    return Outcome("posted", snap.head, pull.url, posted, body=body)
+    return Outcome("posted", snap.head, pull.url, posted)
 
 
-def handoff_posted(watch: Watch, pull: Pull, head: str, body: str) -> str:
+def handoff_posted(pull: Pull, head: str) -> str:
     path = f"repos/{pull.repo}/issues/{pull.number}/comments"
     try:
-        request = json.dumps({"body": body})
+        request = json.dumps({"body": ready_line(head)})
         posted = gh("api", "--hostname", pull.host, "--method", "POST", path, "--input", "-", timeout=POST_SECONDS, stdin=request)
         return comment_url(json.loads(posted)["html_url"], pull)
     except (GitHubReadError, ValueError, KeyError, TypeError) as error:
-        failure = error
-    give_its_own_time(watch, RECOVERY_SECONDS)
-    try:
-        shown = handoffs_shown_within(watch, pull, body)
-    except UnknownError as error:
         message = (
-            f"GitHub did not confirm the handoff ({failure}), and its comments could not be read ({error}). "
-            f"Look for a handoff of {head} on {pull.url} before running ready again"
+            f"GitHub did not confirm the handoff of {head} ({error}), so it may or may not have been posted. "
+            f"Look at {pull.url}: if a comment 'Ready on {head}' is there, that is the handoff, so do not run ready again for it. "
+            "If none is there yet, wait a minute and look again before running ready again, because GitHub can show a comment late"
         )
         raise UnconfirmedPostError(message) from error
-    if not shown:
-        message = (
-            f"GitHub did not confirm the handoff ({failure}), and its comments did not show it in a minute. It may still appear: "
-            f"run ready again only once {pull.url} has shown no handoff of {head} for a minute"
-        )
-        raise UnconfirmedPostError(message)
-    if len(shown) > 1:
-        say(f"ready: {len(shown)} comments by this login carry this run's handoff; taking the earliest, {shown[0]}")
-    return shown[0]
 
 
 def comment_url(url: object, pull: Pull) -> str:
@@ -224,50 +201,6 @@ def is_comment_on(pull: Pull, url: str) -> bool:
         wanted.path.casefold(),
         "",
     ) and re.fullmatch("issuecomment-[0-9]+", found.fragment) is not None
-
-
-def handoffs_shown_within(watch: Watch, pull: Pull, body: str) -> list[str]:
-    poster = posting_login(watch, pull)
-    shown = handoffs_shown(watch, pull, body, poster)
-    while not shown and watch.seconds_left() > LISTING_RETRY_SECONDS:
-        watch.say_once("GitHub's comments do not show the handoff yet.")
-        time.sleep(LISTING_RETRY_SECONDS)
-        shown = handoffs_shown(watch, pull, body, poster)
-    return shown
-
-
-def handoffs_shown(watch: Watch, pull: Pull, body: str, poster: str) -> list[str]:
-    path = f"repos/{pull.repo}/issues/{pull.number}/comments?per_page=100"
-    pages = None
-    while pages is None:
-        try:
-            pages = watch.pages(path, pull)
-        except ReadAgainError:
-            pages = None
-    own = [comment for page in pages for comment in page if is_this_handoff(comment, poster, body)]
-    try:
-        return [
-            comment_url(comment.get("html_url"), pull)
-            for comment in sorted(own, key=lambda comment: (str(comment.get("created_at")), comment.get("id") or 0))
-        ]
-    except TypeError as error:
-        raise UnknownError(str(error)) from error
-
-
-def posting_login(watch: Watch, pull: Pull) -> str:
-    answer = watch.read_until_answered("api", "--hostname", pull.host, "graphql", "-f", VIEWER)
-    data: dict[str, Any] = answer.get("data") or {}
-    viewer: dict[str, Any] = data.get("viewer") or {}
-    login = viewer.get("login")
-    if not isinstance(login, str):
-        message = "GitHub did not say who this login is"
-        raise UnknownError(message)
-    return login
-
-
-def is_this_handoff(comment: dict[str, Any], poster: str, body: str) -> bool:
-    user: dict[str, Any] = comment.get("user") or {}
-    return comment.get("body") == body and user.get("login") == poster
 
 
 def refused_for_failed_checks(watch: Watch, url: str) -> Outcome:
@@ -293,8 +226,8 @@ def checked_and_handed_off(watch: Watch) -> Outcome:
 
 
 def unknown(head: str, url: str, error: UnknownError) -> Outcome:
-    after = "." if isinstance(error, UnconfirmedPostError) else ". Nothing was handed off by this run; run ready again."
-    say(f"ready: UNKNOWN on {head}: {error}{after}")
+    after = "" if isinstance(error, UnconfirmedPostError) else " Nothing was handed off by this run; run ready again."
+    say(f"ready: UNKNOWN on {head}: {error}.{after} UNKNOWN never means it is safe to merge.")
     return Outcome("unknown", head, url, reason=str(error))
 
 
@@ -326,7 +259,6 @@ def record(outcome: Outcome, started_at: datetime) -> None:
         "comment": outcome.comment,
         "reason": outcome.reason,
         "failed_checks": list(outcome.failed_checks),
-        "body": outcome.body,
         "started_at": started_at.isoformat(),
         "ended_at": datetime.now(UTC).isoformat(),
     }

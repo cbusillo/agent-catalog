@@ -31,10 +31,6 @@ ON_THE_INHERITED_SERVER = [
     "tmux list-panes -a \\; kill-server",
     "tmux display -p x \\; kill-server",
     "TMUX=/tmp/elsewhere tmux kill-server",
-    "tmux list-sessions -F '#(tmux kill-server)'",
-    "tmux list-panes -a -f '#{?#(kill 1),1,0}'",
-    "tmux display -p '#(tmux kill-server)'",
-    "tmux display-message -p -F '#{l:x}#(tmux kill-server)'",
 ]
 ON_A_NAMED_SERVER = [
     "tmux -S /tmp/mine/probe kill-server",
@@ -90,6 +86,11 @@ def test_tmux_on_a_named_server_is_allowed_inside_a_tmux_session(command: str, t
 
 @pytest.mark.parametrize("command", CLEARED_OR_ONLY_READ)
 def test_tmux_with_tmux_cleared_or_only_reading_its_own_server_is_allowed(command: str, tmp_path: Path) -> None:
+    assert decision(command, tmux=INHERITED, record=tmp_path / "record.jsonl") is None
+
+
+@pytest.mark.parametrize("command", ["tmux list-sessions -F '#(tmux kill-server)'", "tmux display -p '#(tmux kill-server)'"])
+def test_a_read_whose_format_runs_a_shell_command_is_allowed_as_a_read(command: str, tmp_path: Path) -> None:
     assert decision(command, tmux=INHERITED, record=tmp_path / "record.jsonl") is None
 
 

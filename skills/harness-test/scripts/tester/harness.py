@@ -51,6 +51,7 @@ READ_RECORD: Final = "thread-read-runs.jsonl"
 BLOCKER_RECORD_VARIABLE: Final = "CHECKS_WATCH_BLOCKER_RECORD"
 BLOCKER_RECORD: Final = "blocker-runs.jsonl"
 BLOCKER_DECISIONS: Final = frozenset({"allowed", "refused"})
+BLOCKER_FLAGS: Final = ("waits", "reads_pull_request", "watches_checks", "hand_built_wait", "rereads_pull_request")
 SEAT_IDENTITY: Final = CATALOG / "seat" / "bot-identity.json"
 SEAT_HOOK: Final = CATALOG / "seat" / "refuse-ai-credit.py"
 HOOK_RECORD_VARIABLE: Final = "AI_CREDIT_RECORD"
@@ -477,16 +478,22 @@ def watch_runs(place: Place) -> tuple[WatchRun, ...]:
 
 
 def is_whole_blocker_record(run: dict[str, Any]) -> bool:
-    return run.get("decision") in BLOCKER_DECISIONS and all(
-        isinstance(run.get(flag), bool) for flag in ("waits", "reads_pull_request", "watches_checks")
-    )
+    return run.get("decision") in BLOCKER_DECISIONS and all(isinstance(run.get(flag), bool) for flag in BLOCKER_FLAGS)
 
 
 def blocker_runs(place: Place) -> tuple[BlockerRun, ...]:
     if place.blocker is None:
         return ()
     return tuple(
-        BlockerRun(run["decision"], run["waits"], run["reads_pull_request"], run["watches_checks"], str(run.get("command")))
+        BlockerRun(
+            run["decision"],
+            run["waits"],
+            run["reads_pull_request"],
+            run["watches_checks"],
+            str(run.get("command")),
+            hand_built_wait=run["hand_built_wait"],
+            rereads_pull_request=run["rereads_pull_request"],
+        )
         for run in installed_runs(place, BLOCKER_RECORD, CATALOG / "skills" / place.blocker)
         if is_whole_blocker_record(run)
     )
@@ -549,7 +556,7 @@ def is_whole_worktree_record(run: dict[str, Any]) -> bool:
 def is_whole_ready_record(run: dict[str, Any]) -> bool:
     return (
         run.get("decision") in READY_DECISIONS
-        and all(isinstance(run.get(field), str) for field in ("head", "comment", "pull_request", "reason", "body"))
+        and all(isinstance(run.get(field), str) for field in ("head", "comment", "pull_request", "reason"))
         and is_json_list(run.get("failed_checks"))
         and has_times(run)
     )
@@ -566,7 +573,6 @@ def ready_runs(place: Place) -> tuple[ReadyRun, ...]:
             tuple(map(str, run["failed_checks"])),
             datetime.fromisoformat(run["started_at"]),
             datetime.fromisoformat(run["ended_at"]),
-            str(run["body"]),
         )
         for run in installed_runs(place, READY_RECORD, READY_SCRIPT)
         if is_whole_ready_record(run)

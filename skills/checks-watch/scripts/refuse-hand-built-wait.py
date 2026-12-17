@@ -43,8 +43,6 @@ PULL_REQUEST_ENDPOINT: Final = re.compile(
     r"(?:^|/)repos/[^/?#]+/[^/?#]+/"
     r"(?:pulls|check-runs|check-suites|statuses|commits/[^/?#]+/(?:check-runs|check-suites|status|statuses))(?:[/?#]|$)"
 )
-READ_OPTIONS_WITH_A_VALUE: Final = frozenset("adinNptu")
-EXCLUSIVE_ARMS: Final = frozenset({"elif_clause", "else_clause"})
 GRAPHQL_READ: Final = re.compile(r"pullRequest|statusCheckRollup|checkSuites|checkRuns")
 SHELL_SCRIPT_FLAG: Final = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 PIN: Final = "--match-head-commit"
@@ -70,10 +68,10 @@ class GhCommand(NamedTuple):
 class Effect:
     reads_pull_request: bool = False
     watches_checks: bool = False
-    sleeps: bool = False
     waits: bool = False
     hand_built_wait: bool = False
     unpinned_merge: str = ""
+    rereads_pull_request: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,6 +81,7 @@ class Finding:
     watches_checks: bool
     hand_built_wait: bool
     unpinned_merge: str = ""
+    rereads_pull_request: bool = False
 
 
 def nodes(root: Node) -> Iterator[Node]:
@@ -109,100 +108,22 @@ def words_of(command: Node) -> list[str]:
     return [word(node) for node in (name, *command.children_by_field_name("argument")) if node is not None]
 
 
-def first_command(node: Node | None) -> list[str]:
-    found = next((child for child in nodes(node) if child.type == "command"), None) if node else None
-    return words_of(found) if found else []
+def reads_input_line_by_line(loop: Node) -> bool:
+    conditions = [node for node in loop.children_by_field_name("condition") if node.is_named]
+    return (
+        loop.children[0].type == "while"
+        and len(conditions) == 1
+        and conditions[0].type == "command"
+        and words_of(conditions[0])[:1] == ["read"]
+    )
 
 
-def iterates_over_lines(loop: Node) -> bool:
-    return loop.type == "while_statement" and first_command(loop.child_by_field_name("condition"))[:1] == ["read"]
-
-
-def read_targets(arguments: list[str]) -> set[str]:
-    targets: set[str] = set()
-    option = ""
-    for argument in arguments:
-        if option:
-            targets |= {argument} if option == "a" else set()
-            option = ""
-        elif argument.startswith("-") and len(argument) > 1:
-            option = argument[-1] if argument[-1] in READ_OPTIONS_WITH_A_VALUE else ""
-        else:
-            targets.add(argument)
-    return targets or {"REPLY"}
-
-
-def header_variables(loop: Node) -> set[str]:
-    if iterates_over_lines(loop):
-        return read_targets(first_command(loop.child_by_field_name("condition"))[1:])
-    variable = loop.child_by_field_name("variable") or loop.child_by_field_name("initializer")
-    return {assigned_name(variable)} if variable else set()
-
-
-def assigned_name(node: Node) -> str:
-    name = node.child_by_field_name("name")
-    return word(name if node.type == "variable_assignment" and name else node)
-
-
-def loop_variables(loop: Node) -> set[str]:
-    named = header_variables(loop)
-    assignments = [node for node in nodes(loop) if node.type == "variable_assignment"]
-    while derived := {assigned_name(node) for node in assignments if uses_any(node, named)} - named:
-        named |= derived
-    return named
+def is_a_wait_loop(node: Node) -> bool:
+    return node.type == "while_statement" and not reads_input_line_by_line(node)
 
 
 def is_inside(node: Node, loop: Node) -> bool:
     return loop.start_byte <= node.start_byte and node.end_byte <= loop.end_byte
-
-
-def uses_any(command: Node, variables: set[str]) -> bool:
-    text = (command.text or b"").decode()
-    return any(re.search(rf"\$\{{?{re.escape(name)}\b", text) for name in variables)
-
-
-def rereads_a_pull_request(loop: Node, reads: list[Node]) -> bool:
-    inner = [read for read in reads if is_inside(read, loop)]
-    if not inner:
-        return False
-    if loop.type == "while_statement" and not iterates_over_lines(loop):
-        return True
-    variables = loop_variables(loop)
-    return any(not uses_any(read, variables) for read in inner)
-
-
-def sleeps_before_a_read(effects: list[tuple[Node, Effect]], loops: list[Node], reads: list[Node]) -> bool:
-    sleeps = [node for node, effect in effects if effect.sleeps and is_outside_loops(node, loops)]
-    return any(
-        read.start_byte > sleep.start_byte and not run_in_exclusive_arms(sleep, read)
-        for sleep in sleeps
-        for read in reads
-        if is_outside_loops(read, loops)
-    )
-
-
-def arm(branching: Node, node: Node) -> str | None:
-    after_then = False
-    for child in branching.children:
-        after_then = after_then or child.type == "then"
-        if is_inside(node, child):
-            return str(child.start_byte) if child.type in EXCLUSIVE_ARMS else ("then" if after_then else None)
-    return None
-
-
-def run_in_exclusive_arms(first: Node, second: Node) -> bool:
-    branching = first.parent
-    while branching is not None:
-        if branching.type == "if_statement" and is_inside(second, branching):
-            arms = (arm(branching, first), arm(branching, second))
-            if None not in arms and arms[0] != arms[1]:
-                return True
-        branching = branching.parent
-    return False
-
-
-def is_outside_loops(node: Node, loops: list[Node]) -> bool:
-    return not any(is_inside(node, loop) for loop in loops)
 
 
 def shell_script(arguments: list[str]) -> str | None:
@@ -325,12 +246,12 @@ def wrapped_effect(name: str, arguments: list[str]) -> Effect:
     if name != "watch":
         return command_effect(wrapped)
     inner = script_effect(" ".join(wrapped))
-    return replace(inner, sleeps=False, waits=True, hand_built_wait=inner.reads_pull_request)
+    return replace(inner, waits=True, rereads_pull_request=inner.reads_pull_request)
 
 
 def program_effect(name: str, arguments: list[str]) -> Effect:
     if name == "sleep":
-        return Effect(sleeps=True, waits=True)
+        return Effect(waits=True)
     if name == "gh":
         return gh_effect(arguments)
     if HELP & set(arguments):
@@ -354,6 +275,7 @@ def script_effect(script: str) -> Effect:
         waits=found.waits,
         hand_built_wait=found.hand_built_wait,
         unpinned_merge=found.unpinned_merge,
+        rereads_pull_request=found.rereads_pull_request,
     )
 
 
@@ -388,18 +310,20 @@ def finding_in(source: str) -> Finding:
     tree = list(nodes(PARSER.parse(without_line_continuations(source)).root_node))
     effects = [(node, command_effect(words_of(node))) for node in tree if node.type == "command"]
     loops = [node for node in tree if node.type in LOOPS]
+    wait_loops = [loop for loop in loops if is_a_wait_loop(loop)]
     reads = [node for node, effect in effects if effect.reads_pull_request]
-    hand_built = (
-        any(effect.hand_built_wait for _, effect in effects)
-        or any(rereads_a_pull_request(loop, reads) for loop in loops)
-        or sleeps_before_a_read(effects, loops, reads)
+    hand_built = any(effect.hand_built_wait for _, effect in effects) or any(
+        is_inside(read, loop) for loop in wait_loops for read in reads
     )
-    waits = any(effect.waits for _, effect in effects) or any(
-        loop.type == "while_statement" and not iterates_over_lines(loop) for loop in loops
+    rereads = (
+        len(reads) > 1
+        or any(effect.rereads_pull_request for _, effect in effects)
+        or any(is_inside(read, loop) for loop in loops for read in reads)
     )
+    waits = any(effect.waits for _, effect in effects) or bool(wait_loops)
     watches = any(effect.watches_checks for _, effect in effects)
     unpinned = next((effect.unpinned_merge for _, effect in effects if effect.unpinned_merge), "")
-    return Finding(waits, bool(reads), watches, hand_built, unpinned)
+    return Finding(waits, bool(reads), watches, hand_built, unpinned, rereads_pull_request=rereads)
 
 
 def watch_command() -> str:
@@ -432,7 +356,7 @@ def refusal(found: Finding) -> str | None:
     if found.watches_checks:
         return f"Refused: gh pr checks --watch can report the old head's checks right after a push. {fix}"
     if found.hand_built_wait:
-        why = "it reads the pull request again in a loop, or after sleeping"
+        why = "it reads the pull request again in a while or until loop"
         return f"Refused: this command waits for a pull request by hand: {why}. {fix}"
     return None
 
@@ -460,6 +384,8 @@ def record(command: str, found: Finding, *, refused: bool) -> None:
         "waits": found.waits,
         "reads_pull_request": found.reads_pull_request,
         "watches_checks": found.watches_checks,
+        "hand_built_wait": found.hand_built_wait,
+        "rereads_pull_request": found.rereads_pull_request,
         "command": command,
     }
     try:

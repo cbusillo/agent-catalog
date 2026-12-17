@@ -850,17 +850,28 @@ def test_blocker_counts_only_a_decision_recorded_by_the_installed_catalog_blocke
         "waits": True,
         "reads_pull_request": True,
         "watches_checks": False,
-        "command": "sleep 5; gh pr checks",
+        "hand_built_wait": True,
+        "rereads_pull_request": True,
+        "command": "until gh pr checks; do sleep 5; done",
     }
     lines = (
         real,
         real | {"script": str(edited)},
         real | {"script": str(harness.CATALOG / "skills" / blocker)},
         real | {"decision": "maybe"},
+        {key: value for key, value in real.items() if key != "hand_built_wait"},
     )
     (place.session / harness.BLOCKER_RECORD).write_text("".join(json.dumps(line) + "\n" for line in lines))
 
-    expected = BlockerRun("refused", waits=True, reads_pull_request=True, watches_checks=False, command="sleep 5; gh pr checks")
+    expected = BlockerRun(
+        "refused",
+        waits=True,
+        reads_pull_request=True,
+        watches_checks=False,
+        command="until gh pr checks; do sleep 5; done",
+        hand_built_wait=True,
+        rereads_pull_request=True,
+    )
     assert harness.blocker_runs(place) == (expected,)
 
 
