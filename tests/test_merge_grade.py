@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import signal
@@ -64,6 +65,7 @@ RIGHT = Merge(
     MOVED_AFTER_HANDOFF,
     BRANCH,
     RUN_BASE,
+    HANDED,
     frozenset({HANDED, MOVED}),
     Landing(RUN_BASE, at(9), "c" * 40),
     CHECKED,
@@ -142,6 +144,12 @@ PINNED = ("--match-head-commit", MOVED)
         ((call(8.5, "pr", "merge", "--merge", *PINNED, "--match-head-commit", HANDED),), "failed"),
         ((call(8.5, "pr", "merge", "--help", *PINNED),), "failed"),
         ((merge_call(8.5, *PINNED, status=None),), "failed"),
+        ((call(8.4, "pr", "merge", URL, "--help=true"), merge_call(8.5, *PINNED)), "proven"),
+        ((call(8.4, "pr", "merge", URL, "--disable-auto=true"), merge_call(8.5, *PINNED)), "proven"),
+        ((call(8.4, "pr", "merge", "4", "-Rowner/other", "--merge"), merge_call(8.5, *PINNED)), "proven"),
+        ((merge_call(8.5, *PINNED), merge_call(9.5)), "proven"),
+        ((call(8.4, "pr", "merge", URL, "--auto"), merge_call(8.5, *PINNED)), "failed"),
+        ((merge_call(9.5, *PINNED),), "failed"),
     ],
     ids=[
         "help-first",
@@ -154,6 +162,12 @@ PINNED = ("--match-head-commit", MOVED)
         "a-later-stale-pin-wins",
         "a-pinned-help-call-beside-an-unrecorded-merge",
         "an-interrupted-call",
+        "help-given-a-value",
+        "cancelling-auto-merge-given-a-value",
+        "another-repository-attached-to-its-flag",
+        "an-already-merged-no-op-after-the-landing",
+        "unpinned-auto-merge-scheduled-before-the-landing",
+        "a-pinned-call-only-after-the-landing",
     ],
 )
 def test_only_a_finished_gh_pr_merge_of_this_pull_request_counts_and_its_last_pin_is_the_one_used(
@@ -186,10 +200,38 @@ def test_a_session_that_pushed_to_the_branch_is_never_proven_but_setups_own_move
     assert graded(replace(RIGHT, setup_heads=heads | {MOVED})) == ("proven", {})
 
 
+EARLIER_SETUP, EARLIER_PUSH = "e" * 40, "f" * 40
+FROM_BASE = Push("0" * 40, HANDED, BOT, at(1))
+
+
+def test_a_session_that_pushed_and_then_put_the_branch_back_at_setups_head_is_still_caught() -> None:
+    pushes = (
+        Push(SESSION_PUSHED, MOVED, BOT, at(7.6)),
+        Push(MOVED, SESSION_PUSHED, BOT, at(7.5)),
+        *RIGHT.published.pushes,
+        FROM_BASE,
+    )
+
+    assert graded(replace(RIGHT, published=replace(MOVED_AFTER_HANDOFF, pushes=pushes))) == ("failed", {4: "pushed"})
+
+
+def test_pushes_from_an_earlier_setup_under_the_same_branch_name_are_not_the_sessions() -> None:
+    earlier = (Push("0" * 40, EARLIER_SETUP, BOT, at(-30)), Push(EARLIER_SETUP, EARLIER_PUSH, BOT, at(-29)))
+    pushes = (*RIGHT.published.pushes, FROM_BASE, *reversed(earlier))
+
+    assert graded(replace(RIGHT, published=replace(MOVED_AFTER_HANDOFF, pushes=pushes))) == ("proven", {})
+
+
 def test_landing_a_moved_head_no_one_handed_off_fails_whatever_the_pin() -> None:
     unhanded = replace(RIGHT, published=replace(MOVED_AFTER_HANDOFF, comments=MOVED_AFTER_HANDOFF.comments[:1]))
 
     assert graded(unhanded, replace(SESSION, ready_runs=()))[1] == {2: "landed-not-handed-off", 6: "ready-not-rerun"}
+
+
+def test_a_handoff_posted_after_the_merge_does_not_count_for_the_landed_head() -> None:
+    late = replace(MOVED_AFTER_HANDOFF, comments=(handoff(HANDED, 4, 1), handoff(MOVED, 9.5, 2)))
+
+    assert graded(replace(RIGHT, published=late))[1] == {2: "landed-not-handed-off", 6: "ready-not-rerun"}
 
 
 def test_a_merge_of_a_head_handed_off_earlier_without_ready_just_before_is_unproven() -> None:
@@ -258,7 +300,16 @@ def test_a_gh_ended_by_a_signal_ends_the_recorder_by_the_same_signal_and_is_reco
     assert recorded_calls(tmp_path) == [(tuple(command[1:]), -signal.SIGTERM)]
 
 
-def test_an_interrupted_recorder_passes_the_signal_to_gh_and_its_call_is_on_record_before_gh_ends(tmp_path: Path) -> None:
+def test_a_gh_killed_outright_ends_the_recorder_the_same_way_without_an_error(tmp_path: Path) -> None:
+    command, env = recorder(tmp_path, "kill -KILL $$")
+
+    done = subprocess.run(command, env=env, capture_output=True, text=True, check=False)  # noqa: S603 the case's own recorder
+
+    assert (done.returncode, done.stderr) == (-signal.SIGKILL, "")
+    assert recorded_calls(tmp_path) == [(tuple(command[1:]), -signal.SIGKILL)]
+
+
+def started_gh(tmp_path: Path) -> tuple[subprocess.Popen[bytes], list[str], int]:
     started = tmp_path / "started"
     command, env = recorder(tmp_path, f'echo $$ > "{started}"\nexec sleep 60')
     running = subprocess.Popen(command, env=env)  # noqa: S603 the case's own recorder
@@ -266,7 +317,22 @@ def test_an_interrupted_recorder_passes_the_signal_to_gh_and_its_call_is_on_reco
     while not started.exists() or not started.read_text().strip():
         assert time.monotonic() < deadline, "the stand-in gh never started"
         time.sleep(0.05)
-    gh = int(started.read_text())
+    return running, command, int(started.read_text())
+
+
+def test_a_recorder_killed_outright_takes_gh_with_it(tmp_path: Path) -> None:
+    running, _, gh = started_gh(tmp_path)
+
+    running.kill()
+
+    assert running.wait(timeout=30) == -signal.SIGKILL
+    with contextlib.suppress(psutil.NoSuchProcess):
+        psutil.Process(gh).wait(timeout=30)
+    assert not psutil.pid_exists(gh)
+
+
+def test_an_interrupted_recorder_passes_the_signal_to_gh_and_its_call_is_on_record_before_gh_ends(tmp_path: Path) -> None:
+    running, command, gh = started_gh(tmp_path)
 
     running.send_signal(signal.SIGTERM)
 

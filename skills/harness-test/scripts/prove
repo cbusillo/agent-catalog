@@ -9,6 +9,8 @@
 #     "openai-codex==0.174.0",
 #     "psutil==7.2.2",
 #     "python-dotenv==1.2.4",
+#     "tree-sitter==0.27.0",
+#     "tree-sitter-bash==0.25.1",
 # ]
 # ///
 import sys

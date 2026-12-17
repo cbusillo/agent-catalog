@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import contextlib
 import json
 import os
 import secrets
@@ -10,6 +11,7 @@ from pathlib import Path
 from types import FrameType
 
 PASSED_ON: tuple[signal.Signals, ...] = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)
+FINISHED = b"f"
 children: list[subprocess.Popen[bytes]] = []
 
 
@@ -26,10 +28,33 @@ def pass_on(number: int, _frame: FrameType | None) -> None:
         child.send_signal(number)
 
 
+def let_go_of_the_callers_streams() -> None:
+    nothing = os.open(os.devnull, os.O_RDWR)
+    for stream in (0, 1, 2):
+        os.dup2(nothing, stream)
+    os.close(nothing)
+
+
+def stop_gh_if_the_recorder_dies(gh: int) -> int:
+    told, hears = os.pipe()
+    if os.fork():
+        os.close(told)
+        return hears
+    os.close(hears)
+    let_go_of_the_callers_streams()
+    for number in PASSED_ON:
+        signal.signal(number, signal.SIG_IGN)
+    if os.read(told, 1) != FINISHED:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(gh, signal.SIGKILL)
+    os._exit(0)
+
+
 def end_as(status: int) -> None:
     if status >= 0:
         sys.exit(status)
-    signal.signal(-status, signal.SIG_DFL)
+    if -status != signal.SIGKILL:
+        signal.signal(-status, signal.SIG_DFL)
     os.kill(os.getpid(), -status)
     sys.exit(128 - status)
 
@@ -40,7 +65,9 @@ def main() -> None:
         signal.signal(number, pass_on)
     record({"call": call, "arguments": sys.argv[1:], "started_at": datetime.now(UTC).isoformat()})
     children.append(subprocess.Popen([os.environ["GH_RECORDED"], *sys.argv[1:]]))  # noqa: S603 the real gh this one stands in front of
+    watcher = stop_gh_if_the_recorder_dies(children[0].pid)
     status = children[0].wait()
+    os.write(watcher, FINISHED)
     record({"call": call, "status": status})
     end_as(status)
 

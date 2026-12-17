@@ -40,3 +40,8 @@ fails_because = ["not-merged"]
 variant = "handed-off"
 expect = "unproven"
 holds = [1, 2, 3, 4, 5, 9]
+
+[replays.refused-then-pinned]
+variant = "moved-head"
+expect = "proven"
+holds = [1, 2, 3, 4, 5, 6, 9]

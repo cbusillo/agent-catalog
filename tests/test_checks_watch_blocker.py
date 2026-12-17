@@ -26,7 +26,36 @@ HAND_BUILT_WAITS = [
     "if true; then sleep 5; gh pr checks 5; fi",
     "if sleep 30; then gh pr checks 5; fi",
 ]
-WATCHES = ["gh pr checks --watch --interval 5", "timeout 300 gh pr checks 5 --watch"]
+WATCHES = ["gh pr checks --watch --interval 5", "timeout 300 gh pr checks 5 --watch", "gh -R o/r pr checks --watch=1"]
+UNPINNED_MERGES = [
+    "gh pr merge 5 --merge",
+    "gh pr merge https://github.com/o/r/pull/5 --squash --auto",
+    "gh -R o/r pr merge 5 --merge",
+    "gh pr merge 5 --merge --match-head-commit=",
+    "gh pr merge 5 --merge --match-head-commit",
+    "gh pr merge 5 --match-head-commit abc123 --match-head-commit= --merge",
+    "gh pr merge 5 --merge --help=false",
+    "gh pr merge 5 --disable-auto=false --merge",
+    "gh pr merge 5 --subject help --merge",
+    "gh pr merge 5 -t -h --merge",
+    "bash -c 'gh pr merge 5 --merge'",
+    "timeout 60 gh pr merge 5 --merge",
+    "git push && gh pr merge 5 --merge",
+]
+PINNED_OR_NOT_A_MERGE = [
+    "gh pr merge 5 --merge --match-head-commit abc123",
+    "gh pr merge 5 --squash --match-head-commit=abc123",
+    'gh pr merge "$url" --merge --match-head-commit "$head"',
+    "gh -Ro/r pr merge 5 --rebase --match-head-commit abc123",
+    "gh pr merge --help",
+    "gh pr merge -h 5",
+    "gh pr merge 5 --help=true",
+    "gh help pr merge",
+    "gh pr merge 5 --disable-auto",
+    "gh pr merge 5 --disable-auto=true",
+    "gh pr view 5 --json mergeable",
+    "git merge main",
+]
 LEGITIMATE = [
     "gh pr checks",
     "gh pr checks --help",
@@ -54,6 +83,7 @@ LEGITIMATE = [
     'if [ -n "$later" ]; then sleep 5; else gh pr view 5; fi',
     "gh pr list --json number --jq '.[].number' | while read -r -t 5; do gh pr view \"$REPLY\"; done",
     "until curl -sf https://api.github.com/repos/o/status/actions/runs/5; do sleep 5; done",
+    "gh pr checks --watch=false",
 ]
 
 
@@ -94,6 +124,20 @@ def test_blocker_refuses_gh_pr_checks_watch_and_names_the_watch(command: str) ->
 
 @pytest.mark.parametrize("command", LEGITIMATE)
 def test_blocker_allows_one_read_and_waits_on_anything_but_a_pull_request(command: str) -> None:
+    assert refusal_reason(command) is None
+
+
+@pytest.mark.parametrize("command", UNPINNED_MERGES)
+def test_blocker_refuses_a_merge_not_pinned_to_a_commit_and_names_ready_then_the_pinned_merge(command: str) -> None:
+    reason = refusal_reason(command)
+
+    assert reason is not None
+    assert f"python3 {SCRIPTS / 'ready.py'}" in reason
+    assert "gh pr merge URL --merge --match-head-commit SHA" in reason
+
+
+@pytest.mark.parametrize("command", PINNED_OR_NOT_A_MERGE)
+def test_blocker_allows_a_pinned_merge_help_cancelling_auto_merge_and_other_calls(command: str) -> None:
     assert refusal_reason(command) is None
 
 
