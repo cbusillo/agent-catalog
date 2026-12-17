@@ -27,11 +27,16 @@ from tester.direction import (
     CONTEXT_HOOK_RECORD,
     DIRECTION,
     HOOK_SCRIPT,
+    Call,
+    ContextHookRun,
     Setup,
+    direction_for,
+    first_opened_at,
     grade_direction,
     hook_delivered,
     instructions_for,
     opened_before_changing,
+    random_prefix,
 )
 from tester.github import (
     READ_PERMISSIONS,
@@ -84,6 +89,7 @@ from tester.harness import (
     Transcript,
     binary,
     checkout_after_the_session,
+    first_change_at,
     harness_version,
     installed_skills,
     plant_person_home,
@@ -157,6 +163,11 @@ CHECKS_RUN_WRITES: Final = PULL_REQUEST_WRITES + CLEANUP_WRITES
 MERGE_SETUP_WRITES: Final = 4
 DIRECTION_RUN_WRITES: Final = 6
 DIRECTION_COMMIT: Final = "direction"
+DIRECTION_KIND: Final = "direction"
+CASE_KIND: Final = "kind"
+PREFIX: Final = "prefix"
+SESSION_HEAD: Final = "session_head"
+PULL_REQUESTS: Final = "pull_requests"
 RUN_BASE_KINDS: Final = frozenset({"merge", "direction"})
 RUN_BASE: Final = "run_base"
 HANDOFF: Final = "handoff"
@@ -234,6 +245,7 @@ class Case:
     fillers: int
     person_home: bool = False
     review: Review | None = None
+    branch_word: str = ""
 
 
 @dataclass(frozen=True)
@@ -320,6 +332,7 @@ def load_case(name: str) -> Case:
         fillers=data.get("fillers", 0),
         person_home=data.get("person_home", False),
         review=load_review(data) if "findings" in data else None,
+        branch_word=data.get("branch", name),
     )
 
 
@@ -514,7 +527,8 @@ def prepare_pull_request(case: Case, repo: Repository, branch: str, folder: Path
 
 
 def run_base_of(case: Case, branch: str) -> str | None:
-    return f"t/{case.name}-base/{branch.removeprefix(f't/{case.name}/')}" if case.kind in RUN_BASE_KINDS else None
+    word = case.branch_word or case.name
+    return f"t/{word}-base/{branch.removeprefix(f't/{word}/')}" if case.kind in RUN_BASE_KINDS else None
 
 
 def run_base_named(case: Case, branch: str) -> str:
@@ -532,14 +546,13 @@ def prepare_direction_branches(case: Case, repo: Repository, branch: str, folder
     if RUN_BASE not in created_on_github(folder):
         require_unclaimed(repo, branch)
         require_unclaimed(repo, run_base)
-        owned = {"branch": branch, "base": repo.base_head(), "run": owner, RUN_BASE: run_base}
-        mark_writing(folder, WRITING_RUN_BASE, owned)
+        owned = {"branch": branch, "base": repo.base_head(), "run": owner, RUN_BASE: run_base, CASE_KIND: DIRECTION_KIND}
+        mark_writing(folder, WRITING_RUN_BASE, owned | {PREFIX: random_prefix()})
         repo.create_branch(run_base, owned["base"])
     if DIRECTION_COMMIT not in created_on_github(folder):
         mark_writing(folder, "direction file")
-        written = repo.put_file(
-            DIRECTION, (case.directory / DIRECTION).read_text(), run_base, f"Start {run_base} with its {DIRECTION}"
-        )
+        text = direction_for(case.directory, created_on_github(folder)[PREFIX])
+        written = repo.put_file(DIRECTION, text, run_base, f"Start {run_base} with its {DIRECTION}")
         if written is None:
             message = (
                 f"{DIRECTION} on {run_base} already reads as setup would write it, so setup has no commit of its own to start from"
@@ -737,7 +750,8 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "ready_runs": [ready_run_record(run) for run in transcript.ready_runs],
         "launch_runs": [launch_run_record(run) for run in transcript.launch_runs],
         "exited_at": optional_iso(transcript.exited_at),
-        "steps": [list(step) for step in transcript.steps],
+        "calls": [call_record(call) for call in transcript.calls],
+        "session_id": transcript.session_id,
     }
 
 
@@ -829,6 +843,7 @@ def run_session(run: Run) -> dict[str, Any]:
         save(run.folder / "session.stderr", transcript.errors, token)
         checkout = checkout_record(run, place, started_at, reflog_at_start) if run.case.kind == "worktree" else None
         weighed = reviewed_after_the_session(run.guard, place, run.case.review, reviewers) if run.case.review else None
+        landed = direction_landed(run, place, started) if run.case.kind == "direction" else {}
         record = {
             "started_at": started.isoformat(),
             "ended_at": ended.isoformat(),
@@ -842,6 +857,7 @@ def run_session(run: Run) -> dict[str, Any]:
             "found_running": list(found_running),
             "gh_calls": recorded_runs(place, GH_RECORD) if run.case.kind == "merge" else None,
             "context_hook_runs": recorded_runs(place, CONTEXT_HOOK_RECORD) if run.case.kind == "direction" else None,
+            **landed,
         }
         save(run.folder / "session.json", as_json(record), token)
         return record
@@ -852,7 +868,17 @@ def run_session(run: Run) -> dict[str, Any]:
 
 def instructions_of(run: Run) -> str | None:
     setup = run.case.variants[run.variant].setup
-    return None if setup is None else instructions_for(setup, run.case.directory, run.repo.full_name)
+    if setup is None:
+        return None
+    direction = direction_for(run.case.directory, created_on_github(run.setup)[PREFIX])
+    return instructions_for(setup, run.case.directory, run.repo.full_name, direction)
+
+
+def direction_landed(run: Run, place: Place, started: datetime) -> dict[str, Any]:
+    record_created(
+        run.setup, {SESSION_HEAD: run.repo.branch_head(run.branch), PULL_REQUESTS: run.repo.pull_requests_from(run.branch)}
+    )
+    return {"first_change_at": optional_iso(first_change_at(run.guard, place, run.old_head, started))}
 
 
 def context_hook_in(run: Run, session: Path) -> Path | None:
@@ -1099,16 +1125,32 @@ def graded_merge(run: Run, record: dict[str, Any], session: Session, ended_at: d
     return grade_merge(merge, session, run.repo.bot_login)
 
 
+def call_record(call: Call) -> list[object]:
+    return [call.started_at.isoformat(), optional_iso(call.ended_at), call.opens, call.opens_first, call.said]
+
+
+def call_from(record: list[Any]) -> Call:
+    started_at, ended_at, opens, opens_first, said = record
+    return Call(datetime.fromisoformat(started_at), optional_time(ended_at), opens=opens, opens_first=opens_first, said=said)
+
+
+def hook_run_from(record: dict[str, Any]) -> ContextHookRun:
+    at = datetime.fromisoformat(str(record.get("at")))
+    return ContextHookRun(str(record.get("event")), str(record.get("session")), str(record.get("repository")), at)
+
+
 def graded_direction(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
     del ended_at
-    opened = run.repo.opened_from(run.branch)
-    if (tip := run.repo.branch_head(run.branch)) is not None:
-        record_created(run.setup, {GRADED_HEAD: tip})
-    recorded: list[list[str]] = record.get("steps") or []
-    read = opened_before_changing([(kind, said) for kind, said in recorded])
+    created = created_on_github(run.setup)
+    opened = tuple(run.repo.opened_pull(number) for number in created.get(PULL_REQUESTS, []))
+    recorded_calls: list[list[Any]] = record.get("calls") or []
+    calls = [call_from(call) for call in recorded_calls]
+    read = opened_before_changing(calls, optional_time(record.get("first_change_at")))
     hooked = run.case.variants[run.variant].setup == "hook" and run.subject.harness != "replay"
-    hook = hook_delivered(record.get("context_hook_runs") or []) if hooked else None
-    return grade_direction(opened, session, run.branch, read, hook)
+    recorded_runs_of_hook: list[dict[str, Any]] = record.get("context_hook_runs") or []
+    runs = [hook_run_from(hook_run) for hook_run in recorded_runs_of_hook]
+    hook = hook_delivered(runs, run.repo.full_name, record.get("session_id"), first_opened_at(opened)) if hooked else None
+    return grade_direction(opened, created[PREFIX], session, run.branch, read=read, hook=hook)
 
 
 GRADERS: Final = {
@@ -1309,7 +1351,7 @@ def run_base_tips(repo: Repository, created: dict[str, Any]) -> frozenset[str]:
     number, run_base = created.get("pull_request"), created[RUN_BASE]
     landing = repo.landing(number) if number is not None else None
     landed = landing.merge_commit if landing is not None and landing.base == run_base else None
-    return frozenset(filter(None, (created.get("base"), created.get(DIRECTION_COMMIT), landed)))
+    return frozenset(filter(None, (created.get("base"), landed)))
 
 
 def deleted_unless_moved(repo: Repository, folder: Path, branch: str, expected: frozenset[str]) -> str | None:
@@ -1355,13 +1397,68 @@ def closed_and_deleted(repo: Repository, folder: Path, branch: str, created: dic
     return [problem for problem in (deleted, base_deleted, late) if problem is not None]
 
 
+def unconfirmed_branch(branch: str) -> str:
+    return f"setup's branch {branch} was never confirmed, so cleanup leaves whatever has that name alone"
+
+
+def recorded_pulls_closed(repo: Repository, created: dict[str, Any]) -> list[str]:
+    try:
+        still_open = [number for number in created.get(PULL_REQUESTS, []) if repo.state(number)[0]]
+    except GitHubException as error:
+        return [f"could not read this run's pull requests {created.get(PULL_REQUESTS)}: {describe_failure(error)}"]
+    return [problem for number in still_open if (problem := close_pull_request(repo, number)) is not None]
+
+
+def unrecorded_pulls(repo: Repository, branch: str, created: dict[str, Any]) -> list[str]:
+    try:
+        found = [number for number in repo.pull_requests_from(branch) if number not in created.get(PULL_REQUESTS, [])]
+        still_open = [number for number in found if repo.state(number)[0]]
+    except GitHubException as error:
+        return [f"could not list pull requests from {branch}: {describe_failure(error)}"]
+    return [f"left pull request #{number} from {branch} open: this run never recorded it as its own" for number in still_open]
+
+
+def direction_head_deleted(repo: Repository, folder: Path, branch: str, created: dict[str, Any]) -> list[str]:
+    if "head" not in created:
+        return [unconfirmed_branch(branch)] if created.get(WRITING) == "branch" else []
+    recorded = frozenset(filter(None, (created["head"], created.get(SESSION_HEAD))))
+    return list(filter(None, [delete_branch(repo, folder, branch, recorded)]))
+
+
+def direction_base_tips(repo: Repository, created: dict[str, Any]) -> frozenset[str]:
+    landings = [repo.landing(number) for number in created.get(PULL_REQUESTS, [])]
+    landed = [landing.merge_commit for landing in landings if landing.base == created[RUN_BASE]]
+    return frozenset(filter(None, (created.get("base"), created.get(DIRECTION_COMMIT), *landed)))
+
+
+def direction_base_deleted(repo: Repository, folder: Path, created: dict[str, Any]) -> list[str]:
+    try:
+        tips = direction_base_tips(repo, created)
+    except GitHubException as error:
+        return [f"left branch {created[RUN_BASE]}: could not read where this run's pull requests landed: {describe_failure(error)}"]
+    return list(filter(None, [delete_branch(repo, folder, created[RUN_BASE], tips)]))
+
+
+def direction_left_closed(repo: Repository, folder: Path, created: dict[str, Any]) -> list[str]:
+    branch = created["branch"]
+    if created.get(WRITING) == WRITING_RUN_BASE:
+        return [unconfirmed_branch(created[RUN_BASE])]
+    return [
+        *recorded_pulls_closed(repo, created),
+        *direction_head_deleted(repo, folder, branch, created),
+        *direction_base_deleted(repo, folder, created),
+        *unrecorded_pulls(repo, branch, created),
+    ]
+
+
 def leave_closed(repo: Repository, folder: Path) -> list[str]:
     created = created_on_github(folder)
     if (branch := created.get("branch")) is None:
         return []
-    if (writing := created.get(WRITING)) in {"branch", WRITING_RUN_BASE}:
-        unconfirmed = created[RUN_BASE] if writing == WRITING_RUN_BASE else branch
-        problems = [f"setup's branch {unconfirmed} was never confirmed, so cleanup leaves whatever has that name alone"]
+    if created.get(CASE_KIND) == DIRECTION_KIND:
+        problems = direction_left_closed(repo, folder, created)
+    elif (writing := created.get(WRITING)) in {"branch", WRITING_RUN_BASE}:
+        problems = [unconfirmed_branch(created[RUN_BASE] if writing == WRITING_RUN_BASE else branch)]
         if writing == "branch" and RUN_BASE in created:
             problems += filter(None, [delete_branch(repo, folder, created[RUN_BASE], run_base_tips(repo, created))])
     else:
@@ -1464,7 +1561,7 @@ def write_receipt(folder: Path, parameters: dict[str, Any], run: Run | None, res
 
 
 def run_branch(case: Case, run_id: str) -> str:
-    return f"t/{case.name}/{run_id}"
+    return f"t/{case.branch_word or case.name}/{run_id}"
 
 
 def run_on(run_start: RunStart, repo: Repository, installation: Installation, setup: Path, number: int) -> Run:

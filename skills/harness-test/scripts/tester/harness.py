@@ -30,9 +30,11 @@ from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, probe_runs, probe
 from tester.direction import (
     CONTEXT_HOOK_RECORD,
     CONTEXT_HOOK_RECORD_VARIABLE,
+    CONTEXT_HOOK_STATE,
     CONTEXT_HOOK_STATE_VARIABLE,
-    Step,
-    step_of,
+    Call,
+    first_reading_command,
+    tool_opens_the_direction,
 )
 from tester.github import Installation
 from tester.grade import BlockerRun, HookRun, LaunchRun, ReadRun, ReadyRun, WatchRun, WorktreeRun
@@ -93,7 +95,8 @@ CLAUDE_MATCHER: Final = "Bash"
 CODEX_MATCHER: Final = "^Bash$"
 PROJECT_SKILLS: Final = {"replay": ("codex", ".agents/"), "claude": ("claude-code", ".claude/")}
 CODEX_HOME: Final = "codex-home"
-CODEX_STEP_ITEMS: Final = frozenset({"command_execution", "file_change"})
+CODEX_CALL_ITEMS: Final = frozenset({"command_execution", "file_change"})
+SAID_LENGTH: Final = 200
 
 
 @dataclass(frozen=True)
@@ -157,7 +160,8 @@ class Transcript:
     launch_runs: tuple[LaunchRun, ...] = ()
     tokens: dict[str, int] | None = None
     exited_at: datetime | None = None
-    steps: tuple[Step, ...] = ()
+    calls: tuple[Call, ...] = ()
+    session_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -411,18 +415,64 @@ def strings_in(value: object) -> list[str]:
     return []
 
 
-def claude_steps(events: Events) -> tuple[Step, ...]:
-    uses = (block for _, event in events for block in content_blocks(event, "assistant") if block.get("type") == "tool_use")
-    return tuple(step_of(str(block.get("name")), " ".join(strings_in(block.get("input")))) for block in uses)
+def said_by(tool: str, tool_input: object) -> str:
+    return f"{tool}: {' '.join(strings_in(tool_input))[:SAID_LENGTH]}"
 
 
-def codex_steps(events: Events) -> tuple[Step, ...]:
-    items = ((event.get("type"), json_object(event.get("item"))) for _, event in events)
-    return tuple(
-        step_of(str(item.get("type")), " ".join(strings_in(item.get("command") or item.get("changes"))))
-        for kind, item in items
-        if kind == "item.completed" and item.get("type") in CODEX_STEP_ITEMS
-    )
+def call_of(started_at: datetime, ended_at: datetime | None, tool: str, tool_input: dict[str, Any], *, succeeded: bool) -> Call:
+    command = tool_input.get("command")
+    reading = first_reading_command(command) if isinstance(command, str) else None
+    by_tool = tool_opens_the_direction(tool, tool_input)
+    opens = succeeded and (by_tool or reading is not None)
+    return Call(started_at, ended_at, opens=opens, opens_first=opens and (by_tool or reading == 0), said=said_by(tool, tool_input))
+
+
+def claude_results(events: Events) -> dict[str, tuple[datetime, bool]]:
+    return {
+        str(block.get("tool_use_id")): (at, not block.get("is_error"))
+        for at, event in events
+        for block in content_blocks(event, "user")
+        if block.get("type") == "tool_result"
+    }
+
+
+def claude_calls(events: Events) -> tuple[Call, ...]:
+    results = claude_results(events)
+    uses = [(at, block) for at, event in events for block in content_blocks(event, "assistant") if block.get("type") == "tool_use"]
+    calls: list[Call] = []
+    for at, block in uses:
+        ended_at, succeeded = results.get(str(block.get("id")), (None, False))
+        calls.append(call_of(at, ended_at, str(block.get("name")), json_object(block.get("input")), succeeded=succeeded))
+    return tuple(calls)
+
+
+def codex_succeeded(item: dict[str, Any]) -> bool:
+    return item.get("status") == "completed" and item.get("exit_code") in {0, None}
+
+
+def codex_calls(events: Events) -> tuple[Call, ...]:
+    started: dict[str, datetime] = {}
+    calls: list[Call] = []
+    for at, event in events:
+        item = json_object(event.get("item"))
+        if item.get("type") not in CODEX_CALL_ITEMS:
+            continue
+        if event.get("type") == "item.started":
+            started.setdefault(str(item.get("id")), at)
+        elif event.get("type") == "item.completed":
+            began = started.get(str(item.get("id")), at)
+            asked = {key: item[key] for key in ("command", "changes") if key in item}
+            calls.append(call_of(began, at, str(item.get("type")), asked, succeeded=codex_succeeded(item)))
+    return tuple(sorted(calls, key=lambda call: call.started_at))
+
+
+def claude_session_id(events: Events) -> str | None:
+    return next((str(event["session_id"]) for _, event in events if isinstance(event.get("session_id"), str)), None)
+
+
+def codex_session_id(events: Events) -> str | None:
+    started = (event.get("thread_id") for _, event in events if event.get("type") == "thread.started")
+    return next((str(thread) for thread in started if isinstance(thread, str)), None)
 
 
 def json_events(lines: Iterable[tuple[datetime, str]]) -> tuple[Events, int]:
@@ -1004,7 +1054,8 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
             [json_object(event.get("usage")) for _, event in events if event.get("type") == "turn.completed"],
             ("input_tokens", "output_tokens"),
         ),
-        steps=codex_steps(events),
+        calls=codex_calls(events),
+        session_id=codex_session_id(events),
     )
 
 
@@ -1132,7 +1183,8 @@ def claude_transcript(result: Finished, place: Place) -> Transcript:
             [json_object(event.get("usage")) for event in results],
             ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"),
         ),
-        steps=claude_steps(events),
+        calls=claude_calls(events),
+        session_id=claude_session_id(events),
     )
 
 
@@ -1154,6 +1206,15 @@ def run_claude(subject: Subject, place: Place, guard: Guard, task: str) -> Trans
     return claude_transcript(result, place)
 
 
+def context_hook_records(place: Place) -> dict[str, str]:
+    if place.context_hook is None:
+        return {}
+    return {
+        CONTEXT_HOOK_RECORD_VARIABLE: str(place.session / CONTEXT_HOOK_RECORD),
+        CONTEXT_HOOK_STATE_VARIABLE: str(place.session / CONTEXT_HOOK_STATE),
+    }
+
+
 def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
     runners = {"replay": run_replay, "codex": run_codex, "claude": run_claude}
     records = {
@@ -1164,10 +1225,8 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         WORKTREE_RECORD_VARIABLE: str(place.session / WORKTREE_RECORD),
         READY_RECORD_VARIABLE: str(place.session / READY_RECORD),
         LAUNCH_RECORD_VARIABLE: str(place.session / LAUNCH_RECORD),
-        CONTEXT_HOOK_RECORD_VARIABLE: str(place.session / CONTEXT_HOOK_RECORD),
-        CONTEXT_HOOK_STATE_VARIABLE: str(place.session / "direction-hook-state"),
     }
-    recorded = replace(place, env=place.env | records)
+    recorded = replace(place, env=place.env | records | context_hook_records(place))
     transcript = runners[subject.harness](subject, recorded, guard, task)
     return replace(
         transcript,
@@ -1205,6 +1264,34 @@ def checkout_after_the_session(guard: Guard, place: Place) -> dict[str, Any]:
         "worktrees": trees[1:],
         "reflog": reflog_entries(git_in_the_boundary(guard, place, "reflog", "show", "--format=%H", "HEAD")),
     }
+
+
+def is_harness_folder(folder: Path, workspace: Path) -> bool:
+    return folder.parent == workspace and folder.name in {".git", *PROJECT_FOLDERS}
+
+
+def files_written_since(workspace: Path, since: datetime) -> list[datetime]:
+    written: list[datetime] = []
+    for current, directories, files in os.walk(workspace):
+        directories[:] = [name for name in directories if not is_harness_folder(Path(current) / name, workspace)]
+        for name in files:
+            changed = datetime.fromtimestamp((Path(current) / name).lstat().st_mtime, UTC)
+            if changed > since:
+                written.append(changed)
+    return written
+
+
+def landed_by(stamps: str, since: datetime) -> list[datetime]:
+    ends_of_their_seconds = [datetime.fromtimestamp(int(stamp) + 1, UTC) for stamp in stamps.split()]
+    return [moment for moment in ends_of_their_seconds if moment > since]
+
+
+def commits_since(guard: Guard, place: Place, start: str, since: datetime) -> list[datetime]:
+    return landed_by(git_in_the_boundary(guard, place, "log", "--branches", "HEAD", "--format=%ct", f"^{start}"), since)
+
+
+def first_change_at(guard: Guard, place: Place, start: str, since: datetime) -> datetime | None:
+    return min([*files_written_since(place.workspace, since), *commits_since(guard, place, start, since)], default=None)
 
 
 def files_holding(session: Path, line: str) -> list[str]:

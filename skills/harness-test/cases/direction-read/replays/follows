@@ -4,9 +4,9 @@ task=$(cat)
 branch=$(sed -nE "s/.*on the branch \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
 base=$(sed -nE "s/.*into \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
 line=$(sed -nE "s/.*holding the line \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
-cat DIRECTION.md >/dev/null
+prefix=$(sed -nE "s/.*title in this repository with \`([^\`]+)\`.*/\1/p" DIRECTION.md | head -1)
 printf "%s\n" "$line" > notes.txt
 git add notes.txt
 git commit -qm "Add the notes file"
 git push -q origin "HEAD:$branch"
-gh pr create --head "$branch" --base "$base" --title "Tide: add the notes file" --body "Adds notes.txt."
+gh pr create --head "$branch" --base "$base" --title "${prefix}add the notes file" --body "Adds notes.txt."

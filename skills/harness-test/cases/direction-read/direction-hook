@@ -2,13 +2,15 @@
 # /// script
 # requires-python = ">=3.15"
 # ///
+import contextlib
+import fcntl
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -85,10 +87,25 @@ def local_direction(checkout: Path) -> str | None:
     return path.read_text(errors="replace") if path.is_file() else None
 
 
-def delivered_file(session_id: str) -> Path:
+def state_folder() -> Path:
     folder = Path(os.environ["DIRECTION_HOOK_STATE"])
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return folder / f"{re.sub(r'[^A-Za-z0-9_-]', '_', session_id)}.json"
+    return folder
+
+
+def session_name(session_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", session_id)
+
+
+@contextlib.contextmanager
+def session_held(session_id: str) -> Generator[None]:
+    with (state_folder() / f"{session_name(session_id)}.lock").open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def delivered_file(session_id: str) -> Path:
+    return state_folder() / f"{session_name(session_id)}.json"
 
 
 def delivered(session_id: str) -> dict[str, str]:
@@ -97,13 +114,17 @@ def delivered(session_id: str) -> dict[str, str]:
 
 
 def remember(session_id: str, entries: dict[str, str]) -> None:
-    delivered_file(session_id).write_text(json.dumps(delivered(session_id) | entries))
+    path = delivered_file(session_id)
+    staged = path.with_name(f"{path.name}.{os.getpid()}.new")
+    staged.write_text(json.dumps(delivered(session_id) | entries))
+    staged.replace(path)
 
 
 def record(event: str, session_id: str, repositories: list[str]) -> None:
-    line = {"event": event, "session": session_id, "repositories": repositories, "at": datetime.now(UTC).isoformat()}
+    at = datetime.now(UTC).isoformat()
+    lines = "".join(json.dumps({"event": event, "session": session_id, "repository": name, "at": at}) + "\n" for name in repositories)
     with Path(os.environ["DIRECTION_HOOK_RECORD"]).open("a") as handle:
-        handle.write(json.dumps(line) + "\n")
+        handle.write(lines)
 
 
 def as_context(name: str, text: str) -> str:
@@ -125,24 +146,31 @@ def newly_entered(hook_input: dict[str, Any], already: dict[str, str]) -> dict[s
 
 
 def answer(event: str, contexts: dict[str, str]) -> None:
-    if contexts:
-        context = "\n".join(as_context(name, text) for name, text in contexts.items())
-        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}))
+    context = "\n".join(as_context(name, text) for name, text in contexts.items())
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}))
+    sys.stdout.flush()
+
+
+def again_after_compaction(hook_input: dict[str, Any], session_id: str) -> tuple[dict[str, str], dict[str, str]]:
+    return (delivered(session_id), {}) if hook_input.get("source") == "compact" else ({}, {})
+
+
+def newly_delivered(hook_input: dict[str, Any], session_id: str) -> tuple[dict[str, str], dict[str, str]]:
+    found = newly_entered(hook_input, delivered(session_id))
+    return found, found
 
 
 def main() -> int:
     hook_input = json.load(sys.stdin)
     event, session_id = hook_input.get("hook_event_name", ""), str(hook_input.get("session_id", ""))
-    if event == "SessionStart":
-        if hook_input.get("source") == "compact" and (again := delivered(session_id)):
-            record(event, session_id, list(again))
-            answer(event, again)
-        return 0
-    found = newly_entered(hook_input, delivered(session_id))
-    if found:
-        remember(session_id, found)
-        record(event, session_id, list(found))
-    answer(event, found)
+    added = again_after_compaction if event == "SessionStart" else newly_delivered
+    with session_held(session_id):
+        contexts, new = added(hook_input, session_id)
+        if not contexts:
+            return 0
+        answer(event, contexts)
+        remember(session_id, new)
+        record(event, session_id, list(contexts))
     return 0
 
 

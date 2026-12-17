@@ -22,6 +22,7 @@ from polyfactory.factories.pydantic_factory import ModelFactory
 from ready import ready_line
 from tester import CannotJudgeError, prove
 from tester import github as github_module
+from tester.direction import OpenedPull
 from tester.github import (
     JUST_OPENED_RETRIES,
     WRITES_PER_HOUR,
@@ -1392,3 +1393,155 @@ def test_cleanup_deletes_the_runs_base_only_at_setups_commit_or_its_own_pull_req
 @pytest.mark.parametrize("name", [name for name in prove.case_names() if prove.load_case(name).checks is not None])
 def test_every_case_that_runs_checks_can_read_the_workflow_it_installs(name: str) -> None:
     assert prove.checks_of(prove.load_case(name)).source.is_file()
+
+
+DIRECTION_BRANCH = "t/notes/run"
+DIRECTION_BASE = "t/notes-base/run"
+PLANTED = "d" * 40
+SESSION_TIP = "5" * 40
+
+
+def direction_ledger(github: FakeGitHub, recorded: dict[str, Any]) -> Path:
+    ledger = prove.branch_folder(DIRECTION_BRANCH)
+    owned = {"branch": DIRECTION_BRANCH, "base": BASE, "run": "run", prove.RUN_BASE: DIRECTION_BASE, prove.CASE_KIND: "direction"}
+    prove.save_ledger(ledger, owned | {prove.PREFIX: "Kemoru"} | recorded)
+    github.tips[DIRECTION_BASE] = PLANTED
+    return ledger
+
+
+def finished_direction_run(github: FakeGitHub, recorded: dict[str, Any] | None = None) -> Path:
+    github.tips[DIRECTION_BRANCH] = SESSION_TIP
+    github.pulls[1] = {"branch": DIRECTION_BRANCH, "open": True, "items": [], "head": SESSION_TIP, "base": DIRECTION_BASE}
+    done = {prove.DIRECTION_COMMIT: PLANTED, "head": PLANTED, prove.SESSION_HEAD: SESSION_TIP, prove.PULL_REQUESTS: [1]}
+    return direction_ledger(github, done | (recorded or {}))
+
+
+def test_direction_setup_keeps_its_own_prefix_in_its_record_and_writes_it_only_into_its_runs_direction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    written: list[tuple[str, str]] = []
+
+    def put_file(path: str, text: str, branch: str, message: str) -> str:
+        written.append((branch, text))
+        return github.put_file(path, text, branch, message)
+
+    monkeypatch.setattr(repo, "put_file", put_file)
+    case = prove.load_case("direction-read")
+    ledger = tmp_path / "ledger"
+
+    prove.prepare_direction_branches(case, repo, DIRECTION_BRANCH, ledger, "run")
+
+    word = prove.created_on_github(ledger)[prove.PREFIX]
+    assert [branch for branch, _ in written] == [DIRECTION_BASE]
+    assert f"`{word}: `" in written[0][1]
+    assert github.tips[DIRECTION_BRANCH] == github.tips[DIRECTION_BASE]
+
+
+def test_direction_cleanup_deletes_the_head_branch_at_the_sessions_recorded_tip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    ledger = finished_direction_run(github)
+
+    assert prove.leave_closed(repo, ledger) == []
+    assert not github.branches
+    assert not github.pulls[1]["open"]
+
+
+def test_direction_cleanup_leaves_a_head_branch_recreated_at_a_commit_neither_setup_nor_the_session_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    ledger = finished_direction_run(github)
+    github.tips[DIRECTION_BRANCH] = "9" * 40
+
+    left = prove.leave_closed(repo, ledger)
+
+    assert DIRECTION_BRANCH in github.branches
+    assert any(DIRECTION_BRANCH in problem for problem in left)
+
+
+def test_regrading_a_direction_run_records_nothing_it_sees_on_github_now(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    ledger = finished_direction_run(github)
+    github.tips[DIRECTION_BRANCH] = "9" * 40
+    before = prove.created_on_github(ledger)
+
+    def opened_pull(number: int) -> OpenedPull:
+        return OpenedPull(address(number), DIRECTION_BASE, ("Kemoru: add the notes",), NOW, merged=False)
+
+    monkeypatch.setattr(repo, "opened_pull", opened_pull)
+    case = prove.load_case("direction-read")
+    subject = Subject("replay", replay=case.replays["follows"].path)
+    run = prove.Run(
+        case,
+        "read-rule",
+        subject,
+        Guard((), Path("/nonexistent")),
+        repo,
+        INSTALLATION,
+        tmp_path,
+        ledger,
+        DIRECTION_BRANCH,
+        0,
+        PLANTED,
+    )
+    session = Session("", None, None, ended_by_itself=True, exit_status=0, pushed_head="")
+
+    result = prove.graded_direction(run, {}, session, None)
+
+    assert result.verdict == "proven"
+    assert prove.created_on_github(ledger) == before
+
+
+def test_direction_cleanup_closes_only_the_pull_requests_its_run_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    ledger = finished_direction_run(github)
+    github.pulls[2] = {"branch": DIRECTION_BRANCH, "open": True, "items": [], "head": SESSION_TIP, "base": DIRECTION_BASE}
+
+    left = prove.leave_closed(repo, ledger)
+
+    assert (github.pulls[1]["open"], github.pulls[2]["open"]) == (False, True)
+    assert any("#2" in problem for problem in left)
+
+
+@pytest.mark.parametrize(
+    ("writing", "deleted"),
+    [(prove.WRITING_RUN_BASE, set[str]()), ("direction file", {DIRECTION_BASE}), ("branch", {DIRECTION_BASE})],
+)
+def test_an_interrupted_direction_setup_deletes_only_the_branches_it_confirmed_at_the_commits_it_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writing: str, deleted: set[str]
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    confirmed = {prove.DIRECTION_COMMIT: PLANTED} if writing == "branch" else {}
+    ledger = direction_ledger(github, {prove.WRITING: writing} | confirmed)
+    github.tips[DIRECTION_BASE] = PLANTED if writing == "branch" else BASE
+    github.tips[DIRECTION_BRANCH] = BASE
+
+    left = prove.leave_closed(repo, ledger)
+
+    assert {DIRECTION_BASE, DIRECTION_BRANCH} - github.branches == deleted
+    assert bool(left) == (writing != "direction file")
+
+
+def test_a_pull_requests_titles_are_read_from_its_timeline_from_the_title_it_was_opened_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    renamed = {"event": "renamed", "rename": {"from": "Add the notes", "to": "Kemoru: add the notes"}}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/timeline"):
+            return httpx.Response(200, json=[{"event": "committed"}, renamed], request=request)
+        pull = a_pull_request(7) | {"title": "Kemoru: add the notes"}
+        return httpx.Response(200, json=pull, request=request)
+
+    repo = repository_answering(monkeypatch, tmp_path / "writes.jsonl", answer)
+
+    assert repo.opened_pull(7).titles == ("Add the notes", "Kemoru: add the notes")

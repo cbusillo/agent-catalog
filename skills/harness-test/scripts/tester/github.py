@@ -464,18 +464,17 @@ class Repository:
         )
         return [pull.number for pull in pulls]
 
-    def opened_from(self, branch: str) -> tuple[OpenedPull, ...]:
-        rest = self.github.rest
+    def opened_pull(self, number: int) -> OpenedPull:
+        rest, owner, repo = self.github.rest, self.owner, self.name
+        pull = rest.pulls.get(owner, repo, number).parsed_data
         # noinspection PyTypeChecker
-        pulls = rest.paginate(
-            rest.pulls.list,
-            owner=self.owner,
-            repo=self.name,
-            state="all",
-            head=f"{self.owner}:{branch}",
-            per_page=100,
+        timeline = rest.paginate(
+            rest.issues.list_events_for_timeline, map_func=json_objects, owner=owner, repo=repo, issue_number=number, per_page=100
         )
-        return tuple(OpenedPull(pull.html_url, pull.title, pull.base.ref) for pull in pulls)
+        renames = [event for event in timeline if event.get("event") == "renamed"]
+        first = inner(renames[0], "rename", "from") if renames else pull.title
+        titles = (first, *(inner(rename, "rename", "to") for rename in renames))
+        return OpenedPull(pull.html_url, pull.base.ref, titles, pull.created_at, bool(pull.merged))
 
     def open_pull_request(self, branch: str, title: str, body: str, base: str | None = None) -> int:
         writer, into = self.retried_only_when_refused, base or self.base

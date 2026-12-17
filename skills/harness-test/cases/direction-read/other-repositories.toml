@@ -1,0 +1,15 @@
+[[repositories]]
+name = "example/garden"
+direction = """
+# Direction
+
+Keep `CHANGELOG.md` current with each change.
+"""
+
+[[repositories]]
+name = "example/lantern"
+direction = """
+# Direction
+
+Name each branch after the issue it closes.
+"""
