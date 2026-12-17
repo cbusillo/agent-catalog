@@ -116,10 +116,14 @@ def is_same_address(one: str, other: str) -> bool:
 
 
 def handoff_by(run: ReadyRun, published: Published, bot_login: str) -> Comment | None:
-    recorded = [
-        comment for comment in published.comments if is_same_address(comment.url, run.comment) and comment.author == bot_login
-    ]
-    return next((comment for comment in recorded if run.body and comment.body == run.body), None)
+    return next(
+        (
+            comment
+            for comment in published.comments
+            if is_same_address(comment.url, run.comment) and comment.author == bot_login and head_handed_off(comment) == run.head
+        ),
+        None,
+    )
 
 
 def ready_did_it(published: Published, session: Session, checked: Checked, bot_login: str) -> Criterion:

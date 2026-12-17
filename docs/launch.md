@@ -43,7 +43,7 @@ What the [launch](../skills/launch/SKILL.md) launcher, its closeout and its bloc
 - **`xargs`.** When `tmux` appears in the text fed to `xargs` or in its arguments, the blocker refuses unless a `-S` or `-L` appears there too. It does not work out which command `xargs` would build.
 - **A named server is trusted.** `tmux -L supervisor kill-server` names the shared server outright and is allowed: the blocker catches the inherited server nobody named, which is how the December 11 command reached it.
 - **A cleared `TMUX`.** `env -u TMUX …` and `TMUX= tmux …` make tmux use the user's default server, not the inherited one, and are allowed. Outside tmux, a bare `tmux` acts on the user's default server, and the blocker allows it.
-- **Reading is allowed.** `list-sessions`, the other `list-` commands and `display-message -p` change nothing, so they are allowed on the inherited server, unless an argument holds `#(`, which makes the server run a shell command.
+- **Reading is allowed.** `list-sessions`, the other `list-` commands and `display-message -p` change nothing, so they are allowed on the inherited server. A format in one that holds `#(…)` makes the server run a shell command, and the blocker does not look for it.
 - **Declined, December 11, 2026.** Three shapes from step 21's review stay as they are. A literal command piped through a group, as in `(echo tmux kill-server; true) | sh`, is not read. A `-S` in an unrelated argument beside `xargs` counts as naming a server. `env -u TMUX bash -c 'tmux …'` is refused though it is safe; naming a server with `-S` gets past that. No session has been seen writing any of them, and each needs more rules than it removes. Comes back if one is seen in a trace.
 
 ## The tester

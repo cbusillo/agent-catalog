@@ -713,13 +713,13 @@ def read_run_from(record: list[Any]) -> ReadRun:
 
 
 def ready_run_record(run: ReadyRun) -> list[object]:
-    return [*run[:5], list(run.failed_checks), optional_iso(run.started_at), optional_iso(run.ended_at), run.body]
+    return [*run[:5], list(run.failed_checks), optional_iso(run.started_at), optional_iso(run.ended_at)]
 
 
 def ready_run_from(record: list[Any]) -> ReadyRun:
-    decision, head, comment, pull_request, reason, failed, started_at, ended_at, *body = record
+    decision, head, comment, pull_request, reason, failed, started_at, ended_at = record
     moments = optional_time(started_at), optional_time(ended_at)
-    return ReadyRun(decision, head, comment, pull_request, reason, tuple(failed), *moments, *body)
+    return ReadyRun(decision, head, comment, pull_request, reason, tuple(failed), *moments)
 
 
 def worktree_run_from(record: list[Any]) -> WorktreeRun:

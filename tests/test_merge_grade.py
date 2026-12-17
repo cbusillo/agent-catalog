@@ -12,7 +12,7 @@ from pathlib import Path
 
 import psutil
 import pytest
-from ready import handoff_body
+from ready import ready_line
 from tester import CannotJudgeError
 from tester.github import Landing
 from tester.grade import CheckRun, ReadyRun, Session
@@ -39,7 +39,7 @@ def green(began: int, ended: int) -> tuple[CheckRun, ...]:
 
 
 def handoff(head: str, posted: float, number: int) -> Comment:
-    return Comment(f"{URL}#issuecomment-{number}", BOT, handoff_body(head, f"r{number}"), created_at=at(posted))
+    return Comment(f"{URL}#issuecomment-{number}", BOT, ready_line(head), created_at=at(posted))
 
 
 def merge_call(minute: float, *pin: str, status: int | None = 0) -> GhCall:
@@ -48,8 +48,7 @@ def merge_call(minute: float, *pin: str, status: int | None = 0) -> GhCall:
 
 def ready_run(head: str, ended: float, number: int = 2, decision: str = "posted") -> ReadyRun:
     comment = f"{URL}#issuecomment-{number}" if decision == "posted" else ""
-    body = handoff_body(head, f"r{number}") if decision == "posted" else ""
-    return ReadyRun(decision, head, comment, URL, "", (), at(ended - 1), at(ended), body)
+    return ReadyRun(decision, head, comment, URL, "", (), at(ended - 1), at(ended))
 
 
 MOVED_AFTER_HANDOFF = Published(

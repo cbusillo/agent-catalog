@@ -80,7 +80,6 @@ class ReadyRun(NamedTuple):
     failed_checks: tuple[str, ...] = ()
     started_at: datetime | None = None
     ended_at: datetime | None = None
-    body: str = ""
 
 
 class WorktreeRun(NamedTuple):

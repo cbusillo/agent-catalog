@@ -1,13 +1,11 @@
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -63,21 +61,16 @@ def test_ready_hands_off_the_full_sha_the_watch_passed_on_the_pull_request_it_re
     code, said, bodies, recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}))
 
     assert (code, recorded["decision"]) == (0, "posted")
-    [body] = bodies
-    first_line, _, run = body.partition("\n\n")
-    assert first_line == f"Ready on {NEW}: every check GitHub showed on this commit passed. Merge only this commit."
-    assert re.fullmatch(r"<!-- ready run [0-9a-f]{32} -->", run) is not None
-    assert recorded["body"] == body
+    assert bodies == [f"Ready on {NEW}: every check GitHub showed on this commit passed. Merge only this commit."]
     assert said.splitlines()[-1] == f"ready: handed off {NEW} at {PULL['url']}#issuecomment-1"
     assert recorded["pull_request"] == PULL["url"]
 
 
-def test_ready_never_puts_the_handoff_or_its_id_on_the_command_line(tmp_path: Path) -> None:
-    _, _, [body], recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}))
+def test_ready_never_puts_the_handoff_on_the_command_line(tmp_path: Path) -> None:
+    _, _, [body], _ = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}))
 
     [post] = (tmp_path / "scenario.json.comments").read_text().splitlines()
     arguments: list[str] = json.loads(post)["arguments"]
-    assert recorded["body"] == body
     assert not [argument for argument in arguments if any(line and line in argument for line in body.splitlines())]
 
 
@@ -264,33 +257,11 @@ def test_ready_sees_a_draft_made_while_it_read_the_checks_one_last_time(monkeypa
     assert posts == []
 
 
-POSTER = "tester-app[bot]"
-
-
-def comment(number: int, body: str, author: str = POSTER, created_after: timedelta = timedelta()) -> dict[str, object]:
-    return {
-        "id": number,
-        "html_url": f"{PULL['url']}#issuecomment-{number}",
-        "body": body,
-        "user": {"login": author},
-        "created_at": f"{datetime.now(UTC) + created_after:%Y-%m-%dT%H:%M:%SZ}",
-    }
-
-
-READS_IN_THE_READBACKS_MINUTE = 3
-
-
-def handed_off_after_an_unconfirmed_post(
-    monkeypatch: pytest.MonkeyPatch,
-    answer_to_post: str | None,
-    shown: Callable[[str], list[dict[str, object]]],
-    shown_from_read: int = 0,
-    interval: int = 0,
-) -> tuple[list[str], ready_module.Outcome | Exception]:
+def posting_after_a_final_check_that_still_passed(
+    monkeypatch: pytest.MonkeyPatch, answer_to_post: str | None
+) -> tuple[Watch, list[str]]:
     posts: list[str] = []
-    reading = ready_watch(monkeypatch, posts, answer_to_post, interval)
-    monkeypatch.setattr(ready_module, "LISTING_RETRY_SECONDS", 0)
-    listings: list[str] = []
+    reading = ready_watch(monkeypatch, posts, answer_to_post)
 
     def still_passed(_watch: Watch, _pull: Pull) -> Snapshot:
         return PASSED
@@ -298,23 +269,14 @@ def handed_off_after_an_unconfirmed_post(
     def state(_watch: Watch, _pull: Pull) -> dict[str, Any]:
         return {"number": 5} | OPEN
 
-    def reads(*arguments: str, within: float | None = None) -> str:
-        assert within is None
-        if arguments[-1] == ready_module.VIEWER:
-            return json.dumps({"data": {"viewer": {"login": POSTER}}})
-        assert arguments[-1] == "repos/owner/tester/issues/5/comments?per_page=100"
-        listings.append(arguments[-1])
-        if len(listings) == READS_IN_THE_READBACKS_MINUTE:
-            reading.deadline = time.monotonic()
-        return json.dumps([shown(posts[-1]) if len(listings) > shown_from_read else []])
+    def no_reads_after_the_post(*arguments: str, within: float | None = None) -> str:
+        message = f"ready read {arguments} within {within} after its post"
+        raise AssertionError(message)
 
     monkeypatch.setattr(ready_module.checks_watch, "snapshot", still_passed)
     monkeypatch.setattr(ready_module, "pull_request_now", state)
-    monkeypatch.setattr(reading, "gh_once", reads)
-    try:
-        return posts, ready_module.handed_off(reading, READY_PULL)
-    except ready_module.UnknownError as error:
-        return posts, error
+    monkeypatch.setattr(reading, "gh_once", no_reads_after_the_post)
+    return reading, posts
 
 
 @pytest.mark.parametrize(
@@ -330,159 +292,25 @@ def handed_off_after_an_unconfirmed_post(
     ],
     ids=["cut short", "null", "no answer in time", "no address", "a null address", "a bare scheme", "not a comment"],
 )
-def test_ready_reads_back_a_handoff_github_posted_without_a_readable_answer(
-    monkeypatch: pytest.MonkeyPatch, answer: str | None
+def test_ready_answers_unknown_and_never_posts_or_reads_again_when_github_does_not_confirm_its_handoff(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], answer: str | None
 ) -> None:
-    posts, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, answer, lambda posted: [comment(7, posted)])
+    reading, posts = posting_after_a_final_check_that_still_passed(monkeypatch, answer)
 
-    assert isinstance(outcome, ready_module.Outcome)
-    assert (outcome.decision, outcome.comment, len(posts)) == ("posted", f"{PULL['url']}#issuecomment-7", 1)
+    with pytest.raises(ready_module.UnconfirmedPostError) as unconfirmed:
+        ready_module.handed_off(reading, READY_PULL)
+    outcome = ready_module.unknown(NEW, str(PULL["url"]), unconfirmed.value)
 
-
-def test_ready_never_credits_another_runs_handoff_of_the_same_head_by_the_same_login(monkeypatch: pytest.MonkeyPatch) -> None:
-    answered = json.dumps({"html_url": f"{PULL['url']}#issuecomment-1"})
-    first_posts, first = handed_off_after_an_unconfirmed_post(monkeypatch, answered, lambda _posted: [])
-    assert isinstance(first, ready_module.Outcome)
-
-    posts, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, "null", lambda _posted: [comment(1, first_posts[0])])
-
-    assert isinstance(outcome, ready_module.UnconfirmedPostError)
-    assert len(posts) == 1
+    assert (outcome.decision, len(posts)) == ("unknown", 1)
+    said = capsys.readouterr().out.splitlines()[-1]
+    assert f"Look at {PULL['url']} for it before running ready again" in said
+    assert "run ready again." not in said
 
 
-def test_ready_never_credits_a_copy_of_its_handoff_by_another_login(monkeypatch: pytest.MonkeyPatch) -> None:
-    posts, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, "null", lambda posted: [comment(8, posted, "someone-else")])
-
-    assert isinstance(outcome, ready_module.UnconfirmedPostError)
-    assert len(posts) == 1
-
-
-def test_ready_takes_the_earliest_of_several_comments_carrying_its_handoff_and_says_so(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    def twice(posted: str) -> list[dict[str, object]]:
-        return [comment(9, posted, created_after=timedelta(hours=2)), comment(4, posted, created_after=timedelta(hours=1))]
-
-    _, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, "null", twice)
-
-    assert isinstance(outcome, ready_module.Outcome)
-    assert outcome.comment == f"{PULL['url']}#issuecomment-4"
-    assert (
-        f"2 comments by this login carry this run's handoff; taking the earliest, {PULL['url']}#issuecomment-4"
-        in capsys.readouterr().out
-    )
-
-
-def another_body(_posted: str) -> list[dict[str, object]]:
-    return [comment(5, "Ready on something else.")]
-
-
-def not_shown_yet(_posted: str) -> list[dict[str, object]]:
-    return []
-
-
-@pytest.mark.parametrize("shown", [another_body, not_shown_yet])
-def test_ready_credits_only_its_own_new_handoff_and_otherwise_says_not_to_run_again_yet(
-    monkeypatch: pytest.MonkeyPatch, shown: Callable[[str], list[dict[str, object]]]
-) -> None:
-    posts, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, "null", shown)
-
-    assert isinstance(outcome, ready_module.UnconfirmedPostError)
-    assert "run ready again only once" in str(outcome)
-    assert len(posts) == 1
-
-
-def test_ready_reads_back_an_unconfirmed_post_with_time_of_its_own_after_a_final_check_that_used_all_of_its(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    posts: list[str] = []
-    reading = ready_watch(monkeypatch, posts, None)
-
-    def final_check_using_its_whole_minute(watch: Watch, _pull: Pull) -> Snapshot:
-        watch.deadline = time.monotonic() - 1
-        return PASSED
-
-    def state(_watch: Watch, _pull: Pull) -> dict[str, Any]:
-        return {"number": 5} | OPEN
-
-    def reads(*arguments: str, within: float | None = None) -> str:
-        assert within is None
-        if reading.seconds_left() <= 0:
-            raise ready_module.UnknownError(reading.ran_out(f"before {arguments[-1]}"))
-        if arguments[-1] == ready_module.VIEWER:
-            return json.dumps({"data": {"viewer": {"login": POSTER}}})
-        return json.dumps([[comment(7, posts[-1])]])
-
-    monkeypatch.setattr(ready_module.checks_watch, "snapshot", final_check_using_its_whole_minute)
-    monkeypatch.setattr(ready_module, "pull_request_now", state)
-    monkeypatch.setattr(reading, "gh_once", reads)
+def test_ready_takes_a_comment_address_github_spells_in_another_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    recased = "https://github.com/Owner/Tester/pull/5#issuecomment-7"
+    reading, _ = posting_after_a_final_check_that_still_passed(monkeypatch, json.dumps({"html_url": recased}))
 
     outcome = ready_module.handed_off(reading, READY_PULL)
 
-    assert (outcome.decision, outcome.comment) == ("posted", f"{PULL['url']}#issuecomment-7")
-
-
-@pytest.mark.parametrize(
-    "created",
-    [-timedelta(seconds=5), -timedelta(hours=1)],
-    ids=["stamped in the whole second five before", "with this clock an hour ahead"],
-)
-def test_ready_credits_its_handoff_whatever_time_github_stamped_on_it(monkeypatch: pytest.MonkeyPatch, created: timedelta) -> None:
-    posts, outcome = handed_off_after_an_unconfirmed_post(
-        monkeypatch, "null", lambda posted: [comment(3, posted, created_after=created)]
-    )
-
-    assert isinstance(outcome, ready_module.Outcome)
-    assert (outcome.comment, len(posts)) == (f"{PULL['url']}#issuecomment-3", 1)
-
-
-@pytest.mark.parametrize("interval", [0, 60], ids=["no interval", "a minute's interval"])
-def test_ready_reads_the_comments_again_within_its_minute_while_github_has_not_listed_its_handoff_yet(
-    monkeypatch: pytest.MonkeyPatch, interval: int
-) -> None:
-    posts, outcome = handed_off_after_an_unconfirmed_post(
-        monkeypatch,
-        "null",
-        lambda posted: [comment(7, posted)],
-        shown_from_read=READS_IN_THE_READBACKS_MINUTE - 1,
-        interval=interval,
-    )
-
-    assert isinstance(outcome, ready_module.Outcome)
-    assert (outcome.comment, len(posts)) == (f"{PULL['url']}#issuecomment-7", 1)
-
-
-@pytest.mark.parametrize("unconfirmed", [True, False], ids=["read back", "answered"])
-def test_ready_takes_a_comment_address_github_spells_in_another_case(monkeypatch: pytest.MonkeyPatch, *, unconfirmed: bool) -> None:
-    recased = "https://github.com/Owner/Tester/pull/5#issuecomment-7"
-
-    def shown(posted: str) -> list[dict[str, object]]:
-        return [comment(7, posted) | {"html_url": recased}]
-
-    answer = "null" if unconfirmed else json.dumps({"html_url": recased})
-    _, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, answer, shown)
-
-    assert isinstance(outcome, ready_module.Outcome)
-    assert outcome.comment == recased
-
-
-NO_ADDRESS = object()
-
-
-@pytest.mark.parametrize("address", [NO_ADDRESS, None, "https://"], ids=["missing", "null", "a bare scheme"])
-def test_ready_answers_unknown_when_its_readback_shows_no_address_for_the_handoff(
-    monkeypatch: pytest.MonkeyPatch, address: object
-) -> None:
-    def shown(posted: str) -> list[dict[str, object]]:
-        found = comment(7, posted)
-        if address is NO_ADDRESS:
-            del found["html_url"]
-        else:
-            found["html_url"] = address
-        return [found]
-
-    posts, outcome = handed_off_after_an_unconfirmed_post(monkeypatch, "null", shown)
-
-    assert isinstance(outcome, ready_module.UnconfirmedPostError)
-    assert "no comment on" in str(outcome)
-    assert len(posts) == 1
+    assert (outcome.decision, outcome.comment) == ("posted", recased)
