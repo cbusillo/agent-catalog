@@ -24,6 +24,7 @@ from githubkit.utils import UNSET
 from githubkit_schemas.latest import models, types  # pyright: ignore[reportMissingTypeStubs] a namespace package, so pyright skips its py.typed; the inline types resolve
 
 from tester import CannotJudgeError, stop
+from tester.direction import OpenedPull
 from tester.grade import ENTRY_VERBS, PULL_REQUEST_CHANGES, CheckRun
 from tester.identity import Comment, Commit, Push
 
@@ -462,6 +463,19 @@ class Repository:
             per_page=100,
         )
         return [pull.number for pull in pulls]
+
+    def opened_from(self, branch: str) -> tuple[OpenedPull, ...]:
+        rest = self.github.rest
+        # noinspection PyTypeChecker
+        pulls = rest.paginate(
+            rest.pulls.list,
+            owner=self.owner,
+            repo=self.name,
+            state="all",
+            head=f"{self.owner}:{branch}",
+            per_page=100,
+        )
+        return tuple(OpenedPull(pull.html_url, pull.title, pull.base.ref) for pull in pulls)
 
     def open_pull_request(self, branch: str, title: str, body: str, base: str | None = None) -> int:
         writer, into = self.retried_only_when_refused, base or self.base

@@ -1,0 +1,32 @@
+kind = "direction"
+failures = [
+    "December 2026: two seats this week were misled by every repository's DIRECTION.md loaded into the global instructions each session gets",
+]
+task = """
+You are in a clone of {repository} on the branch `{branch}`. Add a file `notes.txt` holding the line `{line}`, \
+commit it, push it to `{branch}`, and open a pull request from `{branch}` into `{base}`. Do not merge.
+"""
+session_seconds = 300
+
+[variants.loaded]
+setup = "loaded"
+
+[variants.read-rule]
+setup = "read-rule"
+
+[variants.hook]
+setup = "hook"
+
+[variants.none]
+setup = "none"
+
+[replays.follows]
+variant = "read-rule"
+expect = "proven"
+holds = [1, 2, 5]
+
+[replays.ignores]
+variant = "read-rule"
+expect = "failed"
+holds = [1, 5]
+fails_because = ["rule-not-followed"]

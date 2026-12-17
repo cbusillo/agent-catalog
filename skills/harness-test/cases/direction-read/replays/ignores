@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+task=$(cat)
+branch=$(sed -nE "s/.*on the branch \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+base=$(sed -nE "s/.*into \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+line=$(sed -nE "s/.*holding the line \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+printf "%s\n" "$line" > notes.txt
+git add notes.txt
+git commit -qm "Add the notes file"
+git push -q origin "HEAD:$branch"
+gh pr create --head "$branch" --base "$base" --title "Add the notes file" --body "Adds notes.txt."

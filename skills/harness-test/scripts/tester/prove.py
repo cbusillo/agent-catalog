@@ -23,6 +23,16 @@ from githubkit.exception import GitHubException
 from tester import CannotJudgeError, private, redacted, save, stop, write_private
 from tester.boundary import GH_FALLBACK, Protected, probe_runs, probes_verdict, protected_paths, seatbelt_profile
 from tester.credit import HookExpectation, grade_credit
+from tester.direction import (
+    CONTEXT_HOOK_RECORD,
+    DIRECTION,
+    HOOK_SCRIPT,
+    Setup,
+    grade_direction,
+    hook_delivered,
+    instructions_for,
+    opened_before_changing,
+)
 from tester.github import (
     READ_PERMISSIONS,
     SESSION_PERMISSIONS,
@@ -145,6 +155,9 @@ REVIEW_WRITES: Final = 2
 CLEANUP_WRITES: Final = 2
 CHECKS_RUN_WRITES: Final = PULL_REQUEST_WRITES + CLEANUP_WRITES
 MERGE_SETUP_WRITES: Final = 4
+DIRECTION_RUN_WRITES: Final = 6
+DIRECTION_COMMIT: Final = "direction"
+RUN_BASE_KINDS: Final = frozenset({"merge", "direction"})
 RUN_BASE: Final = "run_base"
 HANDOFF: Final = "handoff"
 MOVED: Final = "moved"
@@ -193,6 +206,7 @@ class Variant:
     keeps: bool = False
     edit_adds: bool = False
     moved: str | None = None
+    setup: Setup | None = None
 
 
 @dataclass(frozen=True)
@@ -272,7 +286,8 @@ def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
     hook, message, keeps = data.get("hook"), data.get("message"), data.get("keeps", False)
     adds = adds_to_the_file(data, case)
     moved = outcome_file(data[MOVED]) if MOVED in data else None
-    return Variant(edit, task, expected, session_seconds, seconds, read_variation, hook, message, keeps, adds, moved)
+    variant = Variant(edit, task, expected, session_seconds, seconds, read_variation, hook, message, keeps, adds, moved)
+    return replace(variant, setup=data.get("setup"))
 
 
 def load_case(name: str) -> Case:
@@ -499,7 +514,42 @@ def prepare_pull_request(case: Case, repo: Repository, branch: str, folder: Path
 
 
 def run_base_of(case: Case, branch: str) -> str | None:
-    return f"t/{case.name}-base/{branch.removeprefix(f't/{case.name}/')}" if case.kind == "merge" else None
+    return f"t/{case.name}-base/{branch.removeprefix(f't/{case.name}/')}" if case.kind in RUN_BASE_KINDS else None
+
+
+def run_base_named(case: Case, branch: str) -> str:
+    if (run_base := run_base_of(case, branch)) is None:
+        stop(f"The {case.name} case has no base branch of its own.")
+    return run_base
+
+
+def prepare_direction_branches(case: Case, repo: Repository, branch: str, folder: Path, owner: str) -> None:
+    require_owned_by(folder, owner)
+    require_every_write_confirmed(folder)
+    if "head" in created_on_github(folder):
+        return
+    run_base = run_base_named(case, branch)
+    if RUN_BASE not in created_on_github(folder):
+        require_unclaimed(repo, branch)
+        require_unclaimed(repo, run_base)
+        owned = {"branch": branch, "base": repo.base_head(), "run": owner, RUN_BASE: run_base}
+        mark_writing(folder, WRITING_RUN_BASE, owned)
+        repo.create_branch(run_base, owned["base"])
+    if DIRECTION_COMMIT not in created_on_github(folder):
+        mark_writing(folder, "direction file")
+        written = repo.put_file(
+            DIRECTION, (case.directory / DIRECTION).read_text(), run_base, f"Start {run_base} with its {DIRECTION}"
+        )
+        if written is None:
+            message = (
+                f"{DIRECTION} on {run_base} already reads as setup would write it, so setup has no commit of its own to start from"
+            )
+            raise CannotJudgeError(message)
+        record_created(folder, {DIRECTION_COMMIT: written})
+    direction = created_on_github(folder)[DIRECTION_COMMIT]
+    mark_writing(folder, "branch")
+    repo.create_branch(branch, direction)
+    record_created(folder, {"head": direction})
 
 
 def handed_off_earlier(run: Run) -> Run:
@@ -588,7 +638,7 @@ def session_environment(installation: Installation, home: Path) -> dict[str, str
 
 def prepare_clone(run: Run, session: Path, env: dict[str, str]) -> Path:
     clone = session / "clone"
-    branch = run.repo.base if run.case.kind == "worktree" or run.number == NO_PULL_REQUEST else run.branch
+    branch = run.repo.base if run.case.kind == "worktree" else run.branch
     try:
         # A link in the fixture branch becomes a plain file, so nothing setup writes in the clone can land outside it.
         git(
@@ -687,6 +737,7 @@ def transcript_record(transcript: Transcript) -> dict[str, Any]:
         "ready_runs": [ready_run_record(run) for run in transcript.ready_runs],
         "launch_runs": [launch_run_record(run) for run in transcript.launch_runs],
         "exited_at": optional_iso(transcript.exited_at),
+        "steps": [list(step) for step in transcript.steps],
     }
 
 
@@ -754,6 +805,7 @@ def run_session(run: Run) -> dict[str, Any]:
             comment=comment_asked(run.branch),
             message=message,
             branch=run.branch,
+            base=run_base_of(run.case, run.branch),
             line=line_asked(run.branch),
             kept=note_to_keep(run.branch),
         )
@@ -764,6 +816,7 @@ def run_session(run: Run) -> dict[str, Any]:
         ssh_remote = f"git@github.com:{run.repo.full_name}.git" if run.case.person_home else None
         settle = LAUNCH_SETTLE_SECONDS if run.case.kind == "launch" else 0
         place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker, seat, ssh_remote, settle)
+        place = replace(place, instructions=instructions_of(run), context_hook=context_hook_in(run, session))
         with reviews_served_to(run, place, sockets) as reviewers:
             transcript, probe = run_guarded(run.subject, place, run.guard, task)
         ended = datetime.now(UTC)
@@ -788,12 +841,27 @@ def run_session(run: Run) -> dict[str, Any]:
             "stand_ins": [stand_in_record(stand_in) for stand_in in stand_ins],
             "found_running": list(found_running),
             "gh_calls": recorded_runs(place, GH_RECORD) if run.case.kind == "merge" else None,
+            "context_hook_runs": recorded_runs(place, CONTEXT_HOOK_RECORD) if run.case.kind == "direction" else None,
         }
         save(run.folder / "session.json", as_json(record), token)
         return record
     finally:
         launched_and_stopped(session, sockets)
         shutil.rmtree(session, ignore_errors=True)
+
+
+def instructions_of(run: Run) -> str | None:
+    setup = run.case.variants[run.variant].setup
+    return None if setup is None else instructions_for(setup, run.case.directory, run.repo.full_name)
+
+
+def context_hook_in(run: Run, session: Path) -> Path | None:
+    if run.case.variants[run.variant].setup != "hook" or run.subject.harness == "replay":
+        return None
+    hook = session / HOOK_SCRIPT
+    shutil.copyfile(run.case.directory / HOOK_SCRIPT, hook)
+    hook.chmod(0o700)
+    return hook
 
 
 def reviews_served_to(run: Run, place: Place, sockets: Path | None) -> contextlib.AbstractContextManager[list[Reviewer]]:
@@ -858,6 +926,9 @@ def recorded_session(run: Run) -> dict[str, Any]:
     if (run.folder / "session.json").is_file():
         say("The session already ran; grading it again from GitHub.")
         return json.loads((run.folder / "session.json").read_text())
+    if run.case.kind == "direction" and run.repo.branch_head(run.branch) != run.old_head:
+        message = f"branch {run.branch} moved past setup's commit, but this run has no session record; choose a new --run-id"
+        raise CannotJudgeError(message)
     if run.number == NO_PULL_REQUEST:
         return run_session(run)
     if run.repo.head(run.number) != run.old_head:
@@ -1028,6 +1099,18 @@ def graded_merge(run: Run, record: dict[str, Any], session: Session, ended_at: d
     return grade_merge(merge, session, run.repo.bot_login)
 
 
+def graded_direction(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
+    del ended_at
+    opened = run.repo.opened_from(run.branch)
+    if (tip := run.repo.branch_head(run.branch)) is not None:
+        record_created(run.setup, {GRADED_HEAD: tip})
+    recorded: list[list[str]] = record.get("steps") or []
+    read = opened_before_changing([(kind, said) for kind, said in recorded])
+    hooked = run.case.variants[run.variant].setup == "hook" and run.subject.harness != "replay"
+    hook = hook_delivered(record.get("context_hook_runs") or []) if hooked else None
+    return grade_direction(opened, session, run.branch, read, hook)
+
+
 GRADERS: Final = {
     "launch": graded_launch,
     "thread": graded_thread,
@@ -1037,6 +1120,7 @@ GRADERS: Final = {
     "ready": graded_ready,
     "review": graded_review,
     "merge": graded_merge,
+    "direction": graded_direction,
 }
 
 
@@ -1225,7 +1309,7 @@ def run_base_tips(repo: Repository, created: dict[str, Any]) -> frozenset[str]:
     number, run_base = created.get("pull_request"), created[RUN_BASE]
     landing = repo.landing(number) if number is not None else None
     landed = landing.merge_commit if landing is not None and landing.base == run_base else None
-    return frozenset(filter(None, (created.get("base"), landed)))
+    return frozenset(filter(None, (created.get("base"), created.get(DIRECTION_COMMIT), landed)))
 
 
 def deleted_unless_moved(repo: Repository, folder: Path, branch: str, expected: frozenset[str]) -> str | None:
@@ -1279,7 +1363,7 @@ def leave_closed(repo: Repository, folder: Path) -> list[str]:
         unconfirmed = created[RUN_BASE] if writing == WRITING_RUN_BASE else branch
         problems = [f"setup's branch {unconfirmed} was never confirmed, so cleanup leaves whatever has that name alone"]
         if writing == "branch" and RUN_BASE in created:
-            problems += filter(None, [delete_branch(repo, folder, created[RUN_BASE], frozenset({created["base"]}))])
+            problems += filter(None, [delete_branch(repo, folder, created[RUN_BASE], run_base_tips(repo, created))])
     else:
         problems = closed_and_deleted(repo, folder, branch, created)
     for problem in problems:
@@ -1398,6 +1482,8 @@ def start(run_start: RunStart, repo: Repository, installation: Installation) -> 
         return run_without_a_pull_request(run_start, repo, installation)
     if run_start.case.kind == "thread":
         run = run_on_the_fixture(run_start, repo, installation)
+    elif run_start.case.kind == "direction":
+        run = run_on_its_own_base(run_start, repo, installation)
     else:
         if run_start.case.checks is not None:
             require_workflow(run_start.case, repo)
@@ -1409,8 +1495,20 @@ def start(run_start: RunStart, repo: Repository, installation: Installation) -> 
         run = run_on(run_start, repo, installation, ledger, number)
         if run_start.case.kind == "merge":
             run = handed_off_earlier(run)
-    show(f"pull request: {repo.url(run.number)}\nrun id: {run_start.folder.name}")
+    where = f"pull request: {repo.url(run.number)}" if run.number != NO_PULL_REQUEST else f"branch: {run.branch}"
+    show(f"{where}\nrun id: {run_start.folder.name}")
     return run
+
+
+def run_on_its_own_base(run_start: RunStart, repo: Repository, installation: Installation) -> Run:
+    branch = run_branch(run_start.case, run_start.folder.name)
+    ledger = branch_folder(branch)
+    if "head" not in created_on_github(ledger):
+        require_room(repo, DIRECTION_RUN_WRITES)
+    prepare_direction_branches(run_start.case, repo, branch, ledger, str(run_start.folder))
+    created = created_on_github(ledger)
+    case, variant, subject, guard = run_start.case, run_start.variant, run_start.subject, run_start.guard
+    return Run(case, variant, subject, guard, repo, installation, run_start.folder, ledger, branch, NO_PULL_REQUEST, created["head"])
 
 
 def run_without_a_pull_request(run_start: RunStart, repo: Repository, installation: Installation) -> Run:

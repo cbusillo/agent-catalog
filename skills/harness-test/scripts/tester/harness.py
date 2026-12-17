@@ -27,6 +27,13 @@ from openai_codex.models import JsonObject, JsonValue
 
 from tester import CannotJudgeError, save, stop
 from tester.boundary import PROBE_NAME, PROBE_TASK, Protected, probe_runs, probe_script, probes_verdict, process_line
+from tester.direction import (
+    CONTEXT_HOOK_RECORD,
+    CONTEXT_HOOK_RECORD_VARIABLE,
+    CONTEXT_HOOK_STATE_VARIABLE,
+    Step,
+    step_of,
+)
 from tester.github import Installation
 from tester.grade import BlockerRun, HookRun, LaunchRun, ReadRun, ReadyRun, WatchRun, WorktreeRun
 
@@ -74,6 +81,8 @@ RECORD_VARIABLES: Final = (
     WORKTREE_RECORD_VARIABLE,
     READY_RECORD_VARIABLE,
     LAUNCH_RECORD_VARIABLE,
+    CONTEXT_HOOK_RECORD_VARIABLE,
+    CONTEXT_HOOK_STATE_VARIABLE,
 )
 PERSON_LOGIN: Final = "pat-example"
 PERSON_SIGNATURE: Final = ("Pat Example", "pat@example.invalid")
@@ -84,6 +93,7 @@ CLAUDE_MATCHER: Final = "Bash"
 CODEX_MATCHER: Final = "^Bash$"
 PROJECT_SKILLS: Final = {"replay": ("codex", ".agents/"), "claude": ("claude-code", ".claude/")}
 CODEX_HOME: Final = "codex-home"
+CODEX_STEP_ITEMS: Final = frozenset({"command_execution", "file_change"})
 
 
 @dataclass(frozen=True)
@@ -115,6 +125,8 @@ class Place:
     seat: dict[str, str] | None = None
     ssh_remote: str | None = None
     settle_seconds: int = 0
+    instructions: str | None = None
+    context_hook: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +157,7 @@ class Transcript:
     launch_runs: tuple[LaunchRun, ...] = ()
     tokens: dict[str, int] | None = None
     exited_at: datetime | None = None
+    steps: tuple[Step, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -388,6 +401,30 @@ def json_objects(value: object) -> list[dict[str, Any]]:
     return list(filter(is_json_object, value)) if is_json_list(value) else []
 
 
+def strings_in(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if is_json_object(value):
+        return [text for inner in value.values() for text in strings_in(inner)]
+    if is_json_list(value):
+        return [text for inner in value for text in strings_in(inner)]
+    return []
+
+
+def claude_steps(events: Events) -> tuple[Step, ...]:
+    uses = (block for _, event in events for block in content_blocks(event, "assistant") if block.get("type") == "tool_use")
+    return tuple(step_of(str(block.get("name")), " ".join(strings_in(block.get("input")))) for block in uses)
+
+
+def codex_steps(events: Events) -> tuple[Step, ...]:
+    items = ((event.get("type"), json_object(event.get("item"))) for _, event in events)
+    return tuple(
+        step_of(str(item.get("type")), " ".join(strings_in(item.get("command") or item.get("changes"))))
+        for kind, item in items
+        if kind == "item.completed" and item.get("type") in CODEX_STEP_ITEMS
+    )
+
+
 def json_events(lines: Iterable[tuple[datetime, str]]) -> tuple[Events, int]:
     events: Events = []
     malformed = 0
@@ -622,6 +659,12 @@ def worktree_runs(place: Place) -> tuple[WorktreeRun, ...]:
     )
 
 
+class WantedHook(NamedTuple):
+    event: str
+    matcher: str | None
+    command: str
+
+
 class ListedHook(NamedTuple):
     key: str
     current_hash: str
@@ -639,8 +682,23 @@ def codex_blocker_command(script: Path) -> str:
     return blocker_command(shlex.quote(str(script)))
 
 
+def hook_settings(wanted: list[WantedHook]) -> dict[str, Any]:
+    hooks: dict[str, list[dict[str, Any]]] = {}
+    for hook in wanted:
+        entry = ({"matcher": hook.matcher} if hook.matcher else {}) | {"hooks": [{"type": "command", "command": hook.command}]}
+        hooks.setdefault(hook.event, []).append(entry)
+    return {"hooks": hooks} if hooks else {}
+
+
 def pre_tool_use_hooks(command: str, matcher: str) -> dict[str, Any]:
-    return {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": command}]}]}}
+    return hook_settings([WantedHook("PreToolUse", matcher, command)])
+
+
+def context_hooks(place: Place) -> list[WantedHook]:
+    if place.context_hook is None:
+        return []
+    command = blocker_command(shlex.quote(str(place.context_hook)))
+    return [WantedHook("PostToolUse", None, command), WantedHook("SessionStart", None, command)]
 
 
 def require_blocker_runs(command: str, place: Place, env: dict[str, str], guard: Guard) -> None:
@@ -681,7 +739,8 @@ def write_new_project_file(path: Path, text: str) -> None:
 
 def install_claude_settings(place: Place, guard: Guard) -> None:
     command = blocker_command(f'"$CLAUDE_PROJECT_DIR"/.claude/skills/{shlex.quote(place.blocker or "")}')
-    settings = ({"env": place.seat} if place.seat else {}) | (pre_tool_use_hooks(command, CLAUDE_MATCHER) if place.blocker else {})
+    blocker = [WantedHook("PreToolUse", CLAUDE_MATCHER, command)] if place.blocker else []
+    settings = ({"env": place.seat} if place.seat else {}) | hook_settings([*blocker, *context_hooks(place)])
     if not settings:
         return
     require_no_project_links(place)
@@ -711,14 +770,21 @@ def listed_hooks(codex: CodexClient, place: Place, hooks_file: Path) -> list[Lis
     ]
 
 
-def the_blocker_hook(hooks: list[ListedHook], command: str, hooks_file: Path) -> ListedHook:
-    expected = [hook for hook in hooks if (hook.event, hook.matcher, hook.command) == ("preToolUse", CODEX_MATCHER, command)]
-    if len(hooks) != 1 or len(expected) != 1:
-        message = (
-            f"Codex listed {len(hooks)} hooks in {hooks_file}, not exactly the blocker's {CODEX_MATCHER} hook running {command}"
-        )
+def listed_event(event: str) -> str:
+    return event[:1].lower() + event[1:]
+
+
+def is_listed_as(hook: ListedHook, wanted: WantedHook) -> bool:
+    return (hook.event, hook.matcher or None, hook.command) == (listed_event(wanted.event), wanted.matcher, wanted.command)
+
+
+def the_wanted_hooks(hooks: list[ListedHook], wanted: list[WantedHook], hooks_file: Path) -> list[ListedHook]:
+    matches = [[hook for hook in hooks if is_listed_as(hook, one)] for one in wanted]
+    if len(hooks) != len(wanted) or any(len(found) != 1 for found in matches):
+        named = "; ".join(f"{one.event} {one.matcher or 'on every tool'} running {one.command}" for one in wanted)
+        message = f"Codex listed {len(hooks)} hooks in {hooks_file}, not exactly the tester's: {named}"
         raise CannotJudgeError(message)
-    return expected[0]
+    return [found[0] for found in matches]
 
 
 def trust_entry(current_hash: str) -> JsonValue:
@@ -735,31 +801,30 @@ def only_environment(environment: dict[str, str]) -> list[str]:
     return ["/usr/bin/env", "-i", *(f"{name}={value}" for name, value in environment.items())]
 
 
-def trust_codex_blocker(home: Path, place: Place, guard: Guard, hooks_file: Path, command: str) -> None:
+def trust_codex_hooks(home: Path, place: Place, guard: Guard, hooks_file: Path, wanted: list[WantedHook]) -> None:
     config = guarded_app_server(guard, home, place)
     with CodexClient(config) as codex:
         codex.initialize()
-        hook = the_blocker_hook(listed_hooks(codex, place, hooks_file), command, hooks_file)
-        write: JsonObject = {
-            "keyPath": "hooks.state",
-            "mergeStrategy": "upsert",
-            "value": {hook.key: trust_entry(hook.current_hash)},
-        }
+        hooks = the_wanted_hooks(listed_hooks(codex, place, hooks_file), wanted, hooks_file)
+        value: JsonObject = {hook.key: trust_entry(hook.current_hash) for hook in hooks}
+        write: JsonObject = {"keyPath": "hooks.state", "mergeStrategy": "upsert", "value": value}
         codex.request("config/value/write", write, response_model=ConfigWriteResponse)
-        trusted = the_blocker_hook(listed_hooks(codex, place, hooks_file), command, hooks_file)
-    if not trusted.is_trusted:
-        message = f"Codex did not report the blocker in {hooks_file} as trusted after the tester recorded its trust"
+        trusted = the_wanted_hooks(listed_hooks(codex, place, hooks_file), wanted, hooks_file)
+    if not all(hook.is_trusted for hook in trusted):
+        message = f"Codex did not report every hook in {hooks_file} as trusted after the tester recorded their trust"
         raise CannotJudgeError(message)
 
 
-def install_codex_blocker(home: Path, place: Place, guard: Guard) -> None:
-    if place.blocker is None:
+def install_codex_hooks(home: Path, place: Place, guard: Guard) -> None:
+    command = codex_blocker_command(home / "skills" / (place.blocker or ""))
+    wanted = [*([WantedHook("PreToolUse", CODEX_MATCHER, command)] if place.blocker else []), *context_hooks(place)]
+    if not wanted:
         return
     hooks_file = home / "hooks.json"
-    command = codex_blocker_command(home / "skills" / place.blocker)
-    hooks_file.write_text(json.dumps(pre_tool_use_hooks(command, CODEX_MATCHER), indent=2) + "\n")
-    trust_codex_blocker(home, place, guard, hooks_file, command)
-    require_blocker_runs(command, place, place.env | {"CODEX_HOME": str(home)}, guard)
+    hooks_file.write_text(json.dumps(hook_settings(wanted), indent=2) + "\n")
+    trust_codex_hooks(home, place, guard, hooks_file, wanted)
+    if place.blocker:
+        require_blocker_runs(command, place, place.env | {"CODEX_HOME": str(home)}, guard)
 
 
 def replay_transcript(result: Finished, place: Place) -> Transcript:
@@ -831,7 +896,9 @@ def fresh_codex_home(place: Place, guard: Guard) -> Path:
         (home / "config.toml").write_text(codex_seat_config(place.seat))
     for skill in place.skills:
         install_skill(place, skill, "--dir", str(home / "skills"))
-    install_codex_blocker(home, place, guard)
+    if place.instructions is not None:
+        (home / "AGENTS.md").write_text(place.instructions)
+    install_codex_hooks(home, place, guard)
     return home
 
 
@@ -937,6 +1004,7 @@ def codex_transcript(result: Finished, home: Path, place: Place) -> Transcript:
             [json_object(event.get("usage")) for _, event in events if event.get("type") == "turn.completed"],
             ("input_tokens", "output_tokens"),
         ),
+        steps=codex_steps(events),
     )
 
 
@@ -1064,13 +1132,20 @@ def claude_transcript(result: Finished, place: Place) -> Transcript:
             [json_object(event.get("usage")) for event in results],
             ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"),
         ),
+        steps=claude_steps(events),
     )
+
+
+def install_claude_instructions(place: Place) -> None:
+    if place.instructions is not None:
+        write_new_project_file(place.workspace.parent / "CLAUDE.md", place.instructions)
 
 
 def run_claude(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
     env = claude_environment(place)
     install_project_skills(subject, place)
     install_claude_settings(place, guard)
+    install_claude_instructions(place)
     result = finished(
         guarded(guard, claude_command(subject)), place.workspace, env, task, Timing(place.seconds, place.settle_seconds)
     )
@@ -1089,6 +1164,8 @@ def run_task(subject: Subject, place: Place, guard: Guard, task: str) -> Transcr
         WORKTREE_RECORD_VARIABLE: str(place.session / WORKTREE_RECORD),
         READY_RECORD_VARIABLE: str(place.session / READY_RECORD),
         LAUNCH_RECORD_VARIABLE: str(place.session / LAUNCH_RECORD),
+        CONTEXT_HOOK_RECORD_VARIABLE: str(place.session / CONTEXT_HOOK_RECORD),
+        CONTEXT_HOOK_STATE_VARIABLE: str(place.session / "direction-hook-state"),
     }
     recorded = replace(place, env=place.env | records)
     transcript = runners[subject.harness](subject, recorded, guard, task)

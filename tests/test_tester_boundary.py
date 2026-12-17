@@ -870,27 +870,39 @@ def test_codex_blocker_command_keeps_a_path_with_spaces_as_one_argument() -> Non
     assert shlex.split(harness.codex_blocker_command(script))[-1] == str(script)
 
 
-def test_codex_trust_goes_only_to_exactly_the_expected_blocker_hook(tmp_path: Path) -> None:
+def test_codex_trust_goes_only_to_exactly_the_hooks_the_tester_installed(tmp_path: Path) -> None:
     command = "uv run --script --quiet /home/blocker.py"
+    wanted = [harness.WantedHook("PreToolUse", harness.CODEX_MATCHER, command)]
     expected = harness.ListedHook(
         "key", "sha256:1", is_trusted=False, event="preToolUse", matcher=harness.CODEX_MATCHER, command=command
     )
     hooks_file = tmp_path / "hooks.json"
 
-    chosen = harness.the_blocker_hook([expected], command, hooks_file)
+    chosen = harness.the_wanted_hooks([expected], wanted, hooks_file)
     refused: list[int] = []
     for listed in (
         [expected, expected._replace(key="other")],
         [expected._replace(command="echo hi")],
         [expected._replace(matcher=".*")],
+        [expected._replace(event="postToolUse")],
         [],
     ):
         with pytest.raises(CannotJudgeError):
-            harness.the_blocker_hook(listed, command, hooks_file)
+            harness.the_wanted_hooks(listed, wanted, hooks_file)
         refused.append(len(listed))
 
-    assert chosen == expected
-    assert refused == [2, 1, 1, 0]
+    assert chosen == [expected]
+    assert refused == [2, 1, 1, 1, 0]
+
+
+def test_codex_trust_matches_a_hook_on_every_tool_whether_codex_lists_its_matcher_as_empty_or_absent(tmp_path: Path) -> None:
+    wanted = [harness.WantedHook("PostToolUse", None, "hook"), harness.WantedHook("SessionStart", None, "hook")]
+    listed = [
+        harness.ListedHook("a", "sha256:1", is_trusted=False, event="postToolUse", matcher="", command="hook"),
+        harness.ListedHook("b", "sha256:2", is_trusted=False, event="sessionStart", matcher=None, command="hook"),
+    ]
+
+    assert harness.the_wanted_hooks(listed, wanted, tmp_path / "hooks.json") == listed
 
 
 @needs_seatbelt
@@ -927,7 +939,9 @@ def test_codex_trust_client_starts_its_app_server_inside_the_boundary(tmp_path: 
     monkeypatch.setattr(harness, "binary", stand_in_codex)
 
     with pytest.raises(CodexError):
-        harness.trust_codex_blocker(place.session, place, guard, place.session / "hooks.json", "true")
+        harness.trust_codex_hooks(
+            place.session, place, guard, place.session / "hooks.json", [harness.WantedHook("PreToolUse", None, "true")]
+        )
 
     assert seen.read_text() == "refused\n"
 
@@ -948,7 +962,9 @@ def test_codex_trust_client_gets_no_github_token_from_the_caller(tmp_path: Path,
     monkeypatch.setenv("GITHUB_TOKEN", "caller-token")
 
     with pytest.raises(CodexError):
-        harness.trust_codex_blocker(place.session, place, guard, place.session / "hooks.json", "true")
+        harness.trust_codex_hooks(
+            place.session, place, guard, place.session / "hooks.json", [harness.WantedHook("PreToolUse", None, "true")]
+        )
 
     names = {line.partition("=")[0] for line in seen.read_text().splitlines()}
     assert "caller-token" not in seen.read_text()
