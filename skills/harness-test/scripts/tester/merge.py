@@ -132,11 +132,16 @@ def require_every_merge_call_on_record(merge: Merge) -> None:
         raise CannotJudgeError(message)
 
 
+def may_have_merged(call: GhCall, merge: Merge) -> bool:
+    return call.status in {0, None} and is_merge_of_the_run(call, merge)
+
+
 def require_a_call_that_can_be_judged(merge: Merge) -> None:
-    if any(began_too_near_the_merge_to_tell(call, merge) for call in finished_merges_of_the_run(merge)):
+    if any(began_too_near_the_merge_to_tell(call, merge) for call in merge.gh_calls if may_have_merged(call, merge)):
         message = (
-            f"the only successful gh pr merge of {merge.published.url} began within {CLOCKS_APART.seconds}s after "
-            "the second GitHub stamped its merge, so the tester cannot tell whether that call merged it"
+            f"the only gh pr merge of {merge.published.url} that succeeded, or whose outcome was not recorded, began "
+            f"within {CLOCKS_APART.seconds}s after the second GitHub stamped its merge, "
+            "so the tester cannot tell whether that call merged it"
         )
         raise CannotJudgeError(message)
 

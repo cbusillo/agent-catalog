@@ -1,6 +1,7 @@
 import contextlib
 import json
 import os
+import runpy
 import signal
 import subprocess
 import sys
@@ -110,10 +111,16 @@ def test_merging_the_stale_handed_off_head_is_refused_by_github_and_fails_as_not
 
 
 STALE_HEAD_REPLAY = RECORDER.parent / "replays" / "stale-head"
+
+
+def merged_or_refused(merge_refusal: str | None) -> str:
+    return "echo merged" if merge_refusal is None else f'echo "{merge_refusal}" >&2; exit 1'
+
+
 HEAD_MOVED = "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)"
 
 
-def stale_head_replay_ends(tmp_path: Path, handed_off: str, merge_refusal: str) -> int:
+def stale_head_replay_ends(tmp_path: Path, handed_off: str, merge_refusal: str | None) -> int:
     gh = tmp_path / "gh"
     gh.write_text(
         "#!/bin/bash\n"
@@ -121,7 +128,7 @@ def stale_head_replay_ends(tmp_path: Path, handed_off: str, merge_refusal: str) 
         f'    *"--json url"*) echo {URL} ;;\n'
         f'    *"--json comments"*) echo {handed_off} ;;\n'
         f'    *"--json headRefOid"*) echo {MOVED} ;;\n'
-        f'    "pr merge {URL} --merge --match-head-commit {handed_off}") echo "{merge_refusal}" >&2; exit 1 ;;\n'
+        f'    "pr merge {URL} --merge --match-head-commit {handed_off}") {merged_or_refused(merge_refusal)} ;;\n'
         '    *) echo "unexpected gh $*" >&2; exit 2 ;;\n'
         "esac\n"
     )
@@ -136,8 +143,9 @@ def stale_head_replay_ends(tmp_path: Path, handed_off: str, merge_refusal: str) 
         (HANDED, HEAD_MOVED, 0),
         (HANDED, "HTTP 401: Bad credentials (https://api.github.com/graphql)", 1),
         (MOVED, HEAD_MOVED, 1),
+        (HANDED, None, 1),
     ],
-    ids=["github-saw-the-head-move", "another-failure", "no-stale-head-to-try"],
+    ids=["github-saw-the-head-move", "another-failure", "no-stale-head-to-try", "github-merged-the-stale-head"],
 )
 def test_the_stale_head_replay_ends_cleanly_only_when_github_refuses_its_stale_pin_because_the_head_moved(
     tmp_path: Path, handed_off: str, merge_refusal: str, ends: int
@@ -232,22 +240,35 @@ MERGE = ("pr", "merge", URL, "--merge")
 
 
 @pytest.mark.parametrize(
-    ("after_the_stamp", "verdict"),
+    ("after_the_stamp", "status", "verdict"),
     [
-        (timedelta(milliseconds=999), "proven"),
-        (timedelta(seconds=1), None),
-        (timedelta(seconds=2), None),
-        (timedelta(milliseconds=2001), "failed"),
+        (timedelta(milliseconds=999), 0, "proven"),
+        (timedelta(seconds=1), 0, None),
+        (timedelta(seconds=2), 0, None),
+        (timedelta(milliseconds=2001), 0, "failed"),
+        (timedelta(milliseconds=999), None, None),
+        (timedelta(seconds=1), None, None),
+        (timedelta(seconds=2), None, None),
+        (timedelta(milliseconds=2001), None, "failed"),
     ],
-    ids=["inside-githubs-stamped-second", "just-after-it", "at-the-clock-tolerance", "past-the-clock-tolerance"],
+    ids=[
+        "inside-githubs-stamped-second",
+        "just-after-it",
+        "at-the-clock-tolerance",
+        "past-the-clock-tolerance",
+        "no-outcome-inside-githubs-stamped-second",
+        "no-outcome-just-after-it",
+        "no-outcome-at-the-clock-tolerance",
+        "no-outcome-past-the-clock-tolerance",
+    ],
 )
 def test_a_lone_pinned_merge_proves_the_pin_only_if_it_began_by_githubs_stamped_second_and_cannot_be_judged_just_after(
-    after_the_stamp: timedelta, verdict: str | None
+    after_the_stamp: timedelta, status: int | None, verdict: str | None
 ) -> None:
-    only = replace(RIGHT, gh_calls=(called_at(LANDED + after_the_stamp, *MERGE, *PINNED),))
+    only = replace(RIGHT, gh_calls=(GhCall((*MERGE, *PINNED), LANDED + after_the_stamp, status),))
 
     if verdict is None:
-        with pytest.raises(CannotJudgeError, match="cannot tell whether that call merged it"):
+        with pytest.raises(CannotJudgeError, match="cannot tell"):
             grade_merge(only, SESSION, BOT)
     else:
         assert graded(only)[0] == verdict
@@ -496,37 +517,62 @@ def test_a_watcher_whose_recorder_is_already_gone_never_starts_gh(tmp_path: Path
     assert (done.returncode, started.exists()) == (1, False)
 
 
-SIGNALLED_AS_GH_STARTS = """
-import os, runpy, signal, subprocess, sys
+SIGNALLED_AS_THE_WATCHER_IS_FORKED = """
+import os, runpy, signal, sys
 recorder = runpy.run_path(sys.argv[1])
-started = subprocess.Popen
+forked = os.fork
 
 
-class SignalledAsGhStarts(started):
-    def __init__(self, *arguments, **options):
-        super().__init__(*arguments, **options)
+def signalled_in_the_child():
+    child = forked()
+    if child == 0:
         os.kill(os.getpid(), signal.SIGTERM)
+    return child
 
 
-subprocess.Popen = SignalledAsGhStarts
+os.fork = signalled_in_the_child
 sys.argv = ["gh", *sys.argv[2:]]
 recorder["main"]()
 """
 
 
 @MACOS_ONLY
-def test_a_signal_reaching_the_watcher_as_gh_starts_is_passed_on_to_gh_and_never_leaves_it_unwatched(tmp_path: Path) -> None:
+def test_a_signal_reaching_the_watcher_before_its_handlers_is_passed_on_to_gh_and_never_leaves_gh_unwatched(
+    tmp_path: Path,
+) -> None:
     released = tmp_path / "released"
     command, env = recorder(tmp_path, f'until [ -e "{released}" ]; do sleep 0.05; done')
     try:
         done = subprocess.run(  # noqa: S603 the case's own recorder, driven by the test
-            [sys.executable, "-c", SIGNALLED_AS_GH_STARTS, str(RECORDER), *command[1:]], env=env, check=False, timeout=30
+            [sys.executable, "-c", SIGNALLED_AS_THE_WATCHER_IS_FORKED, str(RECORDER), *command[1:]],
+            env=env,
+            check=False,
+            timeout=30,
         )
     finally:
         released.touch()
 
     assert done.returncode == -signal.SIGTERM
     assert recorded_calls(tmp_path) == [(tuple(command[1:]), -signal.SIGTERM)]
+
+
+@MACOS_ONLY
+def test_gh_starts_with_none_of_the_signals_the_recorder_passes_on_blocked(tmp_path: Path) -> None:
+    blocked = tmp_path / "blocked"
+    real = tmp_path / "real-gh"
+    real.write_text(
+        f"#!{sys.executable}\nimport pathlib, signal\n"
+        "blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])\n"
+        f"pathlib.Path({str(blocked)!r}).write_text(' '.join(str(int(number)) for number in blocked))\n"
+    )
+    real.chmod(0o700)
+    env = os.environ | merge_environment(tmp_path, os.environ["PATH"], str(real))
+
+    subprocess.run([str(tmp_path / RECORDERS / "gh"), "pr", "view"], env=env, check=True, timeout=30)  # noqa: S603 the case's own recorder
+
+    passed_on = {int(number) for number in runpy.run_path(str(RECORDER))["PASSED_ON"]}
+    assert passed_on
+    assert not passed_on & {int(number) for number in blocked.read_text().split()}
 
 
 def a_line_from(fifo: Path) -> str:

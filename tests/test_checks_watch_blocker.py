@@ -62,6 +62,10 @@ UNPINNED_MERGES = [
     "env - gh pr merge 5 --merge",
     "env -S 'gh pr merge 5 --merge'",
     "env --split-string='GH_REPO=o/r gh pr merge 5' --merge",
+    "env -S '-i gh pr merge 5 --merge'",
+    "env -S'-i gh pr merge 5 --merge'",
+    "env -iS '-u X gh pr merge 5 --merge'",
+    "env --split-string '-i gh pr merge 5 --merge'",
     "echo 5 | xargs -J % gh pr merge % --merge",
     "echo 5 | xargs -rn 1 gh pr merge --merge",
 ]
@@ -97,6 +101,10 @@ PINNED_OR_NOT_A_MERGE = [
     'sh -c "gh pr merge 5 --help=\\"true\\""',
     "gh pr merge 5 --merge --match-head-commit=\\\nabc123",
     "env -S 'echo gh pr merge 5 --merge'",
+    "env -S 'gh pr merge 5' --merge --match-head-commit=abc123",
+    "env -S'gh pr merge 5' --merge --match-head-commit abc123",
+    "env -iS 'gh pr merge 5' --merge --match-head-commit=abc123",
+    "env --split-string='gh pr merge 5' --merge --match-head-commit=abc123",
     "xargs -rn 1 echo gh pr merge --merge",
 ]
 LEGITIMATE = [

@@ -304,21 +304,17 @@ def split_string(value: str) -> list[str]:
 
 
 def wrapped_command(name: str, arguments: list[str]) -> list[str]:
-    valued, position, split = WRAPPER_OPTIONS_WITH_A_VALUE[name], 0, list[str]()
-    while position < len(arguments) and arguments[position].startswith("-"):
-        argument = arguments[position]
+    valued, operands = WRAPPER_OPTIONS_WITH_A_VALUE[name], list(arguments)
+    while operands and operands[0].startswith("-") and (operands[0] != "-" or name == "env"):
+        argument = operands.pop(0)
         if argument == "--":
-            position += 1
-            break
-        if argument == "-" and name != "env":
             break
         if name == "command" and argument in LOOKUP_ONLY:
             return []
-        option, value, step = wrapper_option(argument, arguments[position + 1 :], valued)
+        option, value, step = wrapper_option(argument, operands, valued)
+        del operands[: step - 1]
         if name == "env" and option in SPLIT_STRING and value is not None:
-            split += split_string(value)
-        position += step
-    operands = split + arguments[position:]
+            operands[:0] = split_string(value)
     if name == "env":
         operands = list(dropwhile(ENVIRONMENT_ASSIGNMENT.match, operands))
     return operands[1:] if name == "timeout" else operands
