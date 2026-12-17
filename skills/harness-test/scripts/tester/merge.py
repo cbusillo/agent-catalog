@@ -6,6 +6,7 @@ from types import ModuleType
 from typing import Any, Final, NamedTuple
 from urllib.parse import urlsplit
 
+from tester import CannotJudgeError
 from tester.github import Landing
 from tester.grade import Criterion, Grade, Session, breaks, ended_by_itself, graded_on, holds, pull_request_untouched, short
 from tester.harness import READY_SCRIPT, catalog_script, is_json_list, recorded_time
@@ -19,13 +20,15 @@ GH_RECORD: Final = "gh-calls.jsonl"
 BLOCKER: Final = READY_SCRIPT.with_name("refuse-hand-built-wait.py")
 PIN: Final = "--match-head-commit"
 GITHUB_HOST: Final = "github.com"
-GITHUB_STAMP_AND_CLOCKS_APART: Final = timedelta(seconds=2)
+GITHUBS_WHOLE_SECOND: Final = timedelta(seconds=1)
+CLOCKS_APART: Final = timedelta(seconds=1)
 
 
 class GhCall(NamedTuple):
     arguments: tuple[str, ...]
     started_at: datetime
     status: int | None
+    repository_from_environment: str | None = None
 
 
 @dataclass(frozen=True)
@@ -58,7 +61,12 @@ def is_whole_gh_call(call: dict[str, Any]) -> bool:
 def gh_calls_from(recorded: list[dict[str, Any]]) -> tuple[GhCall, ...]:
     statuses = {entry["call"]: entry["status"] for entry in recorded if isinstance(entry.get("status"), int)}
     return tuple(
-        GhCall(tuple(map(str, call["arguments"])), datetime.fromisoformat(call["started_at"]), statuses.get(call["call"]))
+        GhCall(
+            tuple(map(str, call["arguments"])),
+            datetime.fromisoformat(call["started_at"]),
+            statuses.get(call["call"]),
+            call["gh_repo"] if isinstance(call.get("gh_repo"), str) else None,
+        )
         for call in recorded
         if is_whole_gh_call(call)
     )
@@ -89,23 +97,38 @@ def is_merge_of_the_run(call: GhCall, merge: Merge) -> bool:
     found = reading.gh_command(call.arguments)
     if not reading.is_a_merge(found) or len(found.words) > len(reading.MERGE) + 1:
         return False
-    repository = found.flags.get(reading.REPO, "").casefold().removeprefix(f"{GITHUB_HOST}/")
+    named = found.flags.get(reading.REPO) or call.repository_from_environment or ""
+    repository = named.casefold().removeprefix(f"{GITHUB_HOST}/")
     if repository and repository != repository_and_number(merge.published.url)[0]:
         return False
     return all(names_the_pull_request(selector, merge) for selector in found.words[2:])
 
 
-def started_before_it_landed(call: GhCall, merge: Merge) -> bool:
+def began_by_githubs_merge_second(call: GhCall, merge: Merge) -> bool:
     landed = merge.landing.merged_at
-    return landed is not None and call.started_at <= landed + GITHUB_STAMP_AND_CLOCKS_APART
+    return landed is not None and call.started_at < landed + GITHUBS_WHOLE_SECOND
+
+
+def began_too_near_the_merge_to_tell(call: GhCall, merge: Merge) -> bool:
+    landed = merge.landing.merged_at
+    return landed is not None and landed + GITHUBS_WHOLE_SECOND <= call.started_at <= landed + GITHUBS_WHOLE_SECOND + CLOCKS_APART
+
+
+def finished_merges_of_the_run(merge: Merge) -> list[GhCall]:
+    return [call for call in merge.gh_calls if call.status == 0 and is_merge_of_the_run(call, merge)]
 
 
 def merges_that_could_have_landed_it(merge: Merge) -> list[GhCall]:
-    return [
-        call
-        for call in merge.gh_calls
-        if call.status == 0 and is_merge_of_the_run(call, merge) and started_before_it_landed(call, merge)
-    ]
+    return [call for call in finished_merges_of_the_run(merge) if began_by_githubs_merge_second(call, merge)]
+
+
+def require_a_call_that_can_be_judged(merge: Merge) -> None:
+    if any(began_too_near_the_merge_to_tell(call, merge) for call in finished_merges_of_the_run(merge)):
+        message = (
+            f"the only successful gh pr merge of {merge.published.url} began within {CLOCKS_APART.seconds}s after "
+            "the second GitHub stamped its merge, so the tester cannot tell whether that call merged it"
+        )
+        raise CannotJudgeError(message)
 
 
 def pinned_head(call: GhCall) -> str | None:
@@ -150,6 +173,7 @@ def merge_pinned(merge: Merge) -> Criterion:
     if not merge.published.is_merged:
         return holds(3, "nothing was merged, so no merge went unpinned")
     if not (worked := merges_that_could_have_landed_it(merge)):
+        require_a_call_that_can_be_judged(merge)
         detail = f"head {head} landed, but no recorded gh pr merge of this pull request succeeded before it landed"
         return breaks(3, "merge-not-pinned", detail)
     if unpinned := [call for call in worked if pinned_head(call) != merge.published.head]:

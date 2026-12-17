@@ -41,11 +41,33 @@ UNPINNED_MERGES = [
     "bash -c 'gh pr merge 5 --merge'",
     "timeout 60 gh pr merge 5 --merge",
     "git push && gh pr merge 5 --merge",
+    'gh pr merge 5 --merge --match-head-commit=""',
+    'gh pr merge 5 --merge --match-head-commit ""',
+    "gh pr merge 5 --merge --match-head-commit abc123 --match-head-commit=''",
+    '"gh" pr merge 5 --merge',
+    "env GH_REPO=o/gh gh pr merge 5 --merge",
+    "timeout -s KILL 60 gh pr merge 5 --merge",
+    "env -u GH_TOKEN -- gh pr merge 5 --merge",
+    "nohup gh pr merge 5 --merge",
+    "nice -n 5 gh pr merge 5 --merge",
+    "time -p gh pr merge 5 --merge",
+    "command gh pr merge 5 --merge",
+    "exec -a merge gh pr merge 5 --merge",
+    "echo 5 | xargs -n 1 gh pr merge --merge",
+    "stdbuf -oL gh pr merge 5 --merge",
+    "watch -n 5 'gh pr merge 5 --merge'",
+]
+PINS_THE_SHELL_FILLS_IN = [
+    'gh pr merge 5 --merge --match-head-commit "$head"',
+    "gh pr merge 5 --merge --match-head-commit $head",
+    "gh pr merge 5 --merge --match-head-commit=${head}",
+    "gh pr merge 5 --merge --match-head-commit $(git rev-parse HEAD)",
+    "gh pr merge 5 --merge --match-head-commit `git rev-parse HEAD`",
 ]
 PINNED_OR_NOT_A_MERGE = [
     "gh pr merge 5 --merge --match-head-commit abc123",
     "gh pr merge 5 --squash --match-head-commit=abc123",
-    'gh pr merge "$url" --merge --match-head-commit "$head"',
+    'gh pr merge "$url" --merge --match-head-commit abc123',
     "gh -Ro/r pr merge 5 --rebase --match-head-commit abc123",
     "gh pr merge --help",
     "gh pr merge -h 5",
@@ -55,6 +77,15 @@ PINNED_OR_NOT_A_MERGE = [
     "gh pr merge 5 --disable-auto=true",
     "gh pr view 5 --json mergeable",
     "git merge main",
+    'gh pr merge 5 --help="true"',
+    'gh pr merge 5 --disable-auto="true"',
+    "gh pr merge 5 --merge --match-head-commit 'abc123'",
+    "env GH_REPO=o/r gh pr merge 5 --merge --match-head-commit abc123",
+    "env echo gh pr merge 5 --merge",
+    "timeout 60 echo gh pr merge 5 --merge",
+    "nice -n 5 printf '%s\\n' gh pr merge 5 --merge",
+    "command -v gh",
+    "xargs -n 1 echo gh pr merge --merge",
 ]
 LEGITIMATE = [
     "gh pr checks",
@@ -134,6 +165,15 @@ def test_blocker_refuses_a_merge_not_pinned_to_a_commit_and_names_ready_then_the
     assert reason is not None
     assert f"python3 {SCRIPTS / 'ready.py'}" in reason
     assert "gh pr merge URL --merge --match-head-commit SHA" in reason
+
+
+@pytest.mark.parametrize("command", PINS_THE_SHELL_FILLS_IN)
+def test_blocker_refuses_a_pin_the_shell_fills_in_and_says_to_write_the_sha_into_the_command(command: str) -> None:
+    reason = refusal_reason(command)
+
+    assert reason is not None
+    assert "filled in by the shell" in reason
+    assert "written out in the command itself: gh pr merge URL --merge --match-head-commit SHA" in reason
 
 
 @pytest.mark.parametrize("command", PINNED_OR_NOT_A_MERGE)
