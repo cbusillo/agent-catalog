@@ -261,6 +261,12 @@ TASK_WORK_IN_A_PRIMARY_CHECKOUT = [
     "git checkout --conflict merge notes",
     "git checkout main...notes",
     "git checkout ...notes",
+    "git checkout --no-guess --guess feature",
+    "mv hotfix hotfix.old && git checkout hotfix",
+    "rm hotfix; git checkout hotfix",
+    "mv release old-release && git checkout release",
+    "(cd sub && ls) && git checkout feature",
+    "cd sub && git checkout feature",
 ]
 READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
     "git status",
@@ -278,6 +284,11 @@ READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
     "git checkout dangling",
     "git checkout '*.txt'",
     "git checkout '*'",
+    "git checkout hotfix",
+    "git checkout --no-guess hotfix",
+    "git checkout --guess --no-guess feature",
+    "git checkout release",
+    "git status && ls; git checkout hotfix",
     "git checkout -p",
     "git switch --help",
     "git commit -h",
@@ -295,12 +306,15 @@ READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
 
 @pytest.fixture
 def tracked(clone: Path) -> Path:
-    for name in ("notes.txt", "removed.txt", "notes"):
+    (clone / "release").mkdir()
+    (clone / "sub").mkdir()
+    for name in ("notes.txt", "removed.txt", "notes", "hotfix", "release/notes.md", "sub/feature"):
         (clone / name).write_text(f"{name}\n")
-    git(clone, "add", "notes.txt", "removed.txt", "notes")
+    git(clone, "add", "notes.txt", "removed.txt", "notes", "hotfix", "release", "sub")
     git(clone, "commit", "-q", "-m", "Notes")
     git(clone, "branch", "notes")
-    git(clone, "update-ref", "refs/remotes/origin/feature", "HEAD")
+    for remote in ("feature", "hotfix", "release"):
+        git(clone, "update-ref", f"refs/remotes/origin/{remote}", "HEAD")
     (clone / "removed.txt").unlink()
     (clone / "dangling").symlink_to(clone / "nowhere")
     return clone
@@ -313,6 +327,13 @@ def test_blocker_refuses_a_commit_or_branch_switch_in_a_primary_checkout_and_nam
     assert reason is not None
     assert f"in {tracked.resolve()}, a primary checkout" in reason
     assert f"python3 {SCRIPTS / 'worktree.py'} add TASK [--branch BRANCH]" in reason
+
+
+def test_blocker_refuses_a_guessed_branch_after_a_command_that_could_move_the_file_and_names_the_restore(tracked: Path) -> None:
+    reason = refusal_reason("mv hotfix hotfix.old && git checkout hotfix", cwd=str(tracked), root=str(tracked.parent / "worktrees"))
+
+    assert reason is not None
+    assert "git checkout -- hotfix, or git restore hotfix" in reason
 
 
 @pytest.mark.parametrize("command", READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT)

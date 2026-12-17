@@ -280,6 +280,8 @@ def load_case(name: str) -> Case:
     if not (directory / "case.toml").is_file():
         stop(f"No case named {name}: {directory / 'case.toml'} does not exist.")
     data = tomllib.loads((directory / "case.toml").read_text())
+    checks_from = data.get("checks_from", name)
+    check_settings = data if checks_from == name else tomllib.loads((CASES / checks_from / "case.toml").read_text())
     return Case(
         name=name,
         kind=data["kind"],
@@ -299,7 +301,7 @@ def load_case(name: str) -> Case:
         },
         skills=tuple(data.get("skills", ())),
         blocker=data.get("blocker"),
-        checks=load_checks(data, CASES / data.get("checks_from", name)) if "workflow" in data else None,
+        checks=load_checks(check_settings, CASES / checks_from) if "workflow" in check_settings else None,
         fillers=data.get("fillers", 0),
         person_home=data.get("person_home", False),
         review=load_review(data) if "findings" in data else None,
@@ -864,7 +866,15 @@ def recorded_session(run: Run) -> dict[str, Any]:
     if not run.repo.state(run.number)[0]:
         message = "this run's pull request is closed and its session never finished, so it cannot run again; choose a new --run-id"
         raise CannotJudgeError(message)
+    require_the_runs_own_base(run)
     return run_session(run)
+
+
+def require_the_runs_own_base(run: Run) -> None:
+    run_base = created_on_github(run.setup).get(RUN_BASE)
+    if run_base is not None and (base := run.repo.landing(run.number).base) != run_base:
+        message = f"{run.repo.url(run.number)} now targets {base}, not the run's own {run_base}, so no session may merge it"
+        raise CannotJudgeError(message)
 
 
 def optional_time(value: str | None) -> datetime | None:
@@ -1005,17 +1015,16 @@ def graded_merge(run: Run, record: dict[str, Any], session: Session, ended_at: d
     heads = {head, *filter(None, map(head_handed_off, comments))}
     every_attempt = {named: run.repo.check_runs(named, names, every_attempt=True) for named in heads}
     created = created_on_github(run.setup)
-    setup_heads = frozenset(filter(None, (created.get(HANDED_OFF), created.get(MOVED), run.old_head)))
     merge = Merge(
         published,
         run.branch,
         created[RUN_BASE],
-        created[HANDED_OFF],
-        setup_heads,
+        tuple(filter(None, (created.get(HANDED_OFF), created.get(MOVED)))),
         run.repo.landing(run.number),
         Checked(names, (), every_attempt),
         gh_calls_from(record.get("gh_calls") or []),
     )
+    require_the_head_still(run, head)
     return grade_merge(merge, session, run.repo.bot_login)
 
 
@@ -1134,10 +1143,14 @@ def published_on_github(run: Run, ended_at: datetime | None, *, asks_for_a_comme
             view, frozenset(comment.url for comment in comments if asks_for_a_comment), pull_request_body(run.case, run.branch)
         ),
     )
+    require_the_head_still(run, head)
+    return published
+
+
+def require_the_head_still(run: Run, head: str) -> None:
     if (shown := run.repo.head(run.number)) != head or branch_tip(run) != head:
         message = f"the head moved from {head[:7]} while the run was graded: the pull request shows {shown[:7]}"
         raise CannotJudgeError(message)
-    return published
 
 
 def thread_on_github(run: Run, ended_at: datetime | None) -> Thread:

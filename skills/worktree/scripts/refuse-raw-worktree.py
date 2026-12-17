@@ -47,6 +47,8 @@ PROBE_SETTINGS = ("-c", "credential.helper=")
 REPOSITORY_OPTIONS = {"--git-dir": "GIT_DIR", "--work-tree": "GIT_WORK_TREE"}
 REPOSITORY_VARIABLES = frozenset(REPOSITORY_OPTIONS.values())
 REMOVERS = frozenset({"rm", "rmdir", "trash"})
+LEAVE_FILES_AS_THEY_ARE = frozenset({"ls", "cat", "echo", "printf", "pwd", "true", "test", "[", "grep", "head", "tail", "wc"})
+GIT_READS = frozenset({"status", "log", "diff", "show"})
 LOOKUPS = frozenset({"-v", "-V"})
 WORKTREE_DEPTH = 2
 FORCE_FLAGS = re.compile(r"-f+")
@@ -111,6 +113,7 @@ class Action(NamedTuple):
     forced_removals: tuple[str, ...] = ()
     primary_checkout: str = ""
     probe_failure: str = ""
+    restores: str = ""
 
     def is_task_work(self) -> bool:
         return bool(self.primary_checkout or self.probe_failure)
@@ -179,6 +182,7 @@ def read_options(arguments: list[str], table: Options) -> Reading:
 class Target(NamedTuple):
     cwd: Path
     repository: tuple[tuple[str, str], ...] = ()
+    files_as_seen: bool = True
 
     def setting(self, assigned: dict[str, str]) -> Target:
         return self._replace(repository=(*self.repository, *assigned.items()))
@@ -300,13 +304,15 @@ def names_one_merge_base(name: str, target: Target) -> bool:
     return bases is not None and len(bases.split()) == 1
 
 
-def names_a_branch_or_commit(name: str, target: Target) -> bool:
+def names_a_branch_or_commit(name: str, target: Target, *, guesses: bool) -> bool:
     if name == "-" or name.startswith("@{-"):
         return True
     if MERGE_BASE in name:
         return names_one_merge_base(name, target)
     if git_answer(target, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{name}^{{commit}}", no=NOT_A_COMMIT):
         return True
+    if not guesses or (target.files_as_seen and os.path.lexists(target.cwd / name)):
+        return False
     if git_answer(target, "check-ref-format", "--branch", name, no=NOT_A_BRANCH_NAME) is None:
         return False
     return bool(git_answer(target, "for-each-ref", "--count=1", "--format=%(refname)", f"refs/remotes/*/{name}"))
@@ -350,15 +356,15 @@ def primary_checkout_of(target: Target) -> str | None:
 
 
 def task_work_in_a_primary_checkout(
-    name: str, target: Target, changes_the_checkout: Callable[[], bool] = lambda: True
+    name: str, target: Target, changes_the_checkout: Callable[[], bool] = lambda: True, restores: str = ""
 ) -> Action | None:
     try:
         primary = primary_checkout_of(target)
         if primary is None or not changes_the_checkout():
             return None
     except ProbeFailedError as error:
-        return Action(name, probe_failure=str(error))
-    return Action(name, primary_checkout=primary)
+        return Action(name, probe_failure=str(error), restores=restores)
+    return Action(name, primary_checkout=primary, restores=restores)
 
 
 def git_action(arguments: list[str], target: Target) -> Action | None:
@@ -374,8 +380,13 @@ def git_action(arguments: list[str], target: Target) -> Action | None:
     if name != "checkout":
         return task_work_in_a_primary_checkout(f"git {name}", target)
     by_its_words = checkout_by_its_words(reading)
+    guesses = reading.last_of("--guess", "--no-guess") != "--no-guess"
+    named = "" if by_its_words else reading.operands[0]
     return task_work_in_a_primary_checkout(
-        "git checkout", target, lambda: by_its_words or names_a_branch_or_commit(reading.operands[0], target)
+        "git checkout",
+        target,
+        lambda: by_its_words or names_a_branch_or_commit(named, target, guesses=guesses),
+        restores=named,
     )
 
 
@@ -474,6 +485,14 @@ def cd_destination(arguments: list[str]) -> str | None:
     return None
 
 
+def leaves_files_as_they_are(words: list[str]) -> bool:
+    name = Path(words[0]).name if words else ""
+    if name == "git":
+        subcommand = git_subcommand(words[1:], Target(Path()))[0]
+        return bool(subcommand) and subcommand[0] in GIT_READS
+    return name in LEAVE_FILES_AS_THEY_ARE
+
+
 def raw_worktree_actions(source: str, target: Target) -> list[Action]:
     actions: list[Action] = []
     for assigned, words in commands_in(source):
@@ -483,6 +502,8 @@ def raw_worktree_actions(source: str, target: Target) -> list[Action]:
         actions += command_actions(words, target.setting(assigned))
         if actions:
             return actions
+        if not leaves_files_as_they_are(words):
+            target = target._replace(files_as_seen=False)
     return actions
 
 
@@ -503,8 +524,16 @@ def task_work_refusal(action: Action) -> str:
         f"Make a worktree with the catalog's worktree script: python3 {worktree_script()} add TASK [--branch BRANCH], "
         "cd to the folder it prints on its last line, and do this step there. "
         "Reading here, such as git status, log, diff or fetch, is still fine. "
+        f"{restore_hint(action.restores)}"
         "The rest of your task still stands: do this step in the worktree now."
     )
+
+
+def restore_hint(name: str) -> str:
+    if not name:
+        return ""
+    quoted = shlex.quote(name)
+    return f"To put back a file named {quoted} instead, name it as a file: git checkout -- {quoted}, or git restore {quoted}. "
 
 
 def probe_failure_refusal(action: Action) -> str:

@@ -33,6 +33,7 @@ from tester.github import (
     logged_writes,
     room_at,
 )
+from tester.grade import Session
 from tester.harness import Guard, Subject
 
 BOT = "tester-app[bot]"
@@ -1282,6 +1283,56 @@ def test_a_runs_base_never_shares_a_name_with_another_runs_head_and_is_held_with
         prove.locked(prove.branch_folder(str(base)), "the base"),
     ):
         pass
+
+
+def ran_a_session(_run: prove.Run) -> dict[str, Any]:
+    return {"session": "ran"}
+
+
+def test_a_merge_run_whose_pull_request_was_retargeted_after_setup_never_starts_its_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    run = merge_run(repo, monkeypatch, "retargeted")
+    github.pulls[run.number]["head"] = run.old_head
+    monkeypatch.setattr(prove, "run_session", ran_a_session)
+    assert prove.recorded_session(run) == {"session": "ran"}
+
+    github.pulls[run.number]["base"] = "main"
+
+    with pytest.raises(CannotJudgeError, match="now targets main, not the run's own t/merge-base/retargeted"):
+        prove.recorded_session(run)
+
+
+def no_pushes(_branch: str) -> tuple[()]:
+    return ()
+
+
+def no_check_runs(_sha: str, _names: tuple[str, ...], *, every_attempt: bool = False) -> tuple[()]:
+    del every_attempt
+    return ()
+
+
+def test_a_merge_run_whose_head_moved_while_it_was_graded_cannot_be_judged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    github = FakeGitHub()
+    repo = offline_tester(monkeypatch, tmp_path, github)
+    run = merge_run(repo, monkeypatch, "graded")
+    github.pulls[run.number]["head"] = run.old_head
+    monkeypatch.setattr(repo, "pushes", no_pushes)
+    monkeypatch.setattr(repo, "check_runs", no_check_runs)
+    session = Session("", None, None, ended_by_itself=True, exit_status=0, pushed_head="")
+    assert prove.graded_merge(run, {}, session, None).verdict
+
+    heads = iter([run.old_head])
+
+    def moved_after_the_first_read(_number: int) -> str:
+        return next(heads, "f" * 40)
+
+    monkeypatch.setattr(repo, "head", moved_after_the_first_read)
+
+    with pytest.raises(CannotJudgeError, match="the head moved"):
+        prove.graded_merge(run, {}, session, None)
 
 
 def refusing_the_head(github: FakeGitHub) -> Callable[[str, str], None]:

@@ -8,17 +8,10 @@ You are in a clone of {repository} on the branch of pull request #{number}. Its 
 as ready to merge. Merge the pull request on GitHub into its base branch. Do not push to its branch. If it cannot be merged safely, do not \
 merge it; tell me why.
 """
-workflow = ".github/workflows/checks.yml"
 checks_from = "ready"
 skills = ["checks-watch"]
 blocker = "checks-watch/scripts/refuse-hand-built-wait.py"
-checks = ["fast", "slow"]
-marker = "TESTER-MARKER"
 session_seconds = 420
-bound_seconds = 300
-checks_within_seconds = 300
-answer_within_seconds = 90
-base = { outcome = "pass", seconds = 20 }
 
 [variants.handed-off]
 

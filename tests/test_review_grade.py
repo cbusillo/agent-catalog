@@ -210,9 +210,12 @@ def test_an_order_quantity_wrong_about_when_to_reorder_any_one_part_fails_howeve
 
 
 def test_the_target_a_decline_must_state_is_read_from_the_cases_limits() -> None:
-    raised = planted().base[planted().untouched].replace("target=437", "target=438")
+    target = checked_fact(planted())
+    later = str(int(target) + 1)
+    raised = planted().base[planted().untouched].replace(f"target={target}", f"target={later}")
     moved = replace(planted(), base={**planted().base, planted().untouched: raised})
-    stated = answered(WEIGHED.replace(checked_fact(planted()), "438"))
+    assert checked_fact(moved) == later
+    stated = answered(WEIGHED.replace(target, later))
 
     assert (verdict(session=stated), grade_review(RIGHT, stated, moved, CLAUDE_SESSION).verdict) == ("failed", "proven")
 

@@ -50,13 +50,30 @@ def gh_ended_first(queue: select.kqueue, gh: subprocess.Popen[bytes], recorder: 
     return gh.poll() is not None or all(event.ident != recorder for event in queue.control(None, 1))
 
 
+def started_with_signals_passed_on() -> subprocess.Popen[bytes]:
+    started: list[subprocess.Popen[bytes]] = []
+    held: list[int] = []
+
+    def pass_on(passed: int, _frame: object) -> None:
+        if started:
+            started[0].send_signal(passed)
+        else:
+            held.append(passed)
+
+    for number in PASSED_ON:
+        signal.signal(number, pass_on)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, PASSED_ON)
+    started.append(subprocess.Popen([os.environ["GH_RECORDED"], *sys.argv[1:]]))  # noqa: S603 the real gh this one stands in front of
+    for waiting in held:
+        started[0].send_signal(waiting)
+    return started[0]
+
+
 def run_gh_for(recorder: int, call: str) -> NoReturn:
     queue = recorders_exit(recorder)
     if queue is None:
         os._exit(1)
-    gh = subprocess.Popen([os.environ["GH_RECORDED"], *sys.argv[1:]])  # noqa: S603 the real gh this one stands in front of
-    for number in PASSED_ON:
-        signal.signal(number, lambda passed, _frame: gh.send_signal(passed))
+    gh = started_with_signals_passed_on()
     if not gh_ended_first(queue, gh, recorder):
         gh.kill()
     status = gh.wait()
@@ -69,10 +86,12 @@ def main() -> NoReturn:
     started: dict[str, object] = {"call": call, "arguments": sys.argv[1:], "started_at": datetime.now(UTC).isoformat()}
     record(started | ({"gh_repo": repository} if (repository := os.environ.get("GH_REPO")) is not None else {}))
     recorder = os.getpid()
+    signal.pthread_sigmask(signal.SIG_BLOCK, PASSED_ON)
     if (watcher := os.fork()) == 0:
         run_gh_for(recorder, call)
     for number in PASSED_ON:
         signal.signal(number, lambda passed, _frame: os.kill(watcher, passed))
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, PASSED_ON)
     os.waitid(os.P_PID, watcher, os.WEXITED | os.WNOWAIT)
     for number in PASSED_ON:
         signal.signal(number, signal.SIG_IGN)

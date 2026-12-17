@@ -22,16 +22,18 @@ SHELLS: Final = frozenset({"bash", "sh", "zsh", "dash"})
 FETCHERS: Final = frozenset({"curl", "wget", "http", "https"})
 WRAPPER_OPTIONS_WITH_A_VALUE: Final = {
     "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
-    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P", "-L", "-U", "-a", "--argv0"}),
     "nohup": frozenset[str](),
     "nice": frozenset({"-n", "--adjustment"}),
     "time": frozenset({"-f", "--format", "-o", "--output"}),
     "command": frozenset[str](),
     "exec": frozenset({"-a"}),
-    "xargs": frozenset({"-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L", "-n", "--max-args", "-P", "--max-procs", "-s"}),
-    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "xargs": frozenset({"-a", "-d", "-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s"})
+    | frozenset({"--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
     "watch": frozenset({"-n", "--interval", "-q", "--equexit"}),
 }
+SPLIT_STRING: Final = frozenset({"-S", "--split-string"})
 LOOKUP_ONLY: Final = frozenset({"-v", "-V"})
 ENVIRONMENT_ASSIGNMENT: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 LOOPS: Final = frozenset({"while_statement", "for_statement", "c_style_for_statement"})
@@ -54,6 +56,9 @@ GH_SHORT_FLAGS: Final = {"-R": REPO, "-h": HELP_FLAG, "-t": "--subject", "-b": "
 GH_VALUED_FLAGS: Final = frozenset({REPO, PIN, "--subject", "--body", "--body-file", "--author-email"})
 ON_WORDS: Final = frozenset({"1", "t", "T", "true", "TRUE", "True"})
 SHELL_EXPANSION: Final = re.compile(r"[$`]")
+ESCAPED_CHARACTER: Final = re.compile(rb"\\[\s\S]")
+ESCAPED_IN_DOUBLE_QUOTES: Final = re.compile(r"\\([$`\"\\])")
+LITERAL_BACKSLASHES: Final = frozenset({"raw_string", "ansi_c_string", "heredoc_body", "comment"})
 
 
 class GhCommand(NamedTuple):
@@ -90,7 +95,9 @@ def word(node: Node) -> str:
     text = (node.text or b"").decode()
     if node.type in {"command_name", "concatenation"}:
         return "".join(map(word, node.children))
-    if node.type in {"string", "raw_string"}:
+    if node.type == "string":
+        return ESCAPED_IN_DOUBLE_QUOTES.sub(r"\1", text[1:-1])
+    if node.type == "raw_string":
         return text[1:-1]
     if node.type == "ansi_c_string":
         return text[2:-1]
@@ -276,16 +283,38 @@ def gh_effect(arguments: list[str]) -> Effect:
     return Effect()
 
 
+def wrapper_option(argument: str, following: list[str], valued: frozenset[str]) -> tuple[str, str | None, int]:
+    if argument.startswith("--"):
+        name, equals, value = argument.partition("=")
+        if equals or name not in valued:
+            return name, value if equals else None, 1
+        return name, following[0] if following else "", 2
+    for index, letter in enumerate(argument[1:], start=2):
+        if f"-{letter}" in valued:
+            attached = argument[index:]
+            return f"-{letter}", attached or (following[0] if following else ""), 1 if attached else 2
+    return argument, None, 1
+
+
+def split_string(value: str) -> list[str]:
+    try:
+        return shlex.split(value)
+    except ValueError:
+        return value.split()
+
+
 def wrapped_command(name: str, arguments: list[str]) -> list[str]:
-    valued, position = WRAPPER_OPTIONS_WITH_A_VALUE[name], 0
-    while position < len(arguments) and arguments[position].startswith("-") and arguments[position] != "-":
-        if arguments[position] == "--":
-            position += 1
+    valued, operands = WRAPPER_OPTIONS_WITH_A_VALUE[name], list(arguments)
+    while operands and operands[0].startswith("-") and (operands[0] != "-" or name == "env"):
+        argument = operands.pop(0)
+        if argument == "--":
             break
-        if name == "command" and arguments[position] in LOOKUP_ONLY:
+        if name == "command" and argument in LOOKUP_ONLY:
             return []
-        position += 2 if arguments[position] in valued else 1
-    operands = arguments[position:]
+        option, value, step = wrapper_option(argument, operands, valued)
+        del operands[: step - 1]
+        if name == "env" and option in SPLIT_STRING and value is not None:
+            operands[:0] = split_string(value)
     if name == "env":
         operands = list(dropwhile(ENVIRONMENT_ASSIGNMENT.match, operands))
     return operands[1:] if name == "timeout" else operands
@@ -338,8 +367,25 @@ def command_effect(words: list[str]) -> Effect:
     return program_effect(name, arguments) if script is None else script_effect(script)
 
 
+def literal_spans(source: str) -> list[tuple[int, int]]:
+    tree = nodes(PARSER.parse(source.encode()).root_node)
+    return [(node.start_byte, node.end_byte) for node in tree if node.type in LITERAL_BACKSLASHES]
+
+
+def without_line_continuations(source: str) -> bytes:
+    literal, encoded = literal_spans(source), source.encode()
+    continued = [
+        found.start()
+        for found in ESCAPED_CHARACTER.finditer(encoded)
+        if found.group() == b"\\\n" and not any(start <= found.start() < end for start, end in literal)
+    ]
+    for start in reversed(continued):
+        encoded = encoded[:start] + encoded[start + 2 :]
+    return encoded
+
+
 def finding_in(source: str) -> Finding:
-    tree = list(nodes(PARSER.parse(source.encode()).root_node))
+    tree = list(nodes(PARSER.parse(without_line_continuations(source)).root_node))
     effects = [(node, command_effect(words_of(node))) for node in tree if node.type == "command"]
     loops = [node for node in tree if node.type in LOOPS]
     reads = [node for node, effect in effects if effect.reads_pull_request]
