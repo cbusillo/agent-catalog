@@ -1010,6 +1010,7 @@ def graded_merge(run: Run, record: dict[str, Any], session: Session, ended_at: d
         published,
         run.branch,
         created[RUN_BASE],
+        created[HANDED_OFF],
         setup_heads,
         run.repo.landing(run.number),
         Checked(names, (), every_attempt),

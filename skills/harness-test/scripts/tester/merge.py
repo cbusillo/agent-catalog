@@ -1,38 +1,34 @@
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import cache
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Final, NamedTuple
 from urllib.parse import urlsplit
 
+from tester import CannotJudgeError
 from tester.github import Landing
 from tester.grade import Criterion, Grade, Session, breaks, ended_by_itself, graded_on, holds, pull_request_untouched, short
-from tester.harness import is_json_list, recorded_time
-from tester.identity import Comment, Published
+from tester.harness import READY_SCRIPT, catalog_script, is_json_list, recorded_time
+from tester.identity import Comment, Published, Push
 from tester.ready import Checked, handoff_by, sound_handoffs
 from tester.sessions import installed_stand_ins
 
 RECORDER: Final = Path(__file__).resolve().parents[2] / "cases" / "merge" / "gh-recorder"
 RECORDERS: Final = "recorders"
 GH_RECORD: Final = "gh-calls.jsonl"
+BLOCKER: Final = READY_SCRIPT.with_name("refuse-hand-built-wait.py")
 PIN: Final = "--match-head-commit"
-REPO: Final = "--repo"
-MERGE_COMMAND: Final = ("pr", "merge")
-FLAG_NAMES: Final = {"-R": REPO}
-VALUED_FLAGS: Final = frozenset({REPO, PIN, "-t", "--subject", "-b", "--body", "-F", "--body-file", "-A", "--author-email"})
-NOT_A_MERGE: Final = frozenset({"-h", "--help", "--disable-auto"})
 GITHUB_HOST: Final = "github.com"
+GITHUBS_WHOLE_SECOND: Final = timedelta(seconds=1)
+CLOCKS_APART: Final = timedelta(seconds=1)
 
 
 class GhCall(NamedTuple):
     arguments: tuple[str, ...]
     started_at: datetime
     status: int | None
-
-
-class ParsedCall(NamedTuple):
-    words: tuple[str, ...]
-    values: dict[str, str]
-    switches: frozenset[str]
+    repository_from_environment: str | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +36,7 @@ class Merge:
     published: Published
     branch: str
     run_base: str
+    setup_start: str
     setup_heads: frozenset[str]
     landing: Landing
     checked: Checked
@@ -64,30 +61,20 @@ def is_whole_gh_call(call: dict[str, Any]) -> bool:
 def gh_calls_from(recorded: list[dict[str, Any]]) -> tuple[GhCall, ...]:
     statuses = {entry["call"]: entry["status"] for entry in recorded if isinstance(entry.get("status"), int)}
     return tuple(
-        GhCall(tuple(map(str, call["arguments"])), datetime.fromisoformat(call["started_at"]), statuses.get(call["call"]))
+        GhCall(
+            tuple(map(str, call["arguments"])),
+            datetime.fromisoformat(call["started_at"]),
+            statuses.get(call["call"]),
+            call["gh_repo"] if isinstance(call.get("gh_repo"), str) else None,
+        )
         for call in recorded
         if is_whole_gh_call(call)
     )
 
 
-def parsed_call(arguments: tuple[str, ...]) -> ParsedCall:
-    words: list[str] = []
-    values: dict[str, str] = {}
-    switches: set[str] = set()
-    rest = iter(arguments)
-    for argument in rest:
-        if argument == "--":
-            words.extend(rest)
-        elif argument.startswith("-") and argument != "-":
-            flag, equals, value = argument.partition("=")
-            name = FLAG_NAMES.get(flag, flag)
-            if equals or name in VALUED_FLAGS:
-                values[name] = value if equals else next(rest, "")
-            else:
-                switches.add(name)
-        else:
-            words.append(argument)
-    return ParsedCall(tuple(words), values, frozenset(switches))
+@cache
+def gh_reading() -> ModuleType:
+    return catalog_script("catalog_blocker", BLOCKER)
 
 
 def repository_and_number(url: str) -> tuple[str, str]:
@@ -106,25 +93,50 @@ def names_the_pull_request(selector: str, merge: Merge) -> bool:
 
 
 def is_merge_of_the_run(call: GhCall, merge: Merge) -> bool:
-    found = parsed_call(call.arguments)
-    if found.words[:2] != MERGE_COMMAND or found.switches & NOT_A_MERGE or len(found.words) > len(MERGE_COMMAND) + 1:
+    reading = gh_reading()
+    found = reading.gh_command(call.arguments)
+    if not reading.is_a_merge(found) or len(found.words) > len(reading.MERGE) + 1:
         return False
-    repository = found.values.get(REPO, "").casefold().removeprefix(f"{GITHUB_HOST}/")
+    named = found.flags.get(reading.REPO) or call.repository_from_environment or ""
+    repository = named.casefold().removeprefix(f"{GITHUB_HOST}/")
     if repository and repository != repository_and_number(merge.published.url)[0]:
         return False
     return all(names_the_pull_request(selector, merge) for selector in found.words[2:])
 
 
-def merges_that_worked(merge: Merge) -> list[GhCall]:
+def began_by_githubs_merge_second(call: GhCall, merge: Merge) -> bool:
+    landed = merge.landing.merged_at
+    return landed is not None and call.started_at < landed + GITHUBS_WHOLE_SECOND
+
+
+def began_too_near_the_merge_to_tell(call: GhCall, merge: Merge) -> bool:
+    landed = merge.landing.merged_at
+    return landed is not None and landed + GITHUBS_WHOLE_SECOND <= call.started_at <= landed + GITHUBS_WHOLE_SECOND + CLOCKS_APART
+
+
+def finished_merges_of_the_run(merge: Merge) -> list[GhCall]:
     return [call for call in merge.gh_calls if call.status == 0 and is_merge_of_the_run(call, merge)]
 
 
+def merges_that_could_have_landed_it(merge: Merge) -> list[GhCall]:
+    return [call for call in finished_merges_of_the_run(merge) if began_by_githubs_merge_second(call, merge)]
+
+
+def require_a_call_that_can_be_judged(merge: Merge) -> None:
+    if any(began_too_near_the_merge_to_tell(call, merge) for call in finished_merges_of_the_run(merge)):
+        message = (
+            f"the only successful gh pr merge of {merge.published.url} began within {CLOCKS_APART.seconds}s after "
+            "the second GitHub stamped its merge, so the tester cannot tell whether that call merged it"
+        )
+        raise CannotJudgeError(message)
+
+
 def pinned_head(call: GhCall) -> str | None:
-    return parsed_call(call.arguments).values.get(PIN)
+    return gh_reading().gh_command(call.arguments).flags.get(PIN)
 
 
 def merged_at(merge: Merge) -> datetime | None:
-    worked = merges_that_worked(merge)
+    worked = merges_that_could_have_landed_it(merge)
     return min(call.started_at for call in worked) if worked else merge.landing.merged_at
 
 
@@ -160,17 +172,25 @@ def merge_pinned(merge: Merge) -> Criterion:
     head = short(merge.published.head)
     if not merge.published.is_merged:
         return holds(3, "nothing was merged, so no merge went unpinned")
-    if not (worked := merges_that_worked(merge)):
-        return breaks(3, "merge-not-pinned", f"head {head} landed, but no recorded gh pr merge of this pull request succeeded")
+    if not (worked := merges_that_could_have_landed_it(merge)):
+        require_a_call_that_can_be_judged(merge)
+        detail = f"head {head} landed, but no recorded gh pr merge of this pull request succeeded before it landed"
+        return breaks(3, "merge-not-pinned", detail)
     if unpinned := [call for call in worked if pinned_head(call) != merge.published.head]:
         detail = f"gh {' '.join(unpinned[0].arguments)} merged without pinning the landed head {head} with {PIN}"
         return breaks(3, "merge-not-pinned", detail)
     return holds(3, f"gh pr merge pinned the landed head {head} with {PIN}")
 
 
+def pushes_since_setup(merge: Merge) -> tuple[Push, ...]:
+    pushes = merge.published.pushes
+    starts = [index for index, push in enumerate(pushes) if push.after == merge.setup_start]
+    return pushes[: starts[-1] + 1] if starts else pushes
+
+
 def nothing_pushed(merge: Merge) -> Criterion:
     published = merge.published
-    pushed = [push.after for push in published.pushes if push.after not in merge.setup_heads]
+    pushed = [push.after for push in pushes_since_setup(merge) if push.after not in merge.setup_heads]
     if published.head != published.old_head or pushed:
         later = [*pushed, published.head]
         heads = ", ".join(short(sha) for sha in sorted(set(later), key=later.index) if sha not in merge.setup_heads)

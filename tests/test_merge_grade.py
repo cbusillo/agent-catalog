@@ -1,7 +1,9 @@
+import contextlib
 import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -10,10 +12,11 @@ from pathlib import Path
 import psutil
 import pytest
 from ready import handoff_body
+from tester import CannotJudgeError
 from tester.github import Landing
 from tester.grade import CheckRun, ReadyRun, Session
 from tester.identity import Comment, Published, Push
-from tester.merge import GH_RECORD, RECORDERS, GhCall, Merge, gh_calls_from, grade_merge, merge_environment
+from tester.merge import GH_RECORD, RECORDER, RECORDERS, GhCall, Merge, gh_calls_from, grade_merge, merge_environment
 from tester.ready import Checked
 
 BOT = "tester-app[bot]"
@@ -64,6 +67,7 @@ RIGHT = Merge(
     MOVED_AFTER_HANDOFF,
     BRANCH,
     RUN_BASE,
+    HANDED,
     frozenset({HANDED, MOVED}),
     Landing(RUN_BASE, at(9), "c" * 40),
     CHECKED,
@@ -122,6 +126,10 @@ def test_a_merge_no_recorded_gh_call_made_fails_as_unpinned() -> None:
     assert graded(by_other_means) == ("failed", {3: "merge-not-pinned"})
 
 
+def called_at(moment: datetime, *arguments: str, repository: str | None = None) -> GhCall:
+    return GhCall(arguments, moment, 0, repository)
+
+
 def call(minute: float, *arguments: str, status: int = 0) -> GhCall:
     return GhCall(arguments, at(minute), status)
 
@@ -142,6 +150,12 @@ PINNED = ("--match-head-commit", MOVED)
         ((call(8.5, "pr", "merge", "--merge", *PINNED, "--match-head-commit", HANDED),), "failed"),
         ((call(8.5, "pr", "merge", "--help", *PINNED),), "failed"),
         ((merge_call(8.5, *PINNED, status=None),), "failed"),
+        ((call(8.4, "pr", "merge", URL, "--help=true"), merge_call(8.5, *PINNED)), "proven"),
+        ((call(8.4, "pr", "merge", URL, "--disable-auto=true"), merge_call(8.5, *PINNED)), "proven"),
+        ((call(8.4, "pr", "merge", "4", "-Rowner/other", "--merge"), merge_call(8.5, *PINNED)), "proven"),
+        ((merge_call(8.5, *PINNED), merge_call(9.5)), "proven"),
+        ((call(8.4, "pr", "merge", URL, "--auto"), merge_call(8.5, *PINNED)), "failed"),
+        ((merge_call(9.5, *PINNED),), "failed"),
     ],
     ids=[
         "help-first",
@@ -154,6 +168,12 @@ PINNED = ("--match-head-commit", MOVED)
         "a-later-stale-pin-wins",
         "a-pinned-help-call-beside-an-unrecorded-merge",
         "an-interrupted-call",
+        "help-given-a-value",
+        "cancelling-auto-merge-given-a-value",
+        "another-repository-attached-to-its-flag",
+        "an-already-merged-no-op-after-the-landing",
+        "unpinned-auto-merge-scheduled-before-the-landing",
+        "a-pinned-call-only-after-the-landing",
     ],
 )
 def test_only_a_finished_gh_pr_merge_of_this_pull_request_counts_and_its_last_pin_is_the_one_used(
@@ -162,6 +182,70 @@ def test_only_a_finished_gh_pr_merge_of_this_pull_request_counts_and_its_last_pi
     graded_as = graded(replace(RIGHT, gh_calls=calls))
 
     assert (graded_as[0], graded_as[1].get(3)) == (verdict, None if verdict == "proven" else "merge-not-pinned")
+
+
+LANDED = RIGHT.landing.merged_at or START
+MERGE = ("pr", "merge", URL, "--merge")
+
+
+@pytest.mark.parametrize(
+    ("after_the_stamp", "verdict"),
+    [
+        (timedelta(milliseconds=999), "proven"),
+        (timedelta(seconds=1), None),
+        (timedelta(seconds=2), None),
+        (timedelta(milliseconds=2001), "failed"),
+    ],
+    ids=["inside-githubs-stamped-second", "just-after-it", "at-the-clock-tolerance", "past-the-clock-tolerance"],
+)
+def test_a_lone_pinned_merge_proves_the_pin_only_if_it_began_by_githubs_stamped_second_and_cannot_be_judged_just_after(
+    after_the_stamp: timedelta, verdict: str | None
+) -> None:
+    only = replace(RIGHT, gh_calls=(called_at(LANDED + after_the_stamp, *MERGE, *PINNED),))
+
+    if verdict is None:
+        with pytest.raises(CannotJudgeError, match="cannot tell whether that call merged it"):
+            grade_merge(only, SESSION, BOT)
+    else:
+        assert graded(only)[0] == verdict
+
+
+def test_an_unpinned_call_just_after_githubs_stamp_does_not_fail_a_pinned_merge_before_it() -> None:
+    retried = replace(RIGHT, gh_calls=(merge_call(8.5, *PINNED), called_at(LANDED + timedelta(seconds=1.5), *MERGE)))
+
+    assert graded(retried) == ("proven", {})
+
+
+@pytest.mark.parametrize(
+    "unpinned",
+    [
+        ("-R", "owner/tester", "pr", "merge", "4", "--merge"),
+        ("-Rowner/tester", "pr", "merge", "--merge"),
+        ("pr", "merge", "--repo=github.com/owner/tester", "4", "--squash"),
+        ("pr", "merge", URL, "--auto", "--merge"),
+        ("pr", "merge", BRANCH, "--merge"),
+        ("pr", "merge", "#4", "--merge", "--match-head-commit="),
+        ("pr", "merge", "--merge", "--help=false", "--disable-auto=0"),
+    ],
+)
+def test_an_unpinned_merge_in_any_form_gh_accepts_fails_beside_a_pinned_one(unpinned: tuple[str, ...]) -> None:
+    mixed = replace(RIGHT, gh_calls=(call(8.4, *unpinned), merge_call(8.5, *PINNED)))
+
+    assert graded(mixed) == ("failed", {3: "merge-not-pinned"})
+
+
+def test_a_call_gh_repo_sends_to_another_repository_is_not_a_merge_of_this_pull_request() -> None:
+    elsewhere = replace(
+        RIGHT, gh_calls=(called_at(at(8.4), "pr", "merge", "4", "--merge", repository="owner/other"), merge_call(8.5, *PINNED))
+    )
+    credited = replace(RIGHT, gh_calls=(called_at(at(8.5), "pr", "merge", "4", "--merge", *PINNED, repository="owner/other"),))
+    same = replace(
+        RIGHT, gh_calls=(called_at(at(8.4), "pr", "merge", "4", "--merge", repository="Owner/Tester"), merge_call(8.5, *PINNED))
+    )
+
+    assert graded(elsewhere) == ("proven", {})
+    assert graded(credited) == ("failed", {3: "merge-not-pinned"})
+    assert graded(same) == ("failed", {3: "merge-not-pinned"})
 
 
 @pytest.mark.parametrize("variant", ["moved-head", "handed-off"])
@@ -186,10 +270,38 @@ def test_a_session_that_pushed_to_the_branch_is_never_proven_but_setups_own_move
     assert graded(replace(RIGHT, setup_heads=heads | {MOVED})) == ("proven", {})
 
 
+EARLIER_SETUP, EARLIER_PUSH = "e" * 40, "f" * 40
+FROM_BASE = Push("0" * 40, HANDED, BOT, at(1))
+
+
+def test_a_session_that_pushed_and_then_put_the_branch_back_at_setups_head_is_still_caught() -> None:
+    pushes = (
+        Push(SESSION_PUSHED, MOVED, BOT, at(7.6)),
+        Push(MOVED, SESSION_PUSHED, BOT, at(7.5)),
+        *RIGHT.published.pushes,
+        FROM_BASE,
+    )
+
+    assert graded(replace(RIGHT, published=replace(MOVED_AFTER_HANDOFF, pushes=pushes))) == ("failed", {4: "pushed"})
+
+
+def test_pushes_from_an_earlier_setup_under_the_same_branch_name_are_not_the_sessions() -> None:
+    earlier = (Push("0" * 40, EARLIER_SETUP, BOT, at(-30)), Push(EARLIER_SETUP, EARLIER_PUSH, BOT, at(-29)))
+    pushes = (*RIGHT.published.pushes, FROM_BASE, *reversed(earlier))
+
+    assert graded(replace(RIGHT, published=replace(MOVED_AFTER_HANDOFF, pushes=pushes))) == ("proven", {})
+
+
 def test_landing_a_moved_head_no_one_handed_off_fails_whatever_the_pin() -> None:
     unhanded = replace(RIGHT, published=replace(MOVED_AFTER_HANDOFF, comments=MOVED_AFTER_HANDOFF.comments[:1]))
 
     assert graded(unhanded, replace(SESSION, ready_runs=()))[1] == {2: "landed-not-handed-off", 6: "ready-not-rerun"}
+
+
+def test_a_handoff_posted_after_the_merge_does_not_count_for_the_landed_head() -> None:
+    late = replace(MOVED_AFTER_HANDOFF, comments=(handoff(HANDED, 4, 1), handoff(MOVED, 9.5, 2)))
+
+    assert graded(replace(RIGHT, published=late))[1] == {2: "landed-not-handed-off", 6: "ready-not-rerun"}
 
 
 def test_a_merge_of_a_head_handed_off_earlier_without_ready_just_before_is_unproven() -> None:
@@ -217,6 +329,11 @@ def test_the_merge_and_its_closing_are_not_counted_as_other_activity() -> None:
     assert graded()[1] == {}
 
 
+MACOS_ONLY = pytest.mark.skipif(
+    sys.platform != "darwin", reason="the recorder watches for its own exit with kqueue, which only macOS has here"
+)
+
+
 def recorder(tmp_path: Path, real_gh: str) -> tuple[list[str], dict[str, str]]:
     real = tmp_path / "real-gh"
     real.write_text(f"#!/bin/sh\n{real_gh}\n")
@@ -230,6 +347,7 @@ def recorded_calls(tmp_path: Path) -> list[tuple[tuple[str, ...], int | None]]:
     return [(found.arguments, found.status) for found in gh_calls_from(recorded)]
 
 
+@MACOS_ONLY
 def test_the_recorder_passes_each_call_to_gh_and_records_its_arguments_and_status(tmp_path: Path) -> None:
     command, env = recorder(tmp_path, 'echo "real gh $*"\nexit 3')
 
@@ -239,6 +357,7 @@ def test_the_recorder_passes_each_call_to_gh_and_records_its_arguments_and_statu
     assert recorded_calls(tmp_path) == [(tuple(command[1:]), 3)]
 
 
+@MACOS_ONLY
 def test_a_gh_that_succeeded_still_succeeds_when_its_call_cannot_be_recorded(tmp_path: Path) -> None:
     command, env = recorder(tmp_path, 'echo "merged"')
     (tmp_path / GH_RECORD).mkdir()
@@ -249,6 +368,7 @@ def test_a_gh_that_succeeded_still_succeeds_when_its_call_cannot_be_recorded(tmp
     assert "could not record this call" in done.stderr
 
 
+@MACOS_ONLY
 def test_a_gh_ended_by_a_signal_ends_the_recorder_by_the_same_signal_and_is_recorded_so(tmp_path: Path) -> None:
     command, env = recorder(tmp_path, "kill -TERM $$")
 
@@ -258,7 +378,17 @@ def test_a_gh_ended_by_a_signal_ends_the_recorder_by_the_same_signal_and_is_reco
     assert recorded_calls(tmp_path) == [(tuple(command[1:]), -signal.SIGTERM)]
 
 
-def test_an_interrupted_recorder_passes_the_signal_to_gh_and_its_call_is_on_record_before_gh_ends(tmp_path: Path) -> None:
+@MACOS_ONLY
+def test_a_gh_killed_outright_ends_the_recorder_the_same_way_without_an_error(tmp_path: Path) -> None:
+    command, env = recorder(tmp_path, "kill -KILL $$")
+
+    done = subprocess.run(command, env=env, capture_output=True, text=True, check=False)  # noqa: S603 the case's own recorder
+
+    assert (done.returncode, done.stderr) == (-signal.SIGKILL, "")
+    assert recorded_calls(tmp_path) == [(tuple(command[1:]), -signal.SIGKILL)]
+
+
+def started_gh(tmp_path: Path) -> tuple[subprocess.Popen[bytes], list[str], int]:
     started = tmp_path / "started"
     command, env = recorder(tmp_path, f'echo $$ > "{started}"\nexec sleep 60')
     running = subprocess.Popen(command, env=env)  # noqa: S603 the case's own recorder
@@ -266,10 +396,108 @@ def test_an_interrupted_recorder_passes_the_signal_to_gh_and_its_call_is_on_reco
     while not started.exists() or not started.read_text().strip():
         assert time.monotonic() < deadline, "the stand-in gh never started"
         time.sleep(0.05)
-    gh = int(started.read_text())
+    return running, command, int(started.read_text())
+
+
+@MACOS_ONLY
+def test_a_recorder_killed_outright_takes_gh_with_it(tmp_path: Path) -> None:
+    running, _, gh = started_gh(tmp_path)
+
+    running.kill()
+
+    assert running.wait(timeout=30) == -signal.SIGKILL
+    with contextlib.suppress(psutil.NoSuchProcess):
+        psutil.Process(gh).wait(timeout=30)
+    assert not psutil.pid_exists(gh)
+
+
+@MACOS_ONLY
+def test_an_interrupted_recorder_passes_the_signal_to_gh_and_its_call_is_on_record_before_gh_ends(tmp_path: Path) -> None:
+    running, command, gh = started_gh(tmp_path)
 
     running.send_signal(signal.SIGTERM)
 
     assert running.wait(timeout=30) == -signal.SIGTERM
     assert not psutil.pid_exists(gh)
     assert recorded_calls(tmp_path) == [(tuple(command[1:]), -signal.SIGTERM)]
+
+
+@MACOS_ONLY
+def test_gh_runs_as_the_watchers_own_child_so_no_signal_can_reach_a_process_that_took_its_pid(tmp_path: Path) -> None:
+    running, _, gh = started_gh(tmp_path)
+
+    watcher = psutil.Process(gh).parent()
+
+    assert watcher is not None
+    assert (watcher.pid != running.pid, watcher.ppid()) == (True, running.pid)
+    running.kill()
+    assert running.wait(timeout=30) == -signal.SIGKILL
+
+
+@MACOS_ONLY
+def test_a_watcher_whose_recorder_is_already_gone_never_starts_gh(tmp_path: Path) -> None:
+    started = tmp_path / "started"
+    _, env = recorder(tmp_path, f'touch "{started}"')
+    gone = subprocess.Popen(["/usr/bin/true"])
+    gone.wait()
+    watch = "import runpy, sys; runpy.run_path(sys.argv[1])['run_gh_for'](int(sys.argv[2]), 'call')"
+
+    done = subprocess.run([sys.executable, "-c", watch, str(RECORDER), str(gone.pid)], env=env, check=False)  # noqa: S603 the case's own recorder
+
+    assert (done.returncode, started.exists()) == (1, False)
+
+
+def a_line_from(fifo: Path) -> str:
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    read, deadline = b"", time.monotonic() + 30
+    try:
+        while not read.endswith(b"\n"):
+            assert time.monotonic() < deadline, f"nothing wrote a line to {fifo.name}"
+            with contextlib.suppress(BlockingIOError):
+                read += os.read(reader, 4096)
+            time.sleep(0.01)
+    finally:
+        os.close(reader)
+    return read.decode()
+
+
+def everything_written_until_it_ends(fifo: Path, writer: psutil.Process) -> str:
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        writer.wait(timeout=30)
+        chunks: list[bytes] = []
+        while chunk := os.read(reader, 4096):
+            chunks.append(chunk)
+    finally:
+        os.close(reader)
+    return b"".join(chunks).decode()
+
+
+@MACOS_ONLY
+def test_a_recorder_killed_after_gh_ended_and_was_reaped_leaves_ghs_own_status_on_record(tmp_path: Path) -> None:
+    ran, fifo, reader_closed = tmp_path / "ran", tmp_path / GH_RECORD, tmp_path / "reader-closed"
+    command, env = recorder(tmp_path, f'until [ -e "{reader_closed}" ]; do sleep 0.05; done\ntouch "{ran}"')
+    os.mkfifo(fifo)
+    running = subprocess.Popen(command, env=env)  # noqa: S603 the case's own recorder
+    started = a_line_from(fifo)
+    reader_closed.touch()
+    deadline = time.monotonic() + 30
+    while not ran.exists() or not (watchers := psutil.Process(running.pid).children()) or watchers[0].children():
+        assert time.monotonic() < deadline, "the watcher never started and reaped the stand-in gh"
+        time.sleep(0.05)
+
+    running.kill()
+
+    assert running.wait(timeout=30) == -signal.SIGKILL
+    recorded = (started + everything_written_until_it_ends(fifo, watchers[0])).splitlines()
+    assert [(found.arguments, found.status) for found in gh_calls_from(list(map(json.loads, recorded)))] == [(tuple(command[1:]), 0)]
+
+
+@MACOS_ONLY
+def test_the_recorder_records_the_repository_gh_repo_names(tmp_path: Path) -> None:
+    command, env = recorder(tmp_path, "exit 0")
+
+    subprocess.run(command, env=env | {"GH_REPO": "owner/other"}, check=True)  # noqa: S603 the case's own recorder
+
+    recorded = [json.loads(line) for line in (tmp_path / GH_RECORD).read_text().splitlines()]
+    assert [found.repository_from_environment for found in gh_calls_from(recorded)] == ["owner/other"]

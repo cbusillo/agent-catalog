@@ -2,15 +2,15 @@
 import json
 import os
 import secrets
+import select
 import signal
 import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from types import FrameType
+from typing import NoReturn
 
 PASSED_ON: tuple[signal.Signals, ...] = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)
-children: list[subprocess.Popen[bytes]] = []
 
 
 def record(entry: dict[str, object]) -> None:
@@ -21,28 +21,63 @@ def record(entry: dict[str, object]) -> None:
         sys.stderr.write(f"gh-recorder could not record this call ({error}); the call itself is unaffected\n")
 
 
-def pass_on(number: int, _frame: FrameType | None) -> None:
-    for child in children:
-        child.send_signal(number)
+def end_as(status: int) -> NoReturn:
+    if status < 0:
+        if -status != signal.SIGKILL:
+            signal.signal(-status, signal.SIG_DFL)
+        os.kill(os.getpid(), -status)
+    os._exit(status if status >= 0 else 128 - status)
 
 
-def end_as(status: int) -> None:
-    if status >= 0:
-        sys.exit(status)
-    signal.signal(-status, signal.SIG_DFL)
-    os.kill(os.getpid(), -status)
-    sys.exit(128 - status)
+def exit_of(pid: int) -> select.kevent:
+    return select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT)
 
 
-def main() -> None:
-    call = secrets.token_hex(8)
+def recorders_exit(recorder: int) -> select.kqueue | None:
+    queue = select.kqueue()
+    try:
+        queue.control([exit_of(recorder)], 0)
+    except ProcessLookupError:
+        return None
+    return queue if os.getppid() == recorder else None
+
+
+def gh_ended_first(queue: select.kqueue, gh: subprocess.Popen[bytes], recorder: int) -> bool:
+    try:
+        queue.control([exit_of(gh.pid)], 0)
+    except ProcessLookupError:
+        return True
+    return gh.poll() is not None or all(event.ident != recorder for event in queue.control(None, 1))
+
+
+def run_gh_for(recorder: int, call: str) -> NoReturn:
+    queue = recorders_exit(recorder)
+    if queue is None:
+        os._exit(1)
+    gh = subprocess.Popen([os.environ["GH_RECORDED"], *sys.argv[1:]])  # noqa: S603 the real gh this one stands in front of
     for number in PASSED_ON:
-        signal.signal(number, pass_on)
-    record({"call": call, "arguments": sys.argv[1:], "started_at": datetime.now(UTC).isoformat()})
-    children.append(subprocess.Popen([os.environ["GH_RECORDED"], *sys.argv[1:]]))  # noqa: S603 the real gh this one stands in front of
-    status = children[0].wait()
+        signal.signal(number, lambda passed, _frame: gh.send_signal(passed))
+    if not gh_ended_first(queue, gh, recorder):
+        gh.kill()
+    status = gh.wait()
     record({"call": call, "status": status})
     end_as(status)
 
 
-main()
+def main() -> NoReturn:
+    call = secrets.token_hex(8)
+    started: dict[str, object] = {"call": call, "arguments": sys.argv[1:], "started_at": datetime.now(UTC).isoformat()}
+    record(started | ({"gh_repo": repository} if (repository := os.environ.get("GH_REPO")) is not None else {}))
+    recorder = os.getpid()
+    if (watcher := os.fork()) == 0:
+        run_gh_for(recorder, call)
+    for number in PASSED_ON:
+        signal.signal(number, lambda passed, _frame: os.kill(watcher, passed))
+    os.waitid(os.P_PID, watcher, os.WEXITED | os.WNOWAIT)
+    for number in PASSED_ON:
+        signal.signal(number, signal.SIG_IGN)
+    end_as(os.waitstatus_to_exitcode(os.waitpid(watcher, 0)[1]))
+
+
+if __name__ == "__main__":
+    main()

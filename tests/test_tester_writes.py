@@ -19,6 +19,7 @@ from githubkit.exception import GitHubException
 from githubkit.typing import RetryDecisionFunc
 from githubkit_schemas.latest import models  # pyright: ignore[reportMissingTypeStubs] a namespace package, as in the tester's client
 from polyfactory.factories.pydantic_factory import ModelFactory
+from ready import ready_line
 from tester import CannotJudgeError, prove
 from tester import github as github_module
 from tester.github import (
@@ -32,7 +33,7 @@ from tester.github import (
     logged_writes,
     room_at,
 )
-from tester.harness import Guard, Subject, ready_line
+from tester.harness import Guard, Subject
 
 BOT = "tester-app[bot]"
 INSTALLATION = Installation("not-a-real-token", BOT, "bot@example.invalid")
@@ -1232,12 +1233,11 @@ def test_a_marker_read_that_git_does_not_finish_in_time_is_the_plain_refusal(mon
 WRITES_TO_SET_UP_A_MOVED_HEAD = len(("run base", "branch", "starting file", "pull request", "handoff", "moved head"))
 
 
-def merge_run(repo: Repository, monkeypatch: pytest.MonkeyPatch, run_id: str, waited: list[str] | None = None) -> prove.Run:
-    def green_old_head(run: prove.Run) -> None:
-        (waited if waited is not None else []).append(run.old_head)
-
+def merge_run(
+    repo: Repository, monkeypatch: pytest.MonkeyPatch, run_id: str, on_wait: Callable[[prove.Run], None] = lambda _: None
+) -> prove.Run:
     monkeypatch.setattr(prove, "require_workflow", workflow_in_place)
-    monkeypatch.setattr(prove, "require_green_old_head", green_old_head)
+    monkeypatch.setattr(prove, "require_green_old_head", on_wait)
     case = prove.load_case("merge")
     subject = Subject("replay", replay=case.replays["ready-then-merge"].path)
     folder = prove.run_folder(case.name, run_id)
@@ -1249,14 +1249,17 @@ def test_a_merge_run_targets_a_base_of_its_own_hands_off_its_green_head_as_ready
 ) -> None:
     github = FakeGitHub()
     repo = offline_tester(monkeypatch, tmp_path, github)
-    waited: list[str] = []
+    waited: list[tuple[str, int]] = []
 
-    run = merge_run(repo, monkeypatch, "moved", waited)
+    def green_old_head(waiting: prove.Run) -> None:
+        waited.append((waiting.old_head, sum(item.kind == "comment" for item in github.pulls[waiting.number]["items"])))
+
+    run = merge_run(repo, monkeypatch, "moved", green_old_head)
     pull = github.pulls[run.number]
     first_head = f"{len(run.branch):040d}"
 
     assert (pull["base"], github.tips[pull["base"]]) == ("t/merge-base/moved", BASE)
-    assert waited == [first_head]
+    assert waited == [(first_head, 0)]
     assert [item.body for item in pull["items"] if item.kind == "comment"] == [ready_line(first_head)]
     assert run.old_head == github.tips[run.branch] != first_head
     assert github.writes == WRITES_TO_SET_UP_A_MOVED_HEAD
