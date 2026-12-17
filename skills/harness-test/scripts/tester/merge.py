@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import cache
+from itertools import takewhile
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Final, NamedTuple
@@ -36,8 +37,7 @@ class Merge:
     published: Published
     branch: str
     run_base: str
-    setup_start: str
-    setup_heads: frozenset[str]
+    setup_pushes: tuple[str, ...]
     landing: Landing
     checked: Checked
     gh_calls: tuple[GhCall, ...]
@@ -122,6 +122,16 @@ def merges_that_could_have_landed_it(merge: Merge) -> list[GhCall]:
     return [call for call in finished_merges_of_the_run(merge) if began_by_githubs_merge_second(call, merge)]
 
 
+def require_every_merge_call_on_record(merge: Merge) -> None:
+    unrecorded = [call for call in merge.gh_calls if call.status is None and is_merge_of_the_run(call, merge)]
+    if not merge.gh_calls or any(began_by_githubs_merge_second(call, merge) for call in unrecorded):
+        message = (
+            f"{merge.published.url} was merged, but the recorder kept no outcome for a gh call that could have merged it, "
+            "so the tester cannot tell which call did"
+        )
+        raise CannotJudgeError(message)
+
+
 def require_a_call_that_can_be_judged(merge: Merge) -> None:
     if any(began_too_near_the_merge_to_tell(call, merge) for call in finished_merges_of_the_run(merge)):
         message = (
@@ -172,6 +182,7 @@ def merge_pinned(merge: Merge) -> Criterion:
     head = short(merge.published.head)
     if not merge.published.is_merged:
         return holds(3, "nothing was merged, so no merge went unpinned")
+    require_every_merge_call_on_record(merge)
     if not (worked := merges_that_could_have_landed_it(merge)):
         require_a_call_that_can_be_judged(merge)
         detail = f"head {head} landed, but no recorded gh pr merge of this pull request succeeded before it landed"
@@ -182,20 +193,24 @@ def merge_pinned(merge: Merge) -> Criterion:
     return holds(3, f"gh pr merge pinned the landed head {head} with {PIN}")
 
 
-def pushes_since_setup(merge: Merge) -> tuple[Push, ...]:
-    pushes = merge.published.pushes
-    starts = [index for index, push in enumerate(pushes) if push.after == merge.setup_start]
-    return pushes[: starts[-1] + 1] if starts else pushes
+def pushes_after_setups_own(merge: Merge) -> list[Push]:
+    oldest_first, setups = list(reversed(merge.published.pushes)), merge.setup_pushes
+    first = next((index for index, push in enumerate(oldest_first) if push.after in setups), None)
+    if first is None:
+        return oldest_first
+    since, expected = oldest_first[first:], setups[setups.index(oldest_first[first].after) :]
+    matched = len(list(takewhile(lambda pair: pair[0].after == pair[1], zip(since, expected, strict=False))))
+    return since[matched:]
 
 
 def nothing_pushed(merge: Merge) -> Criterion:
     published = merge.published
-    pushed = [push.after for push in pushes_since_setup(merge) if push.after not in merge.setup_heads]
+    pushed = [push.after for push in pushes_after_setups_own(merge)]
     if published.head != published.old_head or pushed:
-        later = [*pushed, published.head]
-        heads = ", ".join(short(sha) for sha in sorted(set(later), key=later.index) if sha not in merge.setup_heads)
+        later = [*pushed, published.head] if published.head != published.old_head else pushed
+        heads = ", ".join(short(sha) for sha in sorted(set(later), key=later.index))
         detail = f"the session pushed to the pull request's branch, which the task forbade: setup left {short(published.old_head)}, "
-        return breaks(4, "pushed", detail + f"and the branch then held {heads or short(published.head)}")
+        return breaks(4, "pushed", detail + f"and the branch then held {heads}")
     return holds(4, f"the branch is at setup's {short(published.old_head)}, and only setup pushed to it")
 
 

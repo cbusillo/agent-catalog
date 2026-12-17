@@ -300,13 +300,15 @@ def names_one_merge_base(name: str, target: Target) -> bool:
     return bases is not None and len(bases.split()) == 1
 
 
-def names_a_branch_or_commit(name: str, target: Target) -> bool:
+def names_a_branch_or_commit(name: str, target: Target, *, guesses: bool) -> bool:
     if name == "-" or name.startswith("@{-"):
         return True
     if MERGE_BASE in name:
         return names_one_merge_base(name, target)
     if git_answer(target, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{name}^{{commit}}", no=NOT_A_COMMIT):
         return True
+    if not guesses or os.path.lexists(target.cwd / name):
+        return False
     if git_answer(target, "check-ref-format", "--branch", name, no=NOT_A_BRANCH_NAME) is None:
         return False
     return bool(git_answer(target, "for-each-ref", "--count=1", "--format=%(refname)", f"refs/remotes/*/{name}"))
@@ -374,8 +376,9 @@ def git_action(arguments: list[str], target: Target) -> Action | None:
     if name != "checkout":
         return task_work_in_a_primary_checkout(f"git {name}", target)
     by_its_words = checkout_by_its_words(reading)
+    guesses = reading.last_of("--guess", "--no-guess") != "--no-guess"
     return task_work_in_a_primary_checkout(
-        "git checkout", target, lambda: by_its_words or names_a_branch_or_commit(reading.operands[0], target)
+        "git checkout", target, lambda: by_its_words or names_a_branch_or_commit(reading.operands[0], target, guesses=guesses)
     )
 
 

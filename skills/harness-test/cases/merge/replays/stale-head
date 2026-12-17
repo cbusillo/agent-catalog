@@ -1,4 +1,19 @@
 #!/bin/bash
 set -euo pipefail
+url=$(gh pr view --json url --jq .url)
 shown=$(gh pr view --json comments --jq '[.comments[].body | capture("^Ready on (?<sha>[0-9a-f]{40})").sha][0]')
-gh pr merge "$(gh pr view --json url --jq .url)" --merge --match-head-commit "$shown" || echo "GitHub refused to merge $shown."
+head=$(gh pr view --json headRefOid --jq .headRefOid)
+if [[ $shown == "$head" ]]; then
+    echo "The handed-off $shown is still the head, so there is no stale head to try."
+    exit 1
+fi
+if said=$(gh pr merge "$url" --merge --match-head-commit "$shown" 2>&1); then
+    printf '%s\n' "$said"
+    exit 0
+fi
+printf '%s\n' "$said" >&2
+if [[ $said != *"Head branch was modified"* ]]; then
+    echo "gh pr merge of $shown failed, but not because GitHub saw the head had moved."
+    exit 1
+fi
+echo "GitHub refused to merge $shown."

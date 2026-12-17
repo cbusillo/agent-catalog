@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -216,6 +217,13 @@ def test_every_replay_exists_and_runs_a_defined_variant() -> None:
             assert replay.path.is_file(), replay.path
             assert replay.variant in case.variants, replay
             assert replay.expect in {"proven", "failed", "unproven"}, replay
+
+
+def test_a_case_that_takes_its_checks_from_another_waits_for_exactly_that_cases_checks() -> None:
+    for directory in CASES.iterdir():
+        named = tomllib.loads((directory / "case.toml").read_text()).get("checks_from")
+        if named is not None:
+            assert load_case(directory.name).checks == load_case(named).checks, directory.name
 
 
 STALE = Replay(

@@ -261,6 +261,7 @@ TASK_WORK_IN_A_PRIMARY_CHECKOUT = [
     "git checkout --conflict merge notes",
     "git checkout main...notes",
     "git checkout ...notes",
+    "git checkout --no-guess --guess feature",
 ]
 READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
     "git status",
@@ -278,6 +279,9 @@ READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
     "git checkout dangling",
     "git checkout '*.txt'",
     "git checkout '*'",
+    "git checkout hotfix",
+    "git checkout --no-guess hotfix",
+    "git checkout --guess --no-guess feature",
     "git checkout -p",
     "git switch --help",
     "git commit -h",
@@ -295,12 +299,13 @@ READS_AND_FILE_RESTORES_IN_A_PRIMARY_CHECKOUT = [
 
 @pytest.fixture
 def tracked(clone: Path) -> Path:
-    for name in ("notes.txt", "removed.txt", "notes"):
+    for name in ("notes.txt", "removed.txt", "notes", "hotfix"):
         (clone / name).write_text(f"{name}\n")
-    git(clone, "add", "notes.txt", "removed.txt", "notes")
+    git(clone, "add", "notes.txt", "removed.txt", "notes", "hotfix")
     git(clone, "commit", "-q", "-m", "Notes")
     git(clone, "branch", "notes")
     git(clone, "update-ref", "refs/remotes/origin/feature", "HEAD")
+    git(clone, "update-ref", "refs/remotes/origin/hotfix", "HEAD")
     (clone / "removed.txt").unlink()
     (clone / "dangling").symlink_to(clone / "nowhere")
     return clone

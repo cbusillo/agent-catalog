@@ -35,7 +35,7 @@ What the [worktree](../skills/worktree/SKILL.md) script and its blocker do not g
 - **A directory named like a program.** In `env -C PATH`, a path whose last part is a name it reads, such as `/projects/git`, is taken for the program.
 - **Shell expansion.** It expands `$VARIABLES` and `~` in paths whatever the quoting, and reads no other expansion.
 - **Undone options.** `--no-patch` after `-p` or `--patch` is not read, so that checkout counts as a restore.
-- **Remote-branch guessing.** A name Git accepts as a branch name (`git check-ref-format --branch`) that matches a branch under `refs/remotes` counts as a switch, so a pathspec such as `'*'` is never read as a ref glob, even with `--no-guess` or `checkout.guess=false`, and a guessed branch under a fetch refspec outside `refs/remotes` is not seen.
+- **Remote-branch guessing.** As in Git, a name that is a path in the folder, or follows a final `--no-guess`, is never guessed. Otherwise a name Git accepts as a branch name (`git check-ref-format --branch`) that matches a branch under `refs/remotes` counts as a switch, so a pathspec such as `'*'` is never read as a ref glob, even with `checkout.guess=false`, and a guessed branch under a fetch refspec outside `refs/remotes` is not seen.
 - **Tracing.** Its questions to Git keep `GIT_TRACE` and its relatives, so they can write to the file those name.
 
 ## The tester
