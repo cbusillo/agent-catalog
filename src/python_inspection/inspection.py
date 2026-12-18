@@ -47,9 +47,11 @@ INSPECTOR_TIMEOUT_SECONDS: Final = 900
 INSPECTOR_MAX_HEAP: Final = "6g"
 # PY-93208: inspections waiting for the declared packages can hold every worker of PyCharm's shared pool, the one that would
 # finish the wait. More workers than Python files in flight keep one free, and each worker beyond that costs processor time.
+# Each worker is a thread analysing a file on the shared host, so a repository of thousands of files gets no more than the most.
 # Remove these when the pin reaches the build with JetBrains' fix.
 PY_93208_FIX_BUILD: Final = "271.4559"
 FEWEST_SHARED_POOL_WORKERS: Final = 64
+MOST_SHARED_POOL_WORKERS: Final = 128
 SPARE_SHARED_POOL_WORKERS: Final = 24
 THREAD_DUMP: Final = PYCHARM / "Contents" / "jbr" / "Contents" / "Home" / "bin" / "jstack"
 THREAD_DUMP_TIMEOUT_SECONDS: Final = 60
@@ -2199,7 +2201,7 @@ def clonefile(source: str | Path, destination: str | Path) -> bool:
 
 def shared_pool_workers(inspected: Sequence[str]) -> int:
     python_files = sum(PurePosixPath(file).suffix in {".py", ".pyi"} for file in inspected)
-    return max(python_files + SPARE_SHARED_POOL_WORKERS, FEWEST_SHARED_POOL_WORKERS)
+    return min(max(python_files + SPARE_SHARED_POOL_WORKERS, FEWEST_SHARED_POOL_WORKERS), MOST_SHARED_POOL_WORKERS)
 
 
 def write_run_settings(
