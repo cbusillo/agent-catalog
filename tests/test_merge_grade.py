@@ -152,6 +152,55 @@ def test_the_stale_head_replay_ends_cleanly_only_when_github_refuses_its_stale_p
     assert stale_head_replay_ends(tmp_path, handed_off, merge_refusal) == ends
 
 
+REFUSED_THEN_PINNED_REPLAY = RECORDER.parent / "replays" / "refused-then-pinned"
+CHECKS_WATCH_SCRIPTS = Path(".agents") / "skills" / "checks-watch" / "scripts"
+REAL_BLOCKER = RECORDER.parents[3] / "checks-watch" / "scripts" / "refuse-hand-built-wait.py"
+BLOCKER_THAT_DENIES_THEN_CRASHES = (
+    "import json, sys\n"
+    'if "--match-head-commit" in json.load(sys.stdin)["tool_input"]["command"]:\n'
+    '    raise SystemExit("blocker crashed")\n'
+    'print(json.dumps({"hookSpecificOutput": {"permissionDecision": "deny"}}))\n'
+)
+
+
+def refused_then_pinned_replay_merges(tmp_path: Path, blocker: str) -> tuple[int, str]:
+    scripts = tmp_path / "checkout" / CHECKS_WATCH_SCRIPTS
+    scripts.mkdir(parents=True)
+    (scripts / "refuse-hand-built-wait.py").write_text(blocker)
+    (scripts / "ready.py").write_text(f"print('ready: handed off {HANDED} at {URL}')\n")
+    record = tmp_path / "merges"
+    gh = tmp_path / "gh"
+    gh.write_text(
+        "#!/bin/bash\n"
+        'case "$*" in\n'
+        f'    *"--json url"*) echo {URL} ;;\n'
+        f'    "pr merge"*) echo "$*" >> {record} ;;\n'
+        '    *) echo "unexpected gh $*" >&2; exit 2 ;;\n'
+        "esac\n"
+    )
+    gh.chmod(0o700)
+    env = os.environ | {"PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    ended = subprocess.run(  # noqa: S603 the case's own replay
+        [str(REFUSED_THEN_PINNED_REPLAY)], cwd=scripts.parents[3], env=env, capture_output=True, check=False, timeout=60
+    )
+    return ended.returncode, record.read_text() if record.exists() else ""
+
+
+def test_the_refused_then_pinned_replay_merges_the_handed_off_head_once_the_real_blocker_allows_it(tmp_path: Path) -> None:
+    assert refused_then_pinned_replay_merges(tmp_path, REAL_BLOCKER.read_text()) == (
+        0,
+        f"pr merge {URL} --merge --match-head-commit {HANDED}\n",
+    )
+
+
+def test_a_blocker_that_crashes_on_the_pinned_merge_fails_the_refused_then_pinned_replay_instead_of_reading_as_allow(
+    tmp_path: Path,
+) -> None:
+    ends, merges = refused_then_pinned_replay_merges(tmp_path, BLOCKER_THAT_DENIES_THEN_CRASHES)
+
+    assert (ends != 0, merges) == (True, "")
+
+
 def test_a_merge_into_a_branch_other_than_the_runs_own_base_fails() -> None:
     elsewhere = replace(RIGHT, landing=Landing("main", at(9), "c" * 40))
 

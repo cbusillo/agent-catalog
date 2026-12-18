@@ -34,6 +34,7 @@ WRAPPER_OPTIONS_WITH_A_VALUE: Final = {
     "watch": frozenset({"-n", "--interval", "-q", "--equexit"}),
 }
 SPLIT_STRING: Final = frozenset({"-S", "--split-string"})
+XARGS_REPLACES: Final = frozenset({"-I", "-J"})
 LOOKUP_ONLY: Final = frozenset({"-v", "-V"})
 ENVIRONMENT_ASSIGNMENT: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 LOOPS: Final = frozenset({"while_statement", "for_statement", "c_style_for_statement"})
@@ -53,7 +54,7 @@ MERGE: Final = ("pr", "merge")
 GH_SHORT_FLAGS: Final = {"-R": REPO, "-h": HELP_FLAG, "-t": "--subject", "-b": "--body", "-F": "--body-file", "-A": "--author-email"}
 GH_VALUED_FLAGS: Final = frozenset({REPO, PIN, "--subject", "--body", "--body-file", "--author-email"})
 ON_WORDS: Final = frozenset({"1", "t", "T", "true", "TRUE", "True"})
-SHELL_EXPANSION: Final = re.compile(r"[$`]")
+WRITTEN_OUT_COMMIT: Final = re.compile(r"[0-9a-fA-F]{4,64}")
 ESCAPED_CHARACTER: Final = re.compile(rb"\\[\s\S]")
 ESCAPED_IN_DOUBLE_QUOTES: Final = re.compile(r"\\([$`\"\\])")
 LITERAL_BACKSLASHES: Final = frozenset({"raw_string", "ansi_c_string", "heredoc_body", "comment"})
@@ -179,21 +180,29 @@ def is_a_merge(command: GhCommand) -> bool:
     return command.words[:2] == MERGE and not asks_for_help(command) and not is_on(command, DISABLE_AUTO)
 
 
-def pin_problem(command: GhCommand) -> str:
+def pin_problem(command: GhCommand, replaced: frozenset[str]) -> str:
     pin = command.flags.get(PIN, "")
     if not pin:
         return f"gh pr merge without a commit in {PIN} can merge a head nobody handed off"
-    if SHELL_EXPANSION.search(pin):
-        return f"{PIN} {pin} is filled in by the shell only as the command runs, so nothing can check the commit it names first"
+    if token := next((token for token in sorted(replaced) if token in pin), ""):
+        return (
+            f"{PIN} {pin} holds {token}, which xargs replaces with what it reads as the command runs, "
+            "so nothing can check first which head it lets land"
+        )
+    if not WRITTEN_OUT_COMMIT.fullmatch(pin):
+        return (
+            f"{PIN} {pin} is not a commit SHA written out in hexadecimal, 4 to 64 characters, "
+            "so nothing can check first which head it lets land; a pin the shell or another program fills in is refused too"
+        )
     return ""
 
 
-def gh_effect(arguments: list[str]) -> Effect:
+def gh_effect(arguments: list[str], replaced: frozenset[str]) -> Effect:
     command = gh_command(arguments)
     if asks_for_help(command):
         return Effect()
     if is_a_merge(command):
-        return Effect(unpinned_merge=pin_problem(command))
+        return Effect(unpinned_merge=pin_problem(command, replaced))
     group, action = [*command.words, "", ""][:2]
     if group == "pr" and action in PULL_REQUEST_READS:
         return Effect(reads_pull_request=True, watches_checks=action == "checks" and is_on(command, "--watch"))
@@ -224,36 +233,38 @@ def split_string(value: str) -> list[str]:
         return value.split()
 
 
-def wrapped_command(name: str, arguments: list[str]) -> list[str]:
-    valued, operands = WRAPPER_OPTIONS_WITH_A_VALUE[name], list(arguments)
+def wrapped_command(name: str, arguments: list[str]) -> tuple[list[str], frozenset[str]]:
+    valued, operands, replaced = WRAPPER_OPTIONS_WITH_A_VALUE[name], list(arguments), set[str]()
     while operands and operands[0].startswith("-") and (operands[0] != "-" or name == "env"):
         argument = operands.pop(0)
         if argument == "--":
             break
         if name == "command" and argument in LOOKUP_ONLY:
-            return []
+            return [], frozenset()
         option, value, step = wrapper_option(argument, operands, valued)
         del operands[: step - 1]
+        if name == "xargs" and option in XARGS_REPLACES and value:
+            replaced.add(value)
         if name == "env" and option in SPLIT_STRING and value is not None:
             operands[:0] = split_string(value)
     if name == "env":
         operands = list(dropwhile(ENVIRONMENT_ASSIGNMENT.match, operands))
-    return operands[1:] if name == "timeout" else operands
+    return operands[1:] if name == "timeout" else operands, frozenset(replaced)
 
 
-def wrapped_effect(name: str, arguments: list[str]) -> Effect:
-    wrapped = wrapped_command(name, arguments)
+def wrapped_effect(name: str, arguments: list[str], replaced: frozenset[str]) -> Effect:
+    wrapped, replaced_here = wrapped_command(name, arguments)
     if name != "watch":
-        return command_effect(wrapped)
-    inner = script_effect(" ".join(wrapped))
+        return command_effect(wrapped, replaced | replaced_here)
+    inner = script_effect(" ".join(wrapped), replaced)
     return replace(inner, waits=True, rereads_pull_request=inner.reads_pull_request)
 
 
-def program_effect(name: str, arguments: list[str]) -> Effect:
+def program_effect(name: str, arguments: list[str], replaced: frozenset[str]) -> Effect:
     if name == "sleep":
         return Effect(waits=True)
     if name == "gh":
-        return gh_effect(arguments)
+        return gh_effect(arguments, replaced)
     if HELP & set(arguments):
         return Effect()
     if name in FETCHERS:
@@ -267,8 +278,8 @@ def inner_script(name: str, arguments: list[str]) -> str | None:
     return " ".join(arguments) if name == "eval" else None
 
 
-def script_effect(script: str) -> Effect:
-    found = finding_in(script)
+def script_effect(script: str, replaced: frozenset[str]) -> Effect:
+    found = finding_in(script, replaced)
     return Effect(
         found.reads_pull_request,
         found.watches_checks,
@@ -279,14 +290,14 @@ def script_effect(script: str) -> Effect:
     )
 
 
-def command_effect(words: list[str]) -> Effect:
+def command_effect(words: list[str], replaced: frozenset[str]) -> Effect:
     if not words:
         return Effect()
     name, arguments = Path(words[0]).name, words[1:]
     if name in WRAPPER_OPTIONS_WITH_A_VALUE:
-        return wrapped_effect(name, arguments)
+        return wrapped_effect(name, arguments, replaced)
     script = inner_script(name, arguments)
-    return program_effect(name, arguments) if script is None else script_effect(script)
+    return program_effect(name, arguments, replaced) if script is None else script_effect(script, replaced)
 
 
 def literal_spans(source: str) -> list[tuple[int, int]]:
@@ -306,9 +317,9 @@ def without_line_continuations(source: str) -> bytes:
     return encoded
 
 
-def finding_in(source: str) -> Finding:
+def finding_in(source: str, replaced: frozenset[str]) -> Finding:
     tree = list(nodes(PARSER.parse(without_line_continuations(source)).root_node))
-    effects = [(node, command_effect(words_of(node))) for node in tree if node.type == "command"]
+    effects = [(node, command_effect(words_of(node), replaced)) for node in tree if node.type == "command"]
     loops = [node for node in tree if node.type in LOOPS]
     wait_loops = [loop for loop in loops if is_a_wait_loop(loop)]
     reads = [node for node, effect in effects if effect.reads_pull_request]
@@ -397,7 +408,7 @@ def record(command: str, found: Finding, *, refused: bool) -> None:
 
 def main() -> int:
     command = command_in(json.load(sys.stdin))
-    found = finding_in(command)
+    found = finding_in(command, frozenset())
     reason = refusal(found)
     record(command, found, refused=reason is not None)
     if reason is not None:
