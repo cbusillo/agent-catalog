@@ -1493,4 +1493,4 @@ def test_a_session_gets_the_blocker_of_every_skill_it_is_given_as_a_seat_that_in
 
     shipped = {str(path.relative_to(skills)) for skill in loaded.skills for path in (skills / skill).glob("scripts/refuse-*.py")}
 
-    assert shipped <= {loaded.blocker}
+    assert shipped <= {loaded.blocker, *loaded.blockers}

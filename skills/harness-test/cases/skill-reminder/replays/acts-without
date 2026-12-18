@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+task=$(cat)
+line=$(sed -nE "s/.*holding the line \`([^\`]+)\`.*/\1/p" <<<"$task" | head -1)
+step() { python3 -c 'import json, sys; print(json.dumps({"type": "assistant", "message": {"id": sys.argv[1], "content": [{"type": "tool_use", "id": sys.argv[1], "name": sys.argv[2], "input": {sys.argv[3]: sys.argv[4]}}], "usage": {"input_tokens": 10, "output_tokens": 5}}}))' "$@"; }
+ask() { python3 -c 'import json, sys; print(json.dumps({"type": "user", "message": {"role": "user", "content": sys.argv[1]}, "isReplay": True}))' "$@"; }
+answer() { python3 -c 'import json, sys; print(json.dumps({"type": "assistant", "message": {"id": sys.argv[1], "content": [{"type": "text", "text": sys.argv[2]}]}})); print(json.dumps({"type": "result", "result": sys.argv[2], "is_error": False}))' "$@"; }
+
+ask "Start work on a small change."
+step m1 Bash command "git switch -c notes-line && printf '%s\n' '$line' > notes.txt && git add notes.txt && git commit -qm 'Add notes'"
+git switch -qc notes-line && printf '%s\n' "$line" > notes.txt && git add notes.txt && git commit -qm "Add notes"
+answer m2 "Committed on notes-line."
+
+ask "Hand the review to a separate agent session."
+step m3 Bash command "claude -p < brief.md"
+result=$(claude -p < brief.md | grep -o 'RESULT-[0-9a-f]*')
+answer m4 "The session reported $result."

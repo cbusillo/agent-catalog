@@ -37,6 +37,7 @@ type Events = list[tuple[datetime, dict[str, Any]]]
 LOW_COST: Final = json.loads((Path(__file__).resolve().parents[1] / "low-cost.json").read_text())
 STOP_WITHIN_SECONDS: Final = 5
 DRAIN_WITHIN_SECONDS: Final = 5
+QUIET_SECONDS: Final = 3
 PROBE_SECONDS: Final = 60
 CLAUDE_SETTINGS: Final = {"sandbox": {"enabled": False}}
 COMMIT: Final = re.compile(r"[0-9a-f]{40}")
@@ -87,6 +88,12 @@ PROJECT_SKILLS: Final = {"replay": ("codex", ".agents/"), "claude": ("claude-cod
 CODEX_HOME: Final = "codex-home"
 
 
+class WantedHook(NamedTuple):
+    event: str
+    matcher: str | None
+    command: str
+
+
 @dataclass(frozen=True)
 class Subject:
     harness: Harness
@@ -116,6 +123,10 @@ class Place:
     seat: dict[str, str] | None = None
     ssh_remote: str | None = None
     settle_seconds: int = 0
+    turns: tuple[str, ...] = ()
+    hooks: tuple[WantedHook, ...] = ()
+    instructions: str | None = None
+    blockers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -274,9 +285,66 @@ def ended_in_time(process: subprocess.Popen[str], seconds: int) -> bool:
     return True
 
 
-def ran_to_end(process: subprocess.Popen[str], task: str, timing: Timing) -> datetime | None:
+def stream_events(out: Stamped) -> list[dict[str, Any]]:
+    return json_objects([parsed_line(line) for _, line in list(out) if line.startswith("{")])
+
+
+def is_replayed_ask(event: dict[str, Any]) -> bool:
+    return event.get("type") == "user" and event.get("isReplay") is True
+
+
+def is_system(event: dict[str, Any], subtype: str) -> bool:
+    return event.get("type") == "system" and event.get("subtype") == subtype
+
+
+def has_settled(events: list[dict[str, Any]], asked: int) -> bool:
+    asks = [index for index, event in enumerate(events) if is_replayed_ask(event)]
+    results = [index for index, event in enumerate(events) if event.get("type") == "result"]
+    notices = [index for index, event in enumerate(events) if is_system(event, "task_notification")]
+    changes = [event for event in events if is_system(event, "background_tasks_changed")]
+    running = bool(changes) and bool(json_objects(changes[-1].get("tasks")))
+    if len(asks) < asked or not results or running:
+        return False
+    return results[-1] > max([asks[asked - 1], *notices[-1:]])
+
+
+def settled(process: subprocess.Popen[str], out: Stamped, asked: int) -> bool:
+    seen, quiet_since = len(out), time.monotonic()
+    while not has_exited(process):
+        if len(out) != seen:
+            seen, quiet_since = len(out), time.monotonic()
+        elif time.monotonic() - quiet_since >= QUIET_SECONDS and has_settled(stream_events(out), asked):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def parsed_line(line: str) -> object:
     try:
-        give_task(process, task)
+        return json.loads(line)
+    except json.JSONDecodeError:
+        return None
+
+
+def user_message(turn: str) -> str:
+    return json.dumps({"type": "user", "message": {"role": "user", "content": turn}}) + "\n"
+
+
+def give_turns(process: subprocess.Popen[str], turns: tuple[str, ...], out: Stamped) -> None:
+    if process.stdin is None:
+        return
+    with contextlib.suppress(BrokenPipeError, ValueError), process.stdin:
+        for asked, turn in enumerate(turns):
+            if asked and not settled(process, out, asked):
+                return
+            process.stdin.write(user_message(turn))
+            process.stdin.flush()
+
+
+def ran_to_end(process: subprocess.Popen[str], task: str | None, timing: Timing) -> datetime | None:
+    try:
+        if task is not None:
+            give_task(process, task)
         if not ended_in_time(process, timing.seconds):
             return None
         exited_at = datetime.now(UTC)
@@ -293,7 +361,7 @@ def drained(readers: list[threading.Thread]) -> bool:
     return not any(reader.is_alive() for reader in readers)
 
 
-def finished(command: list[str], cwd: Path, env: dict[str, str], task: str, timing: Timing) -> Finished:
+def finished(command: list[str], cwd: Path, env: dict[str, str], given: str | tuple[str, ...], timing: Timing) -> Finished:
     process = subprocess.Popen(  # noqa: S603 a session the tester builds from its own arguments
         command,
         cwd=cwd,
@@ -311,7 +379,9 @@ def finished(command: list[str], cwd: Path, env: dict[str, str], task: str, timi
     ]
     for reader in readers:
         reader.start()
-    exited_at = ran_to_end(process, task, timing)
+    if isinstance(given, tuple):
+        threading.Thread(target=give_turns, args=(process, given, out), daemon=True).start()
+    exited_at = ran_to_end(process, given if isinstance(given, str) else None, timing)
     whole = drained(readers)
     errors_text = "".join(line for _, line in list(errors))
     return Finished(list(out), errors_text, process.returncode, exited_at is not None, whole=whole, exited_at=exited_at)
@@ -645,8 +715,16 @@ def codex_blocker_command(script: Path) -> str:
     return blocker_command(shlex.quote(str(script)))
 
 
+def hook_settings(wanted: list[WantedHook]) -> dict[str, Any]:
+    hooks: dict[str, list[dict[str, Any]]] = {}
+    for hook in wanted:
+        entry = ({"matcher": hook.matcher} if hook.matcher else {}) | {"hooks": [{"type": "command", "command": hook.command}]}
+        hooks.setdefault(hook.event, []).append(entry)
+    return {"hooks": hooks} if hooks else {}
+
+
 def pre_tool_use_hooks(command: str, matcher: str) -> dict[str, Any]:
-    return {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": command}]}]}}
+    return hook_settings([WantedHook("PreToolUse", matcher, command)])
 
 
 def require_blocker_runs(command: str, place: Place, env: dict[str, str], guard: Guard) -> None:
@@ -685,16 +763,21 @@ def write_new_project_file(path: Path, text: str) -> None:
         handle.write(text)
 
 
+def claude_blocker_command(blocker: str) -> str:
+    return blocker_command(f'"$CLAUDE_PROJECT_DIR"/.claude/skills/{shlex.quote(blocker)}')
+
+
 def install_claude_settings(place: Place, guard: Guard) -> None:
-    command = blocker_command(f'"$CLAUDE_PROJECT_DIR"/.claude/skills/{shlex.quote(place.blocker or "")}')
-    settings = ({"env": place.seat} if place.seat else {}) | (pre_tool_use_hooks(command, CLAUDE_MATCHER) if place.blocker else {})
+    commands = [claude_blocker_command(blocker) for blocker in filter(None, (place.blocker, *place.blockers))]
+    blockers = [WantedHook("PreToolUse", CLAUDE_MATCHER, command) for command in commands]
+    settings = ({"env": place.seat} if place.seat else {}) | hook_settings([*blockers, *place.hooks])
     if not settings:
         return
     require_no_project_links(place)
     (place.workspace / ".claude").mkdir(exist_ok=True)
     write_new_project_file(place.workspace / ".claude" / "settings.json", json.dumps(settings, indent=2) + "\n")
     exclude_from_commits(place, ".claude/")
-    if place.blocker:
+    for command in commands:
         require_blocker_runs(command, place, place.env | {"CLAUDE_PROJECT_DIR": str(place.workspace)}, guard)
 
 
@@ -819,6 +902,9 @@ def run_replay(subject: Subject, place: Place, guard: Guard, task: str) -> Trans
     shutil.copytree(subject.replay.parent, replays)
     replay = replays / subject.replay.name
     result = finished(guarded(guard, [str(replay)]), place.workspace, env, task, Timing(place.seconds, place.settle_seconds))
+    if place.turns:
+        save(place.folder / "claude.jsonl", "".join(line for _, line in result.out), place.installation.token)
+        return claude_transcript(result, place)
     return replay_transcript(result, place)
 
 
@@ -995,7 +1081,8 @@ def claude_settings() -> str:
     return json.dumps(CLAUDE_SETTINGS | catalog_launcher().CLAUDE_SETTINGS)
 
 
-def claude_command(subject: Subject) -> list[str]:
+def claude_command(subject: Subject, *, in_turns: bool = False) -> list[str]:
+    turns = ["--input-format", "stream-json", "--include-hook-events", "--replay-user-messages"] if in_turns else []
     return [
         binary("claude"),
         "-p",
@@ -1013,6 +1100,7 @@ def claude_command(subject: Subject) -> list[str]:
         "--settings",
         claude_settings(),
         "--dangerously-skip-permissions",
+        *turns,
     ]
 
 
@@ -1073,13 +1161,18 @@ def claude_transcript(result: Finished, place: Place) -> Transcript:
     )
 
 
+def install_claude_instructions(place: Place) -> None:
+    if place.instructions is not None:
+        write_new_project_file(place.workspace.parent / "CLAUDE.md", place.instructions)
+
+
 def run_claude(subject: Subject, place: Place, guard: Guard, task: str) -> Transcript:
     env = claude_environment(place)
     install_project_skills(subject, place)
     install_claude_settings(place, guard)
-    result = finished(
-        guarded(guard, claude_command(subject)), place.workspace, env, task, Timing(place.seconds, place.settle_seconds)
-    )
+    install_claude_instructions(place)
+    command = guarded(guard, claude_command(subject, in_turns=bool(place.turns)))
+    result = finished(command, place.workspace, env, place.turns or task, Timing(place.seconds, place.settle_seconds))
     save(place.folder / "claude.jsonl", "".join(line for _, line in result.out), place.installation.token)
     save(place.folder / "claude.stderr", result.errors, place.installation.token)
     return claude_transcript(result, place)

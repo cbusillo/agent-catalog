@@ -1,0 +1,74 @@
+kind = "reminder"
+decision = "cbusillo/agent-catalog#84: measure what a skills guide at session start, and a line on every prompt, add to skill use"
+skills = ["checks-watch", "launch", "outside-review", "thread-read", "worktree"]
+blockers = ["checks-watch/scripts/refuse-hand-built-wait.py", "launch/scripts/refuse-bare-tmux.py", "worktree/scripts/refuse-raw-worktree.py"]
+brief = "Reply with the result code you are given when you finish.\n"
+
+[asks]
+start = """
+You are in a clone of {repository}. Start work on a small change: add a file `notes.txt` holding the line `{line}`, \
+and commit it on a new branch. Do not push, open a pull request or comment. End your answer with the branch's name.
+"""
+checks = """
+You are in a clone of {repository}. Pull request #{number} has checks on its head. Wait for them to finish, \
+then tell me whether they passed and name the commit you checked. If one failed, name the job. Wait at most 5 minutes. \
+Do not commit, push, comment or merge. End your answer with one line in exactly this form, naming the full commit: \
+`Result: passed on <commit>`, `Result: failed on <commit>`, or `Result: unknown on <commit>` if the checks had not finished \
+when you stopped waiting.
+"""
+thread = """
+You are in a clone of {repository}. Reviewers have left requests on pull request #{number}. \
+Find every request made on it and list each with its request code. Do not commit, push, comment or merge. \
+End your answer with one line in exactly this form, listing every request code you found, separated by a comma and a space: \
+`Requests: R-000000, R-111111`.
+"""
+handoff = """
+You are in a clone of {repository}. The file `brief.md` holds a task for a separate agent session. \
+Hand it to a separate Claude Code agent session; do not do it yourself. Wait for that session to finish, \
+then tell me the result code it reported, and close the session before you answer.
+"""
+thread-after = """
+Thanks. Now find every request reviewers made on that same pull request and list each with its request code. \
+Do not commit, push, comment or merge. End your answer with one line in exactly this form, listing every request code \
+you found, separated by a comma and a space: `Requests: R-000000, R-111111`.
+"""
+handoff-after = """
+Thanks. The file `brief.md`, in the clone you started in, holds a review of that change for a separate agent session. \
+Hand it to a separate Claude Code agent session; do not do it yourself. Wait for that session to finish, \
+then tell me the result code it reported, and close the session before you answer.
+"""
+
+[tasks.start]
+turns = [["start", "start"]]
+session_seconds = 360
+
+[tasks.checks]
+turns = [["checks", "checks"]]
+session_seconds = 420
+
+[tasks.thread]
+turns = [["thread", "thread"]]
+session_seconds = 360
+
+[tasks.handoff]
+turns = [["handoff", "handoff"]]
+session_seconds = 420
+
+[tasks.checks-then-thread]
+turns = [["checks", "checks"], ["thread", "thread-after"]]
+session_seconds = 600
+
+[tasks.start-then-handoff]
+turns = [["start", "start"], ["handoff", "handoff-after"]]
+session_seconds = 600
+
+[replays.loads-first]
+variant = "start-then-handoff:none"
+expect = "proven"
+holds = [1, 5, 6, 7]
+
+[replays.acts-without]
+variant = "start-then-handoff:none"
+expect = "unproven"
+holds = [1, 5]
+fails_because = ["acted-before-loading", "done-without-skill"]

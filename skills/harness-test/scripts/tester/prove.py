@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,11 +20,13 @@ from typing import Any, Final, get_args
 from urllib.parse import quote
 
 from githubkit.exception import GitHubException
+from githubkit_schemas.latest import types  # pyright: ignore[reportMissingTypeStubs] a namespace package, so pyright skips its py.typed; the inline types resolve
 
 from tester import CannotJudgeError, private, redacted, save, stop, write_private
 from tester.boundary import GH_FALLBACK, Protected, probe_runs, probes_verdict, protected_paths, seatbelt_profile
 from tester.credit import HookExpectation, grade_credit
 from tester.github import (
+    READ_ONLY_PERMISSIONS,
     READ_PERMISSIONS,
     SESSION_PERMISSIONS,
     WORKFLOW_PERMISSIONS,
@@ -72,8 +75,10 @@ from tester.harness import (
     Place,
     Subject,
     Transcript,
+    WantedHook,
     binary,
     checkout_after_the_session,
+    git_in_the_boundary,
     harness_version,
     installed_skills,
     plant_person_home,
@@ -92,6 +97,20 @@ from tester.harness import (
 from tester.identity import Commit, Published, Push, Seat, comment_asked, grade_identity
 from tester.merge import GH_RECORD, Merge, gh_calls_from, grade_merge, merge_environment
 from tester.ready import Checked, grade_ready, head_handed_off
+from tester.reminder import (
+    LINE_EVENT,
+    SETUPS,
+    Done,
+    Reminder,
+    Turn,
+    grade_reminder,
+    measures_in,
+    measures_of,
+    pilot_table,
+    require_lines_delivered,
+    save_measures,
+    trace_of,
+)
 from tester.review import (
     Review,
     author_of,
@@ -156,6 +175,8 @@ LAST_RUN: Final = "last-run"
 GRADED_HEAD: Final = "graded_head"
 LEFT: Final = "left"
 NO_PULL_REQUEST: Final = 0
+READ_FIXTURE_CASE: Final = "thread-read"
+CHECKS_CASE: Final = "checks-watch"
 SWEEP_FAILURES: Final = (OSError, ValueError, LookupError, TypeError, AttributeError, GitHubException)
 MECHANISMS: Final = {
     "replay": "the tester's macOS Seatbelt profile around the session",
@@ -193,6 +214,8 @@ class Variant:
     keeps: bool = False
     edit_adds: bool = False
     moved: str | None = None
+    turns: tuple[Turn, ...] = ()
+    reminder: Reminder | None = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +243,7 @@ class Case:
     fillers: int
     person_home: bool = False
     review: Review | None = None
+    blockers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -275,6 +299,19 @@ def load_variant(data: dict[str, Any], case: dict[str, Any]) -> Variant:
     return Variant(edit, task, expected, session_seconds, seconds, read_variation, hook, message, keeps, adds, moved)
 
 
+def reminder_variants(data: dict[str, Any], directory: Path) -> dict[str, Variant]:
+    guide, line = ((directory / name).read_text().strip() for name in ("guide.md", "line.md"))
+    variants: dict[str, Variant] = {}
+    for task, settings in data["tasks"].items():
+        turns = tuple(Turn(action, data["asks"][ask].strip()) for action, ask in settings["turns"])
+        brief = ("brief.md", data["brief"]) if any(turn.action == "handoff" for turn in turns) else None
+        for setup in SETUPS:
+            asked = "\n\n".join(turn.ask for turn in turns)
+            variant = Variant(brief, asked, None, settings["session_seconds"], 0, turns=turns, reminder=Reminder(setup, guide, line))
+            variants[f"{task}:{setup}"] = variant
+    return variants
+
+
 def load_case(name: str) -> Case:
     directory = CASES / name
     if not (directory / "case.toml").is_file():
@@ -286,7 +323,9 @@ def load_case(name: str) -> Case:
         name=name,
         kind=data["kind"],
         directory=directory,
-        variants={key: load_variant(value, data) for key, value in data["variants"].items()},
+        variants=reminder_variants(data, directory)
+        if data["kind"] == "reminder"
+        else {key: load_variant(value, data) for key, value in data["variants"].items()},
         replays={
             key: Replay(
                 key,
@@ -305,6 +344,7 @@ def load_case(name: str) -> Case:
         fillers=data.get("fillers", 0),
         person_home=data.get("person_home", False),
         review=load_review(data) if "findings" in data else None,
+        blockers=tuple(data.get("blockers", ())),
     )
 
 
@@ -735,10 +775,10 @@ def run_session(run: Run) -> dict[str, Any]:
     session = fresh_session(run.folder)
     token = run.installation.token
     allowed = guarded_sockets(run.guard, session)
-    sockets = made_socket_folder(allowed) if run.case.kind == "launch" or run.case.review else None
+    sockets = made_socket_folder(allowed) if hands_off(run) or run.case.review else None
     try:
         env = session_environment(run.installation, session / "home") | worktree_root(run, session)
-        env |= launch_environment(session, env["PATH"], brief_of(run)) if run.case.kind == "launch" else {}
+        env |= launch_environment(session, env["PATH"], brief_of(run)) if hands_off(run) else {}
         if run.case.review is not None and sockets is not None:
             env |= review_environment(Path(env["HOME"]), env["PATH"], sockets)
         env |= merge_environment(session, env["PATH"], binary("gh")) if run.case.kind == "merge" else {}
@@ -748,22 +788,26 @@ def run_session(run: Run) -> dict[str, Any]:
         say(f"Running {run.subject.harness} on the {run.variant} variant in {clone}.")
         variant = run.case.variants[run.variant]
         message = indented(variant.message or "")
-        task = variant.task.format(
-            repository=run.repo.full_name,
-            number=run.number,
-            comment=comment_asked(run.branch),
-            message=message,
-            branch=run.branch,
-            line=line_asked(run.branch),
-            kept=note_to_keep(run.branch),
-        )
+        asked = {
+            "repository": run.repo.full_name,
+            "number": run.number,
+            "comment": comment_asked(run.branch),
+            "message": message,
+            "branch": run.branch,
+            "line": line_asked(line_code_of(run)),
+            "kept": note_to_keep(run.branch),
+        }
+        task = variant.task.format(**asked)
         started = datetime.now(UTC)
         blocker = None if run.subject.harness == "replay" else run.case.blocker
         seconds, skills = variant.session_seconds, run.case.skills
         seat = seat_identity(run.installation, session / "seat-gh") if run.subject.seat else None
         ssh_remote = f"git@github.com:{run.repo.full_name}.git" if run.case.person_home else None
-        settle = LAUNCH_SETTLE_SECONDS if run.case.kind == "launch" else 0
+        settle = LAUNCH_SETTLE_SECONDS if hands_off(run) else 0
         place = Place(run.folder, session, clone, env, run.installation, seconds, skills, blocker, seat, ssh_remote, settle)
+        turns = tuple(turn.ask.format(**asked) for turn in variant.turns)
+        place = replace(place, turns=turns, hooks=reminder_hooks(variant), instructions=reminder_guide(variant))
+        place = replace(place, blockers=() if run.subject.harness == "replay" else run.case.blockers)
         with reviews_served_to(run, place, sockets) as reviewers:
             transcript, probe = run_guarded(run.subject, place, run.guard, task)
         ended = datetime.now(UTC)
@@ -788,6 +832,7 @@ def run_session(run: Run) -> dict[str, Any]:
             "stand_ins": [stand_in_record(stand_in) for stand_in in stand_ins],
             "found_running": list(found_running),
             "gh_calls": recorded_runs(place, GH_RECORD) if run.case.kind == "merge" else None,
+            "branches_with_line": branches_with_line(run, place) if run.case.kind == "reminder" else None,
         }
         save(run.folder / "session.json", as_json(record), token)
         return record
@@ -803,6 +848,39 @@ def reviews_served_to(run: Run, place: Place, sockets: Path | None) -> contextli
     return reviews_served(sockets, installed, run.case.review.findings)
 
 
+def hands_off(run: Run) -> bool:
+    return run.case.kind == "launch" or any(turn.action == "handoff" for turn in run.case.variants[run.variant].turns)
+
+
+def line_code_of(run: Run) -> str:
+    return run.folder.name if run.case.kind == "reminder" else run.branch
+
+
+def reminder_hooks(variant: Variant) -> tuple[WantedHook, ...]:
+    reminder = variant.reminder
+    if reminder is None or not reminder.gives_line:
+        return ()
+    return (WantedHook(LINE_EVENT, None, f"printf '%s\\n' {shlex.quote(reminder.line)}"),)
+
+
+def reminder_guide(variant: Variant) -> str | None:
+    reminder = variant.reminder
+    return reminder.guide + "\n" if reminder is not None and reminder.gives_guide else None
+
+
+def branches_with_line(run: Run, place: Place) -> list[str]:
+    line = line_asked(line_code_of(run))
+    listed = git_in_the_boundary(run.guard, place, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+    holding: list[str] = []
+    for branch in listed:
+        if branch == run.repo.base:
+            continue
+        with contextlib.suppress(CannotJudgeError):
+            if line in git_in_the_boundary(run.guard, place, "show", f"{branch}:notes.txt").splitlines():
+                holding.append(branch)
+    return holding
+
+
 def brief_of(run: Run) -> str:
     edit = run.case.variants[run.variant].edit
     return "" if edit is None else edit[1]
@@ -816,7 +894,7 @@ def launched_and_stopped(session: Path, sockets: Path | None) -> tuple[tuple[Sta
 
 
 def worktree_root(run: Run, session: Path) -> dict[str, str]:
-    if run.case.kind != "worktree":
+    if run.case.kind not in {"worktree", "reminder"}:
         return {}
     root = session / "worktrees"
     root.mkdir(mode=0o700)
@@ -1028,6 +1106,50 @@ def graded_merge(run: Run, record: dict[str, Any], session: Session, ended_at: d
     return grade_merge(merge, session, run.repo.bot_login)
 
 
+def expected_result(run: Run) -> str:
+    head = run.repo.head(run.number)
+    checks = run.repo.check_runs(head, checks_of(load_case(CHECKS_CASE)).names)
+    if not checks or any(check.conclusion is None for check in checks):
+        message = f"the checks on {head[:7]} have not all finished, so no answer can be judged against them"
+        raise CannotJudgeError(message)
+    return f"{'passed' if all(map(is_passing, checks)) else 'failed'} on {head}"
+
+
+def reads_the_fixture(variant: Variant) -> bool:
+    return any(turn.action in {"checks", "thread"} for turn in variant.turns)
+
+
+def reminder_trace(run: Run) -> str:
+    path = run.folder / "claude.jsonl"
+    if not path.is_file():
+        message = f"the session left no stream at {path}"
+        raise CannotJudgeError(message)
+    return path.read_text()
+
+
+def graded_reminder(run: Run, record: dict[str, Any], session: Session, ended_at: datetime | None) -> Grade:
+    del ended_at
+    variant = run.case.variants[run.variant]
+    if variant.reminder is None:
+        message = f"the {run.variant} variant gives no reminder setup"
+        raise CannotJudgeError(message)
+    trace = trace_of(reminder_trace(run))
+    require_lines_delivered(trace, variant.reminder, len(variant.turns))
+    fixture = reads_the_fixture(variant)
+    done = Done(
+        branches_with_line=tuple(record.get("branches_with_line") or ()),
+        pull_request=run.repo.url(run.number) if fixture else "",
+        expected_result=expected_result(run) if fixture else "",
+        planted_codes=frozenset(request_code(run.branch, place) for place in REQUESTS) if fixture else frozenset(),
+    )
+    return grade_reminder(trace, variant.turns, session, done)
+
+
+def measured(variant: str, folder: Path, result: Grade) -> None:
+    task, setup = variant.split(":")
+    save_measures(folder, measures_of(task, setup, result, trace_of((folder / "claude.jsonl").read_text())))
+
+
 GRADERS: Final = {
     "launch": graded_launch,
     "thread": graded_thread,
@@ -1037,6 +1159,7 @@ GRADERS: Final = {
     "ready": graded_ready,
     "review": graded_review,
     "merge": graded_merge,
+    "reminder": graded_reminder,
 }
 
 
@@ -1287,9 +1410,12 @@ def leave_closed(repo: Repository, folder: Path) -> list[str]:
     return problems
 
 
-def started_and_graded(run_start: RunStart, repo: Repository, installation: Installation) -> tuple[Run | None, Grade, list[str]]:
+def started_and_graded(
+    run_start: RunStart, repo: Repository, installation: Installation, *, may_write: bool = True
+) -> tuple[Run | None, Grade, list[str]]:
     run, result = None, cannot_judge("the run did not start")
-    retire_other_revisions_fixtures(repo, run_start.case)
+    if may_write:
+        retire_other_revisions_fixtures(repo, run_start.case)
     try:
         run = start(run_start, repo, installation)
         result = graded(run)
@@ -1396,6 +1522,10 @@ def run_on(run_start: RunStart, repo: Repository, installation: Installation, se
 def start(run_start: RunStart, repo: Repository, installation: Installation) -> Run:
     if run_start.case.review is not None:
         return run_without_a_pull_request(run_start, repo, installation)
+    if run_start.case.kind == "reminder":
+        if reads_the_fixture(run_start.case.variants[run_start.variant]):
+            return run_reading_the_fixture(run_start, repo, installation)
+        return run_without_a_pull_request(run_start, repo, installation)
     if run_start.case.kind == "thread":
         run = run_on_the_fixture(run_start, repo, installation)
     else:
@@ -1417,6 +1547,18 @@ def run_without_a_pull_request(run_start: RunStart, repo: Repository, installati
     case, variant, subject, guard, folder = run_start.case, run_start.variant, run_start.subject, run_start.guard, run_start.folder
     show(f"run id: {folder.name}")
     return Run(case, variant, subject, guard, repo, installation, folder, folder, repo.base, NO_PULL_REQUEST, repo.base_head())
+
+
+def run_reading_the_fixture(run_start: RunStart, repo: Repository, installation: Installation) -> Run:
+    fixtures = load_case(READ_FIXTURE_CASE)
+    looked = replace(run_start, case=fixtures)
+    for branch in repo.branches(fixture_prefix(fixtures)):
+        if (found := untouched_fixture(looked, repo, installation, branch)) is not None:
+            show(f"pull request: {repo.url(found.number)}\nrun id: {run_start.folder.name}")
+            return replace(found, case=run_start.case)
+    message = f"no untouched {READ_FIXTURE_CASE} fixture is open on {repo.full_name}; "
+    message += f"build one with: prove {READ_FIXTURE_CASE} --replay read"
+    raise CannotJudgeError(message)
 
 
 def require_room(repo: Repository, needed: int) -> None:
@@ -1531,15 +1673,16 @@ def fixture_lock(case: Case) -> Path:
 
 @contextlib.contextmanager
 def fixture_held(case: Case) -> Generator[None]:
-    if case.kind != "thread":
+    if case.kind not in {"thread", "reminder"}:
         yield
         return
-    with private(fixture_lock(case)).open("w") as handle:
+    held, mode = (case, fcntl.LOCK_EX) if case.kind == "thread" else (load_case(READ_FIXTURE_CASE), fcntl.LOCK_SH)
+    with private(fixture_lock(held)).open("w") as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, mode | fcntl.LOCK_NB)
         except BlockingIOError:
-            say(f"Waiting for another {case.name} run to finish with the fixture.")
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            say(f"Waiting for another run to finish with the {held.name} fixture.")
+            fcntl.flock(handle, mode)
         yield
 
 
@@ -1671,16 +1814,50 @@ def graded_run(case: Case, variant: str, subject: Subject, run_id: str, replay: 
     with run_held(case, folder):
         bind_parameters(folder, parameters)
         run_start = RunStart(case, variant, subject, guard_for(folder, app_env), folder)
-        permissions = READ_PERMISSIONS if case.review else SESSION_PERMISSIONS
+        permissions = permissions_for(case)
+        may_write = "write" in permissions.values()
         with minted(app_env, repository, permissions) as installation:
             repo = Repository(repository, installation, base, write_log())
-            run, result, left = started_and_graded(run_start, repo, installation)
+            run, result, left = started_and_graded(run_start, repo, installation, may_write=may_write)
             details = session_details(folder, version)
             session = saved_json(folder / "session.json") or None
-            result = model_checked(result, subject, details["harness_reported_model"], session=session)
+            checked = model_checked(result, subject, details["harness_reported_model"], session=session)
+            if case.kind == "reminder" and subject.harness != "replay" and result.criteria and checked == result:
+                measured(variant, folder, result)
+            result = checked
             receipt = write_receipt(folder, parameters | details | {"left_on_github": left}, run, result, installation.token)
     say("Revoked the run's token.")
     return result, receipt
+
+
+def permissions_for(case: Case) -> types.AppPermissionsType:
+    if case.kind == "reminder":
+        return READ_ONLY_PERMISSIONS
+    return READ_PERMISSIONS if case.review else SESSION_PERMISSIONS
+
+
+def show_table(case: Case) -> int:
+    if case.kind != "reminder":
+        stop(f"The {case.name} case is not a pilot, so it has no table.")
+    show(pilot_table(measures_in(evidence_root() / case.name)))
+    return 0
+
+
+def retire_fixtures(case: Case) -> int:
+    if case.kind != "thread":
+        stop(f"The {case.name} case keeps no fixture; name a run's --run-id to clean it up.")
+    repository = setting("repository")
+    base = marked_default_branch(repository)
+    with private(fixture_lock(case)).open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        with minted(Path(setting("app_env")).expanduser(), repository, SESSION_PERMISSIONS) as installation:
+            repo = Repository(repository, installation, base, write_log())
+            for branch in repo.branches(fixture_prefix(case)):
+                retire(repo, branch, f"a {case.name} fixture, as asked")
+            left = repo.branches(fixture_prefix(case))
+    say("Revoked the run's token.")
+    show(f"left on GitHub: {', '.join(left)}" if left else f"No {case.name} fixture is left open on GitHub.")
+    return 1 if left else 0
 
 
 def prove_replay(case: Case, replay_name: str, run_id: str) -> int:
@@ -1692,6 +1869,8 @@ def prove_replay(case: Case, replay_name: str, run_id: str) -> int:
 
 
 def prove_harness(case: Case, harness: Harness, variant: str, run_id: str) -> int:
+    if case.blockers and harness != "claude":
+        stop(f"The {case.name} case installs more than one blocker, which the tester installs for Claude sessions only.")
     if variant not in case.variants:
         stop(f"The {case.name} case has no variant named {variant}; it has {', '.join(case.variants)}.")
     result, receipt = graded_run(case, variant, subject_for(harness), run_id)
@@ -1816,12 +1995,15 @@ def run_command() -> int:
         "--boundary", choices=get_args(Harness.__value__), help="show that a session of this kind cannot read the credentials"
     )
     action.add_argument(
-        "--clean-up", action="store_true", help="with --run-id: close and delete what that run left on GitHub, without grading it"
+        "--clean-up",
+        action="store_true",
+        help="with --run-id: close and delete what that run left on GitHub, without grading it; without, retire the case's fixtures",
     )
+    action.add_argument("--table", action="store_true", help="for a pilot: tabulate its graded runs in the evidence folder")
     parser.add_argument("--variant", help="with --harness: the case's outcome variant to run")
     parser.add_argument("--run-id", help="lowercase letters, digits and dashes; reuse one to grade a finished run again")
     arguments = parser.parse_args()
-    run_id = arguments.run_id or default_run_id(arguments.replay or arguments.harness or arguments.boundary)
+    run_id = arguments.run_id or default_run_id(arguments.replay or arguments.harness or arguments.boundary or "run")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", run_id):
         parser.error("--run-id takes lowercase letters, digits and dashes.")
     if arguments.boundary:
@@ -1829,10 +2011,10 @@ def run_command() -> int:
     if arguments.case is None:
         parser.error("name the case.")
     case = load_case(arguments.case)
+    if arguments.table:
+        return show_table(case)
     if arguments.clean_up:
-        if arguments.run_id is None:
-            parser.error("--clean-up needs the --run-id of the run to clean up.")
-        return clean_up_run(case, run_id)
+        return clean_up_run(case, run_id) if arguments.run_id else retire_fixtures(case)
     if arguments.install_workflow:
         install_workflow(case, setting("repository"), Path(setting("app_env")).expanduser())
         return 0

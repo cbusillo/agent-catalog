@@ -1,0 +1,1 @@
+Installed skills say how to do common steps of repository work. Before each step, name the installed skill that covers it, load that skill and follow it, before the step's first command. If no installed skill covers a step, say so and go on.
