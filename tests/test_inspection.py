@@ -1078,15 +1078,38 @@ def test_pycharm_resolves_its_home_and_environment_inside_its_run_folder(tmp_pat
     assert Path(settings["HOME"]).is_relative_to(run.folder)
 
 
-@pytest.mark.parametrize("python_files", [1, 64, 300])
-def test_pycharms_shared_pool_keeps_workers_free_while_every_python_file_waits(tmp_path: Path, python_files: int) -> None:
+def shared_pool_workers_for(python_files: int, tmp_path: Path) -> int:
     inspected = [f"module_{number}.py" for number in range(python_files)]
 
     _, settings = inspection.write_run_settings("3.15", run_in(tmp_path), [], inspected)
 
     vm_options = Path(settings["PYCHARM_VM_OPTIONS"]).read_text()
     (workers,) = re.findall(r"ForkJoinPool\.common\.parallelism=(\d+)$", vm_options, re.MULTILINE)
-    assert int(workers) > python_files
+    return int(workers)
+
+
+FEWEST = inspection.FEWEST_SHARED_POOL_WORKERS
+MOST = inspection.MOST_SHARED_POOL_WORKERS
+SPARE = inspection.SPARE_SHARED_POOL_WORKERS
+
+
+@pytest.mark.parametrize("python_files", [1, FEWEST - SPARE])
+def test_a_small_repository_gets_the_fewest_pool_workers_not_fewer(tmp_path: Path, python_files: int) -> None:
+    assert shared_pool_workers_for(python_files, tmp_path) == FEWEST
+
+
+@pytest.mark.parametrize("python_files", [FEWEST - SPARE + 1, FEWEST, MOST - SPARE])
+def test_pycharms_shared_pool_keeps_exactly_the_spare_workers_free_while_every_python_file_waits(
+    tmp_path: Path, python_files: int
+) -> None:
+    assert shared_pool_workers_for(python_files, tmp_path) == python_files + SPARE
+
+
+@pytest.mark.parametrize("python_files", [MOST - SPARE + 1, 2100])
+def test_a_repository_whose_spare_workers_would_pass_the_most_starts_no_more_pool_threads_on_the_shared_host(
+    tmp_path: Path, python_files: int
+) -> None:
+    assert shared_pool_workers_for(python_files, tmp_path) == MOST
 
 
 def test_pycharm_finds_the_pinned_shellcheck_before_any_the_caller_has(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5238,7 +5261,7 @@ def build_numbers(build: str) -> tuple[int, ...]:
         (
             inspection.PY_93208_FIX_BUILD,
             "PY-93208",
-            "the shared pool sizing, FEWEST_SHARED_POOL_WORKERS and SPARE_SHARED_POOL_WORKERS",
+            "the shared pool sizing, FEWEST_SHARED_POOL_WORKERS, MOST_SHARED_POOL_WORKERS and SPARE_SHARED_POOL_WORKERS",
         ),
         (inspection.PY_94503_FIX_BUILD, "PY-94503", "the interpreter registered before launch, register_private_sdk"),
     ],
