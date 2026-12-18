@@ -16,6 +16,13 @@ Use a provider different from the one that wrote the change. Honor a named revie
 
    For staged and unstaged changes together, use `git diff HEAD`. Git omits new untracked files; for one new file, capture `git diff --no-index -- /dev/null "$file"` and use its patch (exit 1 means differences). Set `REVIEW_QUESTION` for a specific question and `REVIEW_MODEL` for the requested CLI model ID. The reviewer choices are `claude`, `codex` and `gemini` (Antigravity). Use the local provider's existing model list when a name needs resolving.
 
+   To ask about evidence with no change, such as a design map, a read of what other code does, or a comparison, pass `--evidence` and the evidence files, set the question in `REVIEW_QUESTION`, and pipe nothing. The files are copied in under the same rules as context files, and the reviewer answers the question from them alone:
+
+   ```sh
+   REVIEW_QUESTION="Does the map in docs/design.md match what src/app.py does?" \
+     bash "$skill_dir/scripts/review" codex --evidence docs/design.md src/app.py
+   ```
+
 3. Capture stdout **and stderr** in a private log (`> "$log" 2>&1`). Let long runs finish using the harness's background command support. Inspect the final result and read evidence in that log. A source-specific observation can establish a read when the CLI omits tool events. Report the model the CLI confirms, or label it requested if unconfirmed. Report any missing context, blocked required read, model substitution or incomplete answer.
 4. Weigh the report. Verify each material claim in the actual checkout with the smallest relevant read or test. Tell the requester what reproduced, what you disagree with and why, and what remains uncertain. Keep the report in the session. Changes, posts and merge decisions require their own authority.
 
