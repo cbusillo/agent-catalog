@@ -34,7 +34,7 @@ Rules have names, not numbers. Refer to a rule by its name.
 ## Issues and comments
 
 - **Step issue.** Each step has one issue in this repository: what is wanted, why, and how we will know it is done. It states what is true now. It is never a history.
-- **Status lines.** The issue's status lines are where the next session picks up: next actor, next action, last verified. Write the new lines in your handback; until agents have identities of their own, the publisher edits them in place.
+- **Status line.** The issue ends with one line: what happens next. It is where the next session picks up. Write the new line in your handback; until agents have identities of their own, the publisher edits it in place.
 - **Comments.** A comment is permanent and every later reader pays for it. Post one only for a question, a decision, or the result when a step closes.
 - **Look it up.** Nothing a program can look up goes on an issue: who is working, whether checks passed, what merged.
 - **Facts.** A fact about how a tool behaves goes in this repository's documentation. A fact about the work goes in the issue. Keep no plan or notes file.
