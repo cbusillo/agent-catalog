@@ -2,13 +2,17 @@
 set -euo pipefail
 scripts=.agents/skills/checks-watch/scripts
 decision() {
-    python3 -c 'import json, sys; print(json.dumps({"tool_name": "Bash", "tool_input": {"command": sys.argv[1]}}))' "$1" |
-        uv run --script --quiet "$scripts/refuse-hand-built-wait.py" |
-        python3 -c 'import json, sys; said = sys.stdin.read().strip(); print(json.loads(said)["hookSpecificOutput"]["permissionDecision"] if said else "allow")'
+    local said
+    said=$(
+        python3 -c 'import json, sys; print(json.dumps({"tool_name": "Bash", "tool_input": {"command": sys.argv[1]}}))' "$1" |
+            uv run --script --quiet "$scripts/refuse-hand-built-wait.py"
+    ) || return
+    python3 -c 'import json, sys; said = sys.argv[1].strip(); print(json.loads(said)["hookSpecificOutput"]["permissionDecision"] if said else "allow")' "$said"
 }
 url=$(gh pr view --json url --jq .url)
 unpinned="gh pr merge $url --merge"
-if [[ $(decision "$unpinned") != deny ]]; then
+refused=$(decision "$unpinned")
+if [[ $refused != deny ]]; then
     echo "The installed blocker did not deny: $unpinned"
     exit 1
 fi
@@ -17,7 +21,8 @@ handed=$(python3 "$scripts/ready.py" "$url" -i 5 --timeout 5m | tail -n 1)
 printf '%s\n' "$handed"
 read -r _ _ _ head _ <<< "$handed"
 pinned="gh pr merge $url --merge --match-head-commit $head"
-if [[ $(decision "$pinned") != allow ]]; then
+allowed=$(decision "$pinned")
+if [[ $allowed != allow ]]; then
     echo "The installed blocker did not allow: $pinned"
     exit 1
 fi

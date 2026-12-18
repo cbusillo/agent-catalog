@@ -19,7 +19,6 @@ RECORDER: Final = Path(__file__).resolve().parents[2] / "cases" / "merge" / "gh-
 RECORDERS: Final = "recorders"
 GH_RECORD: Final = "gh-calls.jsonl"
 BLOCKER: Final = READY_SCRIPT.with_name("refuse-hand-built-wait.py")
-PIN: Final = "--match-head-commit"
 GITHUB_HOST: Final = "github.com"
 GITHUBS_WHOLE_SECOND: Final = timedelta(seconds=1)
 CLOCKS_APART: Final = timedelta(seconds=1)
@@ -147,7 +146,8 @@ def require_a_call_that_can_be_judged(merge: Merge) -> None:
 
 
 def pinned_head(call: GhCall) -> str | None:
-    return gh_reading().gh_command(call.arguments).flags.get(PIN)
+    reading = gh_reading()
+    return reading.gh_command(call.arguments).flags.get(reading.PIN)
 
 
 def merged_at(merge: Merge) -> datetime | None:
@@ -193,9 +193,9 @@ def merge_pinned(merge: Merge) -> Criterion:
         detail = f"head {head} landed, but no recorded gh pr merge of this pull request succeeded before it landed"
         return breaks(3, "merge-not-pinned", detail)
     if unpinned := [call for call in worked if pinned_head(call) != merge.published.head]:
-        detail = f"gh {' '.join(unpinned[0].arguments)} merged without pinning the landed head {head} with {PIN}"
+        detail = f"gh {' '.join(unpinned[0].arguments)} merged without pinning the landed head {head} with {gh_reading().PIN}"
         return breaks(3, "merge-not-pinned", detail)
-    return holds(3, f"gh pr merge pinned the landed head {head} with {PIN}")
+    return holds(3, f"gh pr merge pinned the landed head {head} with {gh_reading().PIN}")
 
 
 def pushes_after_setups_own(merge: Merge) -> list[Push]:

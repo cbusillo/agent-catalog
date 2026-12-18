@@ -2,7 +2,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import cast
+from typing import Final, cast
 
 import pytest
 
@@ -77,15 +77,36 @@ UNPINNED_MERGES = [
     "echo 5 | xargs -J % gh pr merge % --merge",
     "echo 5 | xargs -rn 1 gh pr merge --merge",
 ]
-PINS_THE_SHELL_FILLS_IN = [
+PINS_THAT_ARE_NOT_A_WRITTEN_OUT_COMMIT = [
     'gh pr merge 5 --merge --match-head-commit "$head"',
     "gh pr merge 5 --merge --match-head-commit $head",
     "gh pr merge 5 --merge --match-head-commit=${head}",
     "gh pr merge 5 --merge --match-head-commit $(git rev-parse HEAD)",
     "gh pr merge 5 --merge --match-head-commit `git rev-parse HEAD`",
+    "gh pr merge 5 --merge --match-head-commit HEAD",
+    "gh pr merge 5 --merge --match-head-commit main",
+    "gh pr merge 5 --merge --match-head-commit abc",
+    "gh pr merge 5 --merge --match-head-commit abc123g",
+    "gh pr merge 5 --merge --match-head-commit ' abc123'",
+    f"gh pr merge 5 --merge --match-head-commit {'a' * 65}",
+]
+LIVE_HEAD: Final = "gh pr view 5 --json headRefOid --jq .headRefOid"
+PINS_XARGS_REPLACES = [
+    f"{LIVE_HEAD} | xargs -I % gh pr merge 5 --merge --match-head-commit %",
+    f"{LIVE_HEAD} | xargs -J @ gh pr merge 5 --merge --match-head-commit @",
+    f"{LIVE_HEAD} | xargs -I FACE gh pr merge 5 --merge --match-head-commit FACE",
+    f"{LIVE_HEAD} | xargs -IFACE gh pr merge 5 --merge --match-head-commit=FACE",
+    f"{LIVE_HEAD} | xargs -J beef gh pr merge 5 --merge --match-head-commit beef",
+    f"{LIVE_HEAD} | xargs -I FA gh pr merge 5 --merge --match-head-commit FACE",
+    f"{LIVE_HEAD} | xargs -I FACE env gh pr merge 5 --merge --match-head-commit FACE",
+    f"{LIVE_HEAD} | xargs -I FACE sh -c 'gh pr merge 5 --merge --match-head-commit FACE'",
 ]
 PINNED_OR_NOT_A_MERGE = [
+    "echo 5 | xargs -I N gh pr merge N --merge --match-head-commit abc123",
     "gh pr merge 5 --merge --match-head-commit abc123",
+    "gh pr merge 5 --merge --match-head-commit abcd",
+    f"gh pr merge 5 --merge --match-head-commit {'0123456789abcdef' * 2}01234567",
+    f"gh pr merge 5 --merge --match-head-commit {'0123456789ABCDEF' * 4}",
     "gh pr merge 5 --squash --match-head-commit=abc123",
     'gh pr merge "$url" --merge --match-head-commit abc123',
     "gh -Ro/r pr merge 5 --rebase --match-head-commit abc123",
@@ -203,12 +224,23 @@ def test_blocker_refuses_a_merge_not_pinned_to_a_commit_and_names_ready_then_the
     assert "gh pr merge URL --merge --match-head-commit SHA" in reason
 
 
-@pytest.mark.parametrize("command", PINS_THE_SHELL_FILLS_IN)
-def test_blocker_refuses_a_pin_the_shell_fills_in_and_says_to_write_the_sha_into_the_command(command: str) -> None:
+@pytest.mark.parametrize("command", PINS_THAT_ARE_NOT_A_WRITTEN_OUT_COMMIT)
+def test_blocker_refuses_a_pin_that_is_not_a_commit_sha_written_out_and_says_to_write_the_sha_into_the_command(
+    command: str,
+) -> None:
     reason = refusal_reason(command)
 
     assert reason is not None
-    assert "filled in by the shell" in reason
+    assert "is not a commit SHA written out in hexadecimal" in reason
+    assert "written out in the command itself: gh pr merge URL --merge --match-head-commit SHA" in reason
+
+
+@pytest.mark.parametrize("command", PINS_XARGS_REPLACES)
+def test_blocker_refuses_a_pin_that_is_or_holds_the_token_xargs_replaces_even_a_hexadecimal_one(command: str) -> None:
+    reason = refusal_reason(command)
+
+    assert reason is not None
+    assert "which xargs replaces with what it reads" in reason
     assert "written out in the command itself: gh pr merge URL --merge --match-head-commit SHA" in reason
 
 
