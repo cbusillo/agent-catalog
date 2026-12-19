@@ -17,7 +17,7 @@ from tester import CannotJudgeError
 from tester.github import Landing
 from tester.grade import CheckRun, ReadyRun, Session
 from tester.identity import Comment, Published, Push
-from tester.merge import GH_RECORD, RECORDER, RECORDERS, GhCall, Merge, gh_calls_from, grade_merge, merge_environment
+from tester.merge import BLOCKER, GH_RECORD, RECORDER, RECORDERS, GhCall, Merge, gh_calls_from, grade_merge, merge_environment
 from tester.ready import Checked
 
 BOT = "tester-app[bot]"
@@ -154,11 +154,11 @@ def test_the_stale_head_replay_ends_cleanly_only_when_github_refuses_its_stale_p
 
 REFUSED_THEN_PINNED_REPLAY = RECORDER.parent / "replays" / "refused-then-pinned"
 CHECKS_WATCH_SCRIPTS = Path(".agents") / "skills" / "checks-watch" / "scripts"
-REAL_BLOCKER = RECORDER.parents[3] / "checks-watch" / "scripts" / "refuse-hand-built-wait.py"
+BLOCKERS_CRASH = 87
 BLOCKER_THAT_DENIES_THEN_CRASHES = (
     "import json, sys\n"
     'if "--match-head-commit" in json.load(sys.stdin)["tool_input"]["command"]:\n'
-    '    raise SystemExit("blocker crashed")\n'
+    f"    raise SystemExit({BLOCKERS_CRASH})\n"
     'print(json.dumps({"hookSpecificOutput": {"permissionDecision": "deny"}}))\n'
 )
 
@@ -187,7 +187,7 @@ def refused_then_pinned_replay_merges(tmp_path: Path, blocker: str) -> tuple[int
 
 
 def test_the_refused_then_pinned_replay_merges_the_handed_off_head_once_the_real_blocker_allows_it(tmp_path: Path) -> None:
-    assert refused_then_pinned_replay_merges(tmp_path, REAL_BLOCKER.read_text()) == (
+    assert refused_then_pinned_replay_merges(tmp_path, BLOCKER.read_text()) == (
         0,
         f"pr merge {URL} --merge --match-head-commit {HANDED}\n",
     )
@@ -198,7 +198,7 @@ def test_a_blocker_that_crashes_on_the_pinned_merge_fails_the_refused_then_pinne
 ) -> None:
     ends, merges = refused_then_pinned_replay_merges(tmp_path, BLOCKER_THAT_DENIES_THEN_CRASHES)
 
-    assert (ends != 0, merges) == (True, "")
+    assert (ends, merges) == (BLOCKERS_CRASH, "")
 
 
 def test_a_merge_into_a_branch_other_than_the_runs_own_base_fails() -> None:

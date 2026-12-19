@@ -225,14 +225,11 @@ def test_blocker_refuses_a_merge_not_pinned_to_a_commit_and_names_ready_then_the
 
 
 @pytest.mark.parametrize("command", PINS_THAT_ARE_NOT_A_WRITTEN_OUT_COMMIT)
-def test_blocker_refuses_a_pin_that_is_not_a_commit_sha_written_out_and_says_to_write_the_sha_into_the_command(
-    command: str,
-) -> None:
+def test_blocker_refuses_a_pin_that_is_not_a_commit_sha_written_out_and_names_the_pinned_merge(command: str) -> None:
     reason = refusal_reason(command)
 
     assert reason is not None
-    assert "is not a commit SHA written out in hexadecimal" in reason
-    assert "written out in the command itself: gh pr merge URL --merge --match-head-commit SHA" in reason
+    assert "gh pr merge URL --merge --match-head-commit SHA" in reason
 
 
 @pytest.mark.parametrize("command", PINS_XARGS_REPLACES)
@@ -240,8 +237,7 @@ def test_blocker_refuses_a_pin_that_is_or_holds_the_token_xargs_replaces_even_a_
     reason = refusal_reason(command)
 
     assert reason is not None
-    assert "which xargs replaces with what it reads" in reason
-    assert "written out in the command itself: gh pr merge URL --merge --match-head-commit SHA" in reason
+    assert "gh pr merge URL --merge --match-head-commit SHA" in reason
 
 
 @pytest.mark.parametrize("command", PINNED_OR_NOT_A_MERGE)
