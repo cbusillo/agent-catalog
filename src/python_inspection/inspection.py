@@ -1837,13 +1837,12 @@ def prepare_copy(repository: Path, files: list[str], run: Run) -> Prepared | Non
     finally:
         remove_path(git)
     if code:
-        last_lines = "\n".join(output.splitlines()[-20:])
         hint = (
             " This process runs in a sandbox that forbids another; run the inspection outside it."
             if "sandbox_apply" in output
             else ""
         )
-        message = f"The repository's preparation exited {code} in {project}:{hint}\n{last_lines}"
+        message = f"The repository's preparation exited {code} in {project}:{hint}\n{last_lines_of(output)}"
         raise InspectionUnknownError(message)
     require_no_links_out(project)
     changed = [file for file, state in listed.items() if file_state(project / file) != state]
@@ -1978,8 +1977,13 @@ def run_sandboxed(command: str, project: Path, environment: dict[str, str], writ
             f"The repository's preparation exited {process.returncode} but left processes running in {project}, "
             "which could still change the copy. "
         )
-        raise InspectionUnknownError(message + said_stopped(process.pid, stopped=stopped))
+        message += f"{said_stopped(process.pid, stopped=stopped)}\n{last_lines_of(log.read_text(errors='replace'))}"
+        raise InspectionUnknownError(message)
     return process.returncode, log.read_text(errors="replace")
+
+
+def last_lines_of(output: str) -> str:
+    return "\n".join(output.splitlines()[-20:])
 
 
 def process_group_alive(group: int) -> bool:

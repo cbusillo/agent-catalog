@@ -3121,6 +3121,16 @@ def test_a_preparation_that_leaves_a_process_running_answers_unknown_and_the_pro
     assert worker_is_stopped(int(pid_file.read_text()))
 
 
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_preparation_that_fails_and_leaves_a_process_running_shows_why_it_failed(tmp_path: Path) -> None:
+    pid_file = worker_file(tmp_path)
+    failing = f"{leaving_a_worker(pid_file)} && echo 'Docker buildx timed out while resolving IDE addon sources' && false"
+
+    with pytest.raises(InspectionUnknownError, match=r"left processes running.*\n.*Docker buildx timed out"):
+        prepared_copy(tmp_path, failing)
+    assert worker_is_stopped(int(pid_file.read_text()))
+
+
 def worker_is_stopped(pid: int) -> bool:
     listing = subprocess.run(["/bin/ps", "-A", "-o", "pid=,stat="], capture_output=True, text=True, check=True).stdout
     states = dict(line.split() for line in listing.splitlines())
