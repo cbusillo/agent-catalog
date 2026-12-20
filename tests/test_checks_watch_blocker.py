@@ -5,9 +5,9 @@ from pathlib import Path
 from typing import Final, cast
 
 import pytest
+from tester.merge import BLOCKER
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts"
-BLOCKER = SCRIPTS / "refuse-hand-built-wait.py"
+SCRIPTS = BLOCKER.parent
 HAND_BUILT_WAITS = [
     'until [[ $(gh pr view --json headRefOid --jq .headRefOid) == "$head" ]]; do sleep 5; done',
     (
@@ -188,7 +188,7 @@ def test_blocker_refuses_an_until_negated_or_compound_read_loop_as_a_retry_of_a_
     reason = refusal_reason(command)
 
     assert reason is not None
-    assert "reads the pull request again in a while or until loop" in reason
+    assert f"python3 {SCRIPTS / 'watch.py'}" in reason
 
 
 @pytest.mark.parametrize("command", LOOPS_OVER_INPUT_LINES)

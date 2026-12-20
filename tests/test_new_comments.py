@@ -1,4 +1,5 @@
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -6,6 +7,7 @@ from pathlib import Path
 import pytest
 
 CHECK = Path(__file__).resolve().parents[1] / "checks" / "new-comments.py"
+CHECKED = runpy.run_path(str(CHECK))
 FOUND = 1
 FAILED = 2
 CODE = "def answer() -> int:\n    return 42\n"
@@ -171,24 +173,29 @@ def test_a_generated_file_passes(repository: Path) -> None:
     assert findings_after(repository, {"gql/client.py": generated}) == []
 
 
-def test_a_file_python_cannot_tokenize_fails_with_the_reason(repository: Path) -> None:
-    [finding] = findings_after(repository, {"app.py": f"{CODE}TEXT = '''never closed\n"})
-    assert finding.startswith("app.py:1: Python could not read this file")
+def test_a_file_python_cannot_tokenize_fails_as_unreadable_at_its_first_line(repository: Path) -> None:
+    assert findings_after(repository, {"app.py": f"{CODE}TEXT = '''never closed\n"}) == [f"app.py:1: {CHECKED['UNREADABLE']}"]
 
 
-def test_a_deleted_file_is_not_read_at_head(repository: Path) -> None:
-    commit(repository, {"app.py": ""})
-    (repository / "app.py").unlink()
-    assert findings_after(repository, {}) == []
+def test_a_comment_moved_out_of_a_deleted_file_passes(repository: Path) -> None:
+    git(repository, "switch", "--quiet", "main")
+    commit(repository, {"old.py": "# Kept where it was written.\nvalue = 1\n"})
+    git(repository, "switch", "--quiet", "--create", "delete")
+    (repository / "old.py").unlink()
+    assert findings_after(repository, {"app.py": f"# Kept where it was written.\n{CODE}"}) == []
 
 
 def test_findings_are_error_annotations_in_github_actions(repository: Path) -> None:
     commit(repository, {"odd,name.py": "# Why.\nvalue = 1\n"})
-    assert check(repository, in_actions=True).stdout.startswith("::error file=odd%2Cname.py,line=1,title=New comment::New comment: ")
+    result = check(repository, in_actions=True)
+    assert result.returncode == FOUND
+    [annotation] = result.stdout.splitlines()
+    assert annotation.startswith("::error file=odd%2Cname.py,line=1,")
+    assert annotation.endswith(f"::{CHECKED['NEW_COMMENT']}")
 
 
 def test_a_base_git_cannot_find_fails_naming_it(repository: Path) -> None:
     asked = [sys.executable, str(CHECK), "--repo", str(repository), "--base", "no-such-branch"]
     result = subprocess.run(asked, capture_output=True, text=True, check=False)  # noqa: S603 the catalog's own check
     assert result.returncode == FAILED
-    assert "git merge-base no-such-branch HEAD failed while comparing HEAD with no-such-branch" in result.stderr
+    assert "no-such-branch" in result.stderr

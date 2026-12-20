@@ -17,6 +17,7 @@ env > "$SAW/environment"
 find . -type f | sort > "$SAW/files"
 cp -R . "$SAW/received"
 cat change.diff > "$SAW/diff" 2>/dev/null || true
+cat > "$SAW/stdin"
 """
 
 
@@ -72,13 +73,14 @@ def test_an_evidence_review_with_no_diff_reaches_the_reviewer_with_the_question_
     assert '["evidence/docs/identity.md.txt"]' in saw(checkout, "prompt")
 
 
-def test_an_evidence_review_does_not_read_a_diff_piped_to_it(checkout: Path) -> None:
+def test_neither_an_evidence_review_nor_its_reviewer_reads_a_diff_piped_to_it(checkout: Path) -> None:
     with piped_diff(checkout) as stdin:
         done = reviewed(checkout, "--evidence", "docs/identity.md", stdin=stdin)
         unread_from = os.lseek(stdin.fileno(), 0, os.SEEK_CUR)
 
     assert done.returncode == 0, done.stderr
     assert unread_from == 0
+    assert saw(checkout, "stdin") == ""
 
 
 def test_an_empty_diff_without_evidence_is_still_refused_before_any_reviewer_runs(checkout: Path) -> None:
