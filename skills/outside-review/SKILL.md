@@ -14,7 +14,7 @@ Use a provider different from the one that wrote the change. Honor a named revie
      bash "$skill_dir/scripts/review" claude "$file"
    ```
 
-   For staged and unstaged changes together, use `git diff HEAD`. Git omits new untracked files; for one new file, capture `git diff --no-index -- /dev/null "$file"` and use its patch (exit 1 means differences). Set `REVIEW_QUESTION` for a specific question and `REVIEW_MODEL` for the requested CLI model ID. The reviewer choices are `claude`, `codex` and `gemini` (Antigravity). Use the local provider's existing model list when a name needs resolving.
+   For staged and unstaged changes together, use `git diff HEAD`. Git omits new untracked files; for one new file, capture `git diff --no-index -- /dev/null "$file"` and use its patch (exit 1 means differences). Set `REVIEW_QUESTION` for a specific question and `REVIEW_MODEL` for the requested CLI model ID. The reviewer choices are `claude`, `codex`, `gemini` (Antigravity) and `grok` (Grok Build). Grok's plan is small, so keep its reviews short. Use the local provider's existing model list when a name needs resolving.
 
    To ask about evidence with no change, such as a design map, a read of what other code does, or a comparison, pass `--evidence` and the evidence files, set the question in `REVIEW_QUESTION`, and pipe nothing. The files are copied in under the same rules as context files, and the reviewer answers the question from them alone:
 
@@ -27,3 +27,5 @@ Use a provider different from the one that wrote the change. Honor a named revie
 4. Weigh the report. Verify each material claim in the actual checkout with the smallest relevant read or test. Tell the requester what reproduced, what you disagree with and why, and what remains uncertain. Keep the report in the session. Changes, posts and merge decisions require their own authority.
 
 For Gemini, the reviewer tool restrictions apply to model actions. Antigravity's trusted lifecycle hooks still run. Use a login whose active host integrations are appropriate for the review. Normal account-usage reporting may continue; flag a hook or integration that could modify the project or send review material elsewhere before launching.
+
+For Grok, the reviewer gets only Grok's read, search and folder-listing tools, under Grok's `strict` sandbox, with no MCP tool, shell, edit or web access, and without Claude or Cursor hooks and MCP servers. Grok's MCP meta-tools can call a tool the allowlist left out, so its MCP deny rule is what keeps writes and commands out. `strict` still lets Grok read its own home folder and the system paths, as Claude's reader can read outside the folder. Grok keeps the session in its home folder; it has no option to skip that. Grok also runs with the user's own hooks, plugins and MCP servers in `~/.grok`; on this host there were none on December 19, 2026. A separate `GROK_HOME` would close this, but it needs its own sign-in.

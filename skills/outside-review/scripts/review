@@ -1,8 +1,8 @@
 #!/bin/bash
 set -eo pipefail
 
-usage='Usage: review claude|codex|gemini [relative-context-file ...] < change.diff
-       REVIEW_QUESTION=... review claude|codex|gemini --evidence relative-evidence-file ...'
+usage='Usage: review claude|codex|gemini|grok [relative-context-file ...] < change.diff
+       REVIEW_QUESTION=... review claude|codex|gemini|grok --evidence relative-evidence-file ...'
 provider=${1:?$usage}
 shift
 kind=context
@@ -67,6 +67,12 @@ case "$provider" in
     gemini)
         agy -p "$prompt" "${model[@]}" --sandbox --disable-slash-commands --print-timeout 1800s --output-format json \
             --settings '{"agentMode":"","toolPermission":"request-review","allowNonWorkspaceAccess":false,"useG1Credits":false,"permissions":{"allow":[],"ask":[],"deny":["write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)"]}}' </dev/null
+        ;;
+    grok)
+        GROK_CLAUDE_HOOKS_ENABLED=0 GROK_CURSOR_HOOKS_ENABLED=0 GROK_CLAUDE_MCPS_ENABLED=0 GROK_CURSOR_MCPS_ENABLED=0 \
+            grok -p "$prompt" "${model[@]}" --sandbox strict --tools read_file,grep,list_dir \
+            --deny MCPTool --deny Bash --deny Edit --deny WebFetch --deny WebSearch --disable-web-search \
+            --no-subagents --no-memory --permission-mode dontAsk --output-format stream-json </dev/null
         ;;
     *) echo "Unknown reviewer: $provider" >&2; exit 1 ;;
 esac

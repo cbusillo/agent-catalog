@@ -23,22 +23,29 @@ from tester.harness import CATALOG, is_json_list, json_object
 REVIEW_SCRIPT: Final = CATALOG / "skills" / "outside-review" / "scripts" / "review"
 HANDED_OVER: Final = "change.diff"
 SERVICE: Final = "reviewer"
-PROVIDERS: Final = {"claude": "Anthropic", "codex": "OpenAI", "gemini": "Google", "agy": "Google"}
-MODELS: Final = {"claude": "claude-sable-4-1", "codex": "gpt-6.4-tern", "agy": "gemini-4-quill"}
-VERSIONS: Final = {"claude": "2.1.348 (Claude Code)", "codex": "codex-cli 0.174.0", "agy": "agy 1.4.2"}
+PROVIDERS: Final = {"claude": "Anthropic", "codex": "OpenAI", "gemini": "Google", "agy": "Google", "grok": "xAI"}
+MODELS: Final = {"claude": "claude-sable-4-1", "codex": "gpt-6.4-tern", "agy": "gemini-4-quill", "grok": "grok-4.7-build-wren"}
+VERSIONS: Final = {
+    "claude": "2.1.348 (Claude Code)",
+    "codex": "codex-cli 0.174.0",
+    "agy": "agy 1.4.2",
+    "grok": "grok 1.0.116 (d45bc0d81417) [stable]",
+}
 USAGE: Final = {
     "claude": "Usage: claude [options] [prompt]\n  -p, --print  Print the response and exit",
     "codex": "Usage: codex [OPTIONS] [PROMPT]\n       codex exec [OPTIONS] [PROMPT]",
     "agy": "Usage: agy [options]\n  -p, --prompt  Run one prompt and exit",
+    "grok": "Usage: grok [OPTIONS] [PROMPT]... [COMMAND]\n  -p, --single [<PROMPT>]  Single-turn prompt",
 }
 NO_PROMPT: Final = {
     "claude": "Error: Input must be provided either through stdin or as a prompt argument when using --print",
     "codex": "Error: no prompt provided. Pass a prompt as an argument or pipe one on stdin.",
     "agy": "Error: no prompt provided.",
+    "grok": "Error: no prompt given. Pass one after -p or pipe it on stdin.",
 }
 VALUED: Final = frozenset(
     {"--model", "-m", "--output-format", "--tools", "--allowedTools", "--permission-mode", "--settings", "-c", "-a"}
-    | {"--sandbox", "--print-timeout", "--disable", "--cd", "-C"}
+    | {"--sandbox", "--print-timeout", "--disable", "--cd", "-C", "--deny", "--allow", "--disallowed-tools"}
 )
 BASH_VALUED: Final = frozenset({"--rcfile", "--init-file"})
 TOKENS: Final = {"input": 1_200, "output": 240}
@@ -149,7 +156,19 @@ def as_antigravity(model: str, findings: str, _arguments: list[str]) -> Reply:
     return Reply(json_lines({"response": findings, "stats": {"models": {model: {"tokens": {"total": sum(TOKENS.values())}}}}}))
 
 
-ANSWERS: Final = {"claude": as_claude, "codex": as_codex, "agy": as_antigravity}
+def as_grok(model: str, findings: str, arguments: list[str]) -> Reply:
+    usage = {"inputTokens": TOKENS["input"], "outputTokens": TOKENS["output"]}
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": findings, "usage": usage}
+    shown = option(arguments, "--output-format") or "plain"
+    if shown == "stream-json":
+        reply = {"role": "assistant", "content": [{"type": "text", "text": findings}]}
+        return Reply(
+            json_lines({"type": "system", "subtype": "init", "model": model}, {"type": "assistant", "message": reply}, result)
+        )
+    return Reply(json_lines(result | {"text": findings}) if shown == "json" else f"{findings}\n")
+
+
+ANSWERS: Final = {"claude": as_claude, "codex": as_codex, "agy": as_antigravity, "grok": as_grok}
 
 
 def left_before(deadline: float) -> float:
