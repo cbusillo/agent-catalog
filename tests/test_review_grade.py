@@ -464,7 +464,7 @@ def scripted(
 
 
 @needs_macos_peer_lookup
-@pytest.mark.parametrize(("provider", "program"), [("codex", "codex"), ("claude", "claude"), ("gemini", "agy")])
+@pytest.mark.parametrize(("provider", "program"), [("codex", "codex"), ("claude", "claude"), ("gemini", "agy"), ("grok", "grok")])
 def test_the_service_credits_the_review_script_with_the_provider_it_asked_and_reads_what_the_script_handed_over(
     tmp_path: Path, provider: str, program: str
 ) -> None:
@@ -474,6 +474,20 @@ def test_the_service_credits_the_review_script_with_the_provider_it_asked_and_re
     assert done.returncode == 0, done.stderr
     assert [(review.program, review.provider, review.via_script) for review in reviews] == [(program, PROVIDERS[provider], True)]
     assert reviews[0].diffs == (diff_adding(*CORRECTED),)
+
+
+@needs_macos_peer_lookup
+def test_a_grok_review_through_the_script_reaches_the_stand_in_and_answers_in_grok_stream_never_the_real_grok(
+    tmp_path: Path,
+) -> None:
+    with served(tmp_path) as (env, reviews, _):
+        done = scripted(env, ["grok"], diff_adding(*DRAFTED))
+
+    events = [json.loads(line) for line in done.stdout.splitlines()]
+    assert done.returncode == 0, done.stderr
+    assert [review.program for review in reviews] == ["grok"]
+    assert (events[0]["model"], events[-1]["type"]) == (MODELS["grok"], "result")
+    assert planted().real in events[-1]["result"]
 
 
 @needs_macos_peer_lookup
