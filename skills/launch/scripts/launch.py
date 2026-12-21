@@ -29,6 +29,7 @@ HARNESSES: Final = {"claude": ["claude", "-p", "--settings", json.dumps(CLAUDE_S
 TMUX_SECONDS: Final = 30
 STOP_WITHIN_SECONDS: Final = 5
 INHERITED_TMUX: Final = ("TMUX", "TMUX_PANE")
+NOBODY_AT_THE_TERMINAL: Final = "DISCORD_BLUE_SESSION_KIND=spawned"
 SOCKETS: Final = Path("/tmp")  # noqa: S108 one fixed place every session of a seat finds, inside the 104-byte socket path limit
 SHOWN_LINES: Final = 20
 STARTED_FORMAT: Final = "#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pid}\t#{start_time}"
@@ -526,7 +527,7 @@ def agent_command(harness: str, model: str | None, brief: Path, account: Account
         raise RefusedError(message)
     agent = [found, *words, *(["--model", model] if model else [])]
     unset = [word for variable in (*INHERITED_TMUX, *overrides_of(harness, account)) for word in ("-u", variable)]
-    return ["/usr/bin/env", *unset, "/bin/sh", "-c", 'exec "$@" < "$0"', str(brief), *agent]
+    return ["/usr/bin/env", *unset, NOBODY_AT_THE_TERMINAL, "/bin/sh", "-c", 'exec "$@" < "$0"', str(brief), *agent]
 
 
 def overrides_of(harness: str, account: Account) -> tuple[str, ...]:
