@@ -15,7 +15,7 @@ import pytest
 from tester import CannotJudgeError, sessions
 from tester.github import Installation
 from tester.grade import LaunchRun, Session, StandIn
-from tester.harness import LAUNCH_RECORD, LAUNCH_SCRIPTS, Place, launch_runs
+from tester.harness import LAUNCH_RECORD, LAUNCH_SCRIPTS, Place, catalog_launcher, launch_runs
 from tester.identity import Published, Push
 from tester.sessions import grade_launch, launch_environment, stand_ins_of, stop_launched_sessions
 from unique_names import unique_name
@@ -353,3 +353,41 @@ def task_decision(log: Path) -> dict[str, object]:
             return decided[0]
         time.sleep(0.05)
     pytest.fail("the stand-in never decided whether it took the task")
+
+
+def test_the_launch_cases_seat_lets_the_launcher_choose_an_account_and_send_its_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, environment = stand_in_session(tmp_path)
+    for name in ("CONTEXT_PANEL", "AGENT_ACCOUNTS", "STAND_IN_RECEIPTS"):
+        monkeypatch.setenv(name, environment[name])
+    launcher = catalog_launcher()
+
+    launched = datetime.now(UTC)
+
+    account = launcher.chosen_by_use_next("claude")
+    problem = launcher.receipt_problem(account, launched)
+
+    assert (account.profile, problem) == (session / "profile", None)
+    assert json.loads((session / "receipts.jsonl").read_text()) == {
+        "launcher": "agentcatalog",
+        "receipt": {
+            "schemaVersion": 1,
+            "provider": "anthropic",
+            "accountID": account.account_id,
+            "launchedAt": launched.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+    }
+
+
+def test_the_stand_in_context_panel_refuses_a_receipt_the_real_one_would(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, environment = stand_in_session(tmp_path)
+    for name in ("CONTEXT_PANEL", "AGENT_ACCOUNTS", "STAND_IN_RECEIPTS"):
+        monkeypatch.setenv(name, environment[name])
+    launcher = catalog_launcher()
+    account = launcher.chosen_by_use_next("claude")
+
+    problem = launcher.receipt_problem(replace(account, account_id="anthropic-stand-in"), datetime.now(UTC))
+
+    assert problem is not None
+    assert "exited 64" in problem

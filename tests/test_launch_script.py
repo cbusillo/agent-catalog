@@ -7,11 +7,12 @@ import subprocess
 import sys
 import time
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from tester.harness import catalog_launcher
 from unique_names import unique_name
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "launch" / "scripts" / "launch.py"
@@ -20,11 +21,24 @@ REFUSED = 1
 GONE_WITHIN_SECONDS = 10
 AGENT = """#!/bin/sh
 printf '%s' "${TMUX-unset}" > "$AGENT_SAW"
+printf '%s %s %s %s %s' "${ANTHROPIC_API_KEY-unset}" "${ANTHROPIC_AUTH_TOKEN-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" \
+  "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" > "$AGENT_SAW.credentials"
+printf '%s %s' "${CLAUDE_CONFIG_DIR-unset}" "${CODEX_HOME-unset}" > "$AGENT_SAW.profile"
 printf '%s\n' "$@" > "$AGENT_SAW.arguments"
 cat > "$AGENT_SAW.brief"
 while [ ! -e "$AGENT_MAY_END" ]; do sleep 0.05; done
 echo "Done. Result: RESULT-1234"
 """
+CONTEXT_PANEL = """#!/bin/sh
+printf '%s\n' "$*" >> "$PANEL_CALLS"
+case "$1" in
+--account-snapshot) cat "$PANEL_SNAPSHOT"; exit "${PANEL_SNAPSHOT_EXIT:-0}" ;;
+--record-launch) cat >> "$PANEL_RECEIPTS"; echo >> "$PANEL_RECEIPTS"; exit "${PANEL_RECEIPT_EXIT:-0}" ;;
+esac
+exit 64
+"""
+CLAUDE_ACCOUNT = {"id": "anthropic-0001", "provider": "anthropic", "configurationID": "claude-source", "label": "work"}
+CODEX_ACCOUNT = {"id": "openai-0001", "provider": "openai", "configurationID": "codex-source", "label": "main"}
 needs_tmux = pytest.mark.skipif(shutil.which("tmux") is None, reason="the launcher runs agent sessions in tmux")
 
 
@@ -33,6 +47,8 @@ class Seat:
         self.folder = folder
         self.tools = folder / "bin"
         self.root = folder / "sessions"
+        self.accounts = folder / "private" / "accounts.json"
+        self.profiles = folder / "profiles"
 
     def env(self, **extra: str) -> dict[str, str]:
         return {
@@ -42,6 +58,11 @@ class Seat:
             "LAUNCH_RECORD": str(self.folder / "launch.jsonl"),
             "AGENT_SAW": str(self.folder / "agent-saw"),
             "AGENT_MAY_END": str(self.folder / "may-end"),
+            "AGENT_ACCOUNTS": str(self.accounts),
+            "CONTEXT_PANEL": str(self.tools / "context-panel"),
+            "PANEL_SNAPSHOT": str(self.folder / "snapshot.json"),
+            "PANEL_RECEIPTS": str(self.folder / "receipts.jsonl"),
+            "PANEL_CALLS": str(self.folder / "panel-calls"),
             **extra,
         }
 
@@ -55,12 +76,51 @@ class Seat:
     def runs(self) -> list[dict[str, Any]]:
         return [json.loads(line) for line in (self.folder / "launch.jsonl").read_text().splitlines()]
 
+    def use_next(self, *accounts: dict[str, str], picks: tuple[str, ...], saved: datetime | None = None) -> None:
+        self.use_next_answers(
+            *accounts, answers=[{"provider": pick.split("-")[0], "accountID": pick} for pick in picks], saved=saved
+        )
+
+    def use_next_answers(self, *accounts: dict[str, str], answers: list[dict[str, str]], saved: datetime | None = None) -> None:
+        snapshot = {
+            "schemaVersion": 1,
+            "savedAt": (saved or datetime.now(UTC)).isoformat(),
+            "accounts": list(accounts),
+            "answers": {"useNext": answers},
+        }
+        (self.folder / "snapshot.json").write_text(json.dumps(snapshot))
+
+    def seat_file(self, *entries: dict[str, str]) -> None:
+        self.accounts.parent.mkdir(mode=0o700, exist_ok=True)
+        self.accounts.write_text(json.dumps(list(entries)))
+        self.accounts.chmod(0o600)
+
+    def profile(self, name: str) -> str:
+        folder = self.profiles / name
+        folder.mkdir(parents=True, exist_ok=True)
+        return str(folder)
+
+    def receipts(self) -> list[dict[str, Any]]:
+        path = self.folder / "receipts.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines() if line] if path.exists() else []
+
+    def saw(self, suffix: str) -> str:
+        path = self.folder / f"agent-saw{suffix}"
+        deadline = time.monotonic() + GONE_WITHIN_SECONDS
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return path.read_text()
+
     def let_the_agent_end(self, name: str = "demo") -> None:
         (self.folder / "may-end").touch()
         pid = str(self.record(name)["pid"])
         deadline = time.monotonic() + GONE_WITHIN_SECONDS
         while is_alive(pid) and time.monotonic() < deadline:
             time.sleep(0.05)
+
+
+def entry(account: dict[str, str], profile: str, **extra: str) -> dict[str, str]:
+    return {"provider": account["provider"], "configurationID": account["configurationID"], "profile": profile, **extra}
 
 
 def is_alive(pid: str) -> bool:
@@ -95,6 +155,10 @@ def seat(tmp_path: Path) -> Generator[Seat]:
     made.tools.mkdir()
     (made.tools / "claude").write_text(AGENT)
     (made.tools / "claude").chmod(0o755)
+    (made.tools / "context-panel").write_text(CONTEXT_PANEL)
+    (made.tools / "context-panel").chmod(0o755)
+    made.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
+    made.seat_file(entry(CLAUDE_ACCOUNT, made.profile("claude-work")), entry(CODEX_ACCOUNT, made.profile("codex-main")))
     (tmp_path / "brief.md").write_text("Reply with the result code.\n")
     yield made
     (tmp_path / "may-end").touch()
@@ -341,3 +405,294 @@ def test_start_and_close_of_one_name_wait_for_each_other(seat: Seat) -> None:
             closing.wait(timeout=1)
         (seat.root / "demo.json").write_text(json.dumps({"name": "demo"}))
     assert closing.wait(timeout=GONE_WITHIN_SECONDS) == FAILED
+
+
+def wait_for_the_agent(seat: Seat) -> str:
+    return seat.saw(".profile")
+
+
+def nothing_recorded(seat: Seat) -> bool:
+    return not list(seat.root.glob("*.json"))
+
+
+@needs_tmux
+def test_a_claude_session_runs_on_the_profile_the_seat_file_maps_to_use_nexts_account(seat: Seat) -> None:
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert starting.returncode == 0
+    assert wait_for_the_agent(seat) == f"{seat.profiles / 'claude-work'} unset"
+    assert "'work' Use next chose" in starting.stdout
+
+
+@needs_tmux
+def test_a_codex_session_gets_its_profile_as_codex_home(seat: Seat) -> None:
+    shutil.copy(seat.tools / "claude", seat.tools / "codex")
+    seat.launch("start", "demo", "--brief", "brief.md", "--harness", "codex", CLAUDE_CONFIG_DIR="/seat/own/profile")
+
+    assert wait_for_the_agent(seat) == f"/seat/own/profile {seat.profiles / 'codex-main'}"
+
+
+@needs_tmux
+def test_a_confirmed_automatic_start_sends_one_receipt_of_exactly_the_four_fields(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md")
+
+    [receipt] = seat.receipts()
+    started = datetime.fromisoformat(seat.record()["started_at"]).astimezone(UTC).replace(microsecond=0)
+    assert receipt == {
+        "schemaVersion": 1,
+        "provider": "anthropic",
+        "accountID": CLAUDE_ACCOUNT["id"],
+        "launchedAt": started.isoformat().replace("+00:00", "Z"),
+    }
+    assert "--record-launch --launcher agentcatalog" in (seat.folder / "panel-calls").read_text()
+
+
+@needs_tmux
+def test_no_profile_path_reaches_the_record_the_run_log_or_a_refusal(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md")
+    wait_for_the_agent(seat)
+    seat.seat_file(entry(CLAUDE_ACCOUNT, str(seat.profiles / "moved-away")))
+    refused = seat.launch("start", "other", "--brief", "brief.md")
+
+    assert refused.returncode == REFUSED
+    for text in ((seat.root / "demo.json").read_text(), (seat.folder / "launch.jsonl").read_text(), refused.stdout):
+        assert str(seat.profiles) not in text
+
+
+@needs_tmux
+def test_a_failed_receipt_reports_the_running_session_and_a_second_start_launches_nothing(seat: Seat) -> None:
+    starting = seat.launch("start", "demo", "--brief", "brief.md", PANEL_RECEIPT_EXIT="1")
+    again = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert starting.returncode == FAILED
+    assert starting.stdout.startswith("started demo")
+    assert "receipt was not sent" in starting.stdout
+    assert seat.launch("status", "demo").stdout.startswith("demo: running")
+    assert again.returncode == REFUSED
+    assert (seat.folder / "panel-calls").read_text().count("--record-launch") == 1
+
+
+@needs_tmux
+def test_a_snapshot_saved_too_long_ago_is_refused_before_anything_is_recorded(seat: Seat) -> None:
+    seat.use_next(CLAUDE_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"],), saved=datetime.now(UTC) - timedelta(minutes=16))
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert starting.returncode == REFUSED
+    assert "--refresh-now" in starting.stdout
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+def test_context_panel_unavailable_is_refused_with_recovery_and_the_profile_way_round(seat: Seat) -> None:
+    starting = seat.launch("start", "demo", "--brief", "brief.md", CONTEXT_PANEL=str(seat.folder / "not-installed"))
+
+    assert starting.returncode == REFUSED
+    assert "--refresh-now" in starting.stdout
+    assert "--profile FOLDER" in starting.stdout
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+def test_an_explicit_profile_starts_with_context_panel_and_the_seat_file_both_missing(seat: Seat) -> None:
+    profile = seat.profile("chosen")
+    gone = {"CONTEXT_PANEL": str(seat.folder / "not-installed"), "AGENT_ACCOUNTS": str(seat.folder / "no-file")}
+    starting = seat.launch("start", "demo", "--brief", "brief.md", "--profile", profile, **gone)
+
+    assert starting.returncode == 0
+    assert wait_for_the_agent(seat) == f"{profile} unset"
+    assert seat.receipts() == []
+    assert profile not in (seat.root / "demo.json").read_text()
+
+
+@needs_tmux
+def test_use_nexts_account_missing_from_the_seat_file_is_refused_with_the_entry_to_add(seat: Seat) -> None:
+    seat.seat_file(entry(CODEX_ACCOUNT, seat.profile("codex-main")))
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert starting.returncode == REFUSED
+    assert '"configurationID": "claude-source"' in starting.stdout
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+def test_two_entries_matching_use_nexts_account_are_refused_rather_than_one_picked(seat: Seat) -> None:
+    seat.seat_file(entry(CLAUDE_ACCOUNT, seat.profile("one")), entry(CLAUDE_ACCOUNT, seat.profile("two")))
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert starting.returncode == REFUSED
+    assert "2 entries" in starting.stdout
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+def test_a_source_several_accounts_share_is_refused_until_each_entry_names_its_member(seat: Seat) -> None:
+    other = CLAUDE_ACCOUNT | {"id": "anthropic-0002", "label": "spare"}
+    seat.use_next(CLAUDE_ACCOUNT, other, picks=(other["id"],))
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert starting.returncode == REFUSED
+    assert "label 'spare'" in starting.stdout
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+def test_a_shared_source_member_named_by_its_label_gets_its_own_profile(seat: Seat) -> None:
+    other = CLAUDE_ACCOUNT | {"id": "anthropic-0002", "label": "spare"}
+    seat.use_next(CLAUDE_ACCOUNT, other, picks=(other["id"],))
+    seat.seat_file(entry(CLAUDE_ACCOUNT, seat.profile("work"), label="work"), entry(other, seat.profile("spare"), label="spare"))
+
+    assert seat.launch("start", "demo", "--brief", "brief.md").returncode == 0
+    assert wait_for_the_agent(seat) == f"{seat.profiles / 'spare'} unset"
+    assert seat.receipts()[0]["accountID"] == "anthropic-0002"
+
+
+@needs_tmux
+def test_two_members_of_one_source_with_the_same_label_are_refused_as_ambiguous(seat: Seat) -> None:
+    twin = CLAUDE_ACCOUNT | {"id": "anthropic-0002"}
+    seat.use_next(CLAUDE_ACCOUNT, twin, picks=(twin["id"],))
+    seat.seat_file(entry(CLAUDE_ACCOUNT, seat.profile("work"), label="work"))
+
+    assert seat.launch("start", "demo", "--brief", "brief.md").returncode == REFUSED
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+def test_use_next_naming_no_account_of_the_harness_provider_is_refused(seat: Seat) -> None:
+    seat.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CODEX_ACCOUNT["id"],))
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert starting.returncode == REFUSED
+    assert "names no anthropic account" in starting.stdout
+
+
+@needs_tmux
+def test_a_seat_file_others_can_read_is_refused(seat: Seat) -> None:
+    seat.accounts.chmod(0o644)
+
+    assert seat.launch("start", "demo", "--brief", "brief.md").returncode == REFUSED
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+@pytest.mark.parametrize("extra", [{"quota": "40"}, {"env": "ANTHROPIC_API_KEY=x"}, {"previous": "anthropic-0001"}])
+def test_a_seat_file_entry_holding_anything_but_the_mapping_is_refused(seat: Seat, extra: dict[str, str]) -> None:
+    seat.seat_file(entry(CLAUDE_ACCOUNT, seat.profile("claude-work"), **extra))
+
+    assert seat.launch("start", "demo", "--brief", "brief.md").returncode == REFUSED
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+def test_a_seat_with_no_account_file_set_still_launches_on_its_own_environment_rather_than_every_start_being_refused(
+    seat: Seat,
+) -> None:
+    gone = {"CONTEXT_PANEL": str(seat.folder / "not-installed"), "AGENT_ACCOUNTS": ""}
+    starting = seat.launch("start", "demo", "--brief", "brief.md", CLAUDE_CONFIG_DIR="/own/profile", **gone)
+
+    assert starting.returncode == 0
+    assert wait_for_the_agent(seat) == "/own/profile unset"
+    assert seat.receipts() == []
+    assert "no account chosen" in seat.runs()[-1]["message"]
+
+
+CREDENTIALS = {
+    "ANTHROPIC_API_KEY": "caller-key",
+    "ANTHROPIC_AUTH_TOKEN": "caller-token",
+    "CLAUDE_CODE_OAUTH_TOKEN": "caller-oauth",
+    "OPENAI_API_KEY": "caller-openai",
+    "CODEX_API_KEY": "caller-codex",
+}
+
+
+@needs_tmux
+def test_a_chosen_claude_account_is_not_overridden_by_the_callers_anthropic_credentials(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md", **CREDENTIALS)
+
+    assert seat.saw(".credentials") == "unset unset unset caller-openai caller-codex"
+
+
+@needs_tmux
+def test_a_chosen_codex_account_is_not_overridden_by_the_callers_openai_credentials(seat: Seat) -> None:
+    shutil.copy(seat.tools / "claude", seat.tools / "codex")
+    seat.launch("start", "demo", "--brief", "brief.md", "--harness", "codex", **CREDENTIALS)
+
+    assert seat.saw(".credentials") == "caller-key caller-token caller-oauth unset unset"
+
+
+@needs_tmux
+def test_a_named_profile_is_not_overridden_by_the_callers_credentials(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md", "--profile", seat.profile("chosen"), **CREDENTIALS)
+
+    assert seat.saw(".credentials").startswith("unset unset unset ")
+
+
+@needs_tmux
+def test_a_launch_with_no_account_chosen_keeps_the_callers_credentials(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md", AGENT_ACCOUNTS="", **CREDENTIALS)
+
+    assert seat.saw(".credentials") == "caller-key caller-token caller-oauth caller-openai caller-codex"
+
+
+@needs_tmux
+def test_use_next_pointing_at_another_providers_row_is_refused_rather_than_launched_on_it(seat: Seat) -> None:
+    seat.use_next_answers(CLAUDE_ACCOUNT, CODEX_ACCOUNT, answers=[{"provider": "anthropic", "accountID": CODEX_ACCOUNT["id"]}])
+
+    assert seat.launch("start", "demo", "--brief", "brief.md").returncode == REFUSED
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+@pytest.mark.parametrize("row", [{"provider": None}, {"id": ""}], ids=["no provider", "empty id"])
+def test_a_use_next_row_without_its_provider_or_id_is_refused_rather_than_crashing(seat: Seat, row: dict[str, Any]) -> None:
+    broken = {key: value for key, value in (CLAUDE_ACCOUNT | row).items() if value is not None}
+    seat.use_next_answers(broken, answers=[{"provider": "anthropic", "accountID": broken["id"]}])
+
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert starting.returncode == REFUSED
+    assert "Traceback" not in starting.stderr
+    assert nothing_recorded(seat)
+
+
+def test_an_account_file_that_is_a_fifo_is_refused_without_waiting_for_a_writer(seat: Seat) -> None:
+    seat.accounts.unlink()
+    os.mkfifo(seat.accounts, 0o600)
+
+    starting = subprocess.run(  # noqa: S603 the catalog's own launcher
+        [sys.executable, str(SCRIPT), "start", "demo", "--brief", "brief.md"],
+        cwd=seat.folder,
+        env=seat.env(),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=GONE_WITHIN_SECONDS,
+    )
+
+    assert starting.returncode == REFUSED
+    assert "only you can read" in starting.stdout
+
+
+def test_the_entry_to_add_stays_valid_json_when_a_label_holds_quotes_and_backslashes(seat: Seat) -> None:
+    odd = CLAUDE_ACCOUNT | {"label": 'say "hi" \\ there'}
+    other = CLAUDE_ACCOUNT | {"id": "anthropic-0002", "label": "spare"}
+    seat.use_next(odd, other, picks=(odd["id"],))
+    seat.seat_file(entry(CODEX_ACCOUNT, seat.profile("codex-main")))
+
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    wanted = json.loads(starting.stdout[starting.stdout.index("keep exactly one: ") + len("keep exactly one: ") :])
+    assert wanted["label"] == odd["label"]
+
+
+def test_a_tmux_timeout_names_the_operation_and_limit_but_not_the_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher = catalog_launcher()
+
+    def timed_out(command: list[str], **_: object) -> None:
+        raise subprocess.TimeoutExpired(command, launcher.TMUX_SECONDS)
+
+    monkeypatch.setattr(subprocess, "run", timed_out)
+    with pytest.raises(launcher.UnknownError) as raised:
+        launcher.tmux(Path("/private/socket"), "start-server", ";", "new-session", "-e", "CLAUDE_CONFIG_DIR=/private/profile")
+
+    assert "/private" not in str(raised.value)
+    assert f"tmux new-session did not answer within {launcher.TMUX_SECONDS} seconds" in str(raised.value)

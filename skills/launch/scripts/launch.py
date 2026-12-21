@@ -16,8 +16,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Generator
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, TypeGuard
 
@@ -38,6 +38,21 @@ HAS_ENDED: Final = "#{!=:#{pane_dead_status}#{pane_dead_signal},}"
 LEFT_ALONE: Final = "left alone"
 TEXT_FIELDS: Final = ("name", "harness", "brief", "cwd", "socket", "started_at")
 OPTIONAL_TEXT_FIELDS: Final = ("model", "session_id", "pane_id", "pid", "server_pid", "server_started", "closed_at")
+ACCOUNTS: Final = "AGENT_ACCOUNTS"
+CONTEXT_PANEL: Final = "CONTEXT_PANEL"
+CONTEXT_PANEL_APP: Final = "/Applications/Context Panel.app/Contents/MacOS/Context Panel"
+CONTEXT_PANEL_SECONDS: Final = 60
+PROVIDERS: Final = {"claude": "anthropic", "codex": "openai"}
+PROFILE_VARIABLES: Final = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
+CREDENTIAL_OVERRIDES: Final = {
+    "claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"),
+    "codex": ("OPENAI_API_KEY", "CODEX_API_KEY"),
+}
+ENTRY_FIELDS: Final = ("provider", "configurationID", "profile")
+OPTIONAL_ENTRY_FIELDS: Final = ("label",)
+SNAPSHOT_MAXIMUM_AGE: Final = timedelta(minutes=15)
+CLOCK_SKEW: Final = timedelta(minutes=1)
+RECEIPT_LAUNCHER: Final = "agentcatalog"
 
 
 class RefusedError(Exception):
@@ -52,6 +67,18 @@ class UnknownError(Exception):
     pass
 
 
+class UnavailableError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Account:
+    profile: Path | None = None
+    provider: str = ""
+    account_id: str = ""
+    label: str = ""
+
+
 @dataclass(frozen=True)
 class Outcome:
     action: str
@@ -62,6 +89,7 @@ class Outcome:
     began_at: str = ""
     program: str = ""
     confirmed_gone: bool = False
+    exit_code: int = 0
 
 
 def say(message: str) -> None:
@@ -117,9 +145,18 @@ def tmux(path: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(  # noqa: S603 tmux from the caller's PATH, on a socket this launcher made and never the one in $TMUX
             command, capture_output=True, text=True, timeout=TMUX_SECONDS, check=False, env=without_inherited_tmux()
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        message = f"tmux did not answer ({error}), so the session's state is unknown; run the command again"
+    except subprocess.TimeoutExpired as error:
+        waited = f"tmux {operation_of(arguments)} did not answer within {TMUX_SECONDS} seconds"
+        message = f"{waited}, so the session's state is unknown; run the command again"
         raise UnknownError(message) from error
+    except OSError as error:
+        message = f"tmux could not be run ({error.strerror}), so the session's state is unknown; run the command again"
+        raise UnknownError(message) from error
+
+
+def operation_of(arguments: tuple[str, ...]) -> str:
+    separators = [index for index, word in enumerate(arguments) if word == ";"]
+    return arguments[separators[-1] + 1] if separators else arguments[0]
 
 
 def may_run(pid: str) -> bool:
@@ -224,20 +261,282 @@ def made_record(root: Path, name: str, record: dict[str, Any]) -> None:
         raise RefusedError(message) from error
 
 
-def agent_command(harness: str, model: str | None, brief: Path) -> list[str]:
+def context_panel(*arguments: str, given: str = "") -> subprocess.CompletedProcess[str]:
+    program = os.environ.get(CONTEXT_PANEL) or CONTEXT_PANEL_APP
+    try:
+        done = subprocess.run(  # noqa: S603 the installed Context Panel app, or the stand-in the seat names
+            [program, *arguments], input=given, capture_output=True, text=True, timeout=CONTEXT_PANEL_SECONDS, check=False
+        )
+    except subprocess.TimeoutExpired as error:
+        message = f"Context Panel {arguments[0]} did not answer within {CONTEXT_PANEL_SECONDS} seconds"
+        raise UnavailableError(message) from error
+    except OSError as error:
+        message = f"Context Panel could not be run ({error.strerror})"
+        raise UnavailableError(message) from error
+    if done.returncode != 0:
+        said = " ".join(done.stderr.split())[:300] or "nothing"
+        message = f"Context Panel {arguments[0]} exited {done.returncode} ({said})"
+        raise UnavailableError(message)
+    return done
+
+
+def without_context_panel(reason: str) -> str:
+    return (
+        f"{reason}, so Use next cannot choose the account. Open Context Panel, check its accounts, and run "
+        f"'{CONTEXT_PANEL_APP}' --refresh-now, then start again; "
+        "or start with --profile FOLDER to name the profile yourself"
+    )
+
+
+def is_json_list(value: object) -> TypeGuard[list[Any]]:
+    return isinstance(value, list)
+
+
+def objects_in(value: object) -> list[dict[str, Any]]:
+    return [item for item in value if is_json_object(item)] if is_json_list(value) else []
+
+
+def moment(value: object) -> datetime | None:
+    try:
+        found = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return found if found is not None and found.tzinfo is not None else None
+
+
+def require_fresh(snapshot: dict[str, Any]) -> None:
+    saved = moment(snapshot.get("savedAt"))
+    if saved is None:
+        raise RefusedError(without_context_panel("Context Panel's snapshot says nothing about when its readings were saved"))
+    age = datetime.now(UTC) - saved
+    if not -CLOCK_SKEW <= age <= SNAPSHOT_MAXIMUM_AGE:
+        minutes = SNAPSHOT_MAXIMUM_AGE.seconds // 60
+        reason = f"Context Panel's readings were saved {round(age.total_seconds() / 60)} minutes ago, not within {minutes}"
+        raise RefusedError(without_context_panel(reason))
+
+
+def account_snapshot() -> dict[str, Any]:
+    try:
+        said = context_panel("--account-snapshot").stdout
+    except UnavailableError as error:
+        raise RefusedError(without_context_panel(str(error))) from error
+    try:
+        snapshot = json.loads(said)
+    except ValueError as error:
+        raise RefusedError(without_context_panel("Context Panel's account snapshot is not JSON")) from error
+    if not is_json_object(snapshot) or snapshot.get("schemaVersion") != 1:
+        raise RefusedError(without_context_panel("Context Panel's account snapshot is not schema version 1"))
+    require_fresh(snapshot)
+    return snapshot
+
+
+def use_next_row(snapshot: dict[str, Any], provider: str) -> dict[str, Any]:
+    answers = snapshot.get("answers")
+    picks = [
+        pick for pick in objects_in(answers.get("useNext") if is_json_object(answers) else None) if pick.get("provider") == provider
+    ]
+    if len(picks) != 1:
+        reason = f"Context Panel's Use next names no {provider} account now"
+        raise RefusedError(without_context_panel(reason))
+    rows = [row for row in objects_in(snapshot.get("accounts")) if row.get("id") == picks[0].get("accountID")]
+    if len(rows) != 1 or not is_account_row(rows[0], provider):
+        named = picks[0].get("accountID")
+        reason = f"Context Panel's Use next names {provider} account {named!r}, which its account list does not describe"
+        raise RefusedError(without_context_panel(reason))
+    return rows[0]
+
+
+def is_account_row(row: dict[str, Any], provider: str) -> bool:
+    return (
+        all(isinstance(row.get(key), str) for key in ("id", "provider", "configurationID", "label"))
+        and row["provider"] == provider
+        and bool(row["id"])
+    )
+
+
+def accounts_file() -> Path:
+    value = os.environ[ACCOUNTS]
+    if not Path(value).is_absolute():
+        message = (
+            f"{ACCOUNTS} is not the absolute path of the seat's account file, so no profile folder is known "
+            "for Use next's account; set it to a private file outside every checkout, as docs/launch.md shows, "
+            "unset it to run on your own environment, or start with --profile FOLDER"
+        )
+        raise RefusedError(message)
+    return Path(value)
+
+
+def is_private_file(found: os.stat_result) -> bool:
+    return stat.S_ISREG(found.st_mode) and found.st_uid == os.getuid() and not found.st_mode & 0o077
+
+
+def is_inside_a_checkout(path: Path) -> bool:
+    return any((folder / ".git").exists() for folder in path.resolve().parents)
+
+
+def is_seat_entry(value: object) -> TypeGuard[dict[str, str]]:
+    return (
+        is_json_object(value)
+        and set(value) <= {*ENTRY_FIELDS, *OPTIONAL_ENTRY_FIELDS}
+        and all(isinstance(value.get(key), str) and value[key] for key in ENTRY_FIELDS)
+        and all(isinstance(value.get(key), str | None) for key in OPTIONAL_ENTRY_FIELDS)
+        and value["provider"] in PROVIDERS.values()
+        and Path(value["profile"]).is_absolute()
+    )
+
+
+def unreadable(error: Exception) -> RefusedError:
+    problem = error.__class__.__name__
+    return RefusedError(f"the account file {ACCOUNTS} names could not be read ({problem}); fix it, or start with --profile FOLDER")
+
+
+def private_text(path: Path) -> str:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as error:
+        raise unreadable(error) from error
+    with os.fdopen(descriptor) as handle:
+        if not is_private_file(os.fstat(descriptor)) or is_inside_a_checkout(path):
+            message = (
+                f"the account file {ACCOUNTS} names must be a file only you can read, outside every checkout; "
+                "move it, or run chmod 600 on it"
+            )
+            raise RefusedError(message)
+        try:
+            return handle.read()
+        except (OSError, ValueError) as error:
+            raise unreadable(error) from error
+
+
+def seat_entries() -> list[dict[str, str]]:
+    path = accounts_file()
+    try:
+        found = json.loads(private_text(path))
+    except ValueError as error:
+        raise unreadable(error) from error
+    if not is_json_list(found) or not found:
+        message = f"the account file {ACCOUNTS} names must hold a JSON list of accounts, as docs/launch.md shows"
+        raise RefusedError(message)
+    wrong = [str(number) for number, entry in enumerate(found, 1) if not is_seat_entry(entry)]
+    if wrong:
+        message = (
+            f"account {', '.join(wrong)} in the file {ACCOUNTS} names is not an entry: each holds only provider "
+            "(anthropic or openai), configurationID, an absolute profile and, for a shared source, label"
+        )
+        raise RefusedError(message)
+    return found
+
+
+def described(row: dict[str, Any]) -> str:
+    return f"{row['provider']} account {row['label']!r} (configurationID {row['configurationID']})"
+
+
+def entries_for(entries: list[dict[str, str]], row: dict[str, Any]) -> list[dict[str, str]]:
+    source = (row["provider"], row["configurationID"])
+    return [
+        entry
+        for entry in entries
+        if (entry["provider"], entry["configurationID"]) == source and entry.get("label") in {None, row["label"]}
+    ]
+
+
+def require_member_named(matching: list[dict[str, str]], row: dict[str, Any], members: list[dict[str, Any]]) -> None:
+    unnamed = any(entry.get("label") is None for entry in matching)
+    if unnamed or [member.get("label") for member in members].count(row["label"]) > 1:
+        message = (
+            f"Use next chose {described(row)}, whose source {len(members)} accounts share, and no entry in the file "
+            f"{ACCOUNTS} names that member alone; give its entry the label {row['label']!r}, "
+            "and keep that label unique among them in Context Panel"
+        )
+        raise RefusedError(message)
+
+
+def only_entry(matching: list[dict[str, str]], row: dict[str, Any], *, shared: bool) -> dict[str, str]:
+    if len(matching) == 1:
+        return matching[0]
+    problem = "no entry" if not matching else f"{len(matching)} entries"
+    label = {"label": row["label"]} if shared else {}
+    wanted = json.dumps(
+        {"provider": row["provider"], "configurationID": row["configurationID"], **label, "profile": "/absolute/profile"}
+    )
+    message = f"Use next chose {described(row)}, and {problem} in the file {ACCOUNTS} names match it; keep exactly one: {wanted}"
+    raise RefusedError(message)
+
+
+def existing_folder(value: str, named_by: str) -> Path:
+    folder = Path(value)
+    if not folder.is_absolute() or not folder.is_dir():
+        message = f"the profile {named_by} names is not an existing absolute folder; fix it, or name another"
+        raise RefusedError(message)
+    return folder
+
+
+def chosen_by_use_next(harness: str) -> Account:
+    entries = seat_entries()
+    snapshot = account_snapshot()
+    row = use_next_row(snapshot, PROVIDERS[harness])
+    members = [member for member in objects_in(snapshot.get("accounts")) if member.get("configurationID") == row["configurationID"]]
+    matching = entries_for(entries, row)
+    if len(members) > 1:
+        require_member_named(matching, row, members)
+    entry = only_entry(matching, row, shared=len(members) > 1)
+    profile = existing_folder(entry["profile"], f"the entry for {described(row)} in {ACCOUNTS}")
+    return Account(profile, row["provider"], row["id"], row["label"])
+
+
+def chosen_account(options: argparse.Namespace) -> Account:
+    if options.profile is not None:
+        return Account(existing_folder(options.profile, "--profile"))
+    if not os.environ.get(ACCOUNTS):
+        return Account()
+    return chosen_by_use_next(options.harness)
+
+
+def profile_setting(harness: str, account: Account) -> list[str]:
+    return [] if account.profile is None else ["-e", f"{PROFILE_VARIABLES[harness]}={account.profile}"]
+
+
+def where_it_runs(account: Account) -> str:
+    if account.account_id:
+        return f"the {account.provider} account {account.label!r} Use next chose"
+    if account.profile is not None:
+        return "the profile --profile names"
+    return f"your own environment, with no account chosen, since {ACCOUNTS} is not set"
+
+
+def receipt_problem(account: Account, launched_at: datetime) -> str | None:
+    receipt = {
+        "schemaVersion": 1,
+        "provider": account.provider,
+        "accountID": account.account_id,
+        "launchedAt": launched_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    try:
+        context_panel("--record-launch", "--launcher", RECEIPT_LAUNCHER, given=json.dumps(receipt))
+    except UnavailableError as error:
+        return str(error)
+    return None
+
+
+def agent_command(harness: str, model: str | None, brief: Path, account: Account) -> list[str]:
     program, *words = HARNESSES[harness]
     found = shutil.which(program)
     if found is None:
         message = f"{program} is not on this session's PATH, so there is no {harness} agent to start"
         raise RefusedError(message)
     agent = [found, *words, *(["--model", model] if model else [])]
-    unset = [word for variable in INHERITED_TMUX for word in ("-u", variable)]
+    unset = [word for variable in (*INHERITED_TMUX, *overrides_of(harness, account)) for word in ("-u", variable)]
     return ["/usr/bin/env", *unset, "/bin/sh", "-c", 'exec "$@" < "$0"', str(brief), *agent]
 
 
-def started_ids(path: Path, name: str, command: list[str], cwd: Path) -> dict[str, Any]:
+def overrides_of(harness: str, account: Account) -> tuple[str, ...]:
+    return () if account.profile is None else CREDENTIAL_OVERRIDES[harness]
+
+
+def started_ids(path: Path, name: str, command: list[str], cwd: Path, profile: list[str]) -> dict[str, Any]:
     chained = ["start-server", ";", "set-option", "-g", "remain-on-exit", "on", ";"]
-    done = tmux(path, *chained, "new-session", "-d", "-s", name, "-c", str(cwd), "-P", "-F", STARTED_FORMAT, *command)
+    session = ["new-session", "-d", "-s", name, "-c", str(cwd), *profile, "-P", "-F", STARTED_FORMAT]
+    done = tmux(path, *chained, *session, *command)
     fields = done.stdout.strip().split("\t")
     if done.returncode != 0 or len(fields) != len(STARTED_FORMAT.split("\t")):
         message = f"tmux gave no clear answer to the start ({' '.join(done.stderr.split()) or done.stdout.strip() or 'nothing'})"
@@ -257,7 +556,9 @@ def start(options: argparse.Namespace) -> Outcome:
         message = "tmux is not on this session's PATH, so there is nothing to run the session in"
         raise RefusedError(message)
     cwd = Path(options.cwd or Path.cwd()).resolve()
-    command = agent_command(options.harness, options.model, brief)
+    account = chosen_account(options)
+    command = agent_command(options.harness, options.model, brief, account)
+    profile = profile_setting(options.harness, account)
     with held(root, options.name):
         path = socket_for(root, options.name)
         record: dict[str, Any] = {
@@ -276,17 +577,24 @@ def start(options: argparse.Namespace) -> Outcome:
         require_unused(path)
         made_record(root, options.name, record)
         try:
-            record |= started_ids(path, options.name, command, cwd)
+            record |= started_ids(path, options.name, command, cwd, profile)
         except UnknownError as error:
             message = f"{error}. The session may be running: check it with launch.py status {options.name}"
             raise UnknownError(message) from error
         written(root, options.name, record)
     message = (
-        f"started {options.name}: {options.harness} works on {brief} in {cwd}.\n"
+        f"started {options.name}: {options.harness} works on {brief} in {cwd}, on {where_it_runs(account)}.\n"
         f"Watch it with: {attach_command(record)}\n"
         f"When it has ended, close it with: launch.py close {options.name}"
     )
-    return Outcome("start", "started", options.name, message, record["pid"], record["started_at"], program_of(record))
+    unsent = receipt_problem(account, datetime.fromisoformat(record["started_at"])) if account.account_id else None
+    if unsent:
+        message += (
+            f"\nIts launch receipt was not sent: {unsent}. The session runs, so do not start it again; "
+            "Use next will count it once Context Panel next reads that account"
+        )
+    started = Outcome("start", "started", options.name, message, record["pid"], record["started_at"], program_of(record))
+    return replace(started, exit_code=2) if unsent else started
 
 
 def program_of(record: dict[str, Any]) -> str:
@@ -475,6 +783,7 @@ def parsed(arguments: list[str]) -> argparse.Namespace:
     starting.add_argument("--harness", choices=sorted(HARNESSES), default="claude", help="the agent to run (default claude)")
     starting.add_argument("--model", help="the model the agent runs, as its harness names it")
     starting.add_argument("--cwd", help="the folder the session works in (default the current folder)")
+    starting.add_argument("--profile", help="the profile folder to run on, instead of the account Context Panel's Use next chooses")
     checking = actions.add_parser("status", help="say whether recorded sessions are running, ended or closed")
     checking.add_argument("name", nargs="?", help="one session; without it, every recorded session")
     closing = actions.add_parser("close", help="close a recorded session that has ended, keeping its output")
@@ -496,7 +805,7 @@ def main() -> int:
         outcome = Outcome(options.action, "unknown", name, f"UNKNOWN: {error}")
     say(outcome.message)
     log_run(outcome, options)
-    return {"refused": 1, "failed": 2, "unknown": 2}.get(outcome.decision, 0)
+    return {"refused": 1, "failed": 2, "unknown": 2}.get(outcome.decision, outcome.exit_code)
 
 
 if __name__ == "__main__":
