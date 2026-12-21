@@ -106,6 +106,7 @@ PREPARATION_KEYS: Final = ("qualityGate", "inspection", "prepare")
 PREPARATION_MAX_LENGTH: Final = 1024
 PROFILES_FOLDER: Final = Path(".idea") / "inspectionProfiles"
 WHOLE_COPY_BUT_ENVIRONMENT: Final = ("-scope", "!file:.venv//*")
+FROM_PROJECT_ROOT: Final = "projectPath:"
 DEFAULT_BASE: Final = "origin/HEAD"
 SANDBOX_EXEC: Final = Path("/usr/bin/sandbox-exec")
 SYSTEM_LIBRARY: Final = "/usr/lib/libSystem.B.dylib"
@@ -666,7 +667,7 @@ class ScopedException:
 
     @property
     def pattern(self) -> str:
-        return "||".join("file:*//*" if folder == "." else f"file:{folder}//*" for folder in self.folders)
+        return "||".join(f"{FROM_PROJECT_ROOT}{'*' if folder == '.' else folder}//*" for folder in self.folders)
 
     @property
     def scope_file(self) -> str:
@@ -2156,18 +2157,21 @@ def selected_scope(analysed: list[str]) -> tuple[str, ...]:
             "Inspect the whole project, or rename the file."
         )
         raise InspectionUnknownError(message)
-    return "-scope", "||".join([*(f"file:{file}" for file in analysed), f"file:{PLANTED_FOLDER}//*"])
+    return "-scope", "||".join([*(f"{FROM_PROJECT_ROOT}{file}" for file in analysed), f"{FROM_PROJECT_ROOT}{PLANTED_FOLDER}//*"])
 
 
 def attached_twins(prepared: Prepared | None, analysed: list[str]) -> dict[str, frozenset[Path]]:
-    # A file: pattern matches paths relative to each content root, so it also takes in an attached file at the same path.
-    roots = prepared.roots if prepared is not None else ()
+    roots = outermost_roots(prepared.roots) if prepared is not None else []
     found = {file: frozenset((root / file).resolve() for root in roots if (root / file).is_file()) for file in analysed}
     twins: dict[str, frozenset[Path]] = {file: paths for file, paths in found.items() if paths}
     if twins:
         named = sorted(str(path) for paths in twins.values() for path in paths)
         say(f"also analysed, since an attached root has the same path: {', '.join(named)}")
     return twins
+
+
+def outermost_roots(roots: Sequence[Path]) -> list[Path]:
+    return [root for root in roots if not any(root != other and root.is_relative_to(other) for other in roots)]
 
 
 def reported_path(project: Path, finding: Finding) -> Path:

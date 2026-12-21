@@ -117,12 +117,23 @@ unanalysed = pathlib.Path({unanalysed!r})
 skipped = json.loads(unanalysed.read_text()) if unanalysed.exists() else []
 arguments = sys.argv[4:]
 pattern = arguments[arguments.index("-scope") + 1] if "-scope" in arguments else "!"
+def from_content_root(path):
+    folders = [parent for parent in pathlib.PurePosixPath(path).parents if (project / parent / "pyproject.toml").is_file()]
+    return pathlib.PurePosixPath(path).relative_to(folders[0]).as_posix() if folders else path
+def matches(pattern, path):
+    # As PyCharm's patterns do for this tool's scopes; an absolute path stands for a file in an attached root.
+    def matches_name(name, relative):
+        return relative == name or (name.endswith("//*") and relative.startswith(name[:-3] + "/"))
+    parts = pattern.split("||")
+    return any(matches_name(part.removeprefix("projectPath:"), path) for part in parts if part.startswith("projectPath:")) or any(
+        matches_name(part.removeprefix("file:"), from_content_root(path)) for part in parts if part.startswith("file:")
+    )
 def in_scope(path):
-    # As PyCharm's file: patterns do for this tool's scopes; an absolute path stands for a file in an attached root.
-    if pattern.startswith("!") or path.startswith("/"):
-        return True
-    names = [part.removeprefix("file:") for part in pattern.split("||")]
-    return any(path == name or (name.endswith("//*") and path.startswith(name[:-3] + "/")) for name in names)
+    return pattern.startswith("!") or path.startswith("/") or matches(pattern, path)
+scopes = {{scope.get("name"): scope.get("pattern") for supplied in (project / ".idea" / "scopes").glob("*.xml")
+          for scope in ElementTree.parse(supplied).getroot().iter("scope")}}
+exempt = {{tool.get("class"): scopes[scope.get("name")] for tool in tools for scope in tool.iter("scope")
+          if scope.get("enabled") == "false"}}
 print("".join(f"Analyzing code in …/{{file}}\\n" for file in files if file not in skipped and in_scope(file)))
 extra_analysis = pathlib.Path({unanalysed!r}).with_name("extra-analysis.json")
 extra_names = json.loads(extra_analysis.read_text()) if extra_analysis.exists() else []
@@ -132,7 +143,7 @@ problems = [
          problem_class=dict(id=check, severity=levels.get(check, "WARNING")), description=(said or [check])[0])
     for path, line, check, plugin, *said in json.loads(pathlib.Path({reports!r}).read_text())
     if (path.startswith("/") or (project / path).is_file()) and (plugin is None or plugin in loaded) and in_scope(path)
-    and check not in turned_off
+    and check not in turned_off and not (check in exempt and matches(exempt[check], path))
 ]
 (output / ".descriptions.json").write_text({index!r})
 log = pathlib.Path(settings["idea.log.path"])
@@ -991,7 +1002,7 @@ def exempted_folders(project: Path, profile: str) -> dict[str, set[str]]:
         scope = tool.find("scope")
         if scope is not None and scope.get("enabled") == "false":
             terms = patterns[scope.get("name", "")].split("||")
-            exempted[tool.get("class", "")] = {term.removeprefix("file:").removesuffix("//*") for term in terms}
+            exempted[tool.get("class", "")] = {term.removeprefix("projectPath:").removesuffix("//*") for term in terms}
     return exempted
 
 
@@ -1024,6 +1035,20 @@ def test_asserts_stay_checked_outside_test_folders_and_unused_css_outside_odoo_a
         "AssertInspection": {"tests", "addons/sales/tests"},
         "CssUnusedSymbol": {"addons/sales"},
     }
+
+
+def test_asserts_in_a_uv_workspace_members_test_folder_stay_exempt_though_pycharm_makes_the_member_a_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    workspace = '[project]\nname = "root"\n\n[tool.uv.workspace]\nmembers = ["member"]\n'
+    files = {"pyproject.toml": workspace, "member/pyproject.toml": '[project]\nname = "member"\n'}
+    files |= {"member/tests/test_greeting.py": "", "member/tests/helpers.py": "assert True\n"}
+    monkeypatch.chdir(make_repository(tmp_path / "repo", files))
+    set_reports(tmp_path, [*planted_reports(), ("member/tests/helpers.py", 1, "AssertInspection", None)])
+
+    assert inspection.main(["member/tests/helpers.py"]) == 0
+    assert capsys.readouterr().out == "clean: 1 named file of repo\n"
 
 
 @pytest.mark.parametrize(
@@ -3498,7 +3523,7 @@ def test_named_files_and_folders_are_inspected_fully_and_alone(
 
     assert inspection.main(["lib", "./old.py"]) == 0
     assert capsys.readouterr().out == "clean: 2 named files of repo\n"
-    assert launched_scope(calls) == f"file:lib/util.py||file:old.py||file:{PLANTED_FOLDER}//*"
+    assert launched_scope(calls) == f"projectPath:lib/util.py||projectPath:old.py||projectPath:{PLANTED_FOLDER}//*"
 
     assert inspection.main(["app.py"]) == 1
     assert capsys.readouterr().out == "app.py:1:1: Mistake [Mistake]\n1 finding in 1 named file of repo\n"
@@ -3549,7 +3574,9 @@ def test_changed_files_are_those_touched_on_the_branch_and_an_old_finding_in_one
     assert inspection.main(["--changed", "--base", "main"]) == 1
 
     assert capsys.readouterr().out == "old.py:1:1: OldMistake [OldMistake]\n1 finding in 3 changed files of repo\n"
-    assert launched_scope(calls) == f"file:lib/util.py||file:new.py||file:old.py||file:{PLANTED_FOLDER}//*"
+    assert (
+        launched_scope(calls) == f"projectPath:lib/util.py||projectPath:new.py||projectPath:old.py||projectPath:{PLANTED_FOLDER}//*"
+    )
 
 
 def test_nothing_changed_answers_nothing_to_inspect_only_from_a_resolved_merge_base(
@@ -3639,12 +3666,36 @@ def test_a_scoped_run_drops_only_findings_in_attached_files_that_share_a_selecte
     (tmp_path / "extra-analysis.json").write_text(json.dumps([str(twin)]))
 
     assert inspection.inspect_repository(repository, ["odoo/__init__.py"]).findings == []
-    assert launched_scope(calls) == f"file:odoo/__init__.py||file:{PLANTED_FOLDER}//*"
+    assert launched_scope(calls) == f"projectPath:odoo/__init__.py||projectPath:{PLANTED_FOLDER}//*"
 
     elsewhere = twin.parent / "models.py"
     set_reports(tmp_path, [*planted_reports(), (str(twin), 1, "InAttachedTwin", None), (str(elsewhere), 1, "Elsewhere", None)])
     with pytest.raises(InspectionUnknownError, match=r"did not ask about.*models\.py"):
         inspection.inspect_repository(repository, ["odoo/__init__.py"])
+
+
+def test_a_named_file_in_a_uv_workspace_member_with_its_own_pyproject_is_analysed_though_pycharm_makes_the_member_a_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    workspace = '[project]\nname = "root"\n\n[tool.uv.workspace]\nmembers = ["member"]\n'
+    files = {"pyproject.toml": workspace, "member/pyproject.toml": '[project]\nname = "member"\n', "member/greeting.py": "x = 1\n"}
+    monkeypatch.chdir(make_repository(tmp_path / "repo", files))
+    set_reports(tmp_path, [*planted_reports(), ("member/greeting.py", 1, "InMember", None)])
+
+    assert inspection.main(["member/greeting.py"]) == 1
+    assert capsys.readouterr().out == "member/greeting.py:1:1: InMember [InMember]\n1 finding in 1 named file of repo\n"
+
+
+def test_only_the_outermost_of_nested_attached_roots_has_a_twin_since_a_project_path_matches_from_there(tmp_path: Path) -> None:
+    outer, inner, separate = tmp_path / "odoo", tmp_path / "odoo" / "addons", tmp_path / "enterprise"
+    for root in (outer, inner, separate):
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "README.md").write_text("twin\n")
+
+    twins = inspection.attached_twins(inspection.Prepared((separate, outer, inner)), ["README.md"])
+
+    assert twins == {"README.md": frozenset({(outer / "README.md").resolve(), (separate / "README.md").resolve()})}
 
 
 def test_a_selected_file_gone_before_the_launch_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3667,7 +3718,7 @@ def test_an_edit_staged_and_then_undone_in_the_working_tree_still_counts_as_chan
 
     assert inspection.main(["--changed", "--base", "main"]) == 0
     assert capsys.readouterr().out == "clean: 1 changed file of repo\n"
-    assert launched_scope(calls) == f"file:old.py||file:{PLANTED_FOLDER}//*"
+    assert launched_scope(calls) == f"projectPath:old.py||projectPath:{PLANTED_FOLDER}//*"
 
 
 def test_a_submodule_change_git_is_configured_to_ignore_still_answers_unknown(
