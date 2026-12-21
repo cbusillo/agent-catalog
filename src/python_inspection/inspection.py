@@ -246,7 +246,7 @@ class Finding:
 PROOFS: Final = {
     "the standard library resolves": ("canary.py", 5, "PyUnresolvedReferencesInspection"),
     "Mapper Guard": ("mapper_guard.py", 12, "SqlaReference"),
-    "BetterPy": ("test_betterpy.py", 1, "PytestFixtureUninjectedReferenceInspection"),
+    "BetterPy": ("betterpy_fixture.py", 5, "PytestFixtureUninjectedReferenceInspection"),
     "pyannotations": ("pyannotations.py", 1, "PipeSyntaxWithObjectInspection"),
     "pycharm-security": ("pycharm_security.py", 2, "TimingAttackInspection"),
     "systemd unit files": ("systemd.service", 6, "InvalidValue"),

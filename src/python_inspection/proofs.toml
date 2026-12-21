@@ -170,9 +170,13 @@ ExecStart=/usr/bin/true
 Restart=sometimes
 '''
 
-"test_betterpy.py" = '''
-def test_missing_fixture(no_such_fixture: int) -> None:
-    assert no_such_fixture
+"betterpy_fixture.py" = '''
+import pytest
+
+
+@pytest.fixture
+def planted(no_such_fixture: int) -> int:
+    return no_such_fixture
 '''
 
 "unreachable.py" = '''
