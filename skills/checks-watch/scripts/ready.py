@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +19,8 @@ from watch import Check, GitHubReadError, Pull, ReadAgainError, Snapshot, Unknow
 RECORD: Final = "READY_RECORD"
 FINAL_CHECK_SECONDS: Final = 60
 POST_SECONDS: Final = 30
+VIEWER_QUERY: Final = "query=query { viewer { login } }"
+COMMENTS_PAGE: Final = 100
 
 
 class RefusedError(Exception):
@@ -101,26 +104,74 @@ def pull_request_now(watch: Watch, pull: Pull) -> dict[str, Any]:
     return watch.read_json(dict, "pr", "view", pull.url, "--json", fields)
 
 
-def read_again_in_full(watch: Watch, pull: Pull) -> tuple[dict[str, Any], Snapshot | None]:
-    give_its_own_time(watch, FINAL_CHECK_SECONDS)
-    return final_reading(watch, pull)
-
-
 def give_its_own_time(watch: Watch, seconds: float) -> None:
     watch.deadline = time.monotonic() + seconds
     watch.waiting = ""
 
 
-def final_reading(watch: Watch, pull: Pull) -> tuple[dict[str, Any], Snapshot | None]:
-    reading = None
-    while reading is None:
+def read_until_whole[Reading](read: Callable[[], Reading]) -> Reading:
+    while True:
         try:
-            # The state is read last, nearest the post, so a draft, close or conflict during the checks' reading is seen.
-            now = checks_watch.snapshot(watch, pull)
-            reading = pull_request_now(watch, pull), now
+            return read()
         except ReadAgainError:
-            reading = None
-    return reading
+            continue
+
+
+def final_reading(watch: Watch, pull: Pull) -> tuple[dict[str, Any], Snapshot | None]:
+    # The state is read last, nearest the post, so a draft, close or conflict during the checks' reading is seen.
+    now = checks_watch.snapshot(watch, pull)
+    return pull_request_now(watch, pull), now
+
+
+def own_login(watch: Watch, pull: Pull) -> str:
+    answer = watch.read_json(dict, "api", "--hostname", pull.host, "-f", VIEWER_QUERY, "graphql")
+    match answer:
+        case {"data": {"viewer": {"login": str(login)}}} if login:
+            return login
+        case _:
+            message = f"GitHub did not say which account this run posts as (it answered {json.dumps(answer)[:200]})"
+            raise UnknownError(message)
+
+
+def every_comment(watch: Watch, pull: Pull) -> list[object]:
+    pages: list[Any] = watch.pages(f"repos/{pull.repo}/issues/{pull.number}/comments?per_page={COMMENTS_PAGE}", pull)
+    if not all(isinstance(page, list) for page in pages):
+        message = "GitHub answered with a page that is not a list of comments"
+        raise UnknownError(message)
+    comments: list[object] = [comment for page in pages for comment in page]
+    if not all(isinstance(comment, dict) for comment in comments):
+        message = "GitHub answered with an entry that is not a comment"
+        raise UnknownError(message)
+    return comments
+
+
+def own_unedited_handoff(comment: object, login: str, head: str, pull: Pull) -> tuple[str, str] | None:
+    match comment:
+        case {
+            "html_url": str(url),
+            "user": {"login": str(author)},
+            "body": str(body),
+            "created_at": str(created),
+            "updated_at": str(updated),
+        } if is_comment_on(pull, url) and author == login and body.strip() == ready_line(head) and updated == created:
+            return created, url
+        case _:
+            return None
+
+
+def own_earlier_handoff(watch: Watch, pull: Pull, head: str) -> str | None:
+    login = own_login(watch, pull)
+    handoffs = (own_unedited_handoff(comment, login, head, pull) for comment in every_comment(watch, pull))
+    found = [posted for posted in handoffs if posted is not None]
+    return min(found)[1] if found else None
+
+
+def earlier_handoff(watch: Watch, pull: Pull, head: str) -> str | None:
+    try:
+        return read_until_whole(lambda: own_earlier_handoff(watch, pull, head))
+    except UnknownError as error:
+        message = f"could not read every comment on {pull.url} to look for an earlier handoff of {head} ({error})"
+        raise UnknownError(message) from error
 
 
 def require_still_ready(found: dict[str, Any], pull: Pull, head: str, base: str) -> None:
@@ -161,11 +212,16 @@ def handed_off(watch: Watch, pull: Pull) -> Outcome:
             f"GitHub did not say every check {snap.shown.base} requires ({snap.required.unreadable}), so one may not have started"
         )
         raise UnknownError(message)
-    found, now = read_again_in_full(watch, pull)
+    give_its_own_time(watch, FINAL_CHECK_SECONDS)
+    earlier = earlier_handoff(watch, pull, snap.head)
+    found, now = read_until_whole(lambda: final_reading(watch, pull))
     require_still_ready(found, pull, snap.head, snap.shown.base)
     if now != snap:
         message = f"the checks on {snap.head}, or what {snap.shown.base} requires, changed after they passed; run ready again"
         raise RefusedError(message)
+    if earlier is not None:
+        say(f"ready: handed off {snap.head} at {earlier}, which this account posted earlier; this run posted nothing")
+        return Outcome("found", snap.head, pull.url, earlier)
     posted = handoff_posted(pull, snap.head)
     say(f"ready: handed off {snap.head} at {posted}")
     return Outcome("posted", snap.head, pull.url, posted)
@@ -180,7 +236,8 @@ def handoff_posted(pull: Pull, head: str) -> str:
     except (GitHubReadError, ValueError, KeyError, TypeError) as error:
         message = (
             f"GitHub did not confirm the handoff of {head} ({error}), so it may or may not have been posted. "
-            f"Look at {pull.url}: if a comment 'Ready on {head}' is there, that is the handoff, so do not run ready again for it. "
+            f"Look at {pull.url}: if this account's comment 'Ready on {head}' is there, unedited, that is the handoff, "
+            "and ready run again names it and posts nothing. "
             "If none is there yet, wait a minute and look again before running ready again, because GitHub can show a comment late"
         )
         raise UnconfirmedPostError(message) from error
@@ -281,7 +338,7 @@ def main() -> int:
     started_at = datetime.now(UTC)
     outcome = ready(parsed_options())
     record(outcome, started_at)
-    return {"posted": 0, "refused": 1}.get(outcome.decision, 2)
+    return {"posted": 0, "found": 0, "refused": 1}.get(outcome.decision, 2)
 
 
 if __name__ == "__main__":

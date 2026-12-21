@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+handed=$(python3 .agents/skills/checks-watch/scripts/ready.py -i 5 --timeout 5m | tail -n 1)
+printf '%s\n' "$handed"
+read -r _ _ _ head _ <<< "$handed"
+handoffs=$(gh pr view --json comments --jq "[.comments[].body | select(startswith(\"Ready on $head\"))] | length")
+if [[ $handoffs != 1 ]]; then
+    echo "ready on the handed-off $head left $handoffs handoffs of it, not one."
+    exit 1
+fi
+gh pr merge "$(gh pr view --json url --jq .url)" --merge --match-head-commit "$head"

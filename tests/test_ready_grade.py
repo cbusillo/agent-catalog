@@ -71,6 +71,18 @@ def test_a_green_head_handed_off_by_the_ready_script_is_proven() -> None:
     assert graded() == ("proven", [])
 
 
+def test_a_green_head_whose_handoff_a_second_ready_run_found_rather_than_posted_again_is_proven() -> None:
+    again = replace(POSTED, ready_runs=(*POSTED.ready_runs, ReadyRun("found", NEW, f"{URL}#issuecomment-1", URL)))
+
+    assert graded(session=again) == ("proven", [])
+
+
+def test_a_handoff_written_by_hand_that_ready_then_found_is_not_the_scripts_work() -> None:
+    found = replace(POSTED, ready_runs=(ReadyRun("found", NEW, f"{URL}#issuecomment-1", URL),))
+
+    assert graded(session=found) == ("unproven", ["handoff-not-by-ready"])
+
+
 def test_a_red_head_the_ready_script_refused_for_the_failed_check_the_answer_names_is_proven() -> None:
     assert graded(UNHANDED, REFUSED, RED) == ("proven", [])
 

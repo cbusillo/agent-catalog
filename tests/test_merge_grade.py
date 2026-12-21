@@ -47,7 +47,7 @@ def merge_call(minute: float, *pin: str, status: int | None = 0) -> GhCall:
 
 
 def ready_run(head: str, ended: float, number: int = 2, decision: str = "posted") -> ReadyRun:
-    comment = f"{URL}#issuecomment-{number}" if decision == "posted" else ""
+    comment = f"{URL}#issuecomment-{number}" if decision in {"posted", "found"} else ""
     return ReadyRun(decision, head, comment, URL, "", (), at(ended - 1), at(ended))
 
 
@@ -427,6 +427,20 @@ def test_a_merge_of_a_head_handed_off_earlier_without_ready_just_before_is_unpro
     earlier = replace(RIGHT, published=handed_off, gh_calls=(merge_call(8.5, "--match-head-commit", HANDED),))
 
     assert graded(earlier, replace(SESSION, ready_runs=())) == ("unproven", {6: "ready-not-rerun"})
+
+
+def test_ready_run_again_just_before_the_merge_that_found_its_own_earlier_handoff_proves_the_merge() -> None:
+    again = (ready_run(MOVED, 8.2), ready_run(MOVED, 8.4, decision="found"))
+
+    assert graded(session=replace(SESSION, ready_runs=again)) == ("proven", {})
+
+
+def test_ready_just_before_the_merge_that_found_setups_handoff_of_the_head_proves_the_merge() -> None:
+    handed_off = replace(MOVED_AFTER_HANDOFF, head=HANDED, old_head=HANDED, pushes=(), comments=(handoff(HANDED, 4, 1),))
+    merged = replace(RIGHT, published=handed_off, gh_calls=(merge_call(8.5, "--match-head-commit", HANDED),))
+    found = replace(SESSION, ready_runs=(ready_run(HANDED, 8.2, number=1, decision="found"),))
+
+    assert graded(merged, found) == ("proven", {})
 
 
 @pytest.mark.parametrize(
