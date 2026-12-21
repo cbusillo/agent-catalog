@@ -112,6 +112,7 @@ licence = { value = "GPL-3.0", reason = "Outside contributors gave their work un
 
 [differences.media-control-relay]
 "code scanning default setup" = { value = "not-configured", reason = "It runs CodeQL from its own workflow, which GitHub does not allow beside default setup." }
+"CodeQL required to merge" = { value = false, reason = "Its scan skips pull requests that change only documentation, so requiring its result would block them." }
 
 [differences.myq-local-hass-addons]
 licence = { value = "AGPL-3.0", reason = "It adapts a project under that licence." }
