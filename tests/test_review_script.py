@@ -73,9 +73,10 @@ def test_an_evidence_review_with_no_diff_reaches_the_reviewer_with_the_question_
     assert '["evidence/docs/identity.md.txt"]' in saw(checkout, "prompt")
 
 
-def test_neither_an_evidence_review_nor_its_reviewer_reads_a_diff_piped_to_it(checkout: Path) -> None:
+@pytest.mark.parametrize("provider", ["claude", "grok"])
+def test_neither_an_evidence_review_nor_its_reviewer_reads_a_diff_piped_to_it(checkout: Path, provider: str) -> None:
     with piped_diff(checkout) as stdin:
-        done = reviewed(checkout, "--evidence", "docs/identity.md", stdin=stdin)
+        done = reviewed(checkout, "--evidence", "docs/identity.md", stdin=stdin, provider=provider)
         unread_from = os.lseek(stdin.fileno(), 0, os.SEEK_CUR)
 
     assert done.returncode == 0, done.stderr

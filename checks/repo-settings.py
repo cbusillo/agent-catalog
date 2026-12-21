@@ -1,8 +1,4 @@
-# /// script
-# requires-python = ">=3.15"
-# dependencies = ["githubkit==0.17.1"]
-# ///
-import argparse
+import argparse  # noqa: INP001
 import json
 import os
 import sys
@@ -15,10 +11,10 @@ from pathlib import Path
 from typing import Any, Final, TypeGuard
 from urllib.parse import quote
 
-from githubkit import GitHub
+import httpx2
+from githubkit import GitHub, GitHubModel
 from githubkit.exception import GitHubException, RequestFailed
 from githubkit.response import Response
-from githubkit.retry import RETRY_RATE_LIMIT, RETRY_SERVER_ERROR, RetryChainDecision
 
 KIT: Final = Path(__file__).resolve().parents[1] / "kit" / "settings.toml"
 APP_INSTALLATION_PREFIX: Final = "ghs_"
@@ -28,7 +24,7 @@ UNANSWERED: Final = 0
 VERDICTS: Final = ("match", "differs", "cannot read")
 CODEQL: Final = "CodeQL"
 PAGE_SIZE: Final = 100
-READS_RETRIED: Final = RetryChainDecision(RETRY_RATE_LIMIT, RETRY_SERVER_ERROR)
+READ_TIMEOUT_SECONDS: Final = 10.0
 
 type Json = dict[str, object]
 
@@ -168,23 +164,55 @@ class Reads:
         return as_object(answer.body)
 
 
-def ruleset_parameters(reads: Reads, kind: str) -> list[Json]:
-    return [as_object(rule.get("parameters")) for rule in reads.default_branch_rules() if rule.get("type") == kind]
+def ruleset_parameters(rules: list[Json], kind: str) -> list[Json]:
+    return [as_object(rule.get("parameters")) for rule in rules if rule.get("type") == kind]
 
 
-def requires_pull_request(reads: Reads) -> object:
-    return bool(ruleset_parameters(reads, "pull_request")) or "required_pull_request_reviews" in reads.classic_protection()
+def is_proven_by_either(reads: Reads, by_rules: Callable[[list[Json]], bool], by_classic: Callable[[Json], bool]) -> bool:
+    problems: list[str] = []
+    proofs: tuple[Callable[[], bool], ...] = (
+        lambda: by_rules(reads.default_branch_rules()),
+        lambda: by_classic(reads.classic_protection()),
+    )
+    for proves in proofs:
+        try:
+            if proves():
+                return True
+        except UnreadableError as error:
+            problems.append(str(error))
+    if problems:
+        raise UnreadableError("; ".join(dict.fromkeys(problems)))
+    return False
 
 
-def requires_status_checks(reads: Reads) -> object:
-    if any(parameters.get("required_status_checks") for parameters in ruleset_parameters(reads, "required_status_checks")):
-        return True
-    classic = as_object(reads.classic_protection().get("required_status_checks"))
+def rules_require_pull_request(rules: list[Json]) -> bool:
+    return bool(ruleset_parameters(rules, "pull_request"))
+
+
+def classic_requires_pull_request(protection: Json) -> bool:
+    return "required_pull_request_reviews" in protection
+
+
+def rules_require_status_checks(rules: list[Json]) -> bool:
+    return any(parameters.get("required_status_checks") for parameters in ruleset_parameters(rules, "required_status_checks"))
+
+
+def classic_requires_status_checks(protection: Json) -> bool:
+    classic = as_object(protection.get("required_status_checks"))
     return bool(classic.get("contexts") or classic.get("checks"))
 
 
+def requires_pull_request(reads: Reads) -> object:
+    return is_proven_by_either(reads, rules_require_pull_request, classic_requires_pull_request)
+
+
+def requires_status_checks(reads: Reads) -> object:
+    return is_proven_by_either(reads, rules_require_status_checks, classic_requires_status_checks)
+
+
 def is_codeql_required(reads: Reads) -> object:
-    required = [as_objects(parameters.get("code_scanning_tools")) or [] for parameters in ruleset_parameters(reads, "code_scanning")]
+    scanning = ruleset_parameters(reads.default_branch_rules(), "code_scanning")
+    required = [as_objects(parameters.get("code_scanning_tools")) or [] for parameters in scanning]
     return any(tool.get("tool") == CODEQL for tools in required for tool in tools)
 
 
@@ -312,6 +340,10 @@ def is_app_installation(token: str) -> bool:
     return token.startswith(APP_INSTALLATION_PREFIX)
 
 
+def is_said_public(repo: GitHubModel) -> bool:
+    return repo.model_dump(include={"private"}, exclude_unset=True) == {"private": False}
+
+
 def checked_repositories(github: GitHub[Any], owner: str, token: str) -> list[Repository]:
     rest = github.rest
     # noinspection PyTypeChecker
@@ -327,7 +359,7 @@ def checked_repositories(github: GitHub[Any], owner: str, token: str) -> list[Re
         # noinspection PyTypeChecker
         visible = rest.paginate(rest.repos.list_for_authenticated_user, affiliation="owner", per_page=100)
     found = {
-        repo.full_name: Repository(repo.full_name, repo.private)
+        repo.full_name: Repository(repo.full_name, is_private=not is_said_public(repo))
         for repo in [*public, *visible]
         if repo.full_name.startswith(f"{owner}/") and not repo.fork and not repo.archived
     }
@@ -416,7 +448,19 @@ def checked(github: GitHub[Any], kit: Kit, token: str) -> tuple[list[Verdict], l
     return verdicts, unseen_declarations(kit, repositories)
 
 
-def main(arguments: list[str] | None = None, github: GitHub[Any] | None = None) -> int:
+def reading_client(token: str, transport: httpx2.BaseTransport | None) -> GitHub[Any]:
+    return GitHub(token, auto_retry=False, http_cache=False, timeout=READ_TIMEOUT_SECONDS, transport=transport)
+
+
+def failure_shown(error: Exception, *, names_private: bool) -> str:
+    attempted = "Could not read the repositories' settings against the kit"
+    if names_private:
+        return f"{attempted}: {type(error).__name__}: {error}"
+    hidden = "its text is left out because it may name a private repository; run it locally with --name-private to see it"
+    return f"{attempted}: {type(error).__name__}, {hidden}."
+
+
+def main(arguments: list[str] | None = None, transport: httpx2.BaseTransport | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read every non-archived, non-fork repository's settings against the starting kit.")
     parser.add_argument("--kit", type=Path, default=KIT, help="the kit's settings file")
     parser.add_argument(
@@ -431,12 +475,12 @@ def main(arguments: list[str] | None = None, github: GitHub[Any] | None = None) 
         return FAILED
     try:
         kit = read_kit(options.kit)
-        verdicts, unseen = checked(github or GitHub(token, auto_retry=READS_RETRIED), kit, token)
+        verdicts, unseen = checked(reading_client(token, transport), kit, token)
     except KitError as error:
         sys.stderr.write(f"{error}\n")
         return FAILED
-    except GitHubException as error:
-        sys.stderr.write(f"Could not list the repositories to check against the kit: {error}\n")
+    except Exception as error:  # noqa: BLE001 any error's text may name a private repository, so every one is shown by type
+        sys.stderr.write(f"{failure_shown(error, names_private=options.name_private)}\n")
         return FAILED
     sys.stdout.write(f"Read against {kit.source}\n{report(verdicts, unseen, names_private=options.name_private)}\n")
     return 0 if is_on_kit(verdicts, unseen) else OFF_KIT

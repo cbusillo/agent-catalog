@@ -3,22 +3,22 @@
 `checks/repo-settings.py` reads the live GitHub settings of every non-archived, non-fork repository the kit's `owner` has, and compares them with `kit/settings.toml`, the starting kit's settings. It only reads. Fixing a setting stays with Chris's own login after his yes.
 
 ```sh
-GH_TOKEN=TOKEN uv run --no-project --no-config --script checks/repo-settings.py
+GH_TOKEN=TOKEN uv run --locked checks/repo-settings.py
 ```
 
-It prints one verdict per public repository, with the settings behind it. Private repositories are only counted, with no names, so the output is safe for a public log. To see them by name, a seat runs it locally with a token that may read them and adds `--name-private`:
+It prints one verdict per public repository, with the settings behind it. Private repositories are only counted, with no names, so the output is safe for a public log. A repository counts as private unless GitHub's listing says it is public. To see them by name, a seat runs it locally with a token that may read them and adds `--name-private`:
 
 ```sh
-GH_TOKEN=TOKEN uv run --no-project --no-config --script checks/repo-settings.py --name-private
+GH_TOKEN=TOKEN uv run --locked checks/repo-settings.py --name-private
 ```
 
 Each verdict is one of:
 
 - `match`: every setting it read is the kit's, or is the value a difference in the kit file declares.
 - `differs`: a setting is not the kit's, named with what GitHub shows and what the kit wants. A declared difference whose setting now shows another value, the kit's included, also differs, so the kit file gets corrected.
-- `cannot read`: GitHub refused a read, or left a field out of its answer for this token. It names the read and GitHub's answer. A setting it cannot read is never a match.
+- `cannot read`: GitHub refused a read, failed it, limited its rate, or left a field out of its answer for this token. It names the read and GitHub's answer. It never retries, and gives up on a request after 10 seconds, so a failed or stalled read is reported at once: GitHubKit's retry waits as long as a rate limit's reset, which can outlast the workflow's job, and logs each retried request's address to standard error, which would name a private repository. A setting it cannot read is never a match.
 
-It exits 0 when every repository matches, 1 when any differs or cannot be read, and 2 when it cannot start: no `GH_TOKEN`, a kit file it cannot read or that names a setting it has no reader for, or a repository list GitHub would not give.
+It exits 0 when every repository matches, 1 when any differs or cannot be read, and 2 when it cannot start: no `GH_TOKEN`, a kit file it cannot read or that names a setting it has no reader for, or a repository list GitHub would not give or that it cannot make sense of. An error it did not expect also exits 2, named by its type and what was being attempted. Its text is shown only with `--name-private`, because it may name a private repository.
 
 ## The kit file
 
@@ -29,7 +29,7 @@ It exits 0 when every repository matches, 1 when any differs or cannot be read, 
 ## What it reads
 
 - The repositories: the owner's public ones, and the token's own view: the App installation's repositories for an installation token, or the owner's own for a person's token. A private repository the token cannot see is not listed at all.
-- The main branch rule: a pull request and at least one status check required on the default branch, by a ruleset or by classic branch protection. It reads every page of the default branch's rules.
+- The main branch rule: a pull request and at least one status check required on the default branch, by a ruleset or by classic branch protection. Either one proves it, even when the other cannot be read. It is `cannot read` only when neither proves it and one of the two reads failed. It reads every page of the default branch's rules.
 - Code scanning: default setup `configured`, and a ruleset on the default branch that requires CodeQL's results, alone or with other tools.
 - `security_and_analysis` for secret scanning and push protection, the merge settings, delete-branch-on-merge, Dependabot alerts, the Actions permissions and the licence GitHub detects.
 

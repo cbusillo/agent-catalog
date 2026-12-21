@@ -1967,7 +1967,8 @@ def run_sandboxed(command: str, project: Path, environment: dict[str, str], writ
     except subprocess.TimeoutExpired as error:
         stopped = stop_process_group(process)
         message = f"The repository's preparation did not finish within {INSPECTOR_TIMEOUT_SECONDS} seconds in {project}. "
-        raise InspectionUnknownError(message + said_stopped(process.pid, stopped=stopped)) from error
+        message += f"{said_stopped(process.pid, stopped=stopped)}\n{last_lines_of(log.read_text(errors='replace'))}"
+        raise InspectionUnknownError(message) from error
     except BaseException:
         stop_process_group(process)
         raise
