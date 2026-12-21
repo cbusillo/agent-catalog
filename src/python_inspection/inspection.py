@@ -165,13 +165,13 @@ POSTGRESQL_DIALECT: Final = (
 MARKETPLACE_DOWNLOAD: Final = "https://plugins.jetbrains.com/plugin/download"
 PLUGINS: Final = {
     "io.github.mwassong.mapper-guard": "0.1.7",
-    "com.github.chbndrhnns.betterpy": "2026.12.2+263",
+    "com.github.chbndrhnns.betterpy": "2026.12.3+263",
     "ru.meanmail.plugin.pyannotations": "2026.1",
     "org.tonybaloney.security.pycharm-security": "1.29.0",
-    "net.sjrx.intellij.plugins.systemdunitfiles": "242.261209.1012",
+    "net.sjrx.intellij.plugins.systemdunitfiles": "242.261216.1020",
     "dev.protsenko.security-linter": "2.0.21",
 }
-ODOO_PLUGINS: Final = {"dev.ngocta.pycharm-odoo": "2026.9.0-263"}
+ODOO_PLUGINS: Final = {"dev.ngocta.pycharm-odoo": "2026.9.2-263"}
 
 
 class InspectionUnknownError(Exception):
@@ -246,7 +246,7 @@ class Finding:
 PROOFS: Final = {
     "the standard library resolves": ("canary.py", 5, "PyUnresolvedReferencesInspection"),
     "Mapper Guard": ("mapper_guard.py", 12, "SqlaReference"),
-    "BetterPy": ("test_betterpy.py", 1, "PytestFixtureUninjectedReferenceInspection"),
+    "BetterPy": ("betterpy_fixture.py", 5, "PytestFixtureUninjectedReferenceInspection"),
     "pyannotations": ("pyannotations.py", 1, "PipeSyntaxWithObjectInspection"),
     "pycharm-security": ("pycharm_security.py", 2, "TimingAttackInspection"),
     "systemd unit files": ("systemd.service", 6, "InvalidValue"),
