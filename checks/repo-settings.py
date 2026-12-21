@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import httpx2
 from githubkit import GitHub, GitHubModel
-from githubkit.exception import GitHubException, RequestFailed
+from githubkit.exception import GitHubException, GraphQLFailed, RequestFailed
 from githubkit.response import Response
 
 KIT: Final = Path(__file__).resolve().parents[1] / "kit" / "settings.toml"
@@ -25,6 +25,10 @@ VERDICTS: Final = ("match", "differs", "cannot read")
 CODEQL: Final = "CodeQL"
 PAGE_SIZE: Final = 100
 READ_TIMEOUT_SECONDS: Final = 10.0
+GRAPHQL_PATH: Final = "/graphql"
+MERGE_SETTINGS: Final = """query MergeSettings($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { deleteBranchOnMerge mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed }
+}"""
 
 type Json = dict[str, object]
 
@@ -62,25 +66,37 @@ class Answer:
     path: str
     status: int
     body: object
+    method: str = "GET"
 
     def is_ok(self) -> bool:
         return HTTPStatus.OK <= self.status < HTTPStatus.MULTIPLE_CHOICES
 
     def problem(self) -> str:
-        message = text_in(as_object(self.body), "message", "no message")
+        message = text_in(as_object(self.body), "message", "") or graphql_errors_in(self.body) or "no message"
         if self.status == UNANSWERED:
-            return f"GET {self.path} got no answer: {message}"
-        return f"GitHub answered {self.status} to GET {self.path}: {message}"
+            return f"{self.method} {self.path} got no answer: {message}"
+        return f"GitHub answered {self.status} to {self.method} {self.path}: {message}"
+
+
+def graphql_errors_in(body: object) -> str:
+    errors = as_objects(as_object(body).get("errors")) or []
+    return "; ".join(text_in(error, "message", "no message") for error in errors)
 
 
 class UnreadableError(Exception):
     pass
 
 
-def failed_answer(path: str, error: GitHubException) -> Answer:
+def failed_answer(path: str, error: GitHubException, method: str = "GET") -> Answer:
     if isinstance(error, RequestFailed):
-        return Answer(path, error.response.status_code, parsed_body(error.response.content))
-    return Answer(path, UNANSWERED, {"message": f"could not reach GitHub: {error}"})
+        return Answer(path, error.response.status_code, parsed_body(error.response.content), method)
+    return Answer(path, UNANSWERED, {"message": f"could not reach GitHub: {error}"}, method)
+
+
+def graphql_failure(error: GitHubException) -> Answer:
+    if isinstance(error, GraphQLFailed):
+        return Answer(GRAPHQL_PATH, HTTPStatus.OK, error.response.model_dump(), "POST")
+    return failed_answer(GRAPHQL_PATH, error, "POST")
 
 
 def fetched(github: GitHub[Any], path: str) -> Answer:
@@ -154,6 +170,27 @@ class Reads:
         if isinstance(rules, Answer):
             raise UnreadableError(rules.problem())
         return rules
+
+    @cached_property
+    def merge_settings_read(self) -> Json | str:
+        owner, name = self.full_name.split("/", 1)
+        try:
+            data = self.github.graphql.request(MERGE_SETTINGS, {"owner": owner, "name": name})
+        except GitHubException as error:
+            return graphql_failure(error).problem()
+        except ValueError:
+            return f"GitHub's answer to POST {GRAPHQL_PATH} for {self.full_name} is not a GraphQL answer"
+        return as_object(data.get("repository"))
+
+    def merge_setting(self, name: str) -> bool:
+        settings = self.merge_settings_read
+        if isinstance(settings, str):
+            raise UnreadableError(settings)
+        value = settings.get(name)
+        if not isinstance(value, bool):
+            missing = f"GitHub's answer to POST {GRAPHQL_PATH} gives this token no {name} for {self.full_name}"
+            raise UnreadableError(missing)
+        return value
 
     def classic_protection(self) -> Json:
         answer = self.answer(f"/branches/{self.default_branch_part()}/protection")
@@ -233,8 +270,8 @@ def secret_scanning(feature: str) -> Callable[[Reads], object]:
     return lambda reads: reads.repository("security_and_analysis", feature, "status")
 
 
-def repository_field(name: str) -> Callable[[Reads], object]:
-    return lambda reads: reads.repository(name)
+def merge_setting(name: str) -> Callable[[Reads], object]:
+    return lambda reads: reads.merge_setting(name)
 
 
 def actions_field(path: str, name: str) -> Callable[[Reads], object]:
@@ -249,10 +286,10 @@ READERS: Final[dict[str, Callable[[Reads], object]]] = {
     "code scanning default setup": lambda reads: reads.value_at("/code-scanning/default-setup", "state"),
     "CodeQL required to merge": is_codeql_required,
     "dependabot alerts": dependabot_alerts,
-    "delete branch on merge": repository_field("delete_branch_on_merge"),
-    "merge commits allowed": repository_field("allow_merge_commit"),
-    "squash merging allowed": repository_field("allow_squash_merge"),
-    "rebase merging allowed": repository_field("allow_rebase_merge"),
+    "delete branch on merge": merge_setting("deleteBranchOnMerge"),
+    "merge commits allowed": merge_setting("mergeCommitAllowed"),
+    "squash merging allowed": merge_setting("squashMergeAllowed"),
+    "rebase merging allowed": merge_setting("rebaseMergeAllowed"),
     "actions pinned to a commit": actions_field("", "sha_pinning_required"),
     "outside contributors' workflows need approval": actions_field("/fork-pr-contributor-approval", "approval_policy"),
     "workflows may approve pull requests": actions_field("/workflow", "can_approve_pull_request_reviews"),

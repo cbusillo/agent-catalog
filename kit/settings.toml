@@ -88,6 +88,7 @@ licence = { value = "LGPL-3.0", reason = "Odoo tooling keeps Odoo's LGPL-3.0." }
 licence = { value = "LGPL-3.0", reason = "Odoo tooling keeps Odoo's LGPL-3.0." }
 
 [differences.odoo-shared-addons]
+"code scanning default setup" = { value = "not-configured", reason = "It runs CodeQL from its own workflow, which GitHub does not allow beside default setup." }
 licence = { value = "LGPL-3.0", reason = "Odoo add-ons keep Odoo's LGPL-3.0." }
 
 [differences.agent-catalog-tester]
@@ -102,3 +103,27 @@ licence = { value = "LGPL-3.0", reason = "Odoo add-ons keep Odoo's LGPL-3.0." }
 "outside contributors' workflows need approval" = { value = "first_time_contributors", reason = "A throwaway tester repository, where branches and pull requests are test runs." }
 licence = { value = "none", reason = "A throwaway tester repository, where branches and pull requests are test runs." }
 
+[differences.BD_to_AVP]
+"code scanning default setup" = { value = "not-configured", reason = "It runs CodeQL from its own workflow, which GitHub does not allow beside default setup." }
+licence = { value = "GPL-3.0", reason = "Outside contributors gave their work under it." }
+
+[differences.context-panel]
+"code scanning default setup" = { value = "not-configured", reason = "It runs CodeQL from its own workflow, which GitHub does not allow beside default setup." }
+
+[differences.media-control-relay]
+"code scanning default setup" = { value = "not-configured", reason = "It runs CodeQL from its own workflow, which GitHub does not allow beside default setup." }
+
+[differences.myq-local-hass-addons]
+licence = { value = "AGPL-3.0", reason = "It adapts a project under that licence." }
+
+[differences.codex-skills]
+"code scanning default setup" = { value = "not-configured", reason = "It runs CodeQL from its own workflow, which GitHub does not allow beside default setup." }
+"CodeQL required to merge" = { value = false, reason = "Frozen, and being replaced by agent-catalog." }
+"actions pinned to a commit" = { value = false, reason = "Frozen, and being replaced by agent-catalog." }
+"workflows may approve pull requests" = { value = true, reason = "Frozen, and being replaced by agent-catalog." }
+licence = { value = "none", reason = "Frozen, and being replaced by agent-catalog." }
+
+[differences.launchplane]
+"code scanning default setup" = { value = "not-configured", reason = "It runs CodeQL from its own workflow, which GitHub does not allow beside default setup." }
+"actions pinned to a commit" = { value = false, reason = "Frozen, and being replaced by launchplane-next." }
+licence = { value = "none", reason = "Frozen, and being replaced by launchplane-next." }

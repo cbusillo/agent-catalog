@@ -19,6 +19,7 @@ dependencies = [
 dev = [
     { name = "githubkit", extra = ["auth-app"] },
     { name = "githubkit-schemas" },
+    { name = "graphql-core" },
     { name = "hishel", extra = ["async", "httpx2"] },
     { name = "httpx2" },
     { name = "openai-codex" },
@@ -43,6 +44,7 @@ requires-dist = [
 dev = [
     { name = "githubkit", extras = ["auth-app"], specifier = "==0.17.1" },
     { name = "githubkit-schemas", specifier = "==26.12.1" },
+    { name = "graphql-core", specifier = "==3.3.2" },
     { name = "hishel", extras = ["async", "httpx2"], specifier = "==1.4.0" },
     { name = "httpx2", specifier = "==2.18.0" },
     { name = "openai-codex", specifier = "==0.174.0" },
@@ -261,6 +263,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/da/df/dc7b74469190a851f3b743be798612d52a44eb363f485b7c66990af066cb/githubkit_schemas_2026_03_10-26.12.1.tar.gz", hash = "sha256:a3825ba560093183d284d474fdbd6d0282ecaa9beef8a5b34699fcd0417b7667", size = 1703262, upload-time = "2026-12-01T04:03:06.211Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/af/61/f42d0c0df7ae3bd67b3d00bd833bfb60897fa6a552987ad60d5e421b6102/githubkit_schemas_2026_03_10-26.12.1-py3-none-any.whl", hash = "sha256:1c3024030cfa392ee55e2be74dcf84d23b8c02f1b08e5039967f7eb64622d5b0", size = 4016518, upload-time = "2026-12-01T04:02:58.304Z" },
+]
+
+[[package]]
+name = "graphql-core"
+version = "3.3.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/0d/11/511b9487dd338a9cd98a8040a1f20feaa99b2f2e4921c049cb9cbbff2870/graphql_core-3.3.2.tar.gz", hash = "sha256:15d6eee7d4364fbc202833bc6bd0d504004d8ae7c0aaf620fa884d8e437622f2", size = 794346, upload-time = "2026-11-06T21:41:54.017Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9b/c0/dec5c3a96d9e47c7aaaa6a062e065e6c738d67d11a9cda15705592f45409/graphql_core-3.3.2-py3-none-any.whl", hash = "sha256:d83f49ee18d2db89fb575dab6ffefa8aa1bf5f60dff8a6781db6f63420041348", size = 366135, upload-time = "2026-11-06T21:41:52.327Z" },
 ]
 
 [[package]]
