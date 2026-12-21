@@ -238,7 +238,7 @@ def is_rate_limited(failure: str) -> bool:
 
 
 def bucket_of(arguments: tuple[str, ...]) -> str:
-    return "graphql" if arguments[:2] == ("pr", "view") else "core"
+    return "graphql" if arguments[:2] == ("pr", "view") or arguments[-1] == "graphql" else "core"
 
 
 def read_named(arguments: tuple[str, ...]) -> str:

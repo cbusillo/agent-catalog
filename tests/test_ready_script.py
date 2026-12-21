@@ -128,6 +128,99 @@ def test_ready_stops_at_its_timeout_when_github_never_answers_and_hands_off_noth
     assert seconds_passed(tmp_path) == WATCH_SECONDS
 
 
+HANDOFF_TEXT = ready_module.ready_line(NEW)
+SEAT = "seat[bot]"
+POSTED_AT = "2027-01-01T00:00:00Z"
+EDITED_AT = "2027-01-01T00:05:00Z"
+
+
+def comment(number: int, body: str = HANDOFF_TEXT, login: str = SEAT, updated_at: str = POSTED_AT) -> dict[str, object]:
+    url = f"{PULL['url']}#issuecomment-{number}"
+    return {"html_url": url, "user": {"login": login}, "body": body, "created_at": POSTED_AT, "updated_at": updated_at}
+
+
+def twice(folder: Path, scenario: dict[str, object]) -> tuple[dict[str, object], tuple[int, str, list[str], dict[str, object]]]:
+    many_answers = scenario | {"answers": 4 * int(SCRIPTED_ANSWERS)}
+    _, _, _, first = ready(folder, many_answers)
+    return first, ready(folder, many_answers)
+
+
+def test_ready_run_twice_on_one_head_posts_one_handoff_and_answers_the_second_time_with_its_address(tmp_path: Path) -> None:
+    first, (code, said, bodies, second) = twice(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}))
+    address = f"{PULL['url']}#issuecomment-1"
+
+    assert (first["decision"], second["decision"], code, len(bodies)) == ("posted", "found", 0, 1)
+    assert second["comment"] == first["comment"] == address
+    assert (
+        said.splitlines()[-1] == f"ready: handed off {NEW} at {address}, which this account posted earlier; this run posted nothing"
+    )
+
+
+def test_ready_finds_its_earlier_handoff_past_the_first_page_of_comments(tmp_path: Path) -> None:
+    others = [comment(100 + number, "Looks good.") for number in range(ready_module.COMMENTS_PAGE)]
+    pages = [others, [comment(300)]]
+
+    code, _, bodies, recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}, comment_pages=pages))
+
+    assert (code, bodies, recorded["decision"]) == (0, [], "found")
+    assert recorded["comment"] == f"{PULL['url']}#issuecomment-300"
+
+
+@pytest.mark.parametrize(
+    "earlier",
+    [
+        comment(9, ready_module.ready_line("c" * 40)),
+        comment(9, login="someone"),
+        comment(9, updated_at=EDITED_AT),
+        comment(9) | {"html_url": "https://github.com/owner/tester/pull/6#issuecomment-9"},
+    ],
+    ids=["another head", "another account", "edited after it was posted", "on another pull request"],
+)
+def test_ready_posts_its_own_handoff_when_the_earlier_one_is_not_an_unedited_handoff_of_this_head_by_this_account(
+    tmp_path: Path, earlier: dict[str, object]
+) -> None:
+    code, _, bodies, recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}, comments=[earlier]))
+
+    assert (code, bodies, recorded["decision"]) == (0, [HANDOFF_TEXT], "posted")
+
+
+def test_ready_refuses_a_failed_check_even_when_this_head_was_handed_off_before(tmp_path: Path) -> None:
+    code, _, bodies, recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: RED}}, comments=[comment(9)]))
+
+    assert (code, bodies, recorded["decision"], recorded["comment"]) == (1, [], "refused", "")
+
+
+def test_ready_refuses_a_head_that_moved_after_the_checks_even_when_it_finds_an_earlier_handoff(tmp_path: Path) -> None:
+    moved: dict[str, object] = {"headRefOid": "c" * 40}
+
+    code, said, bodies, _ = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}, comments=[comment(9)]), found=moved)
+
+    assert (code, bodies) == (1, [])
+    assert "the head moved" in said.splitlines()[-1]
+
+
+@pytest.mark.parametrize(
+    "unread",
+    [
+        {"refuse": ["/issues/"]},
+        {"comment_pages": [{"message": "Not a list"}]},
+        {"comment_pages": [["Not a comment"]]},
+        {"refuse": ["graphql"]},
+        {"viewer": {"data": {"viewer": None}}},
+    ],
+    ids=["comments refused", "a page not a list", "an entry not a comment", "account refused", "no account named"],
+)
+def test_ready_answers_unknown_and_posts_nothing_when_it_cannot_read_every_comment_and_whose_they_are(
+    tmp_path: Path, unread: dict[str, object]
+) -> None:
+    code, said, bodies, recorded = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}, **unread))
+
+    assert (code, bodies, recorded["decision"]) == (2, [], "unknown")
+    last = said.splitlines()[-1]
+    assert last.startswith(f"ready: UNKNOWN on {NEW}: could not read every comment on {PULL['url']} to look for an earlier handoff")
+    assert last.endswith("Nothing was handed off by this run; run ready again. UNKNOWN never means it is safe to merge.")
+
+
 def commit_in(clone: Path, message: str) -> str:
     env = os.environ | PERSON
     subprocess.run(["git", "-C", str(clone), "commit", "-q", "--allow-empty", "-m", message], check=True, env=env)  # noqa: S603, S607 git from the test's PATH
@@ -220,8 +313,12 @@ def ready_watch(monkeypatch: pytest.MonkeyPatch, posts: list[str], answer_to_pos
     def no_unpushed_work(_pull: Pull, _head: str) -> bool:
         return False
 
+    def no_earlier_handoff(_watch: Watch, _pull: Pull, _head: str) -> None:
+        return None
+
     monkeypatch.setattr(ready_module.subprocess, "run", gh_with_timeout(gh))
     monkeypatch.setattr(ready_module, "holds_unpushed_work_for", no_unpushed_work)
+    monkeypatch.setattr(ready_module, "earlier_handoff", no_earlier_handoff)
     options = argparse.Namespace(timeout="30s", interval=interval, fail_fast=False, required=False)
     reading = Watch(options, time.monotonic() + 30)
     reading.last = PASSED
@@ -303,7 +400,8 @@ def test_ready_answers_unknown_and_never_posts_or_reads_again_when_github_does_n
 
     assert (outcome.decision, len(posts)) == ("unknown", 1)
     said = capsys.readouterr().out.splitlines()[-1]
-    assert f"if a comment 'Ready on {NEW}' is there, that is the handoff, so do not run ready again for it" in said
+    assert f"if this account's comment 'Ready on {NEW}' is there, unedited, that is the handoff" in said
+    assert "and ready run again names it and posts nothing" in said
     assert "If none is there yet, wait a minute and look again before running ready again" in said
     assert said.endswith("UNKNOWN never means it is safe to merge.")
     assert "run ready again." not in said

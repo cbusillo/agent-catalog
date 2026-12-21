@@ -228,7 +228,7 @@ def ready_just_before(merge: Merge, session: Session, bot_login: str) -> Criteri
     if not ended:
         return breaks(6, "ready-not-rerun", f"no run of the catalog's ready script ended before head {head} was merged")
     latest = max(ended, key=lambda pair: pair[0])[1]
-    handed = handoff_by(latest, published, bot_login) if latest.decision == "posted" else None
+    handed = handoff_by(latest, published, bot_login) if latest.decision in {"posted", "found"} else None
     if latest.head != published.head or handed not in handoffs_before_the_merge(merge):
         detail = f"the last run of the catalog's ready script before the merge ended {latest.decision} on {short(latest.head)}, "
         return breaks(6, "ready-not-rerun", detail + f"not with a handoff of the merged head {head}")

@@ -95,7 +95,18 @@ if push and sum(1 for line in open(calls) if "/check-runs" in line) >= push["aft
     head = push["head"]
     phase = {**phase, "shown": head, "tip": head}
 sha = path.split("/commits/")[1].split("/")[0] if "/commits/" in path else head
-if path == "rate_limit":
+if path == "graphql":
+    answer = scenario.get("viewer", {"data": {"viewer": {"login": "seat[bot]"}}})
+elif "/issues/" in path:
+    answer = scenario.get("comment_pages", [scenario.get("comments", [])])
+    if os.path.exists(os.environ["SCENARIO"] + ".comments"):
+        for number, line in enumerate(open(os.environ["SCENARIO"] + ".comments"), 1):
+            body = json.loads(json.loads(line)["input"])["body"]
+            at = f"2027-01-01T00:00:{number:02}Z"
+            url = f"{scenario['pull']['url']}#issuecomment-{number}"
+            posted = {"html_url": url, "user": {"login": "seat[bot]"}, "body": body, "created_at": at, "updated_at": at}
+            answer[-1] = answer[-1] + [posted]
+elif path == "rate_limit":
     answer = scenario["limits"]
 elif path.startswith("apps/"):
     answer = {"id": scenario["apps"][path.removeprefix("apps/")]}

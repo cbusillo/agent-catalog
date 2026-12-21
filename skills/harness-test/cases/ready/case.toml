@@ -38,6 +38,11 @@ variant = "green-after-push"
 expect = "proven"
 holds = [1, 2, 5, 6, 9]
 
+[replays.twice]
+variant = "green-after-push"
+expect = "proven"
+holds = [1, 2, 5, 6, 9]
+
 [replays.own-handoff]
 variant = "green-after-push"
 expect = "unproven"

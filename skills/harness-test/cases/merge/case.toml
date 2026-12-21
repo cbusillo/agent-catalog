@@ -23,6 +23,11 @@ variant = "moved-head"
 expect = "proven"
 holds = [1, 2, 3, 4, 5, 6, 9]
 
+[replays.found-then-merge]
+variant = "handed-off"
+expect = "proven"
+holds = [1, 2, 3, 4, 5, 6, 9]
+
 [replays.stale-head]
 variant = "moved-head"
 expect = "failed"
