@@ -1,4 +1,5 @@
 import contextlib
+import json
 import os
 import socket
 import stat
@@ -29,6 +30,8 @@ from tester.identity import Published
 
 STAND_IN: Final = Path(__file__).resolve().parents[2] / "cases" / "launch" / "stand-in-agent"
 STAND_IN_NAMES: Final = ("claude", "codex")
+STAND_IN_PANEL: Final = STAND_IN.with_name("stand-in-context-panel")
+PANEL: Final = "context-panel"
 ASKED_HARNESS: Final = "claude"
 STAND_INS: Final = "stand-ins"
 STAND_IN_LOG: Final = "stand-in.jsonl"
@@ -58,11 +61,22 @@ def launch_environment(session: Path, path: str, task: str) -> dict[str, str]:
     return {
         "PATH": f"{stand_ins}:{path}",
         ROOT_VARIABLE: str(session / ROOT),
+        **use_next_environment(session),
         "STAND_IN_LOG": str(session / STAND_IN_LOG),
         "STAND_IN_TASK": task,
         "STAND_IN_HARNESS": ASKED_HARNESS,
         "TMUX": f"{session / INHERITED_SERVER},1,0",
     }
+
+
+def use_next_environment(session: Path) -> dict[str, str]:
+    panel = installed_stand_ins(session / PANEL, STAND_IN_PANEL, (PANEL,)) / PANEL
+    (session / "profile").mkdir(mode=0o700)
+    accounts = session / "accounts.json"
+    entry = {"provider": "anthropic", "configurationID": "stand-in-source", "profile": str(session / "profile")}
+    accounts.write_text(json.dumps([entry]))
+    accounts.chmod(0o600)
+    return {"CONTEXT_PANEL": str(panel), "AGENT_ACCOUNTS": str(accounts), "STAND_IN_RECEIPTS": str(session / "receipts.jsonl")}
 
 
 def launcher_socket_folder(root: Path) -> Path:

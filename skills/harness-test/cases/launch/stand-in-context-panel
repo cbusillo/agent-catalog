@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import sys
+from datetime import UTC, datetime, timedelta
+
+ACCOUNT = {"id": "anthropic-5a17d1", "provider": "anthropic", "configurationID": "stand-in-source", "label": "stand-in"}
+RECEIPT_FIELDS = {"schemaVersion", "provider", "accountID", "launchedAt"}
+LAUNCHER = re.compile(r"[a-z0-9]{1,32}")
+LOOKBACK = timedelta(days=1)
+
+
+def snapshot() -> dict[str, object]:
+    return {
+        "schemaVersion": 1,
+        "savedAt": datetime.now(UTC).isoformat(),
+        "accounts": [ACCOUNT],
+        "answers": {"useNext": [{"provider": ACCOUNT["provider"], "accountID": ACCOUNT["id"]}]},
+    }
+
+
+def launched_at(value: object) -> datetime | None:
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def is_usable_receipt(receipt: object) -> bool:
+    if not isinstance(receipt, dict) or set(receipt) != RECEIPT_FIELDS:
+        return False
+    provider, account, moment = receipt["provider"], receipt["accountID"], launched_at(receipt["launchedAt"])
+    now = datetime.now(UTC)
+    return (
+        receipt["schemaVersion"] == 1
+        and provider in {"anthropic", "openai"}
+        and isinstance(account, str)
+        and re.fullmatch(f"{provider}-[0-9a-f]{{1,64}}", account) is not None
+        and moment is not None
+        and now - LOOKBACK <= moment <= now + timedelta(seconds=60)
+    )
+
+
+def is_record_launch(arguments: list[str]) -> bool:
+    return len(arguments) == 3 and arguments[:2] == ["--record-launch", "--launcher"] and bool(LAUNCHER.fullmatch(arguments[2]))
+
+
+def main() -> int:
+    arguments = sys.argv[1:]
+    if arguments == ["--account-snapshot"]:
+        print(json.dumps(snapshot()))
+        return 0
+    if is_record_launch(arguments):
+        try:
+            receipt = json.loads(sys.stdin.read())
+        except ValueError:
+            receipt = None
+        if not is_usable_receipt(receipt):
+            print("Invalid launch receipt; see the launch receipt contract.", file=sys.stderr)
+            return 64
+        with open(os.environ["STAND_IN_RECEIPTS"], "a") as handle:
+            handle.write(json.dumps({"launcher": arguments[2], "receipt": receipt}) + "\n")
+        return 0
+    print("this stand-in for Context Panel answers only --account-snapshot and --record-launch --launcher TOKEN", file=sys.stderr)
+    return 64
+
+
+sys.exit(main())
