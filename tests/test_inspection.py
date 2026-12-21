@@ -3688,14 +3688,14 @@ def test_a_named_file_in_a_uv_workspace_member_with_its_own_pyproject_is_analyse
 
 
 def test_only_the_outermost_of_nested_attached_roots_has_a_twin_since_a_project_path_matches_from_there(tmp_path: Path) -> None:
-    outer, inner = tmp_path / "odoo", tmp_path / "odoo" / "addons"
-    for root in (outer, inner):
+    outer, inner, separate = tmp_path / "odoo", tmp_path / "odoo" / "addons", tmp_path / "enterprise"
+    for root in (outer, inner, separate):
         root.mkdir(parents=True, exist_ok=True)
         (root / "README.md").write_text("twin\n")
 
-    twins = inspection.attached_twins(inspection.Prepared((inner, outer)), ["README.md"])
+    twins = inspection.attached_twins(inspection.Prepared((separate, outer, inner)), ["README.md"])
 
-    assert twins == {"README.md": frozenset({(outer / "README.md").resolve()})}
+    assert twins == {"README.md": frozenset({(outer / "README.md").resolve(), (separate / "README.md").resolve()})}
 
 
 def test_a_selected_file_gone_before_the_launch_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
