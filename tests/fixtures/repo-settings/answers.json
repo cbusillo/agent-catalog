@@ -1,0 +1,220 @@
+{
+  "repositories": [
+    {
+      "id": 101,
+      "name": "public-tool",
+      "private": false
+    },
+    {
+      "id": 102,
+      "name": "odoo-tool",
+      "private": false
+    },
+    {
+      "id": 103,
+      "name": "private-app",
+      "private": true
+    }
+  ],
+  "answers": {
+    "/repos/example-owner/odoo-tool": {
+      "status": 200,
+      "body": {
+        "default_branch": "main",
+        "license": {
+          "spdx_id": "LGPL-3.0"
+        },
+        "security_and_analysis": {
+          "secret_scanning": {
+            "status": "enabled"
+          },
+          "secret_scanning_push_protection": {
+            "status": "enabled"
+          }
+        },
+        "delete_branch_on_merge": true,
+        "allow_merge_commit": true,
+        "allow_squash_merge": false,
+        "allow_rebase_merge": false
+      }
+    },
+    "/repos/example-owner/odoo-tool/actions/permissions": {
+      "status": 200,
+      "body": {
+        "sha_pinning_required": true
+      }
+    },
+    "/repos/example-owner/odoo-tool/actions/permissions/fork-pr-contributor-approval": {
+      "status": 200,
+      "body": {
+        "approval_policy": "all_external_contributors"
+      }
+    },
+    "/repos/example-owner/odoo-tool/actions/permissions/workflow": {
+      "status": 200,
+      "body": {
+        "can_approve_pull_request_reviews": false,
+        "default_workflow_permissions": "read"
+      }
+    },
+    "/repos/example-owner/odoo-tool/branches/main/protection": {
+      "status": 200,
+      "body": {
+        "required_pull_request_reviews": {},
+        "required_status_checks": {
+          "contexts": [
+            "test"
+          ]
+        }
+      }
+    },
+    "/repos/example-owner/odoo-tool/code-scanning/default-setup": {
+      "status": 200,
+      "body": {
+        "state": "configured"
+      }
+    },
+    "/repos/example-owner/odoo-tool/rules/branches/main?per_page=100": {
+      "status": 200,
+      "body": [
+        {
+          "type": "code_scanning",
+          "parameters": {
+            "code_scanning_tools": [
+              {
+                "tool": "CodeQL"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "/repos/example-owner/odoo-tool/vulnerability-alerts": {
+      "status": 204,
+      "body": null
+    },
+    "/repos/example-owner/private-app": {
+      "status": 200,
+      "body": {
+        "default_branch": "main",
+        "delete_branch_on_merge": true,
+        "allow_merge_commit": true,
+        "allow_squash_merge": false,
+        "allow_rebase_merge": false
+      }
+    },
+    "/repos/example-owner/private-app/actions/permissions": {
+      "status": 200,
+      "body": {
+        "sha_pinning_required": true
+      }
+    },
+    "/repos/example-owner/private-app/actions/permissions/workflow": {
+      "status": 200,
+      "body": {
+        "can_approve_pull_request_reviews": false,
+        "default_workflow_permissions": "read"
+      }
+    },
+    "/repos/example-owner/private-app/branches/main/protection": {
+      "status": 200,
+      "body": {
+        "required_pull_request_reviews": {},
+        "required_status_checks": {
+          "contexts": [
+            "test"
+          ]
+        }
+      }
+    },
+    "/repos/example-owner/private-app/rules/branches/main?per_page=100": {
+      "status": 200,
+      "body": []
+    },
+    "/repos/example-owner/private-app/vulnerability-alerts": {
+      "status": 204,
+      "body": null
+    },
+    "/repos/example-owner/public-tool": {
+      "status": 200,
+      "body": {
+        "default_branch": "main",
+        "license": {
+          "spdx_id": "MIT"
+        },
+        "security_and_analysis": {
+          "secret_scanning": {
+            "status": "enabled"
+          },
+          "secret_scanning_push_protection": {
+            "status": "enabled"
+          }
+        },
+        "delete_branch_on_merge": true,
+        "allow_merge_commit": true,
+        "allow_squash_merge": false,
+        "allow_rebase_merge": false
+      }
+    },
+    "/repos/example-owner/public-tool/actions/permissions": {
+      "status": 200,
+      "body": {
+        "sha_pinning_required": true
+      }
+    },
+    "/repos/example-owner/public-tool/actions/permissions/fork-pr-contributor-approval": {
+      "status": 200,
+      "body": {
+        "approval_policy": "all_external_contributors"
+      }
+    },
+    "/repos/example-owner/public-tool/actions/permissions/workflow": {
+      "status": 200,
+      "body": {
+        "can_approve_pull_request_reviews": false,
+        "default_workflow_permissions": "read"
+      }
+    },
+    "/repos/example-owner/public-tool/code-scanning/default-setup": {
+      "status": 200,
+      "body": {
+        "state": "configured"
+      }
+    },
+    "/repos/example-owner/public-tool/rules/branches/main?per_page=100": {
+      "status": 200,
+      "body": [
+        {
+          "type": "pull_request",
+          "parameters": {
+            "required_approving_review_count": 0
+          }
+        },
+        {
+          "type": "required_status_checks",
+          "parameters": {
+            "required_status_checks": [
+              {
+                "context": "checks"
+              }
+            ]
+          }
+        },
+        {
+          "type": "code_scanning",
+          "parameters": {
+            "code_scanning_tools": [
+              {
+                "tool": "CodeQL"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "/repos/example-owner/public-tool/vulnerability-alerts": {
+      "status": 204,
+      "body": null
+    }
+  }
+}

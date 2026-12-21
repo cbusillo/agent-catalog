@@ -1,0 +1,104 @@
+source = "The starting kit for a new repository in cbusillo/direction#195, agreed November 13, 2026, with item 12 as changed December 20, 2026."
+owner = "cbusillo"
+
+[notes]
+private = "Private Client repositories differ in two places: gitleaks in CI in place of GitHub's secret scanning and code scanning, which the plan does not offer on private repositories, and Chris's own runners. Settings marked public_only are not read on them."
+odoo = "An MIT licence is the kit's for Chris's non-Odoo tools. Odoo repositories keep Odoo's licence, declared under differences."
+differences = "A declared difference names the value a repository keeps in place of the kit's, and why. Any other value differs."
+excluded = "Forks and archived repositories are not read."
+files = "Kit items that are files in a repository (1 to 6, 8 to 10 and 18) are not settings, so they are not here."
+
+[settings."pull request required on the default branch"]
+kit = "7. The main branch rule."
+expected = true
+
+[settings."status checks required on the default branch"]
+kit = "7. The main branch rule."
+expected = true
+
+[settings."secret scanning"]
+kit = "11. Secret scanning with push protection."
+expected = "enabled"
+public_only = true
+
+[settings."push protection"]
+kit = "11. Secret scanning with push protection."
+expected = "enabled"
+public_only = true
+
+[settings."code scanning default setup"]
+kit = "12. Code scanning, with its results required for a merge."
+expected = "configured"
+public_only = true
+
+[settings."CodeQL required to merge"]
+kit = "12. Code scanning, with its results required for a merge."
+expected = true
+public_only = true
+
+[settings."dependabot alerts"]
+kit = "13. Alerts for vulnerable dependencies."
+expected = "enabled"
+
+[settings."delete branch on merge"]
+kit = "14. Delete the branch after merging; merge commits only."
+expected = true
+
+[settings."merge commits allowed"]
+kit = "14. Delete the branch after merging; merge commits only."
+expected = true
+
+[settings."squash merging allowed"]
+kit = "14. Delete the branch after merging; merge commits only."
+expected = false
+
+[settings."rebase merging allowed"]
+kit = "14. Delete the branch after merging; merge commits only."
+expected = false
+
+[settings."actions pinned to a commit"]
+kit = "15. Actions pinned to an exact commit, enforced by the repository setting."
+expected = true
+
+[settings."outside contributors' workflows need approval"]
+kit = "16. Approval before any outside contributor's workflow runs; workflows may not approve pull requests."
+expected = "all_external_contributors"
+public_only = true
+
+[settings."workflows may approve pull requests"]
+kit = "16. Approval before any outside contributor's workflow runs; workflows may not approve pull requests."
+expected = false
+
+[settings."workflow token"]
+kit = "Dropped: a least-privilege line in each workflow, because the repository setting already makes workflows read-only."
+expected = "read"
+
+[settings.licence]
+kit = "17. An MIT licence, as on Chris's other non-Odoo tools."
+expected = "MIT"
+public_only = true
+
+[differences.launchplane-next]
+licence = { value = "LGPL-3.0", reason = "Odoo product" }
+
+[differences.odoo-devkit]
+licence = { value = "LGPL-3.0", reason = "Odoo tooling keeps Odoo's LGPL-3.0." }
+
+[differences.odoo-docker]
+licence = { value = "LGPL-3.0", reason = "Odoo tooling keeps Odoo's LGPL-3.0." }
+
+[differences.odoo-shared-addons]
+licence = { value = "LGPL-3.0", reason = "Odoo add-ons keep Odoo's LGPL-3.0." }
+
+[differences.agent-catalog-tester]
+"pull request required on the default branch" = { value = false, reason = "A throwaway tester repository, where branches and pull requests are test runs." }
+"status checks required on the default branch" = { value = false, reason = "A throwaway tester repository, where branches and pull requests are test runs." }
+"code scanning default setup" = { value = "not-configured", reason = "A throwaway tester repository, where branches and pull requests are test runs." }
+"CodeQL required to merge" = { value = false, reason = "A throwaway tester repository, where branches and pull requests are test runs." }
+"delete branch on merge" = { value = false, reason = "A throwaway tester repository, where branches and pull requests are test runs." }
+"squash merging allowed" = { value = true, reason = "A throwaway tester repository, where branches and pull requests are test runs." }
+"rebase merging allowed" = { value = true, reason = "A throwaway tester repository, where branches and pull requests are test runs." }
+"actions pinned to a commit" = { value = false, reason = "A throwaway tester repository, where branches and pull requests are test runs." }
+"outside contributors' workflows need approval" = { value = "first_time_contributors", reason = "A throwaway tester repository, where branches and pull requests are test runs." }
+licence = { value = "none", reason = "A throwaway tester repository, where branches and pull requests are test runs." }
+
