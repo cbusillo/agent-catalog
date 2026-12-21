@@ -20,7 +20,6 @@ dev = [
     "githubkit-schemas==26.12.12",
     "githubkit[auth-app]==0.18.0",
     "graphql-core==3.3.2",
-    "hishel[async,httpx2]==1.4.0",
     "httpx2==2.18.1",
     "openai-codex==0.177.4",
     "polyfactory",

@@ -2,6 +2,10 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["github>cbusillo/.github//renovate/default"],
   "lockFileMaintenance": { "enabled": true },
+  "pep723": {
+    "description": "The tester's script lists its own dependencies but has no .py name, so Renovate does not find it by itself.",
+    "managerFilePatterns": ["skills/harness-test/scripts/prove"]
+  },
   "packageRules": [
     {
       "description": "A PyCharm build gets its own pull request, so one that fails its proofs does not hold back the grouped updates.",

@@ -2,11 +2,10 @@
 # /// script
 # requires-python = ">=3.15"
 # dependencies = [
-#     "githubkit[auth-app]==0.17.1",
-#     "githubkit-schemas==26.12.1",
-#     "hishel[async,httpx2]==1.4.0",
-#     "httpx2==2.18.0",
-#     "openai-codex==0.174.0",
+#     "githubkit[auth-app]==0.18.0",
+#     "githubkit-schemas==26.12.12",
+#     "httpx2==2.18.1",
+#     "openai-codex==0.177.4",
 #     "psutil==7.2.2",
 #     "python-dotenv==1.2.4",
 #     "tree-sitter==0.27.0",
