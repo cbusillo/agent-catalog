@@ -24,6 +24,7 @@ printf '%s' "${TMUX-unset}" > "$AGENT_SAW"
 printf '%s %s %s %s %s' "${ANTHROPIC_API_KEY-unset}" "${ANTHROPIC_AUTH_TOKEN-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" \
   "${OPENAI_API_KEY-unset}" "${CODEX_API_KEY-unset}" > "$AGENT_SAW.credentials"
 printf '%s %s' "${CLAUDE_CONFIG_DIR-unset}" "${CODEX_HOME-unset}" > "$AGENT_SAW.profile"
+printf '%s' "${DISCORD_BLUE_SESSION_KIND-unset}" > "$AGENT_SAW.kind"
 printf '%s\n' "$@" > "$AGENT_SAW.arguments"
 cat > "$AGENT_SAW.brief"
 while [ ! -e "$AGENT_MAY_END" ]; do sleep 0.05; done
@@ -213,6 +214,17 @@ def test_a_launched_claude_session_adds_no_co_author_trailer_or_pull_request_cre
     given = arguments.read_text().splitlines()
     settings = json.loads(given[given.index("--settings") + 1])
     assert settings["attribution"] == {"commit": "", "pr": ""}
+
+
+@needs_tmux
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_launched_session_is_marked_as_one_with_nobody_at_its_terminal_so_an_approval_cannot_hold_it_forever(
+    seat: Seat, harness: str
+) -> None:
+    seat.stand_in(harness, AGENT)
+    seat.launch("start", "demo", "--brief", "brief.md", "--harness", harness, DISCORD_BLUE_SESSION_KIND="director")
+
+    assert seat.saw(".kind") == "spawned"
 
 
 @needs_tmux
