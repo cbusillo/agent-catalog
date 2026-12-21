@@ -31,7 +31,8 @@ It exits 0 when every repository matches, 1 when any differs or cannot be read, 
 - The repositories: the owner's public ones, and the token's own view: the App installation's repositories for an installation token, or the owner's own for a person's token. A private repository the token cannot see is not listed at all.
 - The main branch rule: a pull request and at least one status check required on the default branch, by a ruleset or by classic branch protection. Either one proves it, even when the other cannot be read. It is `cannot read` only when neither proves it and one of the two reads failed. It reads every page of the default branch's rules.
 - Code scanning: default setup `configured`, and a ruleset on the default branch that requires CodeQL's results, alone or with other tools.
-- `security_and_analysis` for secret scanning and push protection, the merge settings, delete-branch-on-merge, Dependabot alerts, the Actions permissions and the licence GitHub detects.
+- `security_and_analysis` for secret scanning and push protection, Dependabot alerts, the Actions permissions and the licence GitHub detects.
+- The merge settings and delete-branch-on-merge, in one GraphQL query per repository. `GET /repos/OWNER/REPO` leaves them out for a token that may only read them. GitHubKit raises on any GraphQL error, partial data included, so each of the four is `cannot read`. The check sends only queries, never a mutation.
 
 ## Where the result shows
 

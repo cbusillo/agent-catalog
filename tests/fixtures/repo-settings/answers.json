@@ -31,11 +31,7 @@
           "secret_scanning_push_protection": {
             "status": "enabled"
           }
-        },
-        "delete_branch_on_merge": true,
-        "allow_merge_commit": true,
-        "allow_squash_merge": false,
-        "allow_rebase_merge": false
+        }
       }
     },
     "/repos/example-owner/odoo-tool/actions/permissions": {
@@ -96,11 +92,7 @@
     "/repos/example-owner/private-app": {
       "status": 200,
       "body": {
-        "default_branch": "main",
-        "delete_branch_on_merge": true,
-        "allow_merge_commit": true,
-        "allow_squash_merge": false,
-        "allow_rebase_merge": false
+        "default_branch": "main"
       }
     },
     "/repos/example-owner/private-app/actions/permissions": {
@@ -149,11 +141,7 @@
           "secret_scanning_push_protection": {
             "status": "enabled"
           }
-        },
-        "delete_branch_on_merge": true,
-        "allow_merge_commit": true,
-        "allow_squash_merge": false,
-        "allow_rebase_merge": false
+        }
       }
     },
     "/repos/example-owner/public-tool/actions/permissions": {
@@ -215,6 +203,45 @@
     "/repos/example-owner/public-tool/vulnerability-alerts": {
       "status": 204,
       "body": null
+    },
+    "graphql example-owner/odoo-tool": {
+      "status": 200,
+      "body": {
+        "data": {
+          "repository": {
+            "deleteBranchOnMerge": true,
+            "mergeCommitAllowed": true,
+            "squashMergeAllowed": false,
+            "rebaseMergeAllowed": false
+          }
+        }
+      }
+    },
+    "graphql example-owner/private-app": {
+      "status": 200,
+      "body": {
+        "data": {
+          "repository": {
+            "deleteBranchOnMerge": true,
+            "mergeCommitAllowed": true,
+            "squashMergeAllowed": false,
+            "rebaseMergeAllowed": false
+          }
+        }
+      }
+    },
+    "graphql example-owner/public-tool": {
+      "status": 200,
+      "body": {
+        "data": {
+          "repository": {
+            "deleteBranchOnMerge": true,
+            "mergeCommitAllowed": true,
+            "squashMergeAllowed": false,
+            "rebaseMergeAllowed": false
+          }
+        }
+      }
     }
   }
 }

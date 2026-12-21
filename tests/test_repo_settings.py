@@ -8,6 +8,7 @@ from typing import Any
 import httpx2 as httpx
 import pytest
 from githubkit_schemas.latest import models  # pyright: ignore[reportMissingTypeStubs] a namespace package, as in the tester's client
+from graphql import OperationDefinitionNode, OperationType, parse
 from polyfactory.factories.pydantic_factory import ModelFactory
 
 CHECK = Path(__file__).resolve().parents[1] / "checks" / "repo-settings.py"
@@ -24,6 +25,8 @@ OFF_KIT = 1
 FAILED = 2
 A_MINUTE = 60
 ODOO_LICENCE = {"value": "LGPL-3.0", "reason": "Odoo product"}
+GRAPHQL = "graphql"
+NOT_FOUND_BY_GRAPHQL = {"type": "NOT_FOUND", "message": f"Could not resolve to a Repository with the name '{OWNER}/private-app'."}
 
 Answers = dict[str, dict[str, Any]]
 
@@ -62,9 +65,19 @@ class GitHubOnRecord:
         self.answers = answers
         self.asked: list[tuple[str, str]] = []
         self.unrecorded: list[str] = []
+        self.documents: list[str] = []
+
+    def key_for(self, request: httpx.Request) -> str:
+        path = request.url.raw_path.decode()
+        if (request.method, path) != ("POST", "/graphql"):
+            return path
+        sent = json.loads(request.content)
+        self.documents.append(sent["query"])
+        variables = sent.get("variables", {})
+        return graphql_key(f"{variables.get('owner')}/{variables.get('name')}")
 
     def answer(self, request: httpx.Request) -> httpx.Response:
-        key = request.url.raw_path.decode()
+        key = self.key_for(request)
         self.asked.append((request.method, key))
         if key not in self.answers:
             self.unrecorded.append(key)
@@ -80,6 +93,24 @@ class GitHubOnRecord:
 
     def times_asked(self, path: str) -> int:
         return self.asked.count(("GET", path))
+
+    def times_queried(self, repository: str) -> int:
+        return self.asked.count(("POST", graphql_key(f"{OWNER}/{repository}")))
+
+
+def graphql_key(full_name: str) -> str:
+    return f"{GRAPHQL} {full_name}"
+
+
+def merge_settings_of(answers: Answers, repository: str) -> dict[str, Any]:
+    return answers[graphql_key(f"{OWNER}/{repository}")]["body"]["data"]["repository"]
+
+
+def is_only_queries(document: str) -> bool:
+    return all(
+        isinstance(definition, OperationDefinitionNode) and definition.operation == OperationType.QUERY
+        for definition in parse(document).definitions
+    )
 
 
 def checked_in_kit() -> dict[str, Any]:
@@ -446,7 +477,108 @@ def test_the_checked_in_kit_names_only_settings_the_check_can_read() -> None:
 def test_the_check_sends_github_nothing_but_reads(checker: Checker) -> None:
     checker.run()
     assert checker.github.asked
-    assert {method for method, _ in checker.github.asked} == {"GET"}
+    sent = {(method, path.startswith(f"{GRAPHQL} ")) for method, path in checker.github.asked}
+    assert sent == {("GET", False), ("POST", True)}
+    assert checker.github.documents
+    assert all(is_only_queries(document) for document in checker.github.documents)
+
+
+def test_a_graphql_mutation_beside_a_query_is_not_taken_for_a_read() -> None:
+    document = "query Read { viewer { login } } mutation Write { deleteRepository(input: {repositoryId: 1}) { clientMutationId } }"
+    assert not is_only_queries(document)
+
+
+def test_merge_settings_github_leaves_out_of_the_rest_answer_are_read_through_graphql(answers: Answers, checker: Checker) -> None:
+    assert "allow_squash_merge" not in answers[repository_path("public-tool")]["body"]
+    checker.assert_on_kit()
+    merge_settings_of(answers, "public-tool")["squashMergeAllowed"] = True
+    status, report = checker.run()
+    assert status == OFF_KIT
+    assert block_of(report, "public-tool").splitlines() == [
+        f"differs: {OWNER}/public-tool",
+        "  squash merging allowed: true, the kit wants false",
+    ]
+
+
+def test_each_repository_merge_settings_are_queried_once_for_all_four(checker: Checker) -> None:
+    checker.assert_on_kit()
+    assert [checker.github.times_queried(name) for name in ("public-tool", "odoo-tool", "private-app")] == [1, 1, 1]
+
+
+MERGE_SETTING_NAMES = ("delete branch on merge", "merge commits allowed", "squash merging allowed", "rebase merging allowed")
+
+
+@pytest.mark.parametrize(
+    ("answer", "problem"),
+    [
+        (
+            {"status": 200, "body": {"data": {"repository": None}, "errors": [NOT_FOUND_BY_GRAPHQL]}},
+            f"GitHub answered 200 to POST /graphql: {NOT_FOUND_BY_GRAPHQL['message']}",
+        ),
+        (
+            {
+                "status": 200,
+                "body": {
+                    "data": {"repository": {"deleteBranchOnMerge": True, "mergeCommitAllowed": True}},
+                    "errors": [{"message": "Resource not accessible by integration", "path": ["repository", "squashMergeAllowed"]}],
+                },
+            },
+            "GitHub answered 200 to POST /graphql: Resource not accessible by integration",
+        ),
+        (
+            {"status": 200, "body": {"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}},
+            "GitHub answered 200 to POST /graphql: API rate limit exceeded",
+        ),
+        ({"status": 502, "body": {"message": "Bad Gateway"}}, "GitHub answered 502 to POST /graphql: Bad Gateway"),
+        ({"status": 200, "body": {}}, f"GitHub's answer to POST /graphql for {OWNER}/private-app is not a GraphQL answer"),
+    ],
+    ids=["refused", "partial data with errors", "rate limit", "server error", "not a graphql answer"],
+)
+def test_a_refused_failed_or_partial_graphql_answer_is_cannot_read_for_all_four_and_not_retried(
+    answer: dict[str, Any], problem: str, answers: Answers, checker: Checker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse_to_wait(seconds: float) -> None:
+        pytest.fail(f"the check waited {seconds} seconds to retry a GraphQL read")
+
+    monkeypatch.setattr("time.sleep", refuse_to_wait)
+    answers[graphql_key(f"{OWNER}/private-app")] = answer
+    status, report = checker.run()
+    assert status == OFF_KIT
+    block = block_of(report, "private-app").splitlines()
+    assert block[0] == f"cannot read: {OWNER}/private-app"
+    assert [f"  {name}: cannot read, {problem}" for name in MERGE_SETTING_NAMES] == block[1:]
+    assert checker.github.times_queried("private-app") == 1
+
+
+@pytest.mark.parametrize("left", [None, "absent"], ids=["null", "left out"])
+def test_a_merge_setting_graphql_leaves_null_or_out_is_cannot_read(left: str | None, answers: Answers, checker: Checker) -> None:
+    settings = merge_settings_of(answers, "public-tool")
+    if left is None:
+        settings["rebaseMergeAllowed"] = None
+    else:
+        del settings["rebaseMergeAllowed"]
+    status, report = checker.run()
+    assert status == OFF_KIT
+    missing = f"GitHub's answer to POST /graphql gives this token no rebaseMergeAllowed for {OWNER}/public-tool"
+    assert block_of(report, "public-tool").splitlines() == [
+        f"cannot read: {OWNER}/public-tool",
+        f"  rebase merging allowed: cannot read, {missing}",
+    ]
+
+
+def test_a_graphql_error_naming_a_private_repository_reaches_neither_output_nor_log(
+    answers: Answers, checker: Checker, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    answers[graphql_key(f"{OWNER}/private-app")] = {
+        "status": 200,
+        "body": {"data": {"repository": None}, "errors": [NOT_FOUND_BY_GRAPHQL]},
+    }
+    status, report = checker.run(names_private=False)
+    assert status == OFF_KIT
+    assert "1 private repositories, not named here: 0 match, 0 differs, 1 cannot read" in report.splitlines()
+    for shown in (report, checker.errors, caplog.text):
+        assert "private-app" not in shown
 
 
 def test_an_app_installation_token_also_reads_the_private_repositories_installed_on(answers: Answers, checker: Checker) -> None:
