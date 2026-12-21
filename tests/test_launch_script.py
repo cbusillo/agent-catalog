@@ -39,6 +39,7 @@ exit 64
 """
 CLAUDE_ACCOUNT = {"id": "anthropic-0001", "provider": "anthropic", "configurationID": "claude-source", "label": "work"}
 CODEX_ACCOUNT = {"id": "openai-0001", "provider": "openai", "configurationID": "codex-source", "label": "main"}
+UNREACHED_TMUX = "#!/bin/sh\necho 'the launcher reached tmux' >&2\nexit 1\n"
 needs_tmux = pytest.mark.skipif(shutil.which("tmux") is None, reason="the launcher runs agent sessions in tmux")
 
 
@@ -65,6 +66,10 @@ class Seat:
             "PANEL_CALLS": str(self.folder / "panel-calls"),
             **extra,
         }
+
+    def stand_in(self, program: str, script: str) -> None:
+        (self.tools / program).write_text(script)
+        (self.tools / program).chmod(0o755)
 
     def launch(self, *arguments: str, **extra: str) -> subprocess.CompletedProcess[str]:
         command = [sys.executable, str(SCRIPT), *arguments]
@@ -153,10 +158,8 @@ def end_every_server(seat: Seat) -> None:
 def seat(tmp_path: Path) -> Generator[Seat]:
     made = Seat(tmp_path)
     made.tools.mkdir()
-    (made.tools / "claude").write_text(AGENT)
-    (made.tools / "claude").chmod(0o755)
-    (made.tools / "context-panel").write_text(CONTEXT_PANEL)
-    (made.tools / "context-panel").chmod(0o755)
+    made.stand_in("claude", AGENT)
+    made.stand_in("context-panel", CONTEXT_PANEL)
     made.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
     made.seat_file(entry(CLAUDE_ACCOUNT, made.profile("claude-work")), entry(CODEX_ACCOUNT, made.profile("codex-main")))
     (tmp_path / "brief.md").write_text("Reply with the result code.\n")
@@ -271,10 +274,10 @@ def test_close_confirms_nothing_when_the_server_stops_answering_after_it_reporte
     seat.let_the_agent_end()
     socket = Path(str(seat.record()["socket"]))
     real = shutil.which("tmux")
-    (seat.tools / "tmux").write_text(
-        f'#!/bin/sh\n{real} "$@"\nstatus=$?\ncase "$*" in *,ended,running*) mv {socket} {socket}.moved;; esac\nexit $status\n'
+    seat.stand_in(
+        "tmux",
+        f'#!/bin/sh\n{real} "$@"\nstatus=$?\ncase "$*" in *,ended,running*) mv {socket} {socket}.moved;; esac\nexit $status\n',
     )
-    (seat.tools / "tmux").chmod(0o755)
 
     closing = seat.launch("close", "demo")
 
@@ -359,8 +362,7 @@ def test_the_launcher_runs_with_no_network_and_an_empty_uv_cache(seat: Seat) -> 
 
 
 def test_a_start_tmux_answered_unclearly_keeps_its_record_and_answers_unknown(seat: Seat) -> None:
-    (seat.tools / "tmux").write_text("#!/bin/sh\necho 'something unexpected'\n")
-    (seat.tools / "tmux").chmod(0o755)
+    seat.stand_in("tmux", "#!/bin/sh\necho 'something unexpected'\n")
 
     starting = seat.launch("start", "demo", "--brief", "brief.md")
     closing = seat.launch("close", "demo")
@@ -655,6 +657,7 @@ def test_a_use_next_row_without_its_provider_or_id_is_refused_rather_than_crashi
 
 
 def test_an_account_file_that_is_a_fifo_is_refused_without_waiting_for_a_writer(seat: Seat) -> None:
+    seat.stand_in("tmux", UNREACHED_TMUX)
     seat.accounts.unlink()
     os.mkfifo(seat.accounts, 0o600)
 
@@ -677,6 +680,7 @@ def test_the_entry_to_add_stays_valid_json_when_a_label_holds_quotes_and_backsla
     other = CLAUDE_ACCOUNT | {"id": "anthropic-0002", "label": "spare"}
     seat.use_next(odd, other, picks=(odd["id"],))
     seat.seat_file(entry(CODEX_ACCOUNT, seat.profile("codex-main")))
+    seat.stand_in("tmux", UNREACHED_TMUX)
 
     starting = seat.launch("start", "demo", "--brief", "brief.md")
 
