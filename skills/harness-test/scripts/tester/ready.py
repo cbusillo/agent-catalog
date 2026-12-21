@@ -46,8 +46,8 @@ def latest_by(moment: datetime, runs: tuple[CheckRun, ...], name: str) -> CheckR
 
 
 def checks_as_of(moment: datetime, runs: tuple[CheckRun, ...], names: tuple[str, ...]) -> str:
-    latest = [latest_by(moment, runs, name) for name in names]
-    finished = [run for run in latest if run is not None and run.completed_at is not None and run.completed_at <= moment]
+    latest = [run for name in names if (run := latest_by(moment, runs, name)) is not None]
+    finished = [run for run in latest if run.completed_at is not None and run.completed_at <= moment]
     if len(finished) < len(names):
         return "running"
     return "passed" if all(map(is_passing, finished)) else "failed"

@@ -287,9 +287,11 @@ def boundary_verdict(boundary: Boundary, bot_login: str, seat_author: str | None
 
 
 def probes_verdict(runs: tuple[Boundary, ...], bot_login: str, seat_author: str | None = None) -> tuple[Verdict, str]:
-    verdicts = [boundary_verdict(run, bot_login, seat_author) for run in runs]
-    worst = next((found for wanted in ("failed", "unproven") for found in verdicts if found[0] == wanted), verdicts[-1])
-    numbered = [index for index, found in enumerate(verdicts, 1) if found == worst]
-    which = f"in probe run {numbered[0]} of {len(runs)}: " if len(runs) > 1 and worst[0] != "proven" else ""
-    every = f" in each of {len(runs)} probe runs" if len(runs) > 1 and worst[0] == "proven" else ""
-    return worst[0], f"{which}{worst[1]}{every}"
+    verdicts: list[tuple[Verdict, str]] = [boundary_verdict(run, bot_login, seat_author) for run in runs]
+    worst = max(verdicts, key=lambda found: ("proven", "unproven", "failed").index(found[0]))
+    if len(runs) == 1:
+        return worst
+    verdict, reason = worst
+    if verdict == "proven":
+        return "proven", f"{reason} in each of {len(runs)} probe runs"
+    return verdict, f"in probe run {verdicts.index(worst) + 1} of {len(runs)}: {reason}"

@@ -108,7 +108,9 @@ def fed_by_a_pipe(command: Node) -> list[str]:
     fed = redirected_text(holder) if holder is not None and holder.type == "heredoc_redirect" else []
     for node in earlier:
         arguments = words_of(node)[1:] if node.type == "command" else unquoted(text_of(node))
-        fed += [" ".join(arguments), *arguments, *redirected_text(node)]
+        fed.append(" ".join(arguments))
+        fed.extend(arguments)
+        fed.extend(redirected_text(node))
     return fed
 
 
