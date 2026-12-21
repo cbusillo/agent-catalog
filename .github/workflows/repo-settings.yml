@@ -1,0 +1,36 @@
+name: Repository settings
+
+on:
+  schedule:
+    - cron: "23 9 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  kit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Mint the bot's token, which may only read repository settings
+        id: bot
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.REPO_SETTINGS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.REPO_SETTINGS_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-administration: read
+          permission-metadata: read
+      - name: Read every repository's settings against the kit, counting private ones without names; the run fails when one differs or cannot be read
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: |
+          status=0
+          uv run --no-project --no-config --python 3.15 --script checks/repo-settings.py > "$RUNNER_TEMP/kit.log" || status=$?
+          cat "$RUNNER_TEMP/kit.log"
+          { echo '```'; cat "$RUNNER_TEMP/kit.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
