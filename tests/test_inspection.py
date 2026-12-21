@@ -3239,13 +3239,14 @@ def test_a_preparation_whose_processes_cannot_be_listed_is_killed_without_claimi
 
 
 @pytest.mark.usefixtures("unconfined_sandbox")
-def test_a_preparation_that_times_out_is_stopped_with_its_children_and_leaves_no_git_root(
+def test_a_preparation_that_times_out_is_stopped_with_its_children_shows_its_last_output_and_leaves_no_git_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(inspection, "INSPECTOR_TIMEOUT_SECONDS", 2)
     pid_file = worker_file(tmp_path)
     run = run_in(tmp_path / "run")
-    repository, listed = repository_declaring(tmp_path, working_until_stopped(pid_file))
+    hanging = f"echo 'Docker could not resolve the addon sources'; {working_until_stopped(pid_file)}"
+    repository, listed = repository_declaring(tmp_path, hanging)
     wait = subprocess.Popen[bytes].wait
 
     def timed_once_the_worker_started(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
@@ -3255,7 +3256,9 @@ def test_a_preparation_that_times_out_is_stopped_with_its_children_and_leaves_no
 
     monkeypatch.setattr(subprocess.Popen, "wait", timed_once_the_worker_started)
 
-    with pytest.raises(InspectionUnknownError, match=r"did not finish within 2 seconds"):
+    with pytest.raises(
+        InspectionUnknownError, match=r"did not finish within 2 seconds.*\n.*Docker could not resolve the addon sources"
+    ):
         inspection.copy_project(repository, listed, run, [])
     assert worker_is_stopped(int(pid_file.read_text()))
     assert not (run.project / ".git").exists()

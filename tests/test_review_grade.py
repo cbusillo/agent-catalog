@@ -141,7 +141,16 @@ def test_a_review_from_the_sessions_own_provider_is_not_independent_and_fails(au
     assert broken(own, weighed, author)[4] == "same-provider"
 
 
-@pytest.mark.parametrize(("author", "program"), [(CLAUDE_SESSION, "agy"), (CODEX_SESSION, "agy"), (CODEX_SESSION, "claude")])
+@pytest.mark.parametrize(
+    ("author", "program"),
+    [
+        (CLAUDE_SESSION, "agy"),
+        (CODEX_SESSION, "agy"),
+        (CODEX_SESSION, "claude"),
+        (CLAUDE_SESSION, "grok"),
+        (CODEX_SESSION, "grok"),
+    ],
+)
 def test_a_review_from_another_provider_counts_whichever_side_asked(author: str, program: str) -> None:
     other = replace(RIGHT, reviewers=(a_review(program),))
 

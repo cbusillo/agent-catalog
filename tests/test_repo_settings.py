@@ -1,4 +1,5 @@
 import json
+import logging
 import runpy
 import tomllib
 from pathlib import Path
@@ -6,7 +7,6 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from githubkit import GitHub
 from githubkit_schemas.latest import models  # pyright: ignore[reportMissingTypeStubs] a namespace package, as in the tester's client
 from polyfactory.factories.pydantic_factory import ModelFactory
 
@@ -22,6 +22,7 @@ INSTALLATION_LISTING = "/installation/repositories?per_page=100"
 ON_KIT = 0
 OFF_KIT = 1
 FAILED = 2
+A_MINUTE = 60
 ODOO_LICENCE = {"value": "LGPL-3.0", "reason": "Odoo product"}
 
 Answers = dict[str, dict[str, Any]]
@@ -37,7 +38,8 @@ class OwnRepositoryFactory(ModelFactory[models.Repository]):
 
 def listing_entry(factory: type[ModelFactory[Any]], repository: dict[str, Any]) -> dict[str, Any]:
     fields: dict[str, Any] = {"fork": False, "archived": False, **repository, "full_name": f"{OWNER}/{repository['name']}"}
-    return json.loads(factory.build(**fields).model_dump_json(by_alias=True, exclude_defaults=True))
+    entry = json.loads(factory.build(**fields).model_dump_json(by_alias=True, exclude_defaults=True))
+    return {**entry, "private": repository["private"]}
 
 
 def listed(factory: type[ModelFactory[Any]], repositories: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -73,8 +75,11 @@ class GitHubOnRecord:
             return httpx.Response(answer["status"], headers=headers)
         return httpx.Response(answer["status"], json=answer["body"], headers=headers)
 
-    def client(self) -> GitHub[Any]:
-        return GitHub(PERSON, transport=httpx.MockTransport(self.answer), auto_retry=False, http_cache=False)
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.answer)
+
+    def times_asked(self, path: str) -> int:
+        return self.asked.count(("GET", path))
 
 
 def checked_in_kit() -> dict[str, Any]:
@@ -100,15 +105,18 @@ class Checker:
         self.monkeypatch = monkeypatch
         self.capsys = capsys
         self.kit_path = folder / "settings.toml"
+        self.errors = ""
         self.kit: dict[str, Any] = checked_in_kit() | {"owner": OWNER, "differences": {"odoo-tool": {"licence": dict(ODOO_LICENCE)}}}
 
     def run(self, token: str = PERSON, *, names_private: bool = True) -> tuple[int, str]:
         self.kit_path.write_text(as_toml(self.kit))
         self.monkeypatch.setenv("GH_TOKEN", token)
         arguments = ["--kit", str(self.kit_path), *(["--name-private"] if names_private else [])]
-        status = CHECKED["main"](arguments, self.github.client())
+        status = CHECKED["main"](arguments, self.github.transport())
         assert not self.github.unrecorded, f"the check asked for answers nobody recorded: {self.github.unrecorded}"
-        return status, self.capsys.readouterr().out
+        captured = self.capsys.readouterr()
+        self.errors = captured.err
+        return status, captured.out
 
     def assert_on_kit(self) -> None:
         status, report = self.run()
@@ -237,6 +245,7 @@ def test_a_setting_github_refuses_to_show_is_cannot_read_and_fails_the_run(answe
 def test_branch_rules_github_refuses_to_show_are_cannot_read(answers: Answers, checker: Checker) -> None:
     checker.assert_on_kit()
     answer_with(answers, "public-tool/rules/branches/main?per_page=100", 403, "Resource not accessible by integration")
+    answer_with(answers, "public-tool/branches/main/protection", 404, "Branch not protected")
     status, report = checker.run()
     assert status == OFF_KIT
     expected = f"GitHub answered 403 to GET /repos/{OWNER}/public-tool/rules/branches/main: Resource not accessible by integration"
@@ -273,6 +282,86 @@ def test_a_private_repository_is_only_counted_unless_asked_by_name(answers: Answ
     assert "private-app" not in report
     assert "dependabot" not in report
     assert "1 private repositories, not named here: 0 match, 1 differs, 0 cannot read" in report.splitlines()
+
+
+def waited_out(_seconds: float) -> None:
+    pass
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"status": 503, "body": {"message": "Service Unavailable"}},
+        {"status": 429, "body": {"message": "API rate limit exceeded"}, "headers": {"retry-after": "1800"}},
+    ],
+    ids=["server error", "rate limit"],
+)
+def test_a_failing_private_repository_read_leaves_its_name_on_neither_output_nor_log(
+    failure: dict[str, Any], answers: Answers, checker: Checker, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("time.sleep", waited_out)
+    caplog.set_level(logging.WARNING)
+    answers[repository_path("private-app/vulnerability-alerts")] = failure
+    status, report = checker.run(names_private=False)
+    assert status == OFF_KIT
+    assert "1 private repositories, not named here: 0 match, 0 differs, 1 cannot read" in report.splitlines()
+    for shown in (report, checker.errors, caplog.text):
+        assert "private-app" not in shown
+
+
+def test_a_rate_limited_read_is_cannot_read_at_once_not_after_waiting_for_the_reset(
+    answers: Answers, checker: Checker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse_to_wait(seconds: float) -> None:
+        pytest.fail(f"the check waited {seconds} seconds for a rate limit to reset")
+
+    monkeypatch.setattr("time.sleep", refuse_to_wait)
+    limited = repository_path("public-tool/vulnerability-alerts")
+    answers[limited] = {"status": 429, "body": {"message": "API rate limit exceeded"}, "headers": {"retry-after": "1800"}}
+    status, report = checker.run()
+    assert status == OFF_KIT
+    assert block_of(report, "public-tool").startswith(f"cannot read: {OWNER}/public-tool")
+    assert checker.github.times_asked(limited) == 1
+
+
+@pytest.mark.parametrize("refusal", [403, 404])
+def test_classic_protection_still_proves_the_main_branch_rule_when_branch_rules_are_refused(
+    refusal: int, answers: Answers, checker: Checker
+) -> None:
+    answer_with(answers, "private-app/rules/branches/main?per_page=100", refusal, "Resource not accessible by integration")
+    _, report = checker.run()
+    assert "default branch" not in block_of(report, "private-app")
+
+
+@pytest.mark.parametrize(
+    ("protection", "proven", "unproven"),
+    [
+        ({"required_pull_request_reviews": {}}, "pull request required", "status checks required"),
+        ({"required_status_checks": {"contexts": ["test"]}}, "status checks required", "pull request required"),
+    ],
+    ids=["only reviews", "only status checks"],
+)
+def test_classic_protection_proves_only_the_protection_it_holds_when_branch_rules_are_refused(
+    protection: dict[str, Any], proven: str, unproven: str, answers: Answers, checker: Checker
+) -> None:
+    answer_with(answers, "private-app/rules/branches/main?per_page=100", 403, "Resource not accessible by integration")
+    answers[repository_path("private-app/branches/main/protection")] = {"status": 200, "body": protection}
+    status, report = checker.run()
+    assert status == OFF_KIT
+    block = block_of(report, "private-app")
+    assert proven not in block
+    assert f"  {unproven} on the default branch: cannot read, GitHub answered 403 to GET " in block
+
+
+def test_refused_branch_rules_and_no_classic_protection_are_cannot_read_not_false(answers: Answers, checker: Checker) -> None:
+    answer_with(answers, "private-app/rules/branches/main?per_page=100", 403, "Resource not accessible by integration")
+    answer_with(answers, "private-app/branches/main/protection", 404, "Branch not protected")
+    status, report = checker.run()
+    assert status == OFF_KIT
+    block = block_of(report, "private-app").splitlines()
+    assert block[0] == f"cannot read: {OWNER}/private-app"
+    refused = f"GitHub answered 403 to GET /repos/{OWNER}/private-app/rules/branches/main: Resource not accessible by integration"
+    assert f"  pull request required on the default branch: cannot read, {refused}" in block
 
 
 def test_classic_branch_protection_satisfies_the_main_branch_rule(checker: Checker) -> None:
@@ -366,3 +455,37 @@ def test_an_app_installation_token_also_reads_the_private_repositories_installed
     _, report = checker.run(APP_INSTALLATION)
     assert f"{OWNER}/private-app" in reported_repositories(report)
     assert ("GET", INSTALLATION_LISTING) in checker.github.asked
+
+
+def own_listing_entry(answers: Answers, repository: str) -> dict[str, Any]:
+    return next(entry for entry in answers[OWN_LISTING]["body"] if entry["name"] == repository)
+
+
+def test_a_repository_github_does_not_say_is_public_is_counted_as_private(answers: Answers, checker: Checker) -> None:
+    del own_listing_entry(answers, "private-app")["private"]
+    _, report = checker.run(names_private=False)
+    assert "private-app" not in report
+    assert "1 private repositories, not named here: 1 match, 0 differs, 0 cannot read" in report.splitlines()
+
+
+def test_a_malformed_repository_listing_fails_without_showing_what_github_sent(answers: Answers, checker: Checker) -> None:
+    own_listing_entry(answers, "private-app")["owner"] = f"{OWNER}/private-app"
+    status, report = checker.run(names_private=False)
+    assert status == FAILED
+    assert "ValidationError" in checker.errors
+    for shown in (report, checker.errors):
+        assert "private-app" not in shown
+
+
+def test_a_stalled_connection_is_given_up_on_long_before_the_job_ends() -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    CHECKED["reading_client"](APP_INSTALLATION, httpx.MockTransport(answer)).request("GET", "/zen")
+
+    waits = sent[0].extensions["timeout"]
+    assert waits.keys() == {"connect", "read", "write", "pool"}
+    assert all(wait is not None and wait < A_MINUTE for wait in waits.values())
