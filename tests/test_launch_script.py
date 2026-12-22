@@ -487,6 +487,34 @@ def test_a_failed_receipt_reports_the_running_session_and_a_second_start_launche
 
 
 @needs_tmux
+def test_repeating_a_start_with_context_panel_down_still_says_the_session_exists(seat: Seat) -> None:
+    seat.launch("start", "demo", "--brief", "brief.md")
+    record, asked = seat.record(), (seat.folder / "panel-calls").read_text()
+
+    again = seat.launch("start", "demo", "--brief", "brief.md", PANEL_SNAPSHOT_EXIT="1")
+
+    assert again.returncode == REFUSED
+    assert "demo was already launched" in again.stdout
+    assert (seat.folder / "panel-calls").read_text() == asked
+    assert seat.record() == record
+
+
+@needs_tmux
+def test_two_starts_of_one_name_at_once_make_one_session_even_while_context_panel_is_slow(seat: Seat) -> None:
+    seat.stand_in("context-panel", CONTEXT_PANEL.replace("--account-snapshot) ", "--account-snapshot) sleep 1; "))
+    command = [sys.executable, str(SCRIPT), "start", "demo", "--brief", "brief.md"]
+    starts = [
+        subprocess.Popen(command, cwd=seat.folder, env=seat.env(), stdout=subprocess.PIPE, text=True)  # noqa: S603 the catalog's own launcher
+        for _ in range(2)
+    ]
+    first, second = sorted(start.communicate(timeout=GONE_WITHIN_SECONDS)[0] for start in starts)
+
+    assert first.startswith("refused: a session named demo was already launched")
+    assert second.startswith("started demo")
+    assert len(seat.receipts()) == 1
+
+
+@needs_tmux
 def test_a_snapshot_saved_too_long_ago_is_refused_before_anything_is_recorded(seat: Seat) -> None:
     seat.use_next(CLAUDE_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"],), saved=datetime.now(UTC) - timedelta(minutes=16))
     starting = seat.launch("start", "demo", "--brief", "brief.md")

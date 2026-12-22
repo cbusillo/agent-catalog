@@ -128,7 +128,16 @@ elif "/status" in path:
     answer = phase.get("statuses", {}).get(sha, [{"state": "pending", "total_count": 0, "statuses": []}])
 else:
     answer = phase.get("workflows", [{"workflow_runs": []}])
-print(json.dumps(answer))
+if "--slurp" in arguments and "--paginate" not in arguments:
+    sys.exit("`--paginate` required when passing `--slurp`")
+if isinstance(answer, dict) or "--slurp" in arguments:
+    print(json.dumps(answer))
+elif "--paginate" not in arguments:
+    print(json.dumps(answer[0]))
+elif all(isinstance(page, list) for page in answer):
+    print(json.dumps([entry for page in answer for entry in page]))
+else:
+    print("".join(json.dumps(page) for page in answer))
 """
 
 

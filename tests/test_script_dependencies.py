@@ -1,4 +1,5 @@
 import re
+import shutil
 import subprocess
 import tomllib
 from pathlib import Path
@@ -27,3 +28,17 @@ def test_a_script_runs_on_the_same_versions_its_tests_run_on(name: str) -> None:
     tested = tomllib.loads((ROOT / "pyproject.toml").read_text())["dependency-groups"]["dev"]
 
     assert set(script_dependencies(ROOT / name)) <= set(tested)
+
+
+def scripts_run_alone() -> list[str]:
+    paths = [":(glob)skills/*/scripts/*.py", "skills/harness-test/scripts/prove", "checks/new-comments.py"]
+    return subprocess.run(["git", "ls-files", *paths], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()  # noqa: S603, S607 git from the PATH
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv runs the catalog's scripts")
+@pytest.mark.parametrize("name", scripts_run_alone())
+def test_a_script_finds_every_package_it_imports_at_start_in_its_own_list(name: str) -> None:
+    command = ["uv", "run", "--isolated", "--exact", "--no-project", "--quiet", "--script", str(ROOT / name), "--help"]
+    done = subprocess.run(command, input="{}", capture_output=True, text=True, check=False)  # noqa: S603 the catalog's own scripts
+
+    assert (done.returncode, done.stderr) == (0, "")
