@@ -250,16 +250,13 @@ def written(root: Path, name: str, record: dict[str, Any]) -> None:
     partial.replace(record_path(root, name))
 
 
-def made_record(root: Path, name: str, record: dict[str, Any]) -> None:
-    try:
-        with record_path(root, name).open("x") as handle:
-            handle.write(json.dumps(record, indent=2) + "\n")
-    except FileExistsError as error:
+def require_unrecorded(root: Path, name: str) -> None:
+    if record_path(root, name).exists():
         message = (
             f"a session named {name} was already launched (its record is {record_path(root, name)}); "
             "choose another name, or check that one with status"
         )
-        raise RefusedError(message) from error
+        raise RefusedError(message)
 
 
 def context_panel(*arguments: str, given: str = "") -> subprocess.CompletedProcess[str]:
@@ -549,6 +546,7 @@ def started_ids(path: Path, name: str, command: list[str], cwd: Path, profile: l
 def start(options: argparse.Namespace) -> Outcome:
     root = session_root()
     require_name(options.name)
+    require_unrecorded(root, options.name)
     brief = Path(options.brief).resolve()
     if not brief.is_file():
         message = f"there is no brief at {brief}; write the task for the session into a file and name it with --brief"
@@ -573,10 +571,9 @@ def start(options: argparse.Namespace) -> Outcome:
             "socket": str(path),
             "started_at": datetime.now(UTC).isoformat(),
         }
-        if record_path(root, options.name).exists():
-            made_record(root, options.name, record)
+        require_unrecorded(root, options.name)
         require_unused(path)
-        made_record(root, options.name, record)
+        written(root, options.name, record)
         try:
             record |= started_ids(path, options.name, command, cwd, profile)
         except UnknownError as error:

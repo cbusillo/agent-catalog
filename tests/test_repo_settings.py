@@ -3,12 +3,12 @@ import logging
 import runpy
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import httpx2 as httpx
 import pytest
 from githubkit_schemas.latest import models  # pyright: ignore[reportMissingTypeStubs] a namespace package, as in the tester's client
-from graphql import OperationDefinitionNode, OperationType, parse
+from graphql import FieldNode, OperationDefinitionNode, OperationType, SelectionSetNode, parse
 from polyfactory.factories.pydantic_factory import ModelFactory
 
 CHECK = Path(__file__).resolve().parents[1] / "checks" / "repo-settings.py"
@@ -84,9 +84,12 @@ class GitHubOnRecord:
             return httpx.Response(418, json={"message": f"no recorded answer for {key}"})
         answer = self.answers[key]
         headers = answer.get("headers", {})
-        if answer["body"] is None:
+        body = answer["body"]
+        if body is None:
             return httpx.Response(answer["status"], headers=headers)
-        return httpx.Response(answer["status"], json=answer["body"], headers=headers)
+        if key.startswith(f"{GRAPHQL} ") and "data" in body:
+            body = {**body, "data": only_asked_for(body["data"], operation_in(self.documents[-1]).selection_set)}
+        return httpx.Response(answer["status"], json=body, headers=headers)
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.answer)
@@ -96,6 +99,28 @@ class GitHubOnRecord:
 
     def times_queried(self, repository: str) -> int:
         return self.asked.count(("POST", graphql_key(f"{OWNER}/{repository}")))
+
+
+def operation_in(document: str) -> OperationDefinitionNode:
+    [operation] = parse(document).definitions
+    assert isinstance(operation, OperationDefinitionNode)
+    return operation
+
+
+def is_json_object(value: object) -> TypeGuard[dict[str, object]]:
+    return isinstance(value, dict)
+
+
+def only_asked_for(value: object, asked: SelectionSetNode | None) -> object:
+    if not is_json_object(value):
+        return value
+    assert asked is not None, "GitHub refuses a query that names an object and none of its fields"
+    fields = [field for field in asked.selections if isinstance(field, FieldNode)]
+    return {
+        (field.alias or field.name).value: only_asked_for(value[field.name.value], field.selection_set)
+        for field in fields
+        if field.name.value in value
+    }
 
 
 def graphql_key(full_name: str) -> str:
