@@ -62,7 +62,8 @@ arguments = sys.argv[1:]
 if arguments[:2] == ["pr", "view"]:
     if scenario["pull"] is None:
         sys.exit("no pull requests found for branch \\"main\\"")
-    print(json.dumps(scenario["pull"]))
+    requested = arguments[arguments.index("--json") + 1].split(",")
+    print(json.dumps({field: scenario["pull"][field] for field in requested}))
     sys.exit()
 if "POST" in arguments:
     request = sys.stdin.read() if "--input" in arguments else ""
@@ -77,7 +78,7 @@ if arguments[:2] == ["run", "view"]:
     print(scenario["log"], end="")
     sys.exit()
 path = arguments[-1]
-for stalled in scenario.get("stall", []):
+for stalled in phase.get("stall", scenario.get("stall", [])):
     if stalled in path:
         sys.exit(scenario["never_answers"])
 for refused in scenario.get("refuse", []):
@@ -385,6 +386,15 @@ def test_timeout_bounds_the_whole_watch_when_gh_never_answers(tmp_path: Path) ->
     assert seconds_passed(tmp_path) == seconds_in("2s")
 
 
+def test_a_read_that_never_answers_is_named_even_after_the_watch_said_a_check_is_running(tmp_path: Path) -> None:
+    running: dict[str, object] = {"shown": NEW, "runs": {NEW: RUNNING}}
+    status, out, _ = watched(tmp_path, phases(running, running, running | {"stall": ["/pulls/"]}), "--timeout", "30s")
+
+    assert status == UNKNOWN_EXIT
+    assert f"Still running on {NEW}: slow." in out
+    assert last_line(out).endswith(f"{NEW}: --timeout 30s ran out while gh api repos/owner/tester/pulls/5 had not answered")
+
+
 @pytest.mark.parametrize("duration", ["5x", "99999h", "1m30s", ""])
 def test_bad_duration_is_unknown_with_exit_two(tmp_path: Path, duration: str) -> None:
     status, out, calls = watched(tmp_path, phases({"shown": NEW}), f"--timeout={duration}")
@@ -417,7 +427,7 @@ def test_watch_and_grader_agree_on_every_check_conclusion(tmp_path: Path, outcom
     status, _, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: [run("fast", outcome=outcome)]}}), "-i", "0")
 
     graded = conclusion((CheckRun("fast", outcome, datetime.now(UTC), 1),))
-    assert ("passed" if status == 0 else "failed") == graded
+    assert status == {"passed": 0, "failed": 1}[graded]
 
 
 @pytest.mark.parametrize(
