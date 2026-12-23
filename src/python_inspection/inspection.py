@@ -2868,7 +2868,8 @@ def require_odoo_ide_names_reported(findings: list[Finding]) -> None:
 
 
 def is_written_by_odoo_ide(finding: Finding, reported: set[Finding], project: Path) -> bool:
-    if finding.inspection != UNUSED_JAVASCRIPT_NAME or not finding.file.endswith(".xml"):
+    is_screen_template = "/static/src/" in f"/{finding.file}" and finding.file.endswith(".xml")
+    if finding.inspection != UNUSED_JAVASCRIPT_NAME or not is_screen_template:
         return False
     if finding.description in {f"{UNUSED_FUNCTION}{name}" for name in ODOO_IDE_FUNCTIONS}:
         return True
@@ -2881,7 +2882,8 @@ def is_written_by_odoo_ide(finding: Finding, reported: set[Finding], project: Pa
         return loop_function in reported and not re.match(rf"{name}\s*=(>|&gt;)", after)
     variable, _, suffix = name.rpartition("_")
     return (
-        suffix in ODOO_IDE_LOOP_VARIABLE_SUFFIXES
+        variable != ""
+        and suffix in ODOO_IDE_LOOP_VARIABLE_SUFFIXES
         and re.search(rf"""\bt-as\s*=\s*["']\s*{re.escape(variable)}$""", before) is not None
     )
 
@@ -2894,7 +2896,10 @@ def split_at_finding(finding: Finding, project: Path) -> tuple[str, str]:
             f"Could not read line {finding.line} of {finding.file} to tell whether Odoo IDE wrote the name reported there: {error}"
         )
         raise InspectionUnknownError(message) from error
-    return line[: finding.column - 1], line[finding.column - 1 :]
+    # PyCharm counts a column in UTF-16 code units, so an emoji before it takes two.
+    units = line.encode("utf-16-le")
+    place = 2 * (finding.column - 1)
+    return units[:place].decode("utf-16-le", errors="replace"), units[place:].decode("utf-16-le", errors="replace")
 
 
 def is_repository_finding(finding: Finding) -> bool:

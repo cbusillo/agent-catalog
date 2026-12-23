@@ -2833,12 +2833,17 @@ LOOPED_TEMPLATE = """<templates xml:space="preserve">
         <p t-ref="cb =&gt; 1"/>
         <p t-foreach="items" t-as="row" t-key="1"/>
     </t>
+    <t t-name="shop.NamedLikeTheSuffixes">
+        <p t-foreach="this.values" t-as="value" t-key="value_index"/>
+        <p title="📈" t-foreach="this.points" t-as="x_value" t-key="1"/>
+    </t>
 </templates>
 """
 
 
 def unused_in_template(line: int, before: str, said: str, file: str = "shop/static/src/rows.xml") -> Finding:
-    column = LOOPED_TEMPLATE.splitlines()[line - 1].index(before) + len(before) + 1
+    text = LOOPED_TEMPLATE.splitlines()[line - 1]
+    column = len(text[: text.index(before) + len(before)].encode("utf-16-le")) // 2 + 1
     return Finding(file, line, column, "JSUnusedLocalSymbols", f"Unused {said}")
 
 
@@ -2863,6 +2868,7 @@ def test_names_odoo_ide_writes_into_a_looped_template_are_not_findings(tmp_path:
         unused_in_template(3, 't-as="row', f"parameter row_{name}") for name in ("value", "index", "first", "last", "size")
     ]
     generated.append(unused_in_template(9, 't-as="row_first', "parameter row_first_index"))
+    generated.append(unused_in_template(17, 't-as="x_value', "parameter x_value_index"))
 
     assert inspection.without_names_odoo_ide_wrote([*LOOP_FUNCTIONS, *generated], run_with_looped_template(tmp_path)) == []
 
@@ -2878,6 +2884,9 @@ def test_names_odoo_ide_writes_into_a_looped_template_are_not_findings(tmp_path:
         unused_in_template(9, 't-as="', "parameter row_first"),
         unused_in_template(8, 't-ref="', "parameter items"),
         unused_in_template(12, 't-ref="', "parameter cb"),
+        unused_in_template(16, 't-as="', "parameter value"),
+        unused_in_template(17, 't-as="', "parameter x_value"),
+        unused_in_template(3, 't-foreach="', "function _odoo_ide_foreach", "shop/data/rows.xml"),
     ],
     ids=lambda written: f"{written.line}:{written.description}",
 )
