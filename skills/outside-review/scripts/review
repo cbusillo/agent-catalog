@@ -12,6 +12,10 @@ if [[ ${1:-} == --evidence ]]; then
     [[ -n ${REVIEW_QUESTION:-} ]] || { echo "An evidence review needs its question in REVIEW_QUESTION." >&2; exit 1; }
     (($#)) || { echo "An evidence review needs at least one evidence file to read." >&2; exit 1; }
 fi
+if [[ -n ${REVIEW_CYBER_PROGRAM:-} && $provider != codex ]]; then
+    echo "REVIEW_CYBER_PROGRAM works only with the codex reviewer, not $provider." >&2
+    exit 1
+fi
 umask 077
 work=$(mktemp -d /tmp/outside-review.XXXXXXXX)
 trap 'rm -r "$work"' EXIT
@@ -48,6 +52,8 @@ if ((${#supplied[@]})); then
 fi
 model=()
 if [[ -n ${REVIEW_MODEL:-} ]]; then model=(--model "$REVIEW_MODEL"); fi
+program=()
+if [[ -n ${REVIEW_CYBER_PROGRAM:-} ]]; then program=(--cyber-access-program "$REVIEW_CYBER_PROGRAM"); fi
 
 case "$provider" in
     claude)
@@ -62,7 +68,7 @@ case "$provider" in
         "$binary" -a never exec --ignore-user-config --ignore-rules --disable hooks --disable plugins --disable apps --disable memories \
             -c 'default_permissions="review"' -c "$filesystem" \
             -c 'permissions.review.network.enabled=false' -c 'shell_environment_policy.inherit="none"' -c 'web_search="disabled"' \
-            --ephemeral --skip-git-repo-check "${model[@]}" "$prompt" </dev/null
+            --ephemeral --skip-git-repo-check "${model[@]}" "${program[@]}" "$prompt" </dev/null
         ;;
     gemini)
         agy -p "$prompt" "${model[@]}" --sandbox --disable-slash-commands --print-timeout 1800s --output-format json \
