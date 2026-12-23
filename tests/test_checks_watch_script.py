@@ -424,10 +424,11 @@ def test_watch_reads_every_page_of_statuses_and_workflow_runs(tmp_path: Path) ->
 
 @pytest.mark.parametrize("outcome", ["success", "neutral", "skipped", "failure", "cancelled", "timed_out", "action_required"])
 def test_watch_and_grader_agree_on_every_check_conclusion(tmp_path: Path, outcome: str) -> None:
-    status, _, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: [run("fast", outcome=outcome)]}}), "-i", "0")
+    status, out, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: [run("fast", outcome=outcome)]}}), "-i", "0")
 
     graded = conclusion((CheckRun("fast", outcome, datetime.now(UTC), 1),))
     assert status == {"passed": 0, "failed": 1}[graded]
+    assert f"checks-watch: {graded} on {NEW}" in out
 
 
 @pytest.mark.parametrize(
