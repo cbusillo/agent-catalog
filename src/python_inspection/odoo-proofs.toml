@@ -89,3 +89,17 @@ class ProofThing(models.Model):
     </template>
 </odoo>
 '''
+
+"odoo_proof/static/src/proof_templates.xml" = '''
+<templates xml:space="preserve">
+    <t t-name="odoo_proof.Rows">
+        <ul>
+            <li t-foreach="this.rows" t-as="row" t-key="row.id" t-out="row.name"/>
+        </ul>
+        <p
+            t-out="no_such_template_name"
+            t-att-title="[1].map((items) => 1)"
+        />
+    </t>
+</templates>
+'''

@@ -186,6 +186,13 @@ def planted_reports(proofs: dict[str, tuple[str, int, str]] = PROOFS) -> list[tu
     ]
 
 
+def planted_loop_reports() -> list[tuple[str, int, str, None, str]]:
+    file, line = inspection.ODOO_IDE_LOOP_PROOF
+    names = ["function _odoo_ide_template", "function _odoo_ide_foreach", "parameter items", "parameter cb"]
+    names += [f"parameter row_{suffix}" for suffix in ("value", "index", "first", "last", "size")]
+    return [(f"{PLANTED_FOLDER}/{file}", line, "JSUnusedLocalSymbols", None, f"Unused {name}") for name in names]
+
+
 def set_reports(home: Path, reports: Sequence[tuple[str, int, str, str | None] | tuple[str, int, str, str | None, str]]) -> None:
     (home / "reports.json").write_text(json.dumps(reports))
 
@@ -2795,7 +2802,7 @@ def test_an_odoo_repository_whose_proofs_are_caught_gets_its_findings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
-    set_reports(tmp_path, [*planted_reports(ODOO.proofs), REPOSITORY_REPORT])
+    set_reports(tmp_path, [*planted_reports(ODOO.proofs), *planted_loop_reports(), REPOSITORY_REPORT])
     repository = make_repository(tmp_path / "repo", {"app.py": REPOSITORY_SOURCE, **ODOO_ADDON})
 
     assert inspection.inspect_repository(repository).findings == [REPOSITORY_FINDING]
@@ -2809,6 +2816,109 @@ def test_an_odoo_repository_whose_odoo_proofs_are_not_caught_answers_unknown(
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n", **ODOO_ADDON})
 
     with pytest.raises(InspectionUnknownError, match="Odoo manifest modules"):
+        inspection.inspect_repository(repository)
+
+
+LOOPED_TEMPLATE = """<templates xml:space="preserve">
+    <t t-name="shop.Rows">
+        <p t-foreach="this.rows" t-as="row" t-key="row.id" t-out="row.name"/>
+        <p t-out="[1].some((row_first) => 1)" t-if="[1].map((items, cb) => 1)"/>
+        <t t-set="total" t-value="1"/>
+    </t>
+    <t t-name="shop.ArrowFirst">
+        <p t-ref="items => 1"/>
+        <p t-foreach="items" t-as="row_first" t-key="1"/>
+    </t>
+    <t t-name="shop.EscapedArrowFirst">
+        <p t-ref="cb =&gt; 1"/>
+        <p t-foreach="items" t-as="row" t-key="1"/>
+    </t>
+</templates>
+"""
+
+
+def unused_in_template(line: int, before: str, said: str, file: str = "shop/static/src/rows.xml") -> Finding:
+    column = LOOPED_TEMPLATE.splitlines()[line - 1].index(before) + len(before) + 1
+    return Finding(file, line, column, "JSUnusedLocalSymbols", f"Unused {said}")
+
+
+def run_with_looped_template(folder: Path) -> Run:
+    run = Run(folder, folder / "plugins", adoption=ODOO)
+    template = run.project / "shop" / "static" / "src" / "rows.xml"
+    template.parent.mkdir(parents=True)
+    template.write_text(LOOPED_TEMPLATE)
+    return run
+
+
+LOOP_FUNCTIONS = [
+    unused_in_template(line, before, said)
+    for line, before in ((3, 't-foreach="'), (8, 't-ref="'), (12, 't-ref="'))
+    for said in ("function _odoo_ide_template", "function _odoo_ide_foreach")
+]
+
+
+def test_names_odoo_ide_writes_into_a_looped_template_are_not_findings(tmp_path: Path) -> None:
+    generated = [unused_in_template(3, 't-foreach="', f"parameter {name}") for name in ("items", "cb")]
+    generated += [
+        unused_in_template(3, 't-as="row', f"parameter row_{name}") for name in ("value", "index", "first", "last", "size")
+    ]
+    generated.append(unused_in_template(9, 't-as="row_first', "parameter row_first_index"))
+
+    assert inspection.without_names_odoo_ide_wrote([*LOOP_FUNCTIONS, *generated], run_with_looped_template(tmp_path)) == []
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        unused_in_template(4, "[1].some((", "parameter row_first"),
+        unused_in_template(4, "[1].map((", "parameter items"),
+        unused_in_template(4, "items, ", "parameter cb"),
+        unused_in_template(5, 't-set="', "local variable total"),
+        unused_in_template(3, 't-as="', "parameter row"),
+        unused_in_template(9, 't-as="', "parameter row_first"),
+        unused_in_template(8, 't-ref="', "parameter items"),
+        unused_in_template(12, 't-ref="', "parameter cb"),
+    ],
+    ids=lambda written: f"{written.line}:{written.description}",
+)
+def test_an_unused_name_the_author_wrote_in_a_template_stays_a_finding_even_when_odoo_ide_uses_it_too(
+    tmp_path: Path, written: Finding
+) -> None:
+    run = run_with_looped_template(tmp_path)
+
+    assert inspection.without_names_odoo_ide_wrote([*LOOP_FUNCTIONS, written], run) == [written]
+
+
+def test_a_script_that_uses_odoo_ides_names_keeps_its_unused_ones(tmp_path: Path) -> None:
+    written = unused_in_template(3, 't-foreach="', "function _odoo_ide_foreach", "shop/static/src/rows.js")
+
+    assert inspection.without_names_odoo_ide_wrote([written], run_with_looped_template(tmp_path)) == [written]
+
+
+@pytest.mark.parametrize("gone", range(len(planted_loop_reports())))
+def test_an_odoo_ide_that_stops_reporting_a_name_it_writes_says_to_remove_the_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gone: int
+) -> None:
+    install_fake_pycharm(tmp_path, monkeypatch)
+    still_reported = planted_loop_reports()
+    *_, name = still_reported.pop(gone)
+    set_reports(tmp_path, [*planted_reports(ODOO.proofs), *still_reported])
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n", **ODOO_ADDON})
+
+    with pytest.raises(InspectionUnknownError, match=rf"{re.escape(name)}\. Remove the bypass"):
+        inspection.inspect_repository(repository)
+
+
+def test_a_planted_template_mistake_the_bypass_hides_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def hides_every_unused_name(finding: Finding, _reported: set[Finding], _project: Path) -> bool:
+        return finding.inspection == "JSUnusedLocalSymbols"
+
+    install_fake_pycharm(tmp_path, monkeypatch)
+    set_reports(tmp_path, [*planted_reports(ODOO.proofs), *planted_loop_reports()])
+    repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n", **ODOO_ADDON})
+    monkeypatch.setattr(inspection, "is_written_by_odoo_ide", hides_every_unused_name)
+
+    with pytest.raises(InspectionUnknownError, match="Odoo screen template unused names"):
         inspection.inspect_repository(repository)
 
 

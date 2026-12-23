@@ -22,7 +22,7 @@ import zipfile
 from collections import Counter
 from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from importlib.metadata import PackageNotFoundError, requires
 from importlib.metadata import version as installed_version
@@ -63,6 +63,7 @@ IDLE_POOL_WORKER: Final = "java.util.concurrent.ForkJoinPool.awaitWork("
 DECLARED_PACKAGES_WAIT: Final = "PythonPackageManagerKt.listDeclaredPackagesAsync"
 DECLARED_PACKAGES_STALL: Final = "https://youtrack.jetbrains.com/issue/PY-93208"
 UNBOUND_LOCAL: Final = "PyUnboundLocalVariableInspection"
+UNUSED_JAVASCRIPT_NAME: Final = "JSUnusedLocalSymbols"
 TOO_LARGE_TO_ANALYSE: Final = re.compile(r"Function [`'](?P<function>.+)[`'] is too large to analyse")
 PROFILE_TEMPLATE: Final = PACKAGE / "profile.xml"
 STORED_PROOFS: Final = PACKAGE / "proofs.toml"
@@ -282,7 +283,18 @@ ODOO_PROOFS: Final = {
     "Odoo XML ids": ("odoo_proof/views/proof_views.xml", 20, "XmlUnresolvedReference"),
     "Odoo deprecated methods": ("odoo_proof/models.py", 42, "OdooPy"),
     "Odoo duplicate templates": ("odoo_proof/views/proof_views.xml", 26, "OdooXml"),
+    "Odoo screen template names": ("odoo_proof/static/src/proof_templates.xml", 7, "JSUnresolvedReference"),
+    # An author's unused parameter that shares a name with one Odoo IDE writes, so the bypass below must not hide it.
+    "Odoo screen template unused names": ("odoo_proof/static/src/proof_templates.xml", 8, UNUSED_JAVASCRIPT_NAME),
 }
+# Odoo IDE turns a screen template into JavaScript, and PyCharm reports the names the plugin wrote there as unused, beside the
+# template's own text. Remove these, is_written_by_odoo_ide and what uses them when the planted loop stops being reported.
+ODOO_IDE_LOOP_PROOF: Final = ("odoo_proof/static/src/proof_templates.xml", 4)
+ODOO_IDE_FUNCTIONS: Final = ("_odoo_ide_template", "_odoo_ide_foreach")
+ODOO_IDE_LOOP_FUNCTION_PARAMETERS: Final = ("items", "cb")
+ODOO_IDE_LOOP_VARIABLE_SUFFIXES: Final = ("value", "index", "first", "last", "size")
+UNUSED_FUNCTION: Final = "Unused function "
+UNUSED_PARAMETER: Final = "Unused parameter "
 
 
 def read_findings(output: Path) -> list[Finding]:
@@ -2830,6 +2842,61 @@ def require_proofs_caught(findings: list[Finding], run: Run) -> None:
         raise InspectionUnknownError(message)
 
 
+def without_names_odoo_ide_wrote(findings: list[Finding], run: Run) -> list[Finding]:
+    reported = set(findings)
+    return [finding for finding in findings if not is_written_by_odoo_ide(finding, reported, run.project)]
+
+
+def require_odoo_ide_names_reported(findings: list[Finding]) -> None:
+    file, line = ODOO_IDE_LOOP_PROOF
+    planted = {
+        finding.description
+        for finding in findings
+        if (finding.file, finding.line, finding.inspection) == (f"{PLANTED_FOLDER}/{file}", line, UNUSED_JAVASCRIPT_NAME)
+    }
+    expected = [f"{UNUSED_FUNCTION}{name}" for name in ODOO_IDE_FUNCTIONS]
+    expected += [f"{UNUSED_PARAMETER}{name}" for name in ODOO_IDE_LOOP_FUNCTION_PARAMETERS]
+    expected += [f"{UNUSED_PARAMETER}row_{suffix}" for suffix in ODOO_IDE_LOOP_VARIABLE_SUFFIXES]
+    gone = [description for description in expected if description not in planted]
+    if gone:
+        message = (
+            f"Odoo IDE no longer makes PyCharm report some names it writes into the planted loop of {PLANTED_FOLDER}/{file}: "
+            f"{', '.join(gone)}. Remove the bypass for them, is_written_by_odoo_ide in inspection.py, in the pull request that "
+            "moves the Odoo IDE pin."
+        )
+        raise InspectionUnknownError(message)
+
+
+def is_written_by_odoo_ide(finding: Finding, reported: set[Finding], project: Path) -> bool:
+    if finding.inspection != UNUSED_JAVASCRIPT_NAME or not finding.file.endswith(".xml"):
+        return False
+    if finding.description in {f"{UNUSED_FUNCTION}{name}" for name in ODOO_IDE_FUNCTIONS}:
+        return True
+    if not finding.description.startswith(UNUSED_PARAMETER):
+        return False
+    name = finding.description.removeprefix(UNUSED_PARAMETER)
+    before, after = split_at_finding(finding, project)
+    if name in ODOO_IDE_LOOP_FUNCTION_PARAMETERS:
+        loop_function = replace(finding, description=f"{UNUSED_FUNCTION}_odoo_ide_foreach")
+        return loop_function in reported and not re.match(rf"{name}\s*=(>|&gt;)", after)
+    variable, _, suffix = name.rpartition("_")
+    return (
+        suffix in ODOO_IDE_LOOP_VARIABLE_SUFFIXES
+        and re.search(rf"""\bt-as\s*=\s*["']\s*{re.escape(variable)}$""", before) is not None
+    )
+
+
+def split_at_finding(finding: Finding, project: Path) -> tuple[str, str]:
+    try:
+        line = (project / finding.file).read_text(encoding="utf-8").split("\n")[finding.line - 1]
+    except (OSError, UnicodeDecodeError, IndexError) as error:
+        message = (
+            f"Could not read line {finding.line} of {finding.file} to tell whether Odoo IDE wrote the name reported there: {error}"
+        )
+        raise InspectionUnknownError(message) from error
+    return line[: finding.column - 1], line[finding.column - 1 :]
+
+
 def is_repository_finding(finding: Finding) -> bool:
     return not finding.file.startswith(f"{PLANTED_FOLDER}/")
 
@@ -2870,8 +2937,13 @@ def proven_findings(
     repository: Path, files: list[str], run: Run, selected: Sequence[str] | None = None, snapshot: Snapshot | None = None
 ) -> list[Finding]:
     findings = inspect_copy(repository, files, run, selected, snapshot)
-    require_proofs_caught(findings, run)
-    return findings
+    if not run.adoption.odoo:
+        require_proofs_caught(findings, run)
+        return findings
+    kept = without_names_odoo_ide_wrote(findings, run)
+    require_proofs_caught(kept, run)
+    require_odoo_ide_names_reported(findings)
+    return kept
 
 
 def unanalysed_function(finding: Finding) -> str | None:
