@@ -1,5 +1,4 @@
 import fcntl
-import hashlib
 import json
 import os
 import shutil
@@ -19,6 +18,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "launch" / "scripts" /
 FAILED = 2
 REFUSED = 1
 GONE_WITHIN_SECONDS = 10
+BOTH_STARTS_WITHIN_SECONDS = 60
 AGENT = """#!/bin/sh
 printf '%s' "${TMUX-unset}" > "$AGENT_SAW"
 printf '%s %s %s %s %s' "${ANTHROPIC_API_KEY-unset}" "${ANTHROPIC_AUTH_TOKEN-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" \
@@ -37,6 +37,13 @@ case "$1" in
 --record-launch) cat >> "$PANEL_RECEIPTS"; echo >> "$PANEL_RECEIPTS"; exit "${PANEL_RECEIPT_EXIT:-0}" ;;
 esac
 exit 64
+"""
+WAIT_FOR_BOTH_STARTS = """tries=0
+while [ "$(grep -c account-snapshot "$PANEL_CALLS")" -lt 2 ]; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 400 ] || exit 1
+  sleep 0.05
+done
 """
 CLAUDE_ACCOUNT = {"id": "anthropic-0001", "provider": "anthropic", "configurationID": "claude-source", "label": "work"}
 CODEX_ACCOUNT = {"id": "openai-0001", "provider": "openai", "configurationID": "codex-source", "label": "main"}
@@ -143,13 +150,8 @@ def tmux_on(socket: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(command, env=clean, capture_output=True, text=True, check=False)  # noqa: S603 tmux on a socket the test made
 
 
-def socket_folder(seat: Seat) -> Path:
-    digest = hashlib.sha256(str(seat.root.resolve()).encode()).hexdigest()[:12]
-    return Path("/tmp").resolve() / f"agent-sessions-{os.getuid()}" / digest  # noqa: S108 the launcher's own socket folder
-
-
 def end_every_server(seat: Seat) -> None:
-    folder = socket_folder(seat)
+    folder: Path = catalog_launcher().socket_folder_of(seat.root)
     for socket in folder.iterdir() if folder.is_dir() else ():
         tmux_on(socket, "kill-server")
     shutil.rmtree(folder, ignore_errors=True)
@@ -500,17 +502,20 @@ def test_repeating_a_start_with_context_panel_down_still_says_the_session_exists
 
 
 @needs_tmux
-def test_two_starts_of_one_name_at_once_make_one_session_even_while_context_panel_is_slow(seat: Seat) -> None:
-    seat.stand_in("context-panel", CONTEXT_PANEL.replace("--account-snapshot) ", "--account-snapshot) sleep 1; "))
+def test_two_starts_of_one_name_that_both_reach_account_selection_make_one_session(seat: Seat) -> None:
+    seat.stand_in("context-panel", CONTEXT_PANEL.replace("--account-snapshot) ", f"--account-snapshot) {WAIT_FOR_BOTH_STARTS}"))
     command = [sys.executable, str(SCRIPT), "start", "demo", "--brief", "brief.md"]
     starts = [
         subprocess.Popen(command, cwd=seat.folder, env=seat.env(), stdout=subprocess.PIPE, text=True)  # noqa: S603 the catalog's own launcher
         for _ in range(2)
     ]
-    first, second = sorted(start.communicate(timeout=GONE_WITHIN_SECONDS)[0] for start in starts)
+    (refused, refused_exit), (started, started_exit) = sorted(
+        (start.communicate(timeout=BOTH_STARTS_WITHIN_SECONDS)[0], start.returncode) for start in starts
+    )
 
-    assert first.startswith("refused: a session named demo was already launched")
-    assert second.startswith("started demo")
+    assert refused.startswith("refused: a session named demo was already launched")
+    assert started.startswith("started demo")
+    assert (refused_exit, started_exit) == (REFUSED, 0)
     assert len(seat.receipts()) == 1
 
 

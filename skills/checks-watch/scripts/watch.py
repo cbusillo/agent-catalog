@@ -139,7 +139,8 @@ class Watch:
             if limit < left:
                 message = f"{read_named(arguments)} did not answer within {limit:.0f}s"
                 raise GitHubReadError(message) from error
-            raise UnknownError(self.ran_out(f"while {read_named(arguments)} had not answered")) from error
+            message = f"--timeout {self.options.timeout} ran out while {read_named(arguments)} had not answered"
+            raise UnknownError(message) from error
         if done.returncode != 0:
             failure = " ".join(done.stderr.split())
             message = f"{read_named(arguments)} failed: {failure}"
