@@ -476,6 +476,10 @@ def considered(watch: Watch, snap: Snapshot) -> list[Check]:
     return [check for check in snap.checks if not watch.options.required or is_required(check, snap.required)]
 
 
+def is_nothing_required(watch: Watch, snap: Snapshot) -> bool:
+    return watch.options.required and not snap.required.checks
+
+
 def waiting_for(watch: Watch, snap: Snapshot) -> str | None:
     counted = considered(watch, snap)
     failed = [check for check in counted if check.finished and not check.passed]
@@ -578,11 +582,15 @@ def settled_result(watch: Watch, pull: Pull) -> tuple[int, list[str]] | None:
         say(f"Head is {snap.head} (branch {pull.branch})." if not watch.head else f"The head moved to {snap.head}; following it.")
         watch.head = snap.head
     tell_required(watch, snap)
-    if (waiting := waiting_for(watch, snap)) is not None:
+    waiting = None if is_nothing_required(watch, snap) else waiting_for(watch, snap)
+    if waiting is not None:
         watch.pause(waiting)
         return None
     if snapshot(watch, pull) != snap:
         return None
+    if is_nothing_required(watch, snap):
+        message = f"{snap.shown.base} requires no checks, so --required has none to wait for; run the watch without --required"
+        raise UnknownError(message)
     result = result_lines(watch, pull, snap)
     if snapshot(watch, pull) != snap:
         return None

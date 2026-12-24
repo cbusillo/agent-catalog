@@ -2798,12 +2798,14 @@ def test_a_repository_without_an_odoo_addon_gets_its_findings_without_odoo_ide_o
     assert f"with {len(PROOFS)} planted mistakes" in capsys.readouterr().err
 
 
-def test_an_odoo_repository_whose_proofs_are_caught_gets_its_findings(
+def test_an_odoo_repository_whose_proofs_are_caught_gets_its_findings_without_the_names_odoo_ide_wrote(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch)
-    set_reports(tmp_path, [*planted_reports(ODOO.proofs), *planted_loop_reports(), REPOSITORY_REPORT])
-    repository = make_repository(tmp_path / "repo", {"app.py": REPOSITORY_SOURCE, **ODOO_ADDON})
+    template = "addon/static/src/rows.xml"
+    generated = (template, 3, "JSUnusedLocalSymbols", None, "Unused function _odoo_ide_template")
+    set_reports(tmp_path, [*planted_reports(ODOO.proofs), *planted_loop_reports(), generated, REPOSITORY_REPORT])
+    repository = make_repository(tmp_path / "repo", {"app.py": REPOSITORY_SOURCE, template: LOOPED_TEMPLATE, **ODOO_ADDON})
 
     assert inspection.inspect_repository(repository).findings == [REPOSITORY_FINDING]
     assert f"with {len(ODOO.proofs)} planted mistakes" in capsys.readouterr().err

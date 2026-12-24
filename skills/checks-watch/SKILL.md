@@ -15,7 +15,7 @@ The watch first waits until the pull request shows the branch's newest commit, b
 
 - `checks-watch: passed on SHA`, exit 0: every check it counted on that commit passed, was skipped or was neutral.
 - `checks-watch: failed on SHA`, exit 1: each check with its link, and for a failed job the end of what its failed step printed, without the step's own command.
-- `checks-watch: UNKNOWN on SHA: REASON`, exit 2: it could not say. No checks started, a required check never appeared, checks were still running at `--timeout`, GitHub could not be read, or the head did not settle. UNKNOWN is not a pass.
+- `checks-watch: UNKNOWN on SHA: REASON`, exit 2: it could not say. No checks started, a required check never appeared, `--required` was given but the base branch requires no checks, checks were still running at `--timeout`, GitHub could not be read, or the head did not settle. UNKNOWN is not a pass.
 
 A pass or a failure ends with a line saying what it covers: the checks GitHub showed on that commit, every required one included. The watch cannot know about a check that has not been published yet and is not required, so such a check is not covered. If GitHub did not say which checks are required, that line says so. With `--required`, the line names the required checks it covered.
 

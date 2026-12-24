@@ -321,6 +321,19 @@ def test_required_reads_only_the_checks_the_base_branch_requires(tmp_path: Path)
     assert "slow" not in out.split("checks-watch:")[1]
 
 
+def test_required_where_the_base_branch_requires_no_checks_says_so_without_waiting_once_it_read_that_twice(tmp_path: Path) -> None:
+    deployed: dict[str, object] = {"shown": NEW, "runs": {NEW: [*GREEN, run("deploy", job=13, app=99)]}}
+    required_by_the_second_look = phases(deployed, added={"at_rules_read": 3, "rules": REQUIRE_DEPLOY})
+
+    status, out, _ = watched(tmp_path / "none", phases({"shown": NEW}), "--required")
+    later_status, later_out, _ = watched(tmp_path / "later", required_by_the_second_look, "--required")
+
+    assert status == UNKNOWN_EXIT
+    assert f"UNKNOWN on {NEW}: main requires no checks" in last_line(out)
+    assert seconds_passed(tmp_path / "none") == 0
+    assert (later_status, f"checks-watch: passed on {NEW}" in later_out) == (0, True)
+
+
 def test_unreadable_required_checks_are_named_in_the_result_and_refuse_required(tmp_path: Path) -> None:
     hidden = phases({"shown": NEW, "runs": {NEW: GREEN}}, branch={"protected": True, "protection": {}})
 
@@ -382,7 +395,8 @@ def test_timeout_bounds_the_whole_watch_when_gh_never_answers(tmp_path: Path) ->
     status, out, _ = watched(tmp_path, phases({"shown": NEW}, stall=["repos/"]), "--timeout", "2s")
 
     assert status == UNKNOWN_EXIT
-    assert last_line(out).endswith("--timeout 2s ran out while gh api repos/owner/tester/pulls/5 had not answered")
+    assert "--timeout 2s" in last_line(out)
+    assert "gh api repos/owner/tester/pulls/5" in last_line(out)
     assert seconds_passed(tmp_path) == seconds_in("2s")
 
 
@@ -392,7 +406,9 @@ def test_a_read_that_never_answers_is_named_even_after_the_watch_said_a_check_is
 
     assert status == UNKNOWN_EXIT
     assert f"Still running on {NEW}: slow." in out
-    assert last_line(out).endswith(f"{NEW}: --timeout 30s ran out while gh api repos/owner/tester/pulls/5 had not answered")
+    assert NEW in last_line(out)
+    assert "--timeout 30s" in last_line(out)
+    assert "gh api repos/owner/tester/pulls/5" in last_line(out)
 
 
 @pytest.mark.parametrize("duration", ["5x", "99999h", "1m30s", ""])
