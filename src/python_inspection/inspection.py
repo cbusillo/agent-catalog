@@ -290,7 +290,8 @@ ODOO_PROOFS: Final = {
 # Odoo IDE turns a screen template into JavaScript, and PyCharm reports the names the plugin wrote there as unused, beside the
 # template's own text. Remove these, is_written_by_odoo_ide and what uses them when the planted loop stops being reported.
 ODOO_IDE_LOOP_PROOF: Final = ("odoo_proof/static/src/proof_templates.xml", 4)
-ODOO_IDE_FUNCTIONS: Final = ("_odoo_ide_template", "_odoo_ide_foreach")
+ODOO_IDE_LOOP_FUNCTION: Final = "_odoo_ide_foreach"
+ODOO_IDE_FUNCTIONS: Final = ("_odoo_ide_template", ODOO_IDE_LOOP_FUNCTION)
 ODOO_IDE_LOOP_FUNCTION_PARAMETERS: Final = ("items", "cb")
 ODOO_IDE_LOOP_VARIABLE_SUFFIXES: Final = ("value", "index", "first", "last", "size")
 UNUSED_FUNCTION: Final = "Unused function "
@@ -2878,7 +2879,7 @@ def is_written_by_odoo_ide(finding: Finding, reported: set[Finding], project: Pa
     name = finding.description.removeprefix(UNUSED_PARAMETER)
     before, after = split_at_finding(finding, project)
     if name in ODOO_IDE_LOOP_FUNCTION_PARAMETERS:
-        loop_function = replace(finding, description=f"{UNUSED_FUNCTION}_odoo_ide_foreach")
+        loop_function = replace(finding, description=f"{UNUSED_FUNCTION}{ODOO_IDE_LOOP_FUNCTION}")
         return loop_function in reported and not re.match(rf"{name}\s*=(>|&gt;)", after)
     variable, _, suffix = name.rpartition("_")
     return (

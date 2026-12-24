@@ -18,7 +18,6 @@ SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "launch" / "scripts" /
 FAILED = 2
 REFUSED = 1
 GONE_WITHIN_SECONDS = 10
-BOTH_STARTS_WITHIN_SECONDS = 60
 AGENT = """#!/bin/sh
 printf '%s' "${TMUX-unset}" > "$AGENT_SAW"
 printf '%s %s %s %s %s' "${ANTHROPIC_API_KEY-unset}" "${ANTHROPIC_AUTH_TOKEN-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" \
@@ -37,13 +36,6 @@ case "$1" in
 --record-launch) cat >> "$PANEL_RECEIPTS"; echo >> "$PANEL_RECEIPTS"; exit "${PANEL_RECEIPT_EXIT:-0}" ;;
 esac
 exit 64
-"""
-WAIT_FOR_BOTH_STARTS = """tries=0
-while [ "$(grep -c account-snapshot "$PANEL_CALLS")" -lt 2 ]; do
-  tries=$((tries + 1))
-  [ "$tries" -lt 400 ] || exit 1
-  sleep 0.05
-done
 """
 CLAUDE_ACCOUNT = {"id": "anthropic-0001", "provider": "anthropic", "configurationID": "claude-source", "label": "work"}
 CODEX_ACCOUNT = {"id": "openai-0001", "provider": "openai", "configurationID": "codex-source", "label": "main"}
@@ -411,16 +403,28 @@ def test_a_record_of_the_wrong_shape_is_never_acted_on(seat: Seat) -> None:
 
 
 def test_start_and_close_of_one_name_wait_for_each_other(seat: Seat) -> None:
+    seat.stand_in("tmux", UNREACHED_TMUX)
     seat.root.mkdir()
     with (seat.root / ".demo.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        closing = subprocess.Popen(  # noqa: S603 the catalog's own launcher
-            [sys.executable, str(SCRIPT), "close", "demo"], cwd=seat.folder, env=seat.env(), stdout=subprocess.DEVNULL
-        )
-        with pytest.raises(subprocess.TimeoutExpired):
-            closing.wait(timeout=1)
+        closing, starting = [
+            subprocess.Popen([sys.executable, str(SCRIPT), *action], cwd=seat.folder, env=seat.env(), stdout=subprocess.DEVNULL)  # noqa: S603 the catalog's own launcher
+            for action in (("close", "demo"), ("start", "demo", "--brief", "brief.md"))
+        ]
+        wait_until_a_start_has_only_the_lock_left(seat)
+        for waiting in (closing, starting):
+            with pytest.raises(subprocess.TimeoutExpired):
+                waiting.wait(timeout=1)
+        assert nothing_recorded(seat)
         (seat.root / "demo.json").write_text(json.dumps({"name": "demo"}))
     assert closing.wait(timeout=GONE_WITHIN_SECONDS) == FAILED
+    assert starting.wait(timeout=GONE_WITHIN_SECONDS) == REFUSED
+
+
+def wait_until_a_start_has_only_the_lock_left(seat: Seat) -> None:
+    deadline = time.monotonic() + GONE_WITHIN_SECONDS
+    while not (seat.folder / "panel-calls").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
 
 
 def wait_for_the_agent(seat: Seat) -> str:
@@ -499,24 +503,6 @@ def test_repeating_a_start_with_context_panel_down_still_says_the_session_exists
     assert "demo was already launched" in again.stdout
     assert (seat.folder / "panel-calls").read_text() == asked
     assert seat.record() == record
-
-
-@needs_tmux
-def test_two_starts_of_one_name_that_both_reach_account_selection_make_one_session(seat: Seat) -> None:
-    seat.stand_in("context-panel", CONTEXT_PANEL.replace("--account-snapshot) ", f"--account-snapshot) {WAIT_FOR_BOTH_STARTS}"))
-    command = [sys.executable, str(SCRIPT), "start", "demo", "--brief", "brief.md"]
-    starts = [
-        subprocess.Popen(command, cwd=seat.folder, env=seat.env(), stdout=subprocess.PIPE, text=True)  # noqa: S603 the catalog's own launcher
-        for _ in range(2)
-    ]
-    (refused, refused_exit), (started, started_exit) = sorted(
-        (start.communicate(timeout=BOTH_STARTS_WITHIN_SECONDS)[0], start.returncode) for start in starts
-    )
-
-    assert refused.startswith("refused: a session named demo was already launched")
-    assert started.startswith("started demo")
-    assert (refused_exit, started_exit) == (REFUSED, 0)
-    assert len(seat.receipts()) == 1
 
 
 @needs_tmux
