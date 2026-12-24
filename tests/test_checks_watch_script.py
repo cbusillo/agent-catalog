@@ -325,7 +325,7 @@ def test_required_where_the_base_branch_requires_no_checks_says_so_without_waiti
     deployed: dict[str, object] = {"shown": NEW, "runs": {NEW: [*GREEN, run("deploy", job=13, app=99)]}}
     required_by_the_second_look = phases(deployed, added={"at_rules_read": 3, "rules": REQUIRE_DEPLOY})
 
-    status, out, _ = watched(tmp_path / "none", phases({"shown": NEW, "runs": {NEW: GREEN}}), "--required")
+    status, out, _ = watched(tmp_path / "none", phases({"shown": NEW}), "--required")
     later_status, later_out, _ = watched(tmp_path / "later", required_by_the_second_look, "--required")
 
     assert status == UNKNOWN_EXIT

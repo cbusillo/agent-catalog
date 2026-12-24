@@ -406,7 +406,7 @@ def test_start_and_close_of_one_name_wait_for_each_other(seat: Seat) -> None:
     seat.stand_in("tmux", UNREACHED_TMUX)
     seat.root.mkdir()
     with (seat.root / ".demo.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_SH)
         closing, starting = [
             subprocess.Popen([sys.executable, str(SCRIPT), *action], cwd=seat.folder, env=seat.env(), stdout=subprocess.DEVNULL)  # noqa: S603 the catalog's own launcher
             for action in (("close", "demo"), ("start", "demo", "--brief", "brief.md"))
@@ -419,6 +419,7 @@ def test_start_and_close_of_one_name_wait_for_each_other(seat: Seat) -> None:
         (seat.root / "demo.json").write_text(json.dumps({"name": "demo"}))
     assert closing.wait(timeout=GONE_WITHIN_SECONDS) == FAILED
     assert starting.wait(timeout=GONE_WITHIN_SECONDS) == REFUSED
+    assert seat.receipts() == []
 
 
 def wait_until_a_start_has_only_the_lock_left(seat: Seat) -> None:
