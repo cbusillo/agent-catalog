@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +34,7 @@ HISTORY_AS_RECORDED = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnu
 STATUS_KINDS = {"??": "untracked", "!!": "ignored"}
 HIDDEN_FROM_STATUS = re.compile(r"[a-zS] ")
 SHOWN = 10
+IDLE_SECONDS = 2 * 24 * 60 * 60
 
 
 class RefusedError(Exception):
@@ -185,6 +187,7 @@ def add(task: str, branch: str | None) -> Outcome:
     chosen = branch or f"work/{task}"
     start = continue_branch(primary, destination, chosen) if branch else start_branch(primary, destination, chosen)
     tip = git(destination, "rev-parse", "HEAD")
+    retire_finished(primary)
     sys.stdout.write(f"Made a worktree on branch {chosen} from {start} at {tip[:7]}. Work there, and retire it when done:\n")
     sys.stdout.write(f"{destination}\n")
     return Outcome("add", "made", destination, chosen, tip)
@@ -216,13 +219,15 @@ def require_this_repositorys_worktree(target: Path, primary: Path) -> None:
         raise RefusedError(message)
 
 
+def is_locked(primary: Path, target: Path) -> bool:
+    entries = [entry.splitlines() for entry in git(primary, "worktree", "list", "--porcelain").split("\n\n")]
+    return any(f"worktree {target}" in lines and any(line.startswith("locked") for line in lines) for lines in entries)
+
+
 def require_unlocked(primary: Path, target: Path) -> None:
-    entries = git(primary, "worktree", "list", "--porcelain").split("\n\n")
-    for entry in entries:
-        lines = entry.splitlines()
-        if f"worktree {target}" in lines and any(line.startswith("locked") for line in lines):
-            message = f"{target} is locked (git worktree list says why); whoever locked it decides when it goes"
-            raise RefusedError(message)
+    if is_locked(primary, target):
+        message = f"{target} is locked (git worktree list says why); whoever locked it decides when it goes"
+        raise RefusedError(message)
 
 
 def is_named_like_a_rebuildable_folder(code: str, path: str) -> bool:
@@ -463,6 +468,46 @@ def retire(path: str) -> Outcome:
     kept = "" if branch is None else delete_branch_at(primary, branch, tip)
     sys.stdout.write(f"Retired {target}{kept}. If your shell was inside it, cd {primary}\n")
     return Outcome("retire", "retired", target, branch, tip)
+
+
+def is_idle(target: Path) -> bool:
+    git_folder = Path(git(target, "rev-parse", "--path-format=absolute", "--git-dir"))
+    touched = [path.stat().st_mtime for path in (target, git_folder / "index", git_folder / "logs" / "HEAD")]
+    return time.time() - max(touched) > IDLE_SECONDS
+
+
+def is_merged(primary: Path, target: Path) -> bool:
+    return not git(target, "rev-list", "--max-count=1", "HEAD", f"^refs/remotes/origin/{default_branch(primary)}")
+
+
+def is_known_to_be_unused(target: Path) -> bool:
+    listed = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn"], capture_output=True, text=True, check=False).stdout  # noqa: S607 lsof from the caller's PATH
+    folders = [Path(line[1:]) for line in listed.splitlines() if line.startswith("n")]
+    return bool(folders) and not any(folder.is_relative_to(target) for folder in folders)
+
+
+def is_finished(primary: Path, target: Path) -> bool:
+    return (
+        is_idle(target)
+        and is_merged(primary, target)
+        and not is_locked(primary, target)
+        and not operations_in_progress(target)
+        and not uncommitted(target)
+    )
+
+
+def retire_finished(primary: Path) -> None:
+    try:
+        trees = [folder for folder in repository_folder(primary).iterdir() if (folder / ".git").is_file()]
+    except OSError as error:
+        sys.stderr.write(f"worktree: finished worktrees were not cleaned up: {error}\n")
+        return
+    for tree in trees:
+        try:
+            if is_finished(primary, tree) and is_known_to_be_unused(tree):
+                retire(str(tree))
+        except (OSError, RefusedError) as error:
+            sys.stderr.write(f"worktree: left {tree} in place: {error}\n")
 
 
 def record(outcome: Outcome) -> None:
