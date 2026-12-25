@@ -158,6 +158,8 @@ SECURITY_STARTUP_SCAN_OFF: Final = (
     '<application><component name="PythonSecuritySettings">'
     '<option name="SAFETY_DB_MODE" value="Disabled" /></component></application>\n'
 )
+# PyCharm's registry takes a choice only as the whole list with the chosen one starred.
+PYPROJECT_MODULES_OFF: Final = "-Dintellij.python.pyproject.model=[off*|on|ask]\n"
 POSTGRESQL_DIALECT: Final = (
     '<project version="4"><component name="SqlDialectMappings"><file url="PROJECT" dialect="PostgreSQL" /></component></project>\n'
 )
@@ -1723,6 +1725,7 @@ def inside(project: Path, path: Path) -> Path:
 @dataclass(frozen=True)
 class Prepared:
     roots: tuple[Path, ...]
+    modules: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1801,10 +1804,11 @@ def prepare_copy(repository: Path, files: list[str], run: Run) -> Prepared | Non
         raise InspectionUnknownError(message)
     remove_generated_profiles(project, files)
     roots: list[Path] = []
-    for module in listed_modules(project):
+    modules = listed_modules(project)
+    for module in modules:
         roots.extend(root for root in module_roots(project, module, files) if root not in roots)
     require_roots_filled(roots)
-    return Prepared(tuple(roots))
+    return Prepared(tuple(roots), tuple(modules))
 
 
 def file_state(path: Path) -> FileState | None:
@@ -2096,6 +2100,15 @@ def require_prepared_roots_kept(project: Path, prepared: Prepared | None) -> Non
         raise InspectionUnknownError(message)
 
 
+def require_only_prepared_modules(project: Path, prepared: Prepared) -> None:
+    if made := [str(module) for module in listed_modules(project) if module not in prepared.modules]:
+        message = (
+            f"During the launch PyCharm made the modules {', '.join(made)}, which lack the content roots the repository's "
+            "preparation attached, so it may have reported imports from those roots as unresolved in the modules' files."
+        )
+        raise InspectionUnknownError(message)
+
+
 def selected_scope(analysed: list[str]) -> tuple[str, ...]:
     unsafe = [file for file in analysed if not PATTERN_SAFE_FOLDER.fullmatch(file)]
     if unsafe:
@@ -2128,7 +2141,16 @@ def reported_path(project: Path, finding: Finding) -> Path:
 
 def launch_scope(project: Path, prepared: Prepared | None) -> tuple[str, ...]:
     # A file: pattern matches paths relative to each content root, so it cannot tell the copy from roots outside it.
-    return ("-d", str(project)) if prepared is not None and prepared.roots else WHOLE_COPY_BUT_ENVIRONMENT
+    return ("-d", str(project)) if has_attached_roots(prepared) else WHOLE_COPY_BUT_ENVIRONMENT
+
+
+def has_attached_roots(prepared: Prepared | None) -> bool:
+    return prepared is not None and bool(prepared.roots)
+
+
+def has_nested_python_project(files: list[str]) -> bool:
+    nested = tuple(file.removesuffix("pyproject.toml") for file in files if file.endswith("/pyproject.toml"))
+    return any(file.startswith(nested) and file.endswith(".py") for file in files)
 
 
 def copy_files(source: Path, files: list[str], destination: Path) -> None:
@@ -2160,7 +2182,7 @@ def shared_pool_workers(inspected: Sequence[str]) -> int:
 
 
 def write_run_settings(
-    version: str, run: Run, exceptions: list[ScopedException], inspected: Sequence[str]
+    version: str, run: Run, exceptions: list[ScopedException], inspected: Sequence[str], *, one_project: bool = False
 ) -> tuple[Path, dict[str, str]]:
     profile, properties, vm_options = (run.folder / name for name in ("profile.xml", "idea.properties", "pycharm.vmoptions"))
     profile.write_text(profile_for(version, exceptions))
@@ -2172,6 +2194,7 @@ def write_run_settings(
         "-Dide.inspect.activity.based.inspections.enabled=true\n"
         f"-Djava.util.concurrent.ForkJoinPool.common.parallelism={shared_pool_workers(inspected)}\n"
         f"-Didea.log.debug.categories={SDK_REFRESH_LOGGER}\n"
+        f"{PYPROJECT_MODULES_OFF if one_project else ''}"
     )
     environment = isolated_environment(run.home)
     path = f"{folder_of_pinned_shellcheck(run)}{os.pathsep}{environment.get('PATH', os.defpath)}"
@@ -2550,7 +2573,9 @@ def inspect_copy(
     try:
         install_local_editables(repository, interpreter, run)
         version = python_version(interpreter, run.project)
-        profile, settings = write_run_settings(version, run, exceptions, [*(selected or files), *planted_paths(run.adoption)])
+        inspected = [*(selected or files), *planted_paths(run.adoption)]
+        one_project = has_attached_roots(copied.prepared) and has_nested_python_project(files)
+        profile, settings = write_run_settings(version, run, exceptions, inspected, one_project=one_project)
     except OSError as error:
         message = f"Could not prepare PyCharm to inspect {run.project}: {error}"
         raise InspectionUnknownError(message) from error
@@ -2574,6 +2599,8 @@ def inspect_copy(
     linted = ruff_findings(run, ruff, expected)
     findings = run_inspector(run, expected + planted_paths(run.adoption), launch)
     require_prepared_roots_kept(run.project, copied.prepared)
+    if one_project and copied.prepared is not None:
+        require_only_prepared_modules(run.project, copied.prepared)
     return sorted(set(findings + linted))
 
 

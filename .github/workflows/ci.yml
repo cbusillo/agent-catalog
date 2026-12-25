@@ -114,8 +114,15 @@ jobs:
           printf '.venv/\n.idea/\n' > .gitignore
           # A style mistake in a comment, which a prose check shows as advisory and never counts.
           printf 'from attached_lib import greeting\n\n\ndef welcome() -> str:\n    # The answer is very unique.\n    return greeting()\n' > app.py
+          # PyCharm would make this uv workspace member a module of its own, which cannot see the attached root.
+          mkdir -p member/greeter
+          printf '[project]\nname = "prepared"\nversion = "0"\nrequires-python = ">=3.15"\n\n[tool.uv.workspace]\nmembers = ["member"]\n' > pyproject.toml
+          printf '[project]\nname = "member"\nversion = "0"\nrequires-python = ">=3.15"\n' > member/pyproject.toml
+          sed '/# The answer/d' app.py > member/greeter/hello.py
+          touch member/greeter/__init__.py
+          uv lock -q --python 3.15
           cat > ide/prepared.iml <<'XML'
-          <module type="PYTHON_MODULE" version="4"><component name="NewModuleRootManager"><content url="file://$MODULE_DIR$"><excludeFolder url="file://$MODULE_DIR$/.venv"/></content><content url="file://ATTACHED"><sourceFolder url="file://ATTACHED" isTestSource="false"/></content><orderEntry type="inheritedJdk"/><orderEntry type="sourceFolder" forTests="false"/></component></module>
+          <module type="PYTHON_MODULE" version="4" external.system.id="pyproject.toml"><component name="NewModuleRootManager"><content url="file://$MODULE_DIR$"><excludeFolder url="file://$MODULE_DIR$/.venv"/></content><content url="file://ATTACHED"><sourceFolder url="file://ATTACHED" isTestSource="false"/></content><orderEntry type="inheritedJdk"/><orderEntry type="sourceFolder" forTests="false"/></component></module>
           XML
           cat > ide/modules.xml <<'XML'
           <project version="4"><component name="ProjectModuleManager"><modules><module fileurl="file://$PROJECT_DIR$/.idea/prepared.iml" filepath="$PROJECT_DIR$/.idea/prepared.iml"/></modules></component></project>
@@ -134,7 +141,7 @@ jobs:
           cp ide/modules.xml .idea/modules.xml
           SH
           printf '{"qualityGate": {"inspection": {"prepare": "sh prepare.sh"}}}\n' > .github/github.json
-          git add .gitignore app.py prepare.sh ide .github/github.json
+          git add .gitignore app.py pyproject.toml uv.lock member prepare.sh ide .github/github.json
           status=0
           "$GITHUB_WORKSPACE/.venv/bin/inspect-python" --evidence "$UNKNOWN_LOGS" --keep > "$RUNNER_TEMP/prepared.log" 2> "$RUNNER_TEMP/prepared.err" || status=$?
           cat "$RUNNER_TEMP/prepared.err" "$RUNNER_TEMP/prepared.log"
