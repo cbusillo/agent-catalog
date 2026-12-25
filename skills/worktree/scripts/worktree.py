@@ -480,10 +480,17 @@ def is_merged(primary: Path, target: Path) -> bool:
     return not git(target, "rev-list", "--max-count=1", "HEAD", f"^refs/remotes/origin/{default_branch(primary)}")
 
 
+def has_unpushed_drafts(target: Path) -> bool:
+    branch = current_branch(target)
+    reflogs = ["HEAD", *([f"refs/heads/{branch}"] if branch else [])]
+    drafts = git_output(target, "rev-list", "--walk-reflogs", *reflogs)
+    return bool(git_output(target, "rev-list", "--max-count=1", "--stdin", "--not", "HEAD", "--remotes", given=drafts))
+
+
 def is_known_to_be_unused(target: Path) -> bool:
-    listed = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn"], capture_output=True, text=True, check=False).stdout  # noqa: S607 lsof from the caller's PATH
-    folders = [Path(line[1:]) for line in listed.splitlines() if line.startswith("n")]
-    return bool(folders) and not any(folder.is_relative_to(target) for folder in folders)
+    scan = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn"], capture_output=True, text=True, check=False)  # noqa: S607 lsof from the caller's PATH
+    folders = [Path(line[1:]) for line in scan.stdout.splitlines() if line.startswith("n")]
+    return scan.returncode == 0 and not any(folder.is_relative_to(target) for folder in folders)
 
 
 def is_finished(primary: Path, target: Path) -> bool:
@@ -491,6 +498,7 @@ def is_finished(primary: Path, target: Path) -> bool:
         is_idle(target)
         and is_merged(primary, target)
         and not is_locked(primary, target)
+        and not has_unpushed_drafts(target)
         and not operations_in_progress(target)
         and not uncommitted(target)
     )
