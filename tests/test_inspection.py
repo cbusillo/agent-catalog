@@ -3021,7 +3021,7 @@ def test_a_declared_preparation_runs_through_the_shell_in_a_git_root_copy_and_it
     run, copied = prepared_copy(tmp_path, preparing("test -d .git"))
 
     odoo = tmp_path / "inspector-home" / "prepared" / "odoo"
-    assert copied.prepared == inspection.Prepared((odoo,))
+    assert copied.prepared.roots == (odoo,)
     module = run.project / ".idea" / "prepared.iml"
     entries = [entry.attrib for entry in parse(module).iterfind("component/orderEntry")]  # noqa: S314 written by the code under test
     assert {"type": "jdk", "jdkName": str(run.project / ".venv"), "jdkType": "Python SDK"} in entries
@@ -3214,7 +3214,7 @@ def test_a_listed_module_with_an_external_root_and_a_fileurl_only_entry_are_both
 
     run, copied = prepared_copy(tmp_path, prepare, {"tracked.iml": tracked})
 
-    assert copied.prepared == inspection.Prepared((attached, tmp_path / "inspector-home" / "prepared" / "odoo"))
+    assert copied.prepared.roots == (attached, tmp_path / "inspector-home" / "prepared" / "odoo")
     assert inspection.launch_scope(run.project, copied.prepared)[0] == "-d"
 
 
@@ -3372,6 +3372,26 @@ def test_prepared_roots_count_as_kept_in_a_module_pycharm_renamed_and_as_lost_on
 
     with pytest.raises(InspectionUnknownError, match=r"no module .* has the content roots"):
         inspection.require_prepared_roots_kept(run.project, copied.prepared)
+
+
+def test_only_a_project_below_the_root_that_holds_python_gives_up_the_undeclared_import_check() -> None:
+    assert inspection.has_nested_python_project(["pyproject.toml", "addons/importer/pyproject.toml", "addons/importer/models.py"])
+    assert not inspection.has_nested_python_project(["pyproject.toml", "app.py", "docker/runtime/pyproject.toml"])
+
+
+@pytest.mark.usefixtures("unconfined_sandbox")
+def test_a_workspace_member_module_pycharm_makes_without_the_attached_roots_answers_unknown_naming_it(tmp_path: Path) -> None:
+    run, copied = prepared_copy(tmp_path, preparing())
+    member = run.project / ".idea" / "member.iml"
+    member.write_text(
+        '<module><component name="NewModuleRootManager"><content url="file://$MODULE_DIR$/member" /></component></module>'
+    )
+    modules = run.project / ".idea" / "modules.xml"
+    entry = '<module filepath="$PROJECT_DIR$/.idea/member.iml" />'
+    modules.write_text(modules.read_text().replace("</modules>", f"{entry}</modules>"))
+
+    with pytest.raises(InspectionUnknownError, match=r"made the modules \S*member\.iml, which lack the content roots"):
+        inspection.require_only_prepared_modules(run.project, copied.prepared)
 
 
 @pytest.mark.usefixtures("unconfined_sandbox")
