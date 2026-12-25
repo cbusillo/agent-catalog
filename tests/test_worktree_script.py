@@ -800,6 +800,14 @@ def not_merged(seat: Seat, tree: Path) -> None:
     leave_for(seat, tree, 3)
 
 
+def amended_before_pushing(seat: Seat, tree: Path) -> None:
+    commit_file(seat, tree, "draft.txt", "First draft.\n")
+    (tree / "draft.txt").write_text("Final.\n")
+    git(seat, tree, "commit", "-qa", "--amend", "--no-edit")
+    git(seat, tree, "push", "-q", "origin", "HEAD:main")
+    leave_for(seat, tree, 3)
+
+
 def holding_a_file(seat: Seat, tree: Path) -> None:
     (tree / "handoff.txt").write_text("Only here.\n")
     leave_for(seat, tree, 3)
@@ -810,7 +818,7 @@ def locked(seat: Seat, tree: Path) -> None:
     leave_for(seat, tree, 3)
 
 
-@pytest.mark.parametrize("state", [touched_yesterday, not_merged, holding_a_file, locked])
+@pytest.mark.parametrize("state", [touched_yesterday, not_merged, amended_before_pushing, holding_a_file, locked])
 def test_add_leaves_a_worktree_that_is_not_finished(seat: Seat, state: Callable[[Seat, Path], None]) -> None:
     kept = merged_tree(seat, "kept")
     state(seat, kept)
@@ -835,7 +843,7 @@ def test_add_cleans_up_nothing_when_it_cannot_tell_what_is_in_use(seat: Seat, tm
     leave_for(seat, finished, 3)
     silent = tmp_path / "bin" / "lsof"
     silent.parent.mkdir()
-    silent.write_text("#!/bin/sh\nexit 1\n")
+    silent.write_text("#!/bin/sh\necho n/elsewhere\nexit 1\n")
     silent.chmod(0o755)
 
     made_tree(replace(seat, env=seat.env | {"PATH": f"{silent.parent}:{seat.env['PATH']}"}))
