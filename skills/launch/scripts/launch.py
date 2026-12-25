@@ -565,7 +565,6 @@ def start(options: argparse.Namespace) -> Outcome:
             "harness": options.harness,
             "model": options.model,
             "brief": str(brief),
-            "brief_sha256": hashlib.sha256(brief.read_bytes()).hexdigest(),
             "cwd": str(cwd),
             "command": command,
             "socket": str(path),

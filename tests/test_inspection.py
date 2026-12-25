@@ -42,7 +42,6 @@ from python_inspection.inspection import (
     Inspection,
     InspectionUnknownError,
     LateStartupRefreshError,
-    Removal,
     Run,
     RunFolder,
     read_findings,
@@ -1723,9 +1722,9 @@ def test_a_build_being_retired_cannot_be_taken_until_it_is_gone(tmp_path: Path, 
     retire = inspection.retire_build
     taken_during_retirement: list[bool] = []
 
-    def retire_while_another_home_tries_to_take_it(build: Path, runs: int, setup: inspection.Setup) -> None:
+    def retire_while_another_home_tries_to_take_it(build: Path, runs: int) -> None:
         taken_during_retirement.append(not inspection.is_in_use(previous.parent))
-        retire(build, runs, setup)
+        retire(build, runs)
 
     monkeypatch.setattr(inspection, "retire_build", retire_while_another_home_tries_to_take_it)
 
@@ -2058,7 +2057,7 @@ def test_a_folder_put_in_place_of_a_swept_one_after_the_listing_is_left_unless_i
     finished = made_run_folder(runs, "finished")
     remove = inspection.remove_unless_in_use
 
-    def swapped_before_removal(descriptor: int, listed: RunFolder, images_until: float) -> Removal:
+    def swapped_before_removal(descriptor: int, listed: RunFolder, images_until: float) -> bool:
         finished.rename(tmp_path / "moved-aside")
         (finished / "someone-elses").mkdir(parents=True)
         return remove(descriptor, listed, images_until)
@@ -2135,35 +2134,6 @@ def test_a_lock_error_other_than_in_use_leaves_only_that_folder_and_the_sweep_go
     assert f"Could not lock the inspection folder {unlockable} to remove it" in capsys.readouterr().err
 
 
-def test_folders_that_cannot_be_removed_are_totalled_by_every_sweep_so_they_never_grow_unseen(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    install_fake_pycharm(tmp_path, monkeypatch)
-    runs = inspection.INSPECTOR_HOME / "runs"
-    stuck = [made_run_folder(runs, name) for name in ("stuck-1", "stuck-2")]
-    for folder in stuck:
-        (folder / "sealed").mkdir()
-        (folder / "sealed" / "data").write_bytes(bytes(2 * 1024 * 1024))
-        (folder / "sealed").chmod(0o555)
-
-    def refused(_descriptor: int, _mode: int) -> None:
-        raise PermissionError(1, "Operation not permitted")
-
-    monkeypatch.setattr(inspection.os, "fchmod", refused)
-    try:
-        inspection.sweep_before_a_run()
-        first = capsys.readouterr().err
-        inspection.sweep_before_a_run()
-        second = capsys.readouterr().err
-    finally:
-        for folder in stuck:
-            (folder / "sealed").chmod(0o755)
-
-    total = f"2 inspection folders in {runs} could not be removed, holding 4 MB in all."
-    assert total in first
-    assert total in second
-
-
 def test_each_earlier_build_is_retired_on_its_own_whatever_happens_to_another(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2191,7 +2161,7 @@ def test_a_run_kept_after_the_sweep_listed_it_is_left_for_its_logs(tmp_path: Pat
     finishing = made_run_folder(inspection.INSPECTOR_HOME / "runs", "finishing")
     remove = inspection.remove_unless_in_use
 
-    def kept_before_the_lock(runs: int, listed: RunFolder, images_until: float) -> Removal:
+    def kept_before_the_lock(runs: int, listed: RunFolder, images_until: float) -> bool:
         (finishing / inspection.KEPT_MARKER).touch()
         return remove(runs, listed, images_until)
 
@@ -2248,8 +2218,8 @@ def test_a_retirement_interrupted_after_its_move_is_swept_by_the_next_start(tmp_
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
     remove = inspection.remove_unless_in_use
 
-    def interrupted_after_the_move(runs: int, listed: RunFolder, images_until: float) -> Removal:
-        return Removal.LEFT if listed.name.startswith("retired.") else remove(runs, listed, images_until)
+    def interrupted_after_the_move(runs: int, listed: RunFolder, images_until: float) -> bool:
+        return listed.name.startswith("retired.") or remove(runs, listed, images_until)
 
     monkeypatch.setattr(inspection, "remove_unless_in_use", interrupted_after_the_move)
     inspection.inspect_repository(repository)
@@ -5120,26 +5090,14 @@ def downloadable_pycharm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
     return home
 
 
-def staging_left_by_the_previous_installer(home: Path) -> Path:
-    staging = home / ".pycharm-install"
-    staging.mkdir()
-    (staging / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
-    (staging / "PyCharm.dmg").write_bytes(b"cut short")
-    return staging
-
-
 @pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
-def test_staging_an_earlier_installer_left_unmarked_neither_blocks_a_new_build_nor_is_removed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_normal_install_detaches_its_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = downloadable_pycharm(tmp_path, monkeypatch)
-    staging = staging_left_by_the_previous_installer(home)
 
-    with inspection.exclusive_setup() as setup:
-        inspection.install_pinned_inspector(setup)
+    with inspection.exclusive_setup() as install_lock:
+        inspection.install_pinned_inspector(install_lock)
 
     assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
-    assert sorted(path.name for path in staging.iterdir()) == [".DS_Store", "PyCharm.dmg"]
     assert list((home / "runs").iterdir()) == []
     assert detached(tmp_path / "tools") == ["/dev/disk99"]
 
@@ -5149,8 +5107,8 @@ def test_the_installer_detaches_only_a_disk_image_hdiutil_lists_as_its_own(tmp_p
     downloadable_pycharm(tmp_path, monkeypatch)
     (tmp_path / "tools" / "unlisted").touch()
 
-    with inspection.exclusive_setup() as setup:
-        inspection.install_pinned_inspector(setup)
+    with inspection.exclusive_setup() as install_lock:
+        inspection.install_pinned_inspector(install_lock)
 
     assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
     assert detached(tmp_path / "tools") == []
@@ -5161,8 +5119,8 @@ def test_an_install_asks_hdiutil_nothing_beyond_the_time_a_sweep_allows(tmp_path
     home = downloadable_pycharm(tmp_path, monkeypatch)
     monkeypatch.setattr(inspection, "HOUSEKEEPING_SECONDS", 0)
 
-    with inspection.exclusive_setup() as setup:
-        inspection.install_pinned_inspector(setup)
+    with inspection.exclusive_setup() as install_lock:
+        inspection.install_pinned_inspector(install_lock)
 
     (staging,) = (home / "runs").iterdir()
     assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
@@ -5175,8 +5133,8 @@ def test_a_failed_download_answers_unknown_and_leaves_no_staging_behind(tmp_path
     home = downloadable_pycharm(tmp_path, monkeypatch)
     (tmp_path / "offline").touch()
 
-    with inspection.exclusive_setup() as setup, pytest.raises(InspectionUnknownError, match="Could not resolve host"):
-        inspection.install_pinned_inspector(setup)
+    with inspection.exclusive_setup() as install_lock, pytest.raises(InspectionUnknownError, match="Could not resolve host"):
+        inspection.install_pinned_inspector(install_lock)
 
     assert not os.path.lexists(inspection.PYCHARM)
     assert list((home / "runs").iterdir()) == []
@@ -5188,8 +5146,8 @@ def test_an_app_at_the_pinned_path_that_is_not_the_pinned_build_answers_unknown(
     downloadable_pycharm(tmp_path, monkeypatch)
     write_build(inspection.PYCHARM, "1.2")
 
-    with inspection.exclusive_setup() as setup, pytest.raises(InspectionUnknownError, match="not an inspectable"):
-        inspection.install_pinned_inspector(setup)
+    with inspection.exclusive_setup() as install_lock, pytest.raises(InspectionUnknownError, match="not an inspectable"):
+        inspection.install_pinned_inspector(install_lock)
 
 
 def abandoned_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str = "/dev/disk99") -> tuple[Path, Path]:
@@ -5357,83 +5315,6 @@ def test_a_sweep_never_waits_on_a_pipe_at_the_disk_image_records_name_and_keeps_
     assert stat.S_ISFIFO((staging / inspection.ATTACHED_IMAGE).lstat().st_mode)
     assert detached(tools) == []
     assert "could not read the disk image recorded there: it is not a regular file" in capsys.readouterr().err
-
-
-def stuck_folder_with_an_unreadable_part(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    install_fake_pycharm(tmp_path, monkeypatch)
-    stuck = made_run_folder(inspection.INSPECTOR_HOME / "runs", "stuck")
-    (stuck / "unreadable").mkdir()
-    (stuck / "unreadable" / "data").write_bytes(bytes(1024 * 1024))
-    (stuck / "unreadable").chmod(0)
-    return stuck
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="the inspector runs on macOS only and reads its du's messages")
-def test_a_size_du_could_only_partly_read_is_reported_as_at_least_and_names_what_it_could_not_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    stuck = stuck_folder_with_an_unreadable_part(tmp_path, monkeypatch)
-    try:
-        inspection.sweep_before_a_run()
-    finally:
-        (stuck / "unreadable").chmod(0o755)
-
-    said = capsys.readouterr().err
-    assert "1 inspection folder in" in said
-    assert "holding at least 0 MB in all; stuck/unreadable could not be read" in said
-
-
-DU_THAT_NOTES_THE_HOMES_LOCK = """#!{python} -I
-import fcntl, os, pathlib, sys
-home = os.open({home!r}, os.O_RDONLY)
-try:
-    fcntl.flock(home, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    pathlib.Path({note!r}).write_text("free")
-except BlockingIOError:
-    pathlib.Path({note!r}).write_text("held")
-print("2048\\ttotal")
-"""
-
-
-def test_the_size_of_what_a_sweep_left_is_read_only_once_the_homes_lock_is_released(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    stuck = stuck_folder_with_an_unreadable_part(tmp_path, monkeypatch)
-    du, note = tmp_path / "du", tmp_path / "lock-during-du"
-    du.write_text(DU_THAT_NOTES_THE_HOMES_LOCK.format(python=sys.executable, home=str(inspection.INSPECTOR_HOME), note=str(note)))
-    du.chmod(0o755)
-    monkeypatch.setattr(inspection, "DU", str(du))
-    try:
-        with inspection.exclusive_setup() as setup:
-            inspection.sweep_before_a_run(setup)
-            reported_under_the_lock = "could not be removed" in capsys.readouterr().err
-    finally:
-        (stuck / "unreadable").chmod(0o755)
-
-    assert not reported_under_the_lock
-    assert note.read_text() == "free"
-    assert "holding 2 MB in all" in capsys.readouterr().err
-
-
-def test_a_size_du_cannot_read_in_time_is_reported_as_unread_and_the_sweep_goes_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    stuck = stuck_folder_with_an_unreadable_part(tmp_path, monkeypatch)
-
-    def never_answers(
-        command: list[str],
-        _folder: Path,
-        _until: float,
-    ) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired(command, inspection.HOUSEKEEPING_SECONDS)
-
-    monkeypatch.setattr(inspection, "housekeeping", never_answers)
-    try:
-        inspection.sweep_before_a_run()
-    finally:
-        (stuck / "unreadable").chmod(0o755)
-
-    assert f"their size could not be read within {inspection.HOUSEKEEPING_SECONDS} seconds" in capsys.readouterr().err
 
 
 def build_numbers(build: str) -> tuple[int, ...]:
