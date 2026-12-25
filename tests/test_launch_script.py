@@ -424,7 +424,8 @@ def test_start_and_close_of_one_name_wait_for_each_other(seat: Seat) -> None:
 
 def wait_until_a_start_has_only_the_lock_left(seat: Seat) -> None:
     deadline = time.monotonic() + GONE_WITHIN_SECONDS
-    while not (seat.folder / "panel-calls").exists() and time.monotonic() < deadline:
+    while not (seat.folder / "panel-calls").exists():
+        assert time.monotonic() < deadline, "the start never got as far as choosing an account"
         time.sleep(0.05)
 
 
