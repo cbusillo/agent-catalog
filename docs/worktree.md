@@ -5,6 +5,9 @@ What the [worktree](../skills/worktree/SKILL.md) script and its blocker do not g
 ## The script
 
 - **A process writing during retirement.** An IDE or a dev server that writes an ignored file, or makes a commit on a detached HEAD, after the script's last check can lose it. This includes a rebuild that replaces a checked `.venv` or `node_modules` link with a real folder: the removal still treats it as the link it checked. Guarding that would need locking out another process. Stop it before retiring.
+- **What `add` leaves behind.** `add` cleans up only a worktree whose commit is itself in origin's default branch, so a squashed or rebased pull request's worktree stays until someone retires it. Without `lsof` to say which folders running programs are working in, it cleans up nothing.
+- **New files in a rebuildable folder.** A file written into `build` or `.venv` does not count as recent work, so `add` can remove it with the worktree, as `retire` does.
+- **A program working from elsewhere.** `add` sees a program as using a worktree only when the program's current folder is inside it. One that merely has a file open there is not seen, and the worktree must also be merged, clean and idle for two days to go.
 - **Commits only a reflog reaches.** After an amend, reset or rebase, an earlier commit that only the branch or worktree reflog reaches is not counted, so rewriting pushed work never blocks retirement. Removing the worktree drops its reflog. Counting reflogs led to a worker deleting reflog entries to get past an earlier guard.
 - **A patched rebuildable folder.** A dependency patched by hand inside an ignored `node_modules` or `.venv` is removed with it. A patch that must survive belongs in the repository, for example through a patch file.
 - **A folder it cannot read.** retire refuses when any folder inside a rebuildable folder cannot be read, because it could hold a repository.

@@ -14,6 +14,8 @@ python3 SKILL_FOLDER/scripts/worktree.py add TASK --branch BRANCH
 
 `TASK` is a short name such as `fix-login-redirect`. Without `--branch`, the worktree gets a new branch `work/TASK` from origin's default branch, fetched fresh. With `--branch`, it continues that existing branch from origin, such as a pull request's, so a plain `git push` goes back to it. The script prints the worktree's folder on its last line. Do all the work there: `cd` into it before editing, committing or pushing. It keeps worktrees in `<root>/<repository>/TASK`, where the root is the folder the seat names in `AGENT_WORKTREE_ROOT` and the repository is named from origin's address. It refuses when the root is not set, when the root or the worktree's folder passes through a link, when the folder would be inside any checkout, and, without `--branch`, when origin already has a branch `work/TASK`. It starts from full ref names, so a tag or branch with a similar short name cannot change the start.
 
+Each `add` also retires this repository's finished worktrees in that folder, with the same checks as `retire` below. Finished means its commit is in origin's default branch, it holds no files outside the rebuildable folders named below, it has had no commit, checkout or new top-level file for two days, it is not locked, and no running program is working in it. It names each one it retires; every other worktree stays.
+
 **Resume.** Run `git worktree list` in the checkout, and continue in the worktree for your task.
 
 **Finish.** When the change is committed and pushed, `cd` to a checkout of the same repository and run:

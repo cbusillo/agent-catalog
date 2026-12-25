@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -760,3 +761,83 @@ def test_add_starts_from_origins_branch_even_when_a_tag_shares_its_short_name(se
     tree = made_tree(seat)
 
     assert git(seat, tree, "rev-parse", "HEAD") == git(seat, seat.origin, "rev-parse", "main")
+
+
+def merged_tree(seat: Seat, task: str) -> Path:
+    done = worktree(seat, "add", task)
+    assert done.returncode == 0, done.stderr
+    tree = Path(done.stdout.splitlines()[-1])
+    commit_file(seat, tree, f"{task}.txt", "Finished.\n")
+    git(seat, tree, "push", "-q", "origin", "HEAD:main")
+    return tree
+
+
+def leave_for(seat: Seat, tree: Path, days: float) -> None:
+    then = time.time() - days * 24 * 60 * 60
+    git_folder = Path(git(seat, tree, "rev-parse", "--path-format=absolute", "--git-dir"))
+    for path in (tree, git_folder / "index", git_folder / "logs" / "HEAD"):
+        os.utime(path, (then, then))
+
+
+def test_add_retires_a_merged_worktree_nobody_touched_for_two_days_and_still_ends_with_the_new_folder(seat: Seat) -> None:
+    finished = merged_tree(seat, "finished")
+    leave_for(seat, finished, 3)
+
+    new = made_tree(seat)
+
+    assert new.is_dir()
+    assert not finished.exists()
+    assert not git(seat, seat.clone, "branch", "--list", "work/finished")
+
+
+def touched_yesterday(seat: Seat, tree: Path) -> None:
+    leave_for(seat, tree, 1)
+
+
+def not_merged(seat: Seat, tree: Path) -> None:
+    commit_file(seat, tree, "more.txt", "Pushed, not merged.\n")
+    git(seat, tree, "push", "-q", "origin", "HEAD:work/more")
+    leave_for(seat, tree, 3)
+
+
+def holding_a_file(seat: Seat, tree: Path) -> None:
+    (tree / "handoff.txt").write_text("Only here.\n")
+    leave_for(seat, tree, 3)
+
+
+def locked(seat: Seat, tree: Path) -> None:
+    git(seat, seat.clone, "worktree", "lock", str(tree))
+    leave_for(seat, tree, 3)
+
+
+@pytest.mark.parametrize("state", [touched_yesterday, not_merged, holding_a_file, locked])
+def test_add_leaves_a_worktree_that_is_not_finished(seat: Seat, state: Callable[[Seat, Path], None]) -> None:
+    kept = merged_tree(seat, "kept")
+    state(seat, kept)
+
+    made_tree(seat)
+
+    assert kept.is_dir()
+
+
+def test_add_leaves_a_finished_worktree_a_program_is_working_in(seat: Seat) -> None:
+    busy = merged_tree(seat, "busy")
+    leave_for(seat, busy, 3)
+    with subprocess.Popen(["sleep", "60"], cwd=busy) as program:  # noqa: S607 sleep from the test's PATH
+        made_tree(seat)
+        program.terminate()
+
+    assert busy.is_dir()
+
+
+def test_add_cleans_up_nothing_when_it_cannot_tell_what_is_in_use(seat: Seat, tmp_path: Path) -> None:
+    finished = merged_tree(seat, "finished")
+    leave_for(seat, finished, 3)
+    silent = tmp_path / "bin" / "lsof"
+    silent.parent.mkdir()
+    silent.write_text("#!/bin/sh\nexit 1\n")
+    silent.chmod(0o755)
+
+    made_tree(replace(seat, env=seat.env | {"PATH": f"{silent.parent}:{seat.env['PATH']}"}))
+
+    assert finished.is_dir()
