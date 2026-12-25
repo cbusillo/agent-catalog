@@ -319,7 +319,7 @@ def ready_watch(monkeypatch: pytest.MonkeyPatch, posts: list[str], answer_to_pos
     monkeypatch.setattr(ready_module.subprocess, "run", gh_with_timeout(gh))
     monkeypatch.setattr(ready_module, "holds_unpushed_work_for", no_unpushed_work)
     monkeypatch.setattr(ready_module, "earlier_handoff", no_earlier_handoff)
-    options = argparse.Namespace(timeout="30s", interval=interval, fail_fast=False, required=False)
+    options = argparse.Namespace(timeout="30s", interval=interval, required=False)
     reading = Watch(options, time.monotonic() + 30)
     reading.last = PASSED
     return reading

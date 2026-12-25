@@ -63,7 +63,7 @@ def gh(*arguments: str, timeout: float, stdin: str | None = None) -> str:
 
 
 def watch_for(options: argparse.Namespace) -> Watch:
-    settings = checks_watch.with_durations(argparse.Namespace(**vars(options), fail_fast=False, required=False, watch=False))
+    settings = checks_watch.with_durations(argparse.Namespace(**vars(options), required=False, watch=False))
     return Watch(settings, time.monotonic() + settings.bound)
 
 

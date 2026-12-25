@@ -276,7 +276,6 @@ def with_durations(options: argparse.Namespace) -> argparse.Namespace:
 def parsed_options() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="watch.py", description="Wait for a pull request's checks on its current head.")
     add_pull_request_arguments(parser, "pr checks")
-    parser.add_argument("--fail-fast", action="store_true", help="end at the first failed check")
     parser.add_argument("--required", action="store_true", help="only the checks the base branch requires")
     parser.add_argument("--watch", action="store_true", help="accepted as gh pr checks takes it; the watch always waits")
     options = parser.parse_args()
@@ -482,9 +481,6 @@ def is_nothing_required(watch: Watch, snap: Snapshot) -> bool:
 
 def waiting_for(watch: Watch, snap: Snapshot) -> str | None:
     counted = considered(watch, snap)
-    failed = [check for check in counted if check.finished and not check.passed]
-    if watch.options.fail_fast and failed:
-        return None
     if missing := missing_required(snap, snap.required):
         return f"Required checks have not started on {snap.head}: {', '.join(missing)}"
     if not counted:

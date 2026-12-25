@@ -4,8 +4,6 @@ owner = "cbusillo"
 [notes]
 private = "Private Client repositories differ in two places: gitleaks in CI in place of GitHub's secret scanning and code scanning, which the plan does not offer on private repositories, and Chris's own runners. Settings marked public_only are not read on them."
 odoo = "An MIT licence is the kit's for Chris's non-Odoo tools. Odoo repositories keep Odoo's licence, declared under differences."
-differences = "A declared difference names the value a repository keeps in place of the kit's, and why. Any other value differs."
-excluded = "Forks and archived repositories are not read."
 files = "Kit items that are files in a repository (1 to 6, 8 to 10 and 18) are not settings, so they are not here."
 
 [settings."pull request required on the default branch"]

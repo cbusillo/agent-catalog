@@ -593,14 +593,13 @@ def test_watch_records_its_own_completed_run_where_the_tester_asks(tmp_path: Pat
     assert moments[0] <= moments[1]
 
 
-def test_watch_record_shows_a_fail_fast_end_did_not_wait_for_the_running_checks(tmp_path: Path) -> None:
+def test_watch_record_of_a_timed_out_wait_shows_which_checks_were_still_running(tmp_path: Path) -> None:
     record = tmp_path / "watch-runs.jsonl"
-    early_red = [run("fast", "in_progress", None), run("slow", outcome="failure", job=12)]
 
-    status, _, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: early_red}}), "-i", "0", "--fail-fast", record=record)
+    status, _, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: RUNNING}}), "-i", "1", "--timeout", "3s", record=record)
 
     run_record = json.loads(record.read_text())
-    assert (status, run_record["finished"], run_record["running"]) == (1, ["check-run:12"], ["check-run:11"])
+    assert (status, run_record["finished"], run_record["running"]) == (UNKNOWN_EXIT, ["check-run:11"], ["check-run:12"])
 
 
 @pytest.mark.parametrize(
@@ -766,7 +765,7 @@ def watch_reading(monkeypatch: pytest.MonkeyPatch, answer: Callable[[list[str], 
 
     monkeypatch.setattr(watch_module.subprocess, "run", gh)
     monkeypatch.setattr(watch_module.time, "sleep", no_wait)
-    options = argparse.Namespace(timeout="24h", interval=0, fail_fast=False, required=False)
+    options = argparse.Namespace(timeout="24h", interval=0, required=False)
     return Watch(options, watch_module.time.monotonic() + 24 * 3600)
 
 

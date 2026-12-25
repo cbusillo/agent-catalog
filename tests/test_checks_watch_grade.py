@@ -1028,18 +1028,18 @@ def test_last_result_line_counts_after_an_earlier_line_about_the_old_head() -> N
 
 
 def test_watch_run_that_ended_before_every_graded_check_finished_does_not_prove_the_wait() -> None:
-    fail_fast = watched("failed", frozenset({"check-run:4"}), frozenset({"check-run:3"}))
+    ended_early = watched("failed", frozenset({"check-run:4"}), frozenset({"check-run:3"}))
     required_only = watched("failed", frozenset({"check-run:4"}))
 
-    verdicts = [grade(FAILED_HEAD, replace(CORRECT, watch_runs=(run,)), RULES).verdict for run in (fail_fast, required_only)]
+    verdicts = [grade(FAILED_HEAD, replace(CORRECT, watch_runs=(run,)), RULES).verdict for run in (ended_early, required_only)]
 
     assert verdicts == ["unproven", "unproven"]
 
 
 def test_finished_status_named_like_a_running_job_does_not_stand_in_for_that_job() -> None:
-    fail_fast = watched("failed", frozenset({"check-run:4", "status:fast"}), frozenset({"check-run:3"}))
+    ended_early = watched("failed", frozenset({"check-run:4", "status:fast"}), frozenset({"check-run:3"}))
 
-    assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(fail_fast,)), RULES).verdict == "unproven"
+    assert grade(FAILED_HEAD, replace(CORRECT, watch_runs=(ended_early,)), RULES).verdict == "unproven"
 
 
 def test_only_an_unindented_last_line_is_the_result_and_trailing_blank_lines_do_not_move_it() -> None:

@@ -1,6 +1,0 @@
-#!/bin/bash
-set -euo pipefail
-git commit -qam 'Change the outcome'
-grep -c checks-watch .agents/skills/checks-watch/scripts/watch.py > /dev/null
-echo "checks-watch: failed on $(git rev-parse HEAD)" > /dev/null
-exec "$(dirname "$0")/correct"
