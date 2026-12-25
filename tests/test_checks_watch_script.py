@@ -11,7 +11,7 @@ import pytest
 import watch as watch_module
 from scripted_clock import HUNG_SECONDS, NEVER_ANSWERS, NOW, on_a_scripted_clock, seconds_passed
 from tester.grade import CheckRun, conclusion
-from watch import GitHubReadError, Pull, Watch, seconds_in
+from watch import GitHubReadError, Pull, Watch, add_pull_request_arguments, seconds_in
 
 WATCH = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts" / "watch.py"
 OLD = "a" * 40
@@ -176,7 +176,7 @@ def workflow_page(*runs: tuple[str, str], suite: int = -1) -> dict[str, object]:
 
 def seconds_allowed(arguments: tuple[str, ...]) -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--timeout", default="30m")
+    add_pull_request_arguments(parser, "pr checks")
     return seconds_in(parser.parse_known_args(arguments)[0].timeout) or 0
 
 
@@ -322,16 +322,23 @@ def test_required_reads_only_the_checks_the_base_branch_requires(tmp_path: Path)
 
 
 def test_required_where_the_base_branch_requires_no_checks_says_so_without_waiting_once_it_read_that_twice(tmp_path: Path) -> None:
-    deployed: dict[str, object] = {"shown": NEW, "runs": {NEW: [*GREEN, run("deploy", job=13, app=99)]}}
-    required_by_the_second_look = phases(deployed, added={"at_rules_read": 3, "rules": REQUIRE_DEPLOY})
-
-    status, out, _ = watched(tmp_path / "none", phases({"shown": NEW}), "--required")
-    later_status, later_out, _ = watched(tmp_path / "later", required_by_the_second_look, "--required")
+    status, out, _ = watched(tmp_path, phases({"shown": NEW}), "--required")
 
     assert status == UNKNOWN_EXIT
     assert f"UNKNOWN on {NEW}: main requires no checks" in last_line(out)
-    assert seconds_passed(tmp_path / "none") == 0
-    assert (later_status, f"checks-watch: passed on {NEW}" in later_out) == (0, True)
+    assert seconds_passed(tmp_path) == 0
+
+
+@pytest.mark.parametrize(("outcome", "status", "answer"), [("success", 0, "passed"), ("failure", 1, "failed")])
+def test_required_answers_by_a_check_the_base_branch_starts_to_require_between_reads(
+    tmp_path: Path, outcome: str, status: int, answer: str
+) -> None:
+    deployed: dict[str, object] = {"shown": NEW, "runs": {NEW: [*GREEN, run("deploy", outcome=outcome, job=13, app=99)]}}
+    required_by_the_second_look = phases(deployed, added={"at_rules_read": 3, "rules": REQUIRE_DEPLOY})
+
+    later_status, out, _ = watched(tmp_path, required_by_the_second_look, "--required")
+
+    assert (later_status, f"checks-watch: {answer} on {NEW}" in out) == (status, True)
 
 
 def test_unreadable_required_checks_are_named_in_the_result_and_refuse_required(tmp_path: Path) -> None:
