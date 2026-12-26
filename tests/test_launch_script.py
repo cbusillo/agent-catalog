@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -162,6 +163,7 @@ def seat(tmp_path: Path) -> Generator[Seat]:
     made.stand_in("context-panel", CONTEXT_PANEL)
     made.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
     made.seat_file(entry(CLAUDE_ACCOUNT, made.profile("claude-work")), entry(CODEX_ACCOUNT, made.profile("codex-main")))
+    (made.profiles / "codex-main" / "auth.json").write_text("the login")
     (tmp_path / "brief.md").write_text("Reply with the result code.\n")
     yield made
     (tmp_path / "may-end").touch()
@@ -205,14 +207,8 @@ def test_a_launched_agent_sees_no_tmux_variable_pointing_at_any_server(seat: Sea
 @needs_tmux
 def test_a_launched_claude_session_adds_no_co_author_trailer_or_pull_request_credit(seat: Seat) -> None:
     seat.launch("start", "demo", "--brief", "brief.md")
-    arguments = seat.folder / "agent-saw.arguments"
-    deadline = time.monotonic() + GONE_WITHIN_SECONDS
-    while not arguments.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
 
-    given = arguments.read_text().splitlines()
-    settings = json.loads(given[given.index("--settings") + 1])
-    assert settings["attribution"] == {"commit": "", "pr": ""}
+    assert claude_worker_settings(seat)["attribution"] == {"commit": "", "pr": ""}
 
 
 @needs_tmux
@@ -441,7 +437,18 @@ def wait_for_the_agent(seat: Seat) -> str:
 
 
 def nothing_recorded(seat: Seat) -> bool:
-    return not list(seat.root.glob("*.json"))
+    return [path.name for path in seat.root.iterdir() if path.suffix != ".lock"] == []
+
+
+def start_codex(seat: Seat) -> subprocess.CompletedProcess[str]:
+    seat.stand_in("codex", AGENT)
+    return seat.launch("start", "demo", "--brief", "brief.md", "--harness", "codex", "--because", "a test")
+
+
+def claude_worker_settings(seat: Seat) -> dict[str, Any]:
+    wait_for_the_agent(seat)
+    given = seat.record()["command"]
+    return json.loads(Path(given[given.index("--settings") + 1]).read_text())
 
 
 @needs_tmux
@@ -454,13 +461,102 @@ def test_a_claude_session_runs_on_the_profile_the_seat_file_maps_to_use_nexts_ac
 
 
 @needs_tmux
-def test_a_codex_session_gets_its_profile_as_codex_home(seat: Seat) -> None:
-    shutil.copy(seat.tools / "claude", seat.tools / "codex")
-    seat.launch(
-        "start", "demo", "--brief", "brief.md", "--harness", "codex", "--because", "a test", CLAUDE_CONFIG_DIR="/seat/own/profile"
-    )
+def test_a_codex_session_shares_the_profiles_login_from_a_private_home_without_its_instructions(seat: Seat) -> None:
+    profile = seat.profiles / "codex-main"
+    (profile / "AGENTS.md").write_text("Personal instructions.\n")
+    start_codex(seat)
 
-    assert wait_for_the_agent(seat) == f"/seat/own/profile {seat.profiles / 'codex-main'}"
+    home = Path(wait_for_the_agent(seat).split()[1])
+    assert (home / "auth.json").readlink() == profile / "auth.json"
+    assert sorted(path.name for path in home.iterdir()) == ["auth.json", "config.toml"]
+    assert (home.parent, home.stat().st_mode & 0o777) == (seat.root, 0o700)
+
+
+@needs_tmux
+def test_a_codex_worker_keeps_its_logins_limits_model_and_effort_but_no_personal_servers_apps_or_skills(seat: Seat) -> None:
+    kept = {
+        "approval_policy": "never",
+        "approvals_reviewer": "user",
+        "sandbox_mode": "read-only",
+        "model": 'the "chosen" model',
+        "model_reasoning_effort": "high",
+    }
+    lines = [f"{key} = {json.dumps(value)}" for key, value in kept.items()]
+    personal = 'notify = ["a-program"]\n[mcp_servers.old]\ncommand = "a-server"\n'
+    (seat.profiles / "codex-main" / "config.toml").write_text("\n".join([*lines, personal]))
+    skill = seat.folder / "kept-elsewhere" / "group" / "old-skill" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.touch()
+    (seat.folder / ".agents").mkdir()
+    (seat.folder / ".agents" / "skills").symlink_to(seat.folder / "kept-elsewhere")
+    start_codex(seat)
+
+    home = Path(wait_for_the_agent(seat).split()[1])
+    [rule] = tomllib.loads((home / "config.toml").read_text())["skills"]["config"]
+    assert (Path(rule["path"]).resolve(), rule["enabled"]) == (skill.resolve(), False)
+    config = tomllib.loads((home / "config.toml").read_text())
+    assert config == {**kept, "features": {"apps": False}, "skills": {"config": [rule]}}
+
+
+@needs_tmux
+def test_a_claude_worker_keeps_its_logins_limits_model_and_effort_but_loads_only_the_repositorys_files(seat: Seat) -> None:
+    kept = {
+        "permissions": {"defaultMode": "plan", "deny": ["Bash(rm *)"]},
+        "autoMode": {"allow": ["reading"]},
+        "sandbox": {"enabled": True},
+        "model": "chosen",
+        "modelSettings": {"chosen": {"effortLevel": "low"}},
+        "effortLevel": "high",
+    }
+    personal: dict[str, Any] = {"hooks": {"Stop": []}, "enabledPlugins": {"old": True}, "env": {"A": "b"}, "autoMemoryEnabled": True}
+    (seat.profiles / "claude-work" / "settings.json").write_text(json.dumps(kept | personal))
+    seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert claude_worker_settings(seat) == kept | {"attribution": {"commit": "", "pr": ""}, "autoMemoryEnabled": False}
+    assert seat.saw(".arguments").startswith("-p\n--setting-sources\nproject\n--strict-mcp-config\n--settings\n")
+
+
+@needs_tmux
+@pytest.mark.parametrize(("harness", "file"), [("claude", "claude-work/settings.json"), ("codex", "codex-main/config.toml")])
+def test_a_login_whose_settings_cannot_be_read_is_refused_rather_than_run_under_other_limits(
+    seat: Seat, harness: str, file: str
+) -> None:
+    seat.stand_in("codex", AGENT)
+    (seat.profiles / file).write_text("{ broken")
+    starting = seat.launch("start", "demo", "--brief", "brief.md", "--harness", harness, "--because", "a test")
+
+    assert starting.returncode == REFUSED
+    assert Path(file).name in starting.stdout
+    assert str(seat.profiles) not in starting.stdout
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+@pytest.mark.parametrize(
+    "limit",
+    [
+        "approval_policy = {granular = {rules = true}}",
+        "sandbox_workspace_write = {network_access = false}",
+        "default_permissions = 'a'",
+    ],
+)
+def test_a_codex_login_with_a_limit_the_launcher_cannot_pass_on_is_refused_by_name(seat: Seat, limit: str) -> None:
+    (seat.profiles / "codex-main" / "config.toml").write_text(limit)
+    starting = start_codex(seat)
+
+    assert starting.returncode == REFUSED
+    assert limit.split(maxsplit=1)[0] in starting.stdout
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+def test_a_codex_profile_without_a_login_file_is_refused_rather_than_started_signed_out(seat: Seat) -> None:
+    (seat.profiles / "codex-main" / "auth.json").unlink()
+    starting = start_codex(seat)
+
+    assert starting.returncode == REFUSED
+    assert "auth.json" in starting.stdout
+    assert nothing_recorded(seat)
 
 
 @needs_tmux
@@ -639,6 +735,7 @@ def test_a_seat_with_no_account_file_set_still_launches_on_its_own_environment_r
 
     assert starting.returncode == 0
     assert wait_for_the_agent(seat) == "/own/profile unset"
+    assert seat.saw(".arguments").splitlines() == ["-p", "--settings", '{"attribution": {"commit": "", "pr": ""}}']
     assert seat.receipts() == []
     assert "no account chosen" in seat.runs()[-1]["message"]
 

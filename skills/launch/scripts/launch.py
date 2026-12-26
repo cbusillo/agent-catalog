@@ -14,8 +14,10 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Generator
+import tomllib
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,7 +27,13 @@ ROOT: Final = "AGENT_SESSION_ROOT"
 RECORD: Final = "LAUNCH_RECORD"
 NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 CLAUDE_SETTINGS: Final = {"attribution": {"commit": "", "pr": ""}}
-HARNESSES: Final = {"claude": ["claude", "-p", "--settings", json.dumps(CLAUDE_SETTINGS)], "codex": ["codex", "exec"]}
+CLAUDE_REPOSITORY_FILES_ONLY: Final = ("--setting-sources", "project", "--strict-mcp-config")
+CLAUDE_WORK_SETTINGS: Final = ("permissions", "autoMode", "sandbox", "model", "modelSettings", "effortLevel")
+CODEX_WORK_SETTINGS: Final = ("approval_policy", "approvals_reviewer", "sandbox_mode", "model", "model_reasoning_effort")
+CODEX_UNPASSED_LIMITS: Final = ("sandbox_workspace_write", "default_permissions")
+CODEX_LOGIN: Final = "auth.json"
+HARNESSES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec"]}
+SETTINGS_FILES: Final = {"claude": "settings.json", "codex": "config.toml"}
 TMUX_SECONDS: Final = 30
 STOP_WITHIN_SECONDS: Final = 5
 INHERITED_TMUX: Final = ("TMUX", "TMUX_PANE")
@@ -540,8 +548,81 @@ def named_choice(options: argparse.Namespace) -> Choice:
     return Choice(options.harness, account, options.because or "--harness names it")
 
 
-def profile_setting(harness: str, account: Account) -> list[str]:
-    return [] if account.profile is None else ["-e", f"{PROFILE_VARIABLES[harness]}={account.profile}"]
+def login_settings(profile: Path, harness: str, parse: Callable[[str], object]) -> dict[str, Any]:
+    name = SETTINGS_FILES[harness]
+    try:
+        found = parse((profile / name).read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        message = f"the login's {name} could not be read ({error.__class__.__name__}), so what its worker may do is unknown; fix it"
+        raise RefusedError(message) from error
+    if not is_json_object(found):
+        message = f"the login's {name} does not hold settings, so what its worker may do is unknown; fix it"
+        raise RefusedError(message)
+    return found
+
+
+def claude_worker_settings(profile: Path) -> str:
+    login = login_settings(profile, "claude", json.loads)
+    kept = {key: login[key] for key in CLAUDE_WORK_SETTINGS if key in login}
+    return json.dumps(kept | CLAUDE_SETTINGS | {"autoMemoryEnabled": False}, indent=2) + "\n"
+
+
+def personal_codex_skills() -> list[Path]:
+    return sorted((Path.home() / ".agents" / "skills").glob("**/SKILL.md", recurse_symlinks=True))
+
+
+def toml_text(key: str, value: str) -> str:
+    return f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
+
+
+def codex_worker_settings(profile: Path) -> str:
+    if not (profile / CODEX_LOGIN).is_file():
+        message = f"the Codex profile has no {CODEX_LOGIN}, so there is no login to run on; sign in to it with codex login"
+        raise RefusedError(message)
+    login = login_settings(profile, "codex", tomllib.loads)
+    kept = {key: login[key] for key in CODEX_WORK_SETTINGS if key in login}
+    unpassed = [key for key in CODEX_UNPASSED_LIMITS if key in login]
+    unpassed += [key for key, value in kept.items() if not isinstance(value, str)]
+    if unpassed:
+        message = (
+            f"the login's config.toml limits its worker with {', '.join(unpassed)}, which the launcher cannot pass on, "
+            "so the worker would run under other limits; use a login without it"
+        )
+        raise RefusedError(message)
+    skills = "".join(f"\n[[skills.config]]\n{toml_text('path', str(skill))}enabled = false\n" for skill in personal_codex_skills())
+    return "".join(toml_text(key, value) for key, value in kept.items()) + "\n[features]\napps = false\n" + skills
+
+
+def worker_settings(harness: str, account: Account) -> str:
+    if account.profile is None:
+        return ""
+    return {"claude": claude_worker_settings, "codex": codex_worker_settings}[harness](account.profile)
+
+
+def link_codex_login(home: Path, profile: Path) -> None:
+    (home / CODEX_LOGIN).symlink_to(profile / CODEX_LOGIN)
+
+
+@dataclass(frozen=True)
+class Worker:
+    words: tuple[str, ...] = ()
+    environment: tuple[str, ...] = ()
+    folder: Path | None = None
+
+
+def prepared_worker(root: Path, name: str, harness: str, account: Account, settings: str) -> Worker:
+    if account.profile is None:
+        return Worker(("--settings", json.dumps(CLAUDE_SETTINGS)) if harness == "claude" else ())
+    folder = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=root))
+    file = folder / SETTINGS_FILES[harness]
+    file.write_text(settings)
+    if harness == "claude":
+        words = (*CLAUDE_REPOSITORY_FILES_ONLY, "--settings", str(file))
+        return Worker(words, ("-e", f"{PROFILE_VARIABLES[harness]}={account.profile}"), folder)
+    link_codex_login(folder, account.profile)
+    return Worker((), ("-e", f"{PROFILE_VARIABLES[harness]}={folder}"), folder)
 
 
 def where_it_runs(account: Account) -> str:
@@ -566,13 +647,18 @@ def receipt_problem(account: Account, launched_at: datetime) -> str | None:
     return None
 
 
-def agent_command(harness: str, model: str | None, brief: Path, account: Account) -> list[str]:
-    program, *words = HARNESSES[harness]
+def installed_agent(harness: str) -> str:
+    program = HARNESSES[harness][0]
     found = shutil.which(program)
     if found is None:
         message = f"{program} is not on this session's PATH, so there is no {harness} agent to start"
         raise RefusedError(message)
-    agent = [found, *words, *(["--model", model] if model else [])]
+    return found
+
+
+def agent_command(program: str, choice: Choice, model: str | None, brief: Path, worker: Worker) -> list[str]:
+    harness, account = choice.harness, choice.account
+    agent = [program, *HARNESSES[harness][1:], *worker.words, *(["--model", model] if model else [])]
     unset = [word for variable in (*INHERITED_TMUX, *overrides_of(harness, account)) for word in ("-u", variable)]
     return ["/usr/bin/env", *unset, NOBODY_AT_THE_TERMINAL, "/bin/sh", "-c", 'exec "$@" < "$0"', str(brief), *agent]
 
@@ -581,9 +667,9 @@ def overrides_of(harness: str, account: Account) -> tuple[str, ...]:
     return () if account.profile is None else CREDENTIAL_OVERRIDES[harness]
 
 
-def started_ids(path: Path, name: str, command: list[str], cwd: Path, profile: list[str]) -> dict[str, Any]:
+def started_ids(path: Path, name: str, command: list[str], cwd: Path, environment: tuple[str, ...]) -> dict[str, Any]:
     chained = ["start-server", ";", "set-option", "-g", "remain-on-exit", "on", ";"]
-    session = ["new-session", "-d", "-s", name, "-c", str(cwd), *profile, "-P", "-F", STARTED_FORMAT]
+    session = ["new-session", "-d", "-s", name, "-c", str(cwd), *environment, "-P", "-F", STARTED_FORMAT]
     done = tmux(path, *chained, *session, *command)
     fields = done.stdout.strip().split("\t")
     if done.returncode != 0 or len(fields) != len(STARTED_FORMAT.split("\t")):
@@ -607,10 +693,14 @@ def start(options: argparse.Namespace) -> Outcome:
     cwd = Path(options.cwd or Path.cwd()).resolve()
     choice = chosen(options)
     harness, account = choice.harness, choice.account
-    command = agent_command(harness, options.model, brief, account)
-    profile = profile_setting(harness, account)
+    program = installed_agent(harness)
+    settings = worker_settings(harness, account)
     with held(root, options.name):
         path = socket_for(root, options.name)
+        require_unrecorded(root, options.name)
+        require_unused(path)
+        worker = prepared_worker(root, options.name, harness, account, settings)
+        command = agent_command(program, choice, options.model, brief, worker)
         record: dict[str, Any] = {
             "name": options.name,
             "harness": harness,
@@ -619,14 +709,13 @@ def start(options: argparse.Namespace) -> Outcome:
             "brief": str(brief),
             "cwd": str(cwd),
             "command": command,
+            "files": str(worker.folder) if worker.folder else None,
             "socket": str(path),
             "started_at": datetime.now(UTC).isoformat(),
         }
-        require_unrecorded(root, options.name)
-        require_unused(path)
         written(root, options.name, record)
         try:
-            record |= started_ids(path, options.name, command, cwd, profile)
+            record |= started_ids(path, options.name, command, cwd, worker.environment)
         except UnknownError as error:
             message = f"{error}. The session may be running: check it with launch.py status {options.name}"
             raise UnknownError(message) from error
