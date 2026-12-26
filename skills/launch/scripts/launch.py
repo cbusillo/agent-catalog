@@ -282,7 +282,7 @@ def without_context_panel(reason: str) -> str:
     return (
         f"{reason}, so Use next cannot choose the account. Open Context Panel, check its accounts, and run "
         f"'{CONTEXT_PANEL_APP}' --refresh-now, then start again; "
-        "or start with --profile FOLDER to name the profile yourself"
+        "or start with --harness and --profile FOLDER to name the profile yourself"
     )
 
 
@@ -358,7 +358,7 @@ def accounts_file() -> Path:
         message = (
             f"{ACCOUNTS} is not the absolute path of the seat's account file, so no profile folder is known "
             "for Use next's account; set it to a private file outside every checkout, as docs/launch.md shows, "
-            "unset it to run on your own environment, or start with --profile FOLDER"
+            "unset it to run on your own environment, or start with --harness and --profile FOLDER"
         )
         raise RefusedError(message)
     return Path(value)
@@ -385,7 +385,9 @@ def is_seat_entry(value: object) -> TypeGuard[dict[str, str]]:
 
 def unreadable(error: Exception) -> RefusedError:
     problem = error.__class__.__name__
-    return RefusedError(f"the account file {ACCOUNTS} names could not be read ({problem}); fix it, or start with --profile FOLDER")
+    return RefusedError(
+        f"the account file {ACCOUNTS} names could not be read ({problem}); fix it, or start with --harness and --profile FOLDER"
+    )
 
 
 def private_text(path: Path) -> str:
@@ -469,9 +471,25 @@ def existing_folder(value: str, named_by: str) -> Path:
     return folder
 
 
-def chosen_by_use_next(harness: str) -> Account:
-    entries = seat_entries()
-    snapshot = account_snapshot()
+def startable_by_room(snapshot: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    answers = snapshot.get("answers")
+    rooms = objects_in(answers.get("providersByRoom") if is_json_object(answers) else None)
+    usable = {pick.get("provider") for pick in objects_in(answers.get("useNext") if is_json_object(answers) else None)}
+    harnesses = {provider: harness for harness, provider in PROVIDERS.items() if provider in usable}
+    startable = [(harnesses[room["provider"]], room) for room in rooms if room.get("provider") in harnesses]
+    if not startable:
+        reason = "Context Panel ranks no provider this launcher can start that has an account to use now"
+        raise RefusedError(without_context_panel(reason))
+    return startable
+
+
+def capacity_note(startable: list[tuple[str, dict[str, Any]]]) -> str:
+    if all(room.get("state") == "short" for _, room in startable):
+        return "\nEvery provider this launcher can start is short on quota. Tell Chris before starting more."
+    return ""
+
+
+def chosen_by_use_next(snapshot: dict[str, Any], entries: list[dict[str, str]], harness: str) -> Account:
     row = use_next_row(snapshot, PROVIDERS[harness])
     members = [member for member in objects_in(snapshot.get("accounts")) if member.get("configurationID") == row["configurationID"]]
     matching = entries_for(entries, row)
@@ -482,12 +500,44 @@ def chosen_by_use_next(harness: str) -> Account:
     return Account(profile, row["provider"], row["id"], row["label"])
 
 
-def chosen_account(options: argparse.Namespace) -> Account:
-    if options.profile is not None:
-        return Account(existing_folder(options.profile, "--profile"))
-    if not os.environ.get(ACCOUNTS):
-        return Account()
-    return chosen_by_use_next(options.harness)
+@dataclass(frozen=True)
+class Choice:
+    harness: str
+    account: Account
+    why: str
+    capacity: str = ""
+
+
+def chosen(options: argparse.Namespace) -> Choice:
+    if options.model and not options.harness:
+        message = f"--model {options.model} belongs to one agent; name that agent with --harness, or leave the model out"
+        raise RefusedError(message)
+    if options.because and not options.harness:
+        message = "--because says why you chose an agent; name that agent with --harness, or leave the reason out"
+        raise RefusedError(message)
+    if options.profile is not None or not os.environ.get(ACCOUNTS):
+        return named_choice(options)
+    if options.harness and not options.because:
+        message = (
+            f"--harness {options.harness} sets aside the provider Context Panel says has room; add --because with the reason, "
+            "or leave --harness out"
+        )
+        raise RefusedError(message)
+    entries = seat_entries()
+    snapshot = account_snapshot()
+    startable = startable_by_room(snapshot)
+    harness = options.harness or startable[0][0]
+    why = options.because or "Context Panel ranks its provider first for quota room"
+    return Choice(harness, chosen_by_use_next(snapshot, entries, harness), why, capacity_note(startable))
+
+
+def named_choice(options: argparse.Namespace) -> Choice:
+    if not options.harness:
+        reason = "--profile names one agent's profile" if options.profile is not None else f"{ACCOUNTS} is not set"
+        message = f"{reason}, so nothing here chooses the agent; name it with --harness"
+        raise RefusedError(message)
+    account = Account() if options.profile is None else Account(existing_folder(options.profile, "--profile"))
+    return Choice(options.harness, account, options.because or "--harness names it")
 
 
 def profile_setting(harness: str, account: Account) -> list[str]:
@@ -555,14 +605,16 @@ def start(options: argparse.Namespace) -> Outcome:
         message = "tmux is not on this session's PATH, so there is nothing to run the session in"
         raise RefusedError(message)
     cwd = Path(options.cwd or Path.cwd()).resolve()
-    account = chosen_account(options)
-    command = agent_command(options.harness, options.model, brief, account)
-    profile = profile_setting(options.harness, account)
+    choice = chosen(options)
+    harness, account = choice.harness, choice.account
+    command = agent_command(harness, options.model, brief, account)
+    profile = profile_setting(harness, account)
     with held(root, options.name):
         path = socket_for(root, options.name)
         record: dict[str, Any] = {
             "name": options.name,
-            "harness": options.harness,
+            "harness": harness,
+            "why": choice.why,
             "model": options.model,
             "brief": str(brief),
             "cwd": str(cwd),
@@ -580,9 +632,10 @@ def start(options: argparse.Namespace) -> Outcome:
             raise UnknownError(message) from error
         written(root, options.name, record)
     message = (
-        f"started {options.name}: {options.harness} works on {brief} in {cwd}, on {where_it_runs(account)}.\n"
+        f"started {options.name}: {harness} works on {brief} in {cwd}, on {where_it_runs(account)}.\n"
+        f"Why {harness}: {choice.why}.\n"
         f"Watch it with: {attach_command(record)}\n"
-        f"When it has ended, close it with: launch.py close {options.name}"
+        f"When it has ended, close it with: launch.py close {options.name}{choice.capacity}"
     )
     unsent = receipt_problem(account, datetime.fromisoformat(record["started_at"])) if account.account_id else None
     if unsent:
@@ -777,7 +830,8 @@ def parsed(arguments: list[str]) -> argparse.Namespace:
     starting = actions.add_parser("start", help="start an agent session on a brief, with a record")
     starting.add_argument("name", help="a name for the session: lowercase letters, digits and dashes")
     starting.add_argument("--brief", required=True, help="the file holding the session's task")
-    starting.add_argument("--harness", choices=sorted(HARNESSES), default="claude", help="the agent to run (default claude)")
+    starting.add_argument("--harness", choices=sorted(HARNESSES), help="the agent to run (default: Context Panel's most room)")
+    starting.add_argument("--because", help="why --harness, when Context Panel could choose the provider")
     starting.add_argument("--model", help="the model the agent runs, as its harness names it")
     starting.add_argument("--cwd", help="the folder the session works in (default the current folder)")
     starting.add_argument("--profile", help="the profile folder to run on, instead of the account Context Panel's Use next chooses")

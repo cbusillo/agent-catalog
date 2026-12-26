@@ -8,8 +8,12 @@ Start every separate agent session with `scripts/launch.py` in the folder this S
 **Start.** Write the session's whole task into a brief file, then run:
 
 ```sh
-uv run --script --quiet SKILL_FOLDER/scripts/launch.py start NAME --brief BRIEF [--harness claude|codex] [--model MODEL] [--cwd FOLDER] [--profile FOLDER]
+uv run --script --quiet SKILL_FOLDER/scripts/launch.py start NAME --brief BRIEF [--harness claude|codex --because REASON] [--model MODEL] [--cwd FOLDER] [--profile FOLDER]
 ```
+
+**One job, one session.** A session stays with its change until it lands, fixes to that change included, then ends. Start a new one for the next job, and put what it must know in the job's issue, not in a session kept open. A session that holds a conversation with a person is different.
+
+**The provider.** Leave `--harness` out: with `AGENT_ACCOUNTS` set, the launcher starts Claude Code or Codex, whichever provider Context Panel ranks first for quota room. To choose yourself, pass `--harness` and `--because` with the reason; the start's message and the record keep it. `--model` needs `--harness`, since a model belongs to one of them. With `--profile`, or with `AGENT_ACCOUNTS` unset, nothing chooses, so name `--harness`; no reason is needed. When the start says every provider is short, tell Chris before starting more; otherwise say nothing about quota.
 
 **The account.** Without `--profile` and with `AGENT_ACCOUNTS` unset, the session runs on your own environment, and the start says no account was chosen. With `AGENT_ACCOUNTS` set and no `--profile`, the launcher asks Context Panel's Use next which account of the harness's provider goes next, and runs the session on the profile folder the seat's account file, named in `AGENT_ACCOUNTS`, gives that account: as `CLAUDE_CONFIG_DIR` for Claude, `CODEX_HOME` for Codex. It refuses, starting nothing, when Context Panel does not answer, its readings were saved over 15 minutes ago, Use next names no account, or the file has no single entry for that account; the refusal names the fix. It never runs the session on another account instead, and on a profile it drops your own credential variables for that harness, such as `ANTHROPIC_API_KEY`, so the profile's sign-in is the one used. Once the session has started, it sends Context Panel one launch receipt; if that fails, it says so and exits 2, and the session keeps running, so do not start it again. Pass `--profile FOLDER` only when Context Panel is unavailable or Chris names the profile: that starts on that folder without asking Context Panel, and sends no receipt.
 
