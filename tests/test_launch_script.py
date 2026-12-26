@@ -787,6 +787,7 @@ def test_a_start_says_so_only_when_every_provider_it_can_start_is_short(
     assert ("Every provider this launcher can start is short on quota" in starting.stdout) == every_one_is_short
 
 
+@needs_tmux
 @pytest.mark.parametrize(
     ("arguments", "accounts", "named"),
     [
@@ -808,6 +809,7 @@ def test_a_start_that_leaves_the_agent_or_the_reason_open_is_refused_and_names_t
     assert nothing_recorded(seat)
 
 
+@needs_tmux
 def test_a_snapshot_that_ranks_no_provider_it_can_start_is_refused(seat: Seat) -> None:
     seat.rooms = rooms("google")
     seat.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
