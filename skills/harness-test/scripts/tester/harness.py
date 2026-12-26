@@ -832,7 +832,7 @@ def source_codex_home() -> Path:
 def fresh_codex_home(place: Place, guard: Guard) -> Path:
     home = place.session / CODEX_HOME
     home.mkdir(mode=0o700)
-    (home / "auth.json").symlink_to(source_codex_home() / "auth.json")
+    catalog_launcher().link_codex_login(home, source_codex_home())
     if place.seat:
         (home / "config.toml").write_text(codex_seat_config(place.seat))
     for skill in place.skills:
@@ -1007,9 +1007,7 @@ def claude_command(subject: Subject) -> list[str]:
         "stream-json",
         "--verbose",
         "--no-session-persistence",
-        "--setting-sources",
-        "project",
-        "--strict-mcp-config",
+        *catalog_launcher().CLAUDE_REPOSITORY_FILES_ONLY,
         "--settings",
         claude_settings(),
         "--dangerously-skip-permissions",
