@@ -43,6 +43,10 @@ UNREACHED_TMUX = "#!/bin/sh\necho 'the launcher reached tmux' >&2\nexit 1\n"
 needs_tmux = pytest.mark.skipif(shutil.which("tmux") is None, reason="the launcher runs agent sessions in tmux")
 
 
+def rooms(*providers: str, state: str = "spare") -> list[dict[str, str]]:
+    return [{"provider": provider, "state": state} for provider in providers]
+
+
 class Seat:
     def __init__(self, folder: Path) -> None:
         self.folder = folder
@@ -50,6 +54,7 @@ class Seat:
         self.root = folder / "sessions"
         self.accounts = folder / "private" / "accounts.json"
         self.profiles = folder / "profiles"
+        self.rooms = rooms("google", "anthropic", "openai")
 
     def env(self, **extra: str) -> dict[str, str]:
         return {
@@ -91,7 +96,7 @@ class Seat:
             "schemaVersion": 1,
             "savedAt": (saved or datetime.now(UTC)).isoformat(),
             "accounts": list(accounts),
-            "answers": {"useNext": answers},
+            "answers": {"useNext": answers, "providersByRoom": self.rooms},
         }
         (self.folder / "snapshot.json").write_text(json.dumps(snapshot))
 
@@ -216,7 +221,9 @@ def test_a_launched_session_is_marked_as_one_with_nobody_at_its_terminal_so_an_a
     seat: Seat, harness: str
 ) -> None:
     seat.stand_in(harness, AGENT)
-    seat.launch("start", "demo", "--brief", "brief.md", "--harness", harness, DISCORD_BLUE_SESSION_KIND="director")
+    seat.launch(
+        "start", "demo", "--brief", "brief.md", "--harness", harness, "--because", "a test", DISCORD_BLUE_SESSION_KIND="director"
+    )
 
     assert seat.saw(".kind") == "spawned"
 
@@ -449,7 +456,9 @@ def test_a_claude_session_runs_on_the_profile_the_seat_file_maps_to_use_nexts_ac
 @needs_tmux
 def test_a_codex_session_gets_its_profile_as_codex_home(seat: Seat) -> None:
     shutil.copy(seat.tools / "claude", seat.tools / "codex")
-    seat.launch("start", "demo", "--brief", "brief.md", "--harness", "codex", CLAUDE_CONFIG_DIR="/seat/own/profile")
+    seat.launch(
+        "start", "demo", "--brief", "brief.md", "--harness", "codex", "--because", "a test", CLAUDE_CONFIG_DIR="/seat/own/profile"
+    )
 
     assert wait_for_the_agent(seat) == f"/seat/own/profile {seat.profiles / 'codex-main'}"
 
@@ -531,7 +540,7 @@ def test_context_panel_unavailable_is_refused_with_recovery_and_the_profile_way_
 def test_an_explicit_profile_starts_with_context_panel_and_the_seat_file_both_missing(seat: Seat) -> None:
     profile = seat.profile("chosen")
     gone = {"CONTEXT_PANEL": str(seat.folder / "not-installed"), "AGENT_ACCOUNTS": str(seat.folder / "no-file")}
-    starting = seat.launch("start", "demo", "--brief", "brief.md", "--profile", profile, **gone)
+    starting = seat.launch("start", "demo", "--brief", "brief.md", "--harness", "claude", "--profile", profile, **gone)
 
     assert starting.returncode == 0
     assert wait_for_the_agent(seat) == f"{profile} unset"
@@ -592,12 +601,16 @@ def test_two_members_of_one_source_with_the_same_label_are_refused_as_ambiguous(
 
 
 @needs_tmux
-def test_use_next_naming_no_account_of_the_harness_provider_is_refused(seat: Seat) -> None:
+def test_a_provider_with_no_account_to_use_now_is_passed_over_unless_it_was_named(seat: Seat) -> None:
+    shutil.copy(seat.tools / "claude", seat.tools / "codex")
     seat.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CODEX_ACCOUNT["id"],))
+    named = seat.launch("start", "named", "--brief", "brief.md", "--harness", "claude", "--because", "a test")
     starting = seat.launch("start", "demo", "--brief", "brief.md")
 
-    assert starting.returncode == REFUSED
-    assert "names no anthropic account" in starting.stdout
+    assert named.returncode == REFUSED
+    assert "names no anthropic account" in named.stdout
+    assert starting.returncode == 0, starting.stdout
+    assert seat.record()["harness"] == "codex"
 
 
 @needs_tmux
@@ -622,7 +635,7 @@ def test_a_seat_with_no_account_file_set_still_launches_on_its_own_environment_r
     seat: Seat,
 ) -> None:
     gone = {"CONTEXT_PANEL": str(seat.folder / "not-installed"), "AGENT_ACCOUNTS": ""}
-    starting = seat.launch("start", "demo", "--brief", "brief.md", CLAUDE_CONFIG_DIR="/own/profile", **gone)
+    starting = seat.launch("start", "demo", "--brief", "brief.md", "--harness", "claude", CLAUDE_CONFIG_DIR="/own/profile", **gone)
 
     assert starting.returncode == 0
     assert wait_for_the_agent(seat) == "/own/profile unset"
@@ -649,21 +662,21 @@ def test_a_chosen_claude_account_is_not_overridden_by_the_callers_anthropic_cred
 @needs_tmux
 def test_a_chosen_codex_account_is_not_overridden_by_the_callers_openai_credentials(seat: Seat) -> None:
     shutil.copy(seat.tools / "claude", seat.tools / "codex")
-    seat.launch("start", "demo", "--brief", "brief.md", "--harness", "codex", **CREDENTIALS)
+    seat.launch("start", "demo", "--brief", "brief.md", "--harness", "codex", "--because", "a test", **CREDENTIALS)
 
     assert seat.saw(".credentials") == "caller-key caller-token caller-oauth unset unset"
 
 
 @needs_tmux
 def test_a_named_profile_is_not_overridden_by_the_callers_credentials(seat: Seat) -> None:
-    seat.launch("start", "demo", "--brief", "brief.md", "--profile", seat.profile("chosen"), **CREDENTIALS)
+    seat.launch("start", "demo", "--brief", "brief.md", "--harness", "claude", "--profile", seat.profile("chosen"), **CREDENTIALS)
 
     assert seat.saw(".credentials").startswith("unset unset unset ")
 
 
 @needs_tmux
 def test_a_launch_with_no_account_chosen_keeps_the_callers_credentials(seat: Seat) -> None:
-    seat.launch("start", "demo", "--brief", "brief.md", AGENT_ACCOUNTS="", **CREDENTIALS)
+    seat.launch("start", "demo", "--brief", "brief.md", "--harness", "claude", AGENT_ACCOUNTS="", **CREDENTIALS)
 
     assert seat.saw(".credentials") == "caller-key caller-token caller-oauth caller-openai caller-codex"
 
@@ -733,3 +746,73 @@ def test_a_tmux_timeout_names_the_operation_and_limit_but_not_the_command(monkey
 
     assert "/private" not in str(raised.value)
     assert f"tmux new-session did not answer within {launcher.TMUX_SECONDS} seconds" in str(raised.value)
+
+
+@needs_tmux
+@pytest.mark.parametrize(("first", "harness"), [("anthropic", "claude"), ("openai", "codex")])
+def test_a_start_without_a_harness_runs_the_first_provider_by_room_that_it_can_start(seat: Seat, first: str, harness: str) -> None:
+    shutil.copy(seat.tools / "claude", seat.tools / "codex")
+    others = [provider for provider in ("anthropic", "openai") if provider != first]
+    seat.rooms = rooms("google", first, *others)
+    seat.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert starting.returncode == 0, starting.stdout
+    assert seat.record()["harness"] == seat.runs()[-1]["program"] == harness
+    assert str(seat.tools / harness) in seat.record()["command"]
+    assert seat.receipts()[0]["provider"] == first
+    assert "short on quota" not in starting.stdout
+
+
+@needs_tmux
+def test_a_named_harness_wins_over_the_ranking_and_its_reason_is_kept(seat: Seat) -> None:
+    shutil.copy(seat.tools / "claude", seat.tools / "codex")
+    starting = seat.launch("start", "demo", "--brief", "brief.md", "--harness", "codex", "--because", "it reviews Claude's work")
+
+    assert seat.record()["harness"] == "codex"
+    assert seat.record()["why"] == "it reviews Claude's work"
+    assert "it reviews Claude's work" in starting.stdout
+
+
+@needs_tmux
+@pytest.mark.parametrize(("claude", "every_one_is_short"), [("short", True), ("onPace", False)])
+def test_a_start_says_so_only_when_every_provider_it_can_start_is_short(
+    seat: Seat, claude: str, *, every_one_is_short: bool
+) -> None:
+    seat.rooms = [*rooms("google"), *rooms("anthropic", state=claude), *rooms("openai", state="short")]
+    seat.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert starting.returncode == 0, starting.stdout
+    assert ("Every provider this launcher can start is short on quota" in starting.stdout) == every_one_is_short
+
+
+@needs_tmux
+@pytest.mark.parametrize(
+    ("arguments", "accounts", "named"),
+    [
+        (("--harness", "codex"), None, "--because"),
+        (("--model", "opus"), None, "--harness"),
+        (("--because", "it is quick"), None, "--harness"),
+        (("--profile", "/some/profile"), None, "--harness"),
+        ((), "", "--harness"),
+    ],
+)
+def test_a_start_that_leaves_the_agent_or_the_reason_open_is_refused_and_names_the_option(
+    seat: Seat, arguments: tuple[str, ...], accounts: str | None, named: str
+) -> None:
+    extra = {} if accounts is None else {"AGENT_ACCOUNTS": accounts}
+    starting = seat.launch("start", "demo", "--brief", "brief.md", *arguments, **extra)
+
+    assert starting.returncode == REFUSED
+    assert named in starting.stdout
+    assert nothing_recorded(seat)
+
+
+@needs_tmux
+def test_a_snapshot_that_ranks_no_provider_it_can_start_is_refused(seat: Seat) -> None:
+    seat.rooms = rooms("google")
+    seat.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
+
+    assert "ranks no provider" in seat.launch("start", "demo", "--brief", "brief.md").stdout
+    assert nothing_recorded(seat)
