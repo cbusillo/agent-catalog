@@ -81,6 +81,10 @@ class RefusedError(Exception):
     pass
 
 
+class NoPickError(RefusedError):
+    pass
+
+
 class FailedError(Exception):
     pass
 
@@ -99,6 +103,7 @@ class Account:
     provider: str = ""
     account_id: str = ""
     label: str = ""
+    why: str = ""
 
 
 @dataclass(frozen=True)
@@ -303,11 +308,10 @@ def context_panel(*arguments: str, given: str = "") -> str:
     return said_by(f"Context Panel {arguments[0]}", [program, *arguments], CONTEXT_PANEL_SECONDS, given)
 
 
-def without_context_panel(reason: str) -> str:
-    return (
+def without_context_panel(reason: str) -> NoPickError:
+    return NoPickError(
         f"{reason}, so Use next cannot choose the account. Open Context Panel, check its accounts, and run "
-        f"'{CONTEXT_PANEL_APP}' --refresh-now, then start again; "
-        "or start with --harness and --profile FOLDER to name the profile yourself"
+        f"'{CONTEXT_PANEL_APP}' --refresh-now, then start again"
     )
 
 
@@ -330,43 +334,46 @@ def moment(value: object) -> datetime | None:
 def require_fresh(snapshot: dict[str, Any]) -> None:
     saved = moment(snapshot.get("savedAt"))
     if saved is None:
-        raise RefusedError(without_context_panel("Context Panel's snapshot says nothing about when its readings were saved"))
+        reason = "Context Panel's snapshot says nothing about when its readings were saved"
+        raise without_context_panel(reason)
     age = datetime.now(UTC) - saved
     if not -CLOCK_SKEW <= age <= SNAPSHOT_MAXIMUM_AGE:
         minutes = SNAPSHOT_MAXIMUM_AGE.seconds // 60
         reason = f"Context Panel's readings were saved {round(age.total_seconds() / 60)} minutes ago, not within {minutes}"
-        raise RefusedError(without_context_panel(reason))
+        raise without_context_panel(reason)
 
 
 def account_snapshot() -> dict[str, Any]:
     try:
         said = context_panel("--account-snapshot")
     except UnavailableError as error:
-        raise RefusedError(without_context_panel(str(error))) from error
+        raise without_context_panel(str(error)) from error
     try:
         snapshot = json.loads(said)
     except ValueError as error:
-        raise RefusedError(without_context_panel("Context Panel's account snapshot is not JSON")) from error
+        reason = "Context Panel's account snapshot is not JSON"
+        raise without_context_panel(reason) from error
     if not is_json_object(snapshot) or snapshot.get("schemaVersion") != 1:
-        raise RefusedError(without_context_panel("Context Panel's account snapshot is not schema version 1"))
+        reason = "Context Panel's account snapshot is not schema version 1"
+        raise without_context_panel(reason)
     require_fresh(snapshot)
     return snapshot
 
 
-def use_next_row(snapshot: dict[str, Any], provider: str) -> dict[str, Any]:
+def use_next_row(snapshot: dict[str, Any], provider: str) -> tuple[dict[str, Any], str]:
     answers = snapshot.get("answers")
     picks = [
         pick for pick in objects_in(answers.get("useNext") if is_json_object(answers) else None) if pick.get("provider") == provider
     ]
     if len(picks) != 1:
         reason = f"Context Panel's Use next names no {provider} account now"
-        raise RefusedError(without_context_panel(reason))
+        raise without_context_panel(reason)
     rows = [row for row in objects_in(snapshot.get("accounts")) if row.get("id") == picks[0].get("accountID")]
     if len(rows) != 1 or not is_account_row(rows[0], provider):
         named = picks[0].get("accountID")
         reason = f"Context Panel's Use next names {provider} account {named!r}, which its account list does not describe"
-        raise RefusedError(without_context_panel(reason))
-    return rows[0]
+        raise without_context_panel(reason)
+    return rows[0], str(picks[0].get("reason") or "Context Panel gives no reason")
 
 
 def is_account_row(row: dict[str, Any], provider: str) -> bool:
@@ -382,8 +389,7 @@ def accounts_file() -> Path:
     if not Path(value).is_absolute():
         message = (
             f"{ACCOUNTS} is not the absolute path of the seat's account file, so no profile folder is known "
-            "for Use next's account; set it to a private file outside every checkout, as docs/launch.md shows, "
-            "unset it to run on your own environment, or start with --harness and --profile FOLDER"
+            "for Use next's account; set it to a private file outside every checkout, as docs/launch.md shows"
         )
         raise RefusedError(message)
     return Path(value)
@@ -410,9 +416,7 @@ def is_seat_entry(value: object) -> TypeGuard[dict[str, str]]:
 
 def unreadable(error: Exception) -> RefusedError:
     problem = error.__class__.__name__
-    return RefusedError(
-        f"the account file {ACCOUNTS} names could not be read ({problem}); fix it, or start with --harness and --profile FOLDER"
-    )
+    return RefusedError(f"the account file {ACCOUNTS} names could not be read ({problem}); fix it")
 
 
 def private_text(path: Path) -> str:
@@ -504,7 +508,7 @@ def startable_by_room(snapshot: dict[str, Any]) -> list[tuple[str, dict[str, Any
     startable = [(harnesses[room["provider"]], room) for room in rooms if room.get("provider") in harnesses]
     if not startable:
         reason = "Context Panel ranks no provider this launcher can start that has an account to use now"
-        raise RefusedError(without_context_panel(reason))
+        raise without_context_panel(reason)
     return startable
 
 
@@ -515,14 +519,14 @@ def capacity_note(startable: list[tuple[str, dict[str, Any]]]) -> str:
 
 
 def chosen_by_use_next(snapshot: dict[str, Any], entries: list[dict[str, str]], harness: str) -> Account:
-    row = use_next_row(snapshot, PROVIDERS[harness])
+    row, why = use_next_row(snapshot, PROVIDERS[harness])
     members = [member for member in objects_in(snapshot.get("accounts")) if member.get("configurationID") == row["configurationID"]]
     matching = entries_for(entries, row)
     if len(members) > 1:
         require_member_named(matching, row, members)
     entry = only_entry(matching, row, shared=len(members) > 1)
     profile = existing_folder(entry["profile"], f"the entry for {described(row)} in {ACCOUNTS}")
-    return Account(profile, row["provider"], row["id"], row["label"])
+    return Account(profile, row["provider"], row["id"], row["label"], why)
 
 
 @dataclass(frozen=True)
@@ -548,6 +552,14 @@ def chosen(options: argparse.Namespace) -> Choice:
             "or leave --harness out"
         )
         raise RefusedError(message)
+    try:
+        return chosen_by_context_panel(options)
+    except NoPickError as error:
+        message = f"{error}; or start with --harness and --profile FOLDER to name the profile yourself"
+        raise RefusedError(message) from error
+
+
+def chosen_by_context_panel(options: argparse.Namespace) -> Choice:
     entries = seat_entries()
     snapshot = account_snapshot()
     startable = startable_by_room(snapshot)

@@ -1,9 +1,16 @@
 import json
 import os
+import pty
+import re
+import select
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -11,17 +18,20 @@ import pytest
 
 CATALOG: Final = Path(__file__).resolve().parents[1]
 START: Final = CATALOG / "seat" / "start.py"
+SHELL_PART: Final = CATALOG / "seat" / "catalog.zsh"
 BOT: Final = "seat-app[bot]"
 SKILLS: Final = {path.parent.name for path in (CATALOG / "skills").glob("*/SKILL.md")}
 BLOCKERS: Final = {str(path) for path in (CATALOG / "skills").glob("*/scripts/refuse-*.py")}
 OVERALL: Final = "The overall direction, told whole."
 OWN: Final = "The project's own direction, told whole."
 SESSIONS_OWN_EXIT: Final = 3
-UV: Final = """\
+SCREEN_SECONDS: Final = 20
+UV: Final = f"""\
 #!/bin/sh
+case "$4" in */start.py) shift 3; exec {sys.executable} "$@";; esac
 echo "$1" >> "$STATE/uv"
 if [ "$1" = tool ]; then mkdir -p "$UV_TOOL_BIN_DIR" && cp "$STAND_INS/bots-gh" "$UV_TOOL_BIN_DIR/gh"; exit; fi
-[ -z "$BLOCKER_PROBLEM" ] || { echo "$BLOCKER_PROBLEM" >&2; exit 2; }
+[ -z "$BLOCKER_PROBLEM" ] || {{ echo "$BLOCKER_PROBLEM" >&2; exit 2; }}
 """
 BOTS_GH: Final = f"""\
 #!/bin/sh
@@ -33,9 +43,20 @@ case "$*" in
   *"name=project "*) cat "$STATE/own";;
 esac
 """
+CONTEXT_PANEL: Final = """\
+#!/bin/sh
+echo "$1" >> "$STATE/panel-calls"
+case "$1" in
+  --account-snapshot) cat "$STATE/snapshot.json";;
+  --record-launch)
+    cat >> "$STATE/receipts"; echo >> "$STATE/receipts"
+    [ -z "$RECEIPT_PROBLEM" ] || { echo "$RECEIPT_PROBLEM" >&2; exit 1; };;
+esac
+"""
+CREDENTIALS: Final = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY")
 CLAUDE: Final = f"""\
 #!{sys.executable}
-import json, os, signal, shutil, sys
+import json, os, signal, shutil, subprocess, sys
 from pathlib import Path
 
 words, state = sys.argv[1:], Path(os.environ["STATE"])
@@ -44,9 +65,13 @@ settings = json.loads(Path(given["--settings"]).read_text())
 if "-p" not in words:
     seen = {{
         "words": words, "settings": settings, "gh": shutil.which("gh"), "author": os.environ["GIT_AUTHOR_NAME"],
-        "prompt": Path(given["--append-system-prompt-file"]).read_text(),
+        "prompt": Path(given["--append-system-prompt-file"]).read_text(), "login": os.environ["CLAUDE_CONFIG_DIR"],
+        "credentials": [name for name in {CREDENTIALS} if name in os.environ],
     }}
     (state / "session.json").write_text(json.dumps(seen))
+    for ended in json.loads(os.environ.get("ENDED_SESSIONS", "[]")):
+        for hook in settings["hooks"]["SessionEnd"][0]["hooks"]:
+            subprocess.run(hook["command"], shell=True, input=json.dumps(ended), text=True, check=True)
     if "CTRL_C" in os.environ:
         os.kill(os.getppid(), signal.SIGINT)
     print("claude --resume 1234", flush=True)
@@ -95,6 +120,7 @@ if "app-server" not in words:
             trusted.write_text(json.dumps(hooks))
         sys.exit()
     seen = {{"words": words, "config": config, "home": str(home), "gh": shutil.which("gh"), "author": os.environ["GIT_AUTHOR_NAME"]}}
+    seen |= {{"credentials": [name for name in {CREDENTIALS} if name in os.environ]}}
     seen |= layered | {{"readable_by": oct(profile.stat().st_mode)[-3:]}}
     (state / "session.json").write_text(json.dumps(seen))
     if "ANSWERED" in os.environ:
@@ -144,6 +170,15 @@ skills.append({"name": "old:github", "source": "plugin", "path": "/old/SKILL.md"
 """
 
 
+ACCOUNTS: Final = {
+    "claude-work": ("anthropic", "claude-logins/work"),
+    "claude-spare": ("anthropic", "claude-logins/spare@example.invalid"),
+    "codex-main": ("openai", "codex-logins/main@example.invalid"),
+    "codex-spare": ("openai", "codex-logins/spare"),
+}
+WHY: Final = "it has 91% of its weekly quota left."
+
+
 CODEX_LOGINS_SETTINGS: Final = """\
 model = "the-logins-model"
 sandbox_mode = "workspace-write"
@@ -162,35 +197,73 @@ class Desk:
 
     @property
     def login(self) -> Path:
-        return self.folder / "login"
+        return self.folder / "claude-logins/work"
 
     @property
     def codex_login(self) -> Path:
-        return self.folder / "codex-login"
+        return self.folder / "codex-logins/main@example.invalid"
 
     @property
     def state(self) -> Path:
         return self.folder / "state"
 
-    def start(self, *options: str, inside: str = ".", **changed: str) -> subprocess.CompletedProcess[str]:
-        environment = {
+    @property
+    def account_file(self) -> Path:
+        return self.folder / "home/.config/agent-catalog/accounts.json"
+
+    def environment(self) -> dict[str, str]:
+        return {
             "PATH": f"{self.folder / 'bin'}:/usr/bin:/bin",
             "HOME": str(self.folder / "home"),
-            "CLAUDE_CONFIG_DIR": str(self.login),
-            "CODEX_HOME": str(self.codex_login),
+            "CLAUDE_CONFIG_DIR": str(self.folder / "the-terminals-own-login"),
+            "CODEX_HOME": str(self.folder / "the-terminals-own-login"),
+            "CONTEXT_PANEL": str(self.folder / "bin" / "context-panel"),
             "STATE": str(self.state),
             "STAND_INS": str(self.folder / "bin"),
         }
-        command = [sys.executable, str(START), *options]
-        return subprocess.run(  # noqa: S603 the catalog's own script, with stand-ins for uv, gh and claude
-            command, cwd=self.checkout / inside, env=environment | changed, capture_output=True, text=True, check=False, timeout=60
+
+    def run(
+        self, command: str, *options: str, inside: str = ".", typed: str = "", **changed: str
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 the catalog's own script, with stand-ins for uv, gh, Context Panel and claude
+            [sys.executable, str(START), command, *options],
+            cwd=self.checkout / inside,
+            env=self.environment() | changed,
+            input=typed,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
         )
 
-    def first_start(self, **changed: str) -> subprocess.CompletedProcess[str]:
-        return self.start("--app-env", str(self.folder / "app.env"), **changed)
+    def start(self, *options: str, inside: str = ".", typed: str = "", **changed: str) -> subprocess.CompletedProcess[str]:
+        return self.run("claude-catalog", *options, inside=inside, typed=typed, **changed)
 
-    def first_codex_start(self, **changed: str) -> subprocess.CompletedProcess[str]:
-        return self.start("--harness", "codex", "--app-env", str(self.folder / "app.env"), **{"TRUSTS": "yes"} | changed)
+    def start_codex(self, *options: str, typed: str = "", **changed: str) -> subprocess.CompletedProcess[str]:
+        return self.run("codex-catalog", *options, typed=typed, **changed)
+
+    def first_start(self, *options: str, typed: str = "", **changed: str) -> subprocess.CompletedProcess[str]:
+        return self.start("--app-env", str(self.folder / "app.env"), *options, typed=typed, **changed)
+
+    def first_codex_start(self, *options: str, typed: str = "", **changed: str) -> subprocess.CompletedProcess[str]:
+        return self.start_codex("--app-env", str(self.folder / "app.env"), *options, typed=typed, **{"TRUSTS": "yes"} | changed)
+
+    def write_accounts(self, accounts: dict[str, tuple[str, str]]) -> None:
+        entries = [
+            {"provider": provider, "configurationID": account, "profile": str(self.folder / folder)}
+            for account, (provider, folder) in accounts.items()
+        ]
+        self.account_file.parent.mkdir(parents=True, exist_ok=True)
+        self.account_file.write_text(json.dumps(entries))
+        self.account_file.chmod(0o600)
+
+    def panel_calls(self) -> list[str]:
+        calls = self.state / "panel-calls"
+        return calls.read_text().split() if calls.is_file() else []
+
+    def receipts(self) -> list[dict[str, Any]]:
+        sent = self.state / "receipts"
+        return [json.loads(line) for line in sent.read_text().splitlines()] if sent.is_file() else []
 
     def show_repository(self, name: str) -> None:
         gh = self.folder / "home" / ".agent-seat" / "bot" / "bin" / "gh"
@@ -215,9 +288,9 @@ class Desk:
 @pytest.fixture
 def desk(tmp_path: Path) -> Desk:
     desk = Desk(tmp_path.resolve())
-    for folder in ("bin", "home/.agents/skills/old", "state", "login", "codex-login", "checkout/inner"):
+    for folder in ("bin", "home/.agents/skills/old", "state", "checkout/inner", *(folder for _, folder in ACCOUNTS.values())):
         (desk.folder / folder).mkdir(parents=True)
-    for name, text in {"uv": UV, "bots-gh": BOTS_GH, "claude": CLAUDE, "codex": CODEX}.items():
+    for name, text in {"uv": UV, "bots-gh": BOTS_GH, "claude": CLAUDE, "codex": CODEX, "context-panel": CONTEXT_PANEL}.items():
         (desk.folder / "bin" / name).write_text(text)
         (desk.folder / "bin" / name).chmod(0o700)
     git = shutil.which("git") or "git"
@@ -225,6 +298,15 @@ def desk(tmp_path: Path) -> Desk:
         subprocess.run([git, "-C", str(desk.checkout), *arguments], check=True)  # noqa: S603 git from the caller's PATH
     (desk.state / "overall").write_text(OVERALL)
     (desk.state / "own").write_text(OWN)
+    desk.write_accounts(ACCOUNTS)
+    rows = [
+        {"id": f"id-{account}", "provider": provider, "configurationID": account, "label": account}
+        for account, (provider, _) in ACCOUNTS.items()
+    ]
+    picks = [{"provider": rows[at]["provider"], "accountID": rows[at]["id"], "reason": WHY} for at in (0, 2)]
+    answers = {"useNext": picks, "providersByRoom": []}
+    snapshot = {"schemaVersion": 1, "savedAt": datetime.now(UTC).isoformat(), "accounts": rows, "answers": answers}
+    (desk.state / "snapshot.json").write_text(json.dumps(snapshot))
     limits = {"deny": ["Bash(ssh *)"], "defaultMode": "bypassPermissions"}
     persons = {
         "permissions": limits,
@@ -391,7 +473,7 @@ def test_a_catalog_changed_since_the_set_up_sets_the_bot_up_again_without_asking
     assert desk.times_set_up() == before + 1
 
 
-@pytest.mark.parametrize("resuming", [("--resume",), ("--resume", "1234"), ("--continue",)])
+@pytest.mark.parametrize("resuming", [("--resume",), ("--resume", "1234")])
 def test_a_resumed_session_gets_the_same_flags_and_todays_direction_not_the_recorded_one(
     desk: Desk, resuming: tuple[str, ...]
 ) -> None:
@@ -416,7 +498,7 @@ def test_the_last_line_names_the_checked_way_to_resume_after_claude_code_named_t
     done = desk.first_start()
 
     assert done.stdout.index("claude --resume 1234") < done.stdout.index(
-        f"To resume on this catalog, run here: {START} --harness claude --resume"
+        "To come back, run here: claude-catalog --account work --resume\n"
     )
 
 
@@ -424,7 +506,7 @@ def test_ctrl_c_in_the_session_does_not_end_the_command_before_it_names_the_way_
     done = desk.first_start(CTRL_C="yes")
 
     assert done.returncode == SESSIONS_OWN_EXIT
-    assert "To resume on this catalog" in done.stdout
+    assert "To come back" in done.stdout
 
 
 def test_a_codex_session_acts_as_the_bot_with_both_directions_every_blocker_and_only_its_logins_limits(desk: Desk) -> None:
@@ -453,14 +535,14 @@ def test_a_codex_start_writes_nothing_into_the_checkout_or_the_login_and_shares_
 
 def test_codex_opens_for_trust_alone_where_no_command_can_write_and_never_asks_again(desk: Desk) -> None:
     first = desk.first_codex_start()
-    again = desk.start("--harness", "codex")
+    again = desk.start_codex()
 
     assert (first.returncode, again.returncode) == (SESSIONS_OWN_EXIT, SESSIONS_OWN_EXIT)
     assert (desk.state / "trust-windows").read_text() == "--sandbox read-only --ask-for-approval never\n"
 
 
 def test_blockers_the_person_did_not_trust_start_no_codex_session(desk: Desk) -> None:
-    done = desk.start("--harness", "codex", "--app-env", str(desk.folder / "app.env"))
+    done = desk.start_codex("--app-env", str(desk.folder / "app.env"))
 
     assert desk.is_refused(done, "codex")
     assert all(f"{Path(blocker).name}" in done.stdout for blocker in BLOCKERS)
@@ -508,7 +590,7 @@ def test_anything_of_this_catalog_codex_did_not_load_stops_the_start(desk: Desk,
 def test_directions_missing_from_the_prompt_codex_would_send_stop_the_start_and_a_resume(desk: Desk) -> None:
     lost = "del parts[0]"
     first = desk.first_codex_start(CODEX_PROMPT_ALSO=lost)
-    resume = desk.start("--harness", "codex", "--resume", TRUSTS="yes", CODEX_PROMPT_ALSO=lost)
+    resume = desk.start_codex("--account", "main", "--resume", TRUSTS="yes", CODEX_PROMPT_ALSO=lost)
 
     assert desk.is_refused(first, "codex")
     assert desk.is_refused(resume, "codex")
@@ -547,7 +629,7 @@ def test_codex_sessions_in_different_repositories_keep_their_own_directions_in_t
     first = desk.session()
     desk.show_repository("example/other")
 
-    desk.start("--harness", "codex")
+    desk.start_codex()
 
     other = desk.session()
     assert other["home"] == first["home"]
@@ -559,11 +641,11 @@ def test_codex_sessions_in_different_repositories_keep_their_own_directions_in_t
 
 def test_what_the_person_answered_in_a_codex_session_outlives_the_next_starts_new_directions(desk: Desk) -> None:
     desk.first_codex_start(ANSWERED='[projects."/checkout"]\ntrust_level = "trusted"\n')
-    desk.start("--harness", "codex")
+    desk.start_codex()
     desk.show_repository("example/other")
-    desk.start("--harness", "codex", ANSWERED='[projects."/other"]\ntrust_level = "trusted"\n')
+    desk.start_codex(ANSWERED='[projects."/other"]\ntrust_level = "trusted"\n')
 
-    desk.start("--harness", "codex")
+    desk.start_codex()
 
     session = desk.session()
     assert session["config"]["projects"] == {"/checkout": {"trust_level": "trusted"}, "/other": {"trust_level": "trusted"}}
@@ -599,35 +681,281 @@ def test_a_setting_the_login_no_longer_has_does_not_stay_in_the_codex_home(desk:
     desk.first_codex_start()
     (desk.codex_login / "config.toml").write_text("")
 
-    desk.start("--harness", "codex")
+    desk.start_codex()
 
     assert desk.session()["config"]["sandbox_mode"] is None
 
 
 @pytest.mark.parametrize(
     ("resuming", "words"),
-    [(("--resume",), ["resume"]), (("--resume", "1234"), ["resume", "1234"]), (("--continue",), ["resume", "--last"])],
+    [(("--resume",), ["resume"]), (("--resume", "1234"), ["resume", "1234"])],
 )
 def test_a_codex_resume_uses_the_same_home_with_todays_direction(desk: Desk, resuming: tuple[str, ...], words: list[str]) -> None:
     desk.first_codex_start()
     first = desk.session()
     (desk.state / "own").write_text("The project's newer direction.")
 
-    done = desk.start("--harness", "codex", *resuming)
+    done = desk.start_codex("--account", "main", *resuming)
 
     again = desk.session()
     assert (again["home"], again["config"]) == (first["home"], first["config"])
     assert again["words"][-len(words) :] == words
     assert "The project's newer direction." in again["developer_instructions"]
-    assert f"To resume on this catalog, run here: {START} --harness codex --resume" in done.stdout
+    assert f"To come back, run here: codex-catalog --account main {' '.join(resuming)}\n" in done.stdout
+    assert "Type /compact to get them at once." in done.stdout
 
 
 def test_each_codex_login_keeps_a_home_of_its_own(desk: Desk) -> None:
     desk.first_codex_start()
     first = desk.session()["home"]
-    other = desk.folder / "other-login"
-    shutil.copytree(desk.codex_login, other)
+    shutil.copytree(desk.codex_login, desk.folder / ACCOUNTS["codex-spare"][1], dirs_exist_ok=True)
 
-    desk.start("--harness", "codex", CODEX_HOME=str(other), TRUSTS="yes")
+    desk.start_codex("--account", "spare", TRUSTS="yes")
 
     assert desk.session()["home"] != first
+
+
+def in_a_checkout_without_an_origin(desk: Desk) -> None:
+    shutil.rmtree(desk.checkout / ".git")
+    subprocess.run([shutil.which("git") or "git", "-C", str(desk.checkout), "init", "-q"], check=True)  # noqa: S603 git from the caller's PATH
+
+
+@pytest.mark.parametrize(
+    ("has_a_repository", "said"), [(False, "not in a checkout of a Git repository"), (True, "no remote named origin")]
+)
+def test_a_folder_it_cannot_start_in_is_named_before_any_other_problem_or_question(
+    desk: Desk, *, has_a_repository: bool, said: str
+) -> None:
+    in_a_checkout_without_an_origin(desk)
+    if not has_a_repository:
+        shutil.rmtree(desk.checkout / ".git")
+    desk.account_file.unlink()
+    (desk.folder / "bin" / "claude").unlink()
+
+    done = desk.start(GIT_CEILING_DIRECTORIES=str(desk.folder))
+
+    assert desk.is_refused(done)
+    assert done.stdout.startswith("Not started: ")
+    assert said in done.stdout.splitlines()[0]
+    assert desk.panel_calls() == []
+
+
+@pytest.mark.parametrize(("command", "account"), [("claude-catalog", "work"), ("codex-catalog", "main")])
+def test_use_next_picks_the_account_and_the_command_says_which_and_why_before_the_session_opens(
+    desk: Desk, command: str, account: str
+) -> None:
+    done = desk.run(command, "--app-env", str(desk.folder / "app.env"), TRUSTS="yes")
+
+    said = f"Account: {account}. Context Panel's Use next picked it: {WHY}\n"
+    assert done.stdout.index(said) < done.stdout.index("resume 1234")
+
+
+def test_a_claude_session_runs_on_the_account_and_not_on_the_terminals_own_login(desk: Desk) -> None:
+    desk.first_start("--account", "spare")
+
+    assert desk.session()["login"] == str(desk.folder / ACCOUNTS["claude-spare"][1])
+
+
+@pytest.mark.parametrize("command", ["claude-catalog", "codex-catalog"])
+def test_a_session_does_not_inherit_another_login_from_the_terminal(desk: Desk, command: str) -> None:
+    own = {"claude-catalog": CREDENTIALS[:3], "codex-catalog": CREDENTIALS[3:]}[command]
+
+    desk.run(command, "--app-env", str(desk.folder / "app.env"), TRUSTS="yes", **dict.fromkeys(own, "another-login"))
+
+    assert desk.session()["credentials"] == []
+
+
+@pytest.mark.parametrize(("command", "pick"), [("claude-catalog", "claude-work"), ("codex-catalog", "codex-main")])
+def test_a_session_on_use_nexts_account_is_counted_once_and_a_window_for_trust_alone_is_not(
+    desk: Desk, command: str, pick: str
+) -> None:
+    desk.run(command, "--app-env", str(desk.folder / "app.env"), TRUSTS="yes")
+
+    [receipt] = desk.receipts()
+    assert (receipt["provider"], receipt["accountID"]) == (ACCOUNTS[pick][0], f"id-{pick}")
+
+
+def test_a_start_that_opens_no_session_is_not_counted(desk: Desk) -> None:
+    done = desk.first_start(BLOCKER_PROBLEM="no network for its parser")
+
+    assert desk.is_refused(done)
+    assert desk.receipts() == []
+
+
+def test_a_start_context_panel_could_not_be_told_of_runs_once_and_says_so_after_it(desk: Desk) -> None:
+    done = desk.first_start(RECEIPT_PROBLEM="the disk is full")
+
+    assert done.returncode == SESSIONS_OWN_EXIT
+    assert done.stdout.index("claude --resume 1234") < done.stdout.index("Context Panel was not told of this start")
+    assert "the disk is full" in done.stdout
+    assert desk.panel_calls().count("--record-launch") == 1
+
+
+def test_an_account_the_person_names_asks_context_panel_nothing_and_tells_it_nothing(desk: Desk) -> None:
+    done = desk.first_start("--account", "spare")
+
+    assert "Account: spare. You named it.\n" in done.stdout
+    assert desk.panel_calls() == []
+
+
+@pytest.mark.parametrize("name", ["nobody", "spar", "Spare", "spare@example.invalid", "main", ""])
+def test_a_name_that_is_not_exactly_an_accounts_stops_with_the_names_to_use(desk: Desk, name: str) -> None:
+    done = desk.first_start("--account", name)
+
+    assert desk.is_refused(done)
+    assert f"{name!r} is not the name of an account. The names to use are: spare, work." in done.stdout
+
+
+def test_a_name_two_accounts_share_stops_instead_of_picking_one(desk: Desk) -> None:
+    desk.write_accounts(ACCOUNTS | {"another": ("anthropic", "claude-logins/spare@example.org")})
+
+    done = desk.first_start("--account", "spare")
+
+    assert desk.is_refused(done)
+    assert "'spare' is the name of 2 accounts. The names to use are: work." in done.stdout
+
+
+def test_without_an_answer_from_context_panel_the_person_names_the_account(desk: Desk) -> None:
+    (desk.state / "snapshot.json").unlink()
+
+    done = desk.first_start(typed="spare\n")
+
+    assert "Use next cannot choose the account" in done.stdout
+    assert "The Claude Code accounts are: spare, work.\n" in done.stdout
+    assert desk.session()["login"] == str(desk.folder / ACCOUNTS["claude-spare"][1])
+    assert desk.receipts() == []
+
+
+@pytest.mark.parametrize("typed", ["", "\n", "wor\n"])
+def test_without_an_answer_from_context_panel_no_account_is_guessed(desk: Desk, typed: str) -> None:
+    (desk.state / "snapshot.json").unlink()
+
+    assert desk.is_refused(desk.first_start(typed=typed))
+
+
+def test_a_codex_resume_asks_for_the_account_because_use_next_could_name_one_without_the_session(desk: Desk) -> None:
+    desk.first_codex_start("--account", "main")
+    home = desk.session()["home"]
+
+    done = desk.start_codex("--resume", "1234", typed="main\n")
+
+    assert "The Codex accounts are: main, spare.\n" in done.stdout
+    assert desk.session()["home"] == home
+    assert desk.panel_calls() == []
+
+
+def test_a_claude_resume_runs_on_the_account_use_next_picks(desk: Desk) -> None:
+    desk.first_start("--resume", "1234")
+
+    assert desk.session()["login"] == str(desk.login)
+    assert len(desk.receipts()) == 1
+
+
+def test_a_missing_account_file_is_named_with_the_way_to_name_another(desk: Desk) -> None:
+    elsewhere = desk.account_file.rename(desk.folder / "elsewhere.json")
+
+    missing = desk.first_start()
+    found = desk.first_start(AGENT_ACCOUNTS=str(elsewhere))
+
+    assert f"there is no account file at {desk.account_file}." in missing.stdout
+    assert found.returncode == SESSIONS_OWN_EXIT
+
+
+def test_the_way_back_names_the_session_that_ended_and_not_one_the_person_cleared_away(desk: Desk) -> None:
+    ended = [{"session_id": name, "transcript_path": str(desk.state / name)} for name in ("cleared", "latest")]
+    for session in ended:
+        Path(session["transcript_path"]).touch()
+
+    done = desk.first_start(ENDED_SESSIONS=json.dumps(ended))
+
+    assert "To come back, run here: claude-catalog --account work --resume latest\n" in done.stdout
+
+
+def test_the_way_back_from_a_session_nothing_was_said_in_names_no_id_because_claude_code_kept_none(desk: Desk) -> None:
+    ended = [{"session_id": "empty", "transcript_path": str(desk.state / "never-written")}]
+
+    done = desk.first_start(ENDED_SESSIONS=json.dumps(ended))
+
+    assert "To come back, run here: claude-catalog --account work --resume\n" in done.stdout
+
+
+def test_a_claude_session_can_switch_to_bypassing_permissions_but_does_not_start_there(desk: Desk) -> None:
+    desk.first_start()
+
+    assert "--allow-dangerously-skip-permissions" in desk.session()["words"]
+    assert "--dangerously-skip-permissions" not in desk.session()["words"]
+
+
+@pytest.mark.parametrize("option", ["--continue", "--acc", "1234"])
+def test_an_option_it_does_not_know_whole_starts_nothing_and_shows_the_ones_it_does(desk: Desk, option: str) -> None:
+    done = desk.first_start(option)
+
+    assert not (desk.state / "session.json").exists()
+    assert "usage: claude-catalog [-h] [--account NAME] [--resume [ID]]" in done.stderr
+    assert f"unrecognized arguments: {option}" in done.stderr
+
+
+@contextmanager
+def terminal(desk: Desk) -> Generator[int]:
+    ours, theirs = pty.openpty()
+    environment = desk.environment() | {"TERM": "dumb", "PS1": "ready> "}
+    zsh = [shutil.which("zsh") or "zsh", "-f", "-i"]
+    with subprocess.Popen(zsh, cwd=desk.checkout, env=environment, stdin=theirs, stdout=theirs, stderr=theirs) as shell:  # noqa: S603 the person's shell, without their files
+        os.close(theirs)
+        try:
+            yield ours
+        finally:
+            shell.kill()
+            os.close(ours)
+
+
+def shown(screen: int, wanted: str) -> str:
+    text, deadline = "", time.monotonic() + SCREEN_SECONDS
+    while wanted not in text and select.select([screen], [], [], max(0, deadline - time.monotonic()))[0]:
+        text += os.read(screen, 4096).decode(errors="replace")
+    return text
+
+
+def at_the_prompt_with_the_shell_part(screen: int) -> None:
+    folder = os.path.relpath(SHELL_PART.parent, SHELL_PART.parents[1])
+    lines = (
+        "autoload -Uz compinit",
+        "compinit -u -D",
+        f"cd {SHELL_PART.parents[1]}",
+        f"source {folder}/{SHELL_PART.name}",
+        "cd -q -",
+    )
+    os.write(screen, f"{'; '.join(lines)}; echo sou''rced\n".encode())
+    shown(screen, "sourced")
+
+
+needs_zsh = pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh reads the shell part")
+
+
+@needs_zsh
+@pytest.mark.parametrize(("command", "account"), [("claude-catalog", "work"), ("codex-catalog", "main")])
+def test_tab_completes_an_account_of_that_tool_and_the_command_runs_in_the_current_folder(
+    desk: Desk, command: str, account: str
+) -> None:
+    desk.run(command, "--app-env", str(desk.folder / "app.env"), TRUSTS="yes")
+    (desk.state / "session.json").unlink()
+
+    with terminal(desk) as screen:
+        at_the_prompt_with_the_shell_part(screen)
+        os.write(screen, f"{command} --account {account[0]}\t\n".encode())
+        said = shown(screen, "To come back")
+
+    assert f"Account: {account}. You named it." in said
+    assert (desk.state / "session.json").is_file()
+
+
+@needs_zsh
+def test_tab_offers_every_option_the_command_has_and_no_other(desk: Desk) -> None:
+    options = set(re.findall(r"^ {2}(?:-h, )?(--[a-z-]+)", desk.start("--help").stdout, re.MULTILINE))
+
+    with terminal(desk) as screen:
+        at_the_prompt_with_the_shell_part(screen)
+        os.write(screen, b"claude-catalog --\t")
+        said = shown(screen, "--resume ")
+
+    assert set(re.findall(r"^(--[a-z-]+)", said, re.MULTILINE)) == options

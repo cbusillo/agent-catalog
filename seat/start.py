@@ -13,14 +13,17 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import tomllib
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -33,32 +36,45 @@ SKILLS: Final = SEAT.parent / "skills"
 sys.path.append(str(SKILLS / "launch" / "scripts"))
 
 from launch import (  # noqa: E402 the launch skill's own script, found through the line above
+    ACCOUNTS,
     CLAUDE_REPOSITORY_FILES_ONLY,
     CODEX_LOGIN,
     CODEX_WORK_SETTINGS,
+    CREDENTIAL_OVERRIDES,
     OVERALL_DIRECTION,
     PROFILE_VARIABLES,
+    PROVIDERS,
+    Account,
     Direction,
+    NoPickError,
     RefusedError,
     UnavailableError,
+    account_snapshot,
+    chosen_by_use_next,
     claude_worker_settings,
     codex_worker_settings,
     directions,
+    existing_folder,
     installed_agent,
     link_codex_login,
     login_settings,
+    receipt_problem,
     said_by,
     say,
+    seat_entries,
     told_to_the_worker,
     toml_text,
 )
 
 ROOT: Final = "AGENT_SEAT_ROOT"
+USUAL_ACCOUNTS: Final = ".config/agent-catalog/accounts.json"
 PLUGIN: Final = "agent-catalog"
 SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": "sessions"}
 FULL_PROMPT_ON_RESUME: Final = ("--system-prompt-snapshot", "off")
 THE_PERSONS_LOOK: Final = ("statusLine", "theme", "tui", "editorMode", "timeFormat")
 NO_BROWSER_OF_THE_PERSON: Final = "--no-chrome"
+BYPASS_AVAILABLE_BUT_OFF: Final = "--allow-dangerously-skip-permissions"
+ENDED: Final = "AGENT_SEAT_ENDED"
 ANSWER_WITHOUT_A_MODEL: Final = ("-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose")
 QUESTIONS: Final = ("get_context_usage", "mcp_status", "get_settings")
 NOT_THE_PERSONS: Final = frozenset({"flagSettings", "projectSettings", "policySettings"})
@@ -78,18 +94,93 @@ class Seat:
     environment: dict[str, str]
     given: list[Direction]
     checkout: Path
+    profile: Path
 
 
 @dataclass(frozen=True)
 class Harness:
+    agent: str
     name: str
     checked: Callable[[str, Seat], list[str]]
-    resume: tuple[str, ...]
-    resume_last: tuple[str, ...]
+    resume: str
+    keeps_sessions_by_login: str = ""
+    told_on_resume: str = ""
+
+
+@dataclass(frozen=True)
+class Login:
+    name: str
+    profile: Path
+    why: str
+    pick: Account | None = None
 
 
 class AsCodexSaidIt(RootModel[dict[str, Any]]):
     pass
+
+
+def accounts_by_name(harness: Harness) -> dict[str, set[Path]]:
+    file = os.environ.get(ACCOUNTS) or str(Path.home() / USUAL_ACCOUNTS)
+    if not Path(file).exists():
+        message = f"there is no account file at {file}. Write it as docs/launch.md shows, or name another with {ACCOUNTS}"
+        raise RefusedError(message)
+    os.environ[ACCOUNTS] = file
+    accounts: defaultdict[str, set[Path]] = defaultdict(set)
+    for entry in seat_entries():
+        if entry["provider"] == PROVIDERS[harness.agent]:
+            accounts[account_name(Path(entry["profile"]))].add(Path(entry["profile"]))
+    if not accounts:
+        message = f"the account file {file} has no {harness.name} account"
+        raise RefusedError(message)
+    return accounts
+
+
+def account_name(profile: Path) -> str:
+    return profile.name.partition("@")[0]
+
+
+def names_of_one_account(accounts: dict[str, set[Path]]) -> list[str]:
+    return sorted(name for name, profiles in accounts.items() if len(profiles) == 1)
+
+
+def named_login(name: str, accounts: dict[str, set[Path]], why: str, pick: Account | None = None) -> Login:
+    profiles = accounts.get(name, set())
+    if len(profiles) != 1:
+        problem = f"is the name of {len(profiles)} accounts" if profiles else "is not the name of an account"
+        message = f"{name!r} {problem}. The names to use are: {', '.join(names_of_one_account(accounts)) or 'none'}"
+        raise RefusedError(message)
+    return Login(name, existing_folder(str(*profiles), f"the account {name}"), why, pick)
+
+
+def login_the_person_names(harness: Harness, accounts: dict[str, set[Path]], reason: str) -> Login:
+    say(f"{reason}.\nThe {harness.name} accounts are: {', '.join(names_of_one_account(accounts))}.")
+    try:
+        name = input("Account to start on: ").strip()
+    except (EOFError, KeyboardInterrupt) as error:
+        say("")
+        message = "no account was named. Name one with --account NAME"
+        raise RefusedError(message) from error
+    return named_login(name, accounts, "You named it")
+
+
+def chosen_login(options: argparse.Namespace, harness: Harness) -> Login:
+    accounts = accounts_by_name(harness)
+    if options.account is not None:
+        return named_login(options.account, accounts, "You named it")
+    if options.resume is not None and harness.keeps_sessions_by_login:
+        return login_the_person_names(harness, accounts, harness.keeps_sessions_by_login)
+    try:
+        pick = chosen_by_use_next(account_snapshot(), seat_entries(), harness.agent)
+    except NoPickError as error:
+        return login_the_person_names(harness, accounts, str(error))
+    name = next(name for name, profiles in accounts.items() if pick.profile in profiles)
+    return named_login(name, accounts, f"Context Panel's Use next picked it: {pick.why}", pick)
+
+
+def use_only_this_login(agent: str, profile: Path) -> None:
+    for credential in CREDENTIAL_OVERRIDES[agent]:
+        os.environ.pop(credential, None)
+    os.environ[PROFILE_VARIABLES[agent]] = str(profile)
 
 
 def seat_root() -> Path:
@@ -179,21 +270,21 @@ def require_blockers_that_run() -> None:
         said_by(f"the blocker {script.name}", ["/bin/sh", "-c", blocker_command(script)], CHECK_SECONDS, HARMLESS)
 
 
-def login_folder(harness: str) -> Path:
-    return Path(os.environ.get(PROFILE_VARIABLES[harness]) or Path.home() / f".{harness}").resolve()
+def claude_hooks() -> dict[str, Any]:
+    says_which_session_ended = {"type": "command", "command": f'cat > "${{{ENDED}:-/dev/null}}"'}
+    return blocker_hooks() | {"SessionEnd": [{"hooks": [says_which_session_ended]}]}
 
 
-def claude_folder(root: Path, environment: dict[str, str], given: list[Direction]) -> Path:
-    login = login_folder("claude")
-    persons = login_settings(login, "claude", json.loads)
+def claude_folder(seat: Seat) -> Path:
+    persons = login_settings(seat.profile, "claude", json.loads)
     look = {name: persons[name] for name in THE_PERSONS_LOOK if name in persons}
-    settings = look | json.loads(claude_worker_settings(login)) | {"env": environment, "hooks": blocker_hooks()}
+    settings = look | json.loads(claude_worker_settings(seat.profile)) | {"env": seat.environment, "hooks": claude_hooks()}
     files = {
         ".claude-plugin/plugin.json": json.dumps({"name": PLUGIN}) + "\n",
         "settings.json": json.dumps(settings, indent=2, ensure_ascii=False) + "\n",
-        "DIRECTION.md": "\n".join(map(told_to_the_worker, given)),
+        "DIRECTION.md": "\n".join(map(told_to_the_worker, seat.given)),
     }
-    folder = root / "starts" / hashlib.sha256(json.dumps(files).encode()).hexdigest()[:12]
+    folder = seat.root / "starts" / hashlib.sha256(json.dumps(files).encode()).hexdigest()[:12]
     make_private(folder / ".claude-plugin")
     for name, text in files.items():
         (folder / name).write_text(text)
@@ -205,7 +296,8 @@ def claude_folder(root: Path, environment: dict[str, str], given: list[Direction
 
 def claude_flags(folder: Path) -> list[str]:
     files = ("--settings", str(folder / "settings.json"), "--append-system-prompt-file", str(folder / "DIRECTION.md"))
-    return [*CLAUDE_REPOSITORY_FILES_ONLY, NO_BROWSER_OF_THE_PERSON, *FULL_PROMPT_ON_RESUME, *files, "--plugin-dir", str(folder)]
+    chosen = (NO_BROWSER_OF_THE_PERSON, BYPASS_AVAILABLE_BUT_OFF)
+    return [*CLAUDE_REPOSITORY_FILES_ONLY, *chosen, *FULL_PROMPT_ON_RESUME, *files, "--plugin-dir", str(folder)]
 
 
 def answers_from_claude(claude: str, flags: list[str]) -> dict[str, Any]:
@@ -245,7 +337,7 @@ def what_claude_should_not_load(answers: dict[str, Any], checkout: Path) -> list
 def what_claude_is_missing(answers: dict[str, Any]) -> list[str]:
     loaded = {Path(skill.get("path") or "/").resolve() for skill in answers["get_context_usage"]["skills"]["skillFrontmatter"]}
     given = [found["settings"] for found in answers["get_settings"]["sources"] if found["source"] == "flagSettings"]
-    has_blockers = any(settings.get("hooks") == blocker_hooks() for settings in given)
+    has_blockers = any(settings.get("hooks") == claude_hooks() for settings in given)
     return [*skills_not_in(loaded), *([] if has_blockers else ["the blockers"])]
 
 
@@ -264,7 +356,7 @@ def require_only_this_catalog(name: str, compared: Callable[[], tuple[list[str],
 
 
 def checked_claude(claude: str, seat: Seat) -> list[str]:
-    flags = claude_flags(claude_folder(seat.root, seat.environment, seat.given))
+    flags = claude_flags(claude_folder(seat))
     answers = answers_from_claude(claude, flags)
     require_only_this_catalog(
         "Claude Code", lambda: (what_claude_should_not_load(answers, seat.checkout), what_claude_is_missing(answers))
@@ -276,15 +368,17 @@ def leave_ctrl_c_to_the_session(_signal: int, _frame: object) -> None:
     pass
 
 
-def ended_by_the_person(command: list[str]) -> int:
+def ended_by_the_person(command: list[str], pick: Account | None = None) -> int:
     before = signal.signal(signal.SIGINT, leave_ctrl_c_to_the_session)
-    ended = subprocess.run(command, check=False)  # noqa: S603 the agent from the caller's PATH
+    with subprocess.Popen(command) as session:  # noqa: S603 the agent from the caller's PATH
+        unsent = receipt_problem(pick, datetime.now(UTC)) if pick else None
     signal.signal(signal.SIGINT, before)
-    return ended.returncode
+    if unsent:
+        say(f"Context Panel was not told of this start: {unsent}. Use next counts it once it next reads that account.")
+    return session.returncode
 
 
-def codex_home(root: Path) -> Path:
-    login = login_folder("codex")
+def codex_home(root: Path, login: Path) -> Path:
     home = root / "codex" / hashlib.sha256(str(login).encode()).hexdigest()[:12]
     make_private(home / "skills")
     if not (home / CODEX_LOGIN).is_symlink():
@@ -399,8 +493,8 @@ def let_the_person_trust(command: list[str], skipped: list[str]) -> None:
 
 
 def checked_codex(codex: str, seat: Seat) -> list[str]:
-    login = tomllib.loads(codex_worker_settings(login_folder("codex")))
-    home = codex_home(seat.root)
+    login = tomllib.loads(codex_worker_settings(seat.profile))
+    home = codex_home(seat.root, seat.profile.resolve())
     os.environ[PROFILE_VARIABLES["codex"]] = str(home)
     profile = f"directions-{hashlib.sha256(seat.given[-1].repository.encode()).hexdigest()[:12]}"
     file = home / f"{profile}.config.toml"
@@ -429,24 +523,64 @@ def checked_codex(codex: str, seat: Seat) -> list[str]:
 
 
 HARNESSES: Final = {
-    "claude": Harness("Claude Code", checked_claude, resume=("--resume",), resume_last=("--continue",)),
-    "codex": Harness("Codex", checked_codex, resume=("resume",), resume_last=("resume", "--last")),
+    "claude-catalog": Harness("claude", "Claude Code", checked_claude, resume="--resume"),
+    "codex-catalog": Harness(
+        "codex",
+        "Codex",
+        checked_codex,
+        resume="resume",
+        keeps_sessions_by_login="Codex keeps the sessions of each login apart, so resume on the account the session began on",
+        told_on_resume="Codex gives a resumed session today's directions at its next summary. Type /compact to get them at once.",
+    ),
 }
 
 
+def checkout_with_an_origin() -> Path:
+    try:
+        checkout = said_by("git rev-parse --show-toplevel", ["git", "rev-parse", "--show-toplevel"], CHECK_SECONDS).strip()
+    except UnavailableError as error:
+        message = f"this folder is not in a checkout of a Git repository: {error}"
+        raise RefusedError(message) from error
+    try:
+        said_by("git remote get-url origin", ["git", "remote", "get-url", "origin"], CHECK_SECONDS)
+    except UnavailableError as error:
+        message = f"this repository has no remote named origin, which says whose DIRECTION.md to read: {error}"
+        raise RefusedError(message) from error
+    return Path(checkout).resolve()
+
+
 def resumed(options: argparse.Namespace) -> list[str]:
-    harness = HARNESSES[options.harness]
-    if options.continue_last:
-        return [*harness.resume_last]
-    return [] if options.resume is None else [*harness.resume, *filter(None, [options.resume])]
+    return [] if options.resume is None else [HARNESSES[options.command].resume, *filter(None, [options.resume])]
+
+
+def session_that_ended(report: Path) -> str | None:
+    try:
+        ended = json.loads(report.read_text())
+    except OSError, ValueError:
+        return None
+    return ended["session_id"] if Path(ended["transcript_path"]).is_file() else None
+
+
+def run_to_its_end(command: list[str], login: Login, options: argparse.Namespace) -> int:
+    harness = HARNESSES[options.command]
+    with tempfile.TemporaryDirectory() as folder:
+        report = Path(folder) / "ended.json"
+        os.environ[ENDED] = str(report)
+        exit_code = ended_by_the_person([*command, *resumed(options)], login.pick)
+        session = session_that_ended(report) or options.resume
+    again = shlex.join([options.command, "--account", login.name, "--resume", *filter(None, [session])])
+    plain = f"{harness.agent} {harness.resume}"
+    say(f"To come back, run here: {again}\nA plain {plain} is your own setup, without the bot or this catalog.")
+    return exit_code
 
 
 def started(options: argparse.Namespace) -> int:
-    harness = HARNESSES[options.harness]
-    program = installed_agent(options.harness)
-    checkout = Path(
-        said_by("git rev-parse --show-toplevel", ["git", "rev-parse", "--show-toplevel"], CHECK_SECONDS).strip()
-    ).resolve()
+    harness = HARNESSES[options.command]
+    checkout = checkout_with_an_origin()
+    program = installed_agent(harness.agent)
+    login = chosen_login(options, harness)
+    say(f"Account: {login.name}. {login.why.removesuffix('.')}.")
+    use_only_this_login(harness.agent, login.profile)
     root = seat_root()
     environment = seat_environment(root, options.app_env)
     act_as_the_bot_from_here_on(environment)
@@ -454,7 +588,7 @@ def started(options: argparse.Namespace) -> int:
     require_the_bot(environment["GIT_AUTHOR_NAME"])
     given = both_directions()
     require_blockers_that_run()
-    command = harness.checked(program, Seat(root, environment, given, checkout))
+    command = harness.checked(program, Seat(root, environment, given, checkout, login.profile))
     say(f"gh and git act as {environment['GIT_AUTHOR_NAME']}.")
     for direction in given:
         say(
@@ -462,34 +596,41 @@ def started(options: argparse.Namespace) -> int:
             if direction.text
             else told_to_the_worker(direction).strip()
         )
+    if options.resume is not None and harness.told_on_resume:
+        say(harness.told_on_resume)
     say("It loads this catalog's skills and blockers, and no instructions, skills, hooks or plugins of your own.")
-    exit_code = ended_by_the_person([*command, *resumed(options)])
-    again = f"{SEAT / 'start.py'} --harness {options.harness} --resume"
-    plain = " ".join((options.harness, *harness.resume))
-    say(f"To resume on this catalog, run here: {again}\nA plain {plain} is your own setup, without the bot or this catalog.")
-    return exit_code
+    return run_to_its_end(command, login, options)
 
 
 def parsed_arguments() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Start a session here that acts as the bot and loads this catalog instead of your own setup."
-    )
-    parser.add_argument("--harness", choices=HARNESSES, default="claude", help="the agent to start (default: claude)")
-    resuming = parser.add_mutually_exclusive_group()
-    resuming.add_argument(
-        "--resume", nargs="?", const="", metavar="SESSION", help="resume a session, by its id or from the agent's own list"
-    )
-    resuming.add_argument("--continue", action="store_true", dest="continue_last", help="resume this checkout's latest session")
-    parser.add_argument("--app-env", metavar="FILE", help="the bot's App settings file, needed only the first time")
-    return parser.parse_args()
+    parser = argparse.ArgumentParser(description="What claude-catalog and codex-catalog run. See docs/seat.md.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command, harness in HARNESSES.items():
+        about = f"Start a {harness.name} session here that acts as the bot and loads this catalog instead of your own setup."
+        options = commands.add_parser(command, prog=command, description=about, allow_abbrev=False)
+        options.add_argument("--account", metavar="NAME", help="the account to run on (default: Context Panel's Use next)")
+        options.add_argument(
+            "--resume", nargs="?", const="", metavar="ID", help=f"resume a session, by its ID or from {harness.name}'s own list"
+        )
+        options.add_argument("--app-env", metavar="FILE", help="the bot's App settings file, needed only the first time")
+        options.add_argument("--account-names", action="store_true", help=argparse.SUPPRESS)
+        options.set_defaults(refuse=options.error)
+    given, unknown = parser.parse_known_args()
+    if unknown:
+        given.refuse(f"unrecognized arguments: {' '.join(unknown)}")
+    return given
 
 
 def main() -> int:
     options = parsed_arguments()
+    harness = HARNESSES[options.command]
     try:
+        if options.account_names:
+            say("\n".join(names_of_one_account(accounts_by_name(harness))))
+            return 0
         return started(options)
     except (RefusedError, UnavailableError) as error:
-        say(f"Not started: {error}.\nYour own setup is unchanged. To work the old way, start {options.harness} as you did before.")
+        say(f"Not started: {error}.\nYour own setup is unchanged. To work the old way, start {harness.agent} as you did before.")
         return 1
 
 
