@@ -12,7 +12,7 @@ An agent types `git` and `gh` as usual, and what it does on GitHub is the GitHub
 seat/set-up.py --folder FOLDER --app-env APP_ENV --bot-login 'NAME[bot]' --bot-email 'ID+NAME[bot]@users.noreply.github.com'
 ```
 
-`FOLDER` is outside every checkout, and new, empty or one this script set up before. Any other folder is refused and left as it is. `APP_ENV` is the file that sets `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` and `GITHUB_APP_PRIVATE_KEY_PATH`. `ID` is the bot's user id from `gh api users/NAME[bot]`. Add `--person-gh-config-dir` only when the person sets a `GH_CONFIG_DIR` of their own. Run it again after the catalog changes. The settings point into this checkout, so keep it in place.
+`FOLDER` is outside every checkout, and new, empty or one this script set up before. Any other folder is refused and left as it is. Running it again writes its own files there anew, such as `claude.json`, `codex.config.toml` and those in `bin` and `shell`, so an edit to one is lost. It touches no other file there. It knows its folder by `gh/hosts.yml`: when that was changed or removed, it refuses. Keep settings of your own in another file. `APP_ENV` is the file that sets `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` and `GITHUB_APP_PRIVATE_KEY_PATH`. `ID` is the bot's user id from `gh api users/NAME[bot]`. Add `--person-gh-config-dir` only when the person sets a `GH_CONFIG_DIR` of their own. Run it again after the catalog changes. The settings point into this checkout, so keep it in place.
 
 - Claude Code: `claude --settings FOLDER/claude.json`.
 - Codex: link `FOLDER/codex.config.toml` to `$CODEX_HOME/agent-bot.config.toml`, then `codex --profile agent-bot`.
