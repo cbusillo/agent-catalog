@@ -70,7 +70,10 @@ def main() -> int:
         description="Set up a folder whose settings make a session's gh and git act as the bot, or stop."
     )
     parser.add_argument(
-        "--folder", type=Path, required=True, help="a new or empty folder outside every checkout, or one set up before"
+        "--folder",
+        type=Path,
+        required=True,
+        help="a new or empty folder outside every checkout, or one set up before, whose files are written anew",
     )
     parser.add_argument("--app-env", type=Path, required=True, help="the file that names the App's id, installation and key file")
     parser.add_argument("--bot-login", required=True, help="NAME[bot]")
