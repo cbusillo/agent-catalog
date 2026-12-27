@@ -4,7 +4,7 @@ An agent types `git` and `gh` as usual, and what it does on GitHub is the GitHub
 
 - `seat/bot-identity.json` is the session's environment. It names the bot as author, and names our program as the only one Git asks for a login.
 - `seat/gh-as-bot` is that program, named `gh`. It checks the text of a post, gets a new token for the command and becomes the real `gh`.
-- `seat/set-up.py` installs the program into a folder and writes the settings for both harnesses. [`seat/start.py`](seat.md) runs it for a Claude Code session.
+- `seat/set-up.py` installs the program into a folder and writes the settings for both harnesses. [`seat/start.py`](seat.md) runs it for a session a person talks to.
 
 ## Setting up a session
 

@@ -31,7 +31,7 @@ def test_a_script_runs_on_the_same_versions_its_tests_run_on(name: str) -> None:
 
 
 def scripts_run_alone() -> list[str]:
-    paths = [":(glob)skills/*/scripts/*.py", "skills/harness-test/scripts/prove", "checks/new-comments.py"]
+    paths = [":(glob)skills/*/scripts/*.py", "skills/harness-test/scripts/prove", "checks/new-comments.py", "seat/start.py"]
     return subprocess.run(["git", "ls-files", *paths], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()  # noqa: S603, S607 git from the PATH
 
 
@@ -42,3 +42,13 @@ def test_a_script_finds_every_package_it_imports_at_start_in_its_own_list(name: 
     done = subprocess.run(command, input="{}", capture_output=True, text=True, check=False)  # noqa: S603 the catalog's own scripts
 
     assert (done.returncode, done.stderr) == (0, "")
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv runs the catalog's scripts")
+def test_a_seat_downloads_no_second_codex_beside_the_installed_one_it_runs() -> None:
+    command = ["uv", "export", "--script", str(ROOT / "seat" / "start.py"), "--no-hashes", "--no-header", "--no-annotate", "--quiet"]
+    packages = subprocess.run(command, capture_output=True, text=True, check=True).stdout.splitlines()  # noqa: S603 the catalog's own script
+
+    downloaded = {line.partition("==")[0] for line in packages if not line.endswith("sys_platform == 'never'")}
+    assert "openai-codex" in downloaded
+    assert "openai-codex-cli-bin" not in downloaded

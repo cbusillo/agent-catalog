@@ -1,6 +1,13 @@
 #!/usr/bin/env -S uv run --script --quiet
 # /// script
 # requires-python = ">=3.15"
+# dependencies = [
+#     "openai-codex==0.177.4",
+#     "pydantic==2.14.4",
+# ]
+#
+# [tool.uv]
+# override-dependencies = ["openai-codex-cli-bin ; sys_platform == 'never'"]
 # ///
 import argparse
 import hashlib
@@ -9,8 +16,17 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import tomllib
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
+
+from openai_codex.client import CodexClient, CodexConfig
+from openai_codex.errors import CodexError
+from pydantic import RootModel
 
 SEAT: Final = Path(__file__).resolve().parent
 SKILLS: Final = SEAT.parent / "skills"
@@ -18,16 +34,22 @@ sys.path.append(str(SKILLS / "launch" / "scripts"))
 
 from launch import (  # noqa: E402 the launch skill's own script, found through the line above
     CLAUDE_REPOSITORY_FILES_ONLY,
+    CODEX_LOGIN,
+    CODEX_WORK_SETTINGS,
     OVERALL_DIRECTION,
+    PROFILE_VARIABLES,
     Direction,
     RefusedError,
     UnavailableError,
     claude_worker_settings,
+    codex_worker_settings,
     directions,
     installed_agent,
+    link_codex_login,
     said_by,
     say,
     told_to_the_worker,
+    toml_text,
 )
 
 ROOT: Final = "AGENT_SEAT_ROOT"
@@ -40,8 +62,32 @@ QUESTIONS: Final = ("get_context_usage", "mcp_status", "get_settings")
 NOT_THE_PERSONS: Final = frozenset({"flagSettings", "projectSettings", "policySettings"})
 HARMLESS: Final = json.dumps({"tool_name": "Bash", "tool_input": {"command": "true"}})
 WHO_AM_I: Final = ("gh", "api", "graphql", "-f", "query={viewer{login}}", "--jq", ".data.viewer.login")
+NO_SHARED_BACKGROUND_SERVER: Final = "--no-daemon"
+SO_CODEX_SAVES_NO_TRUST_IN_THE_FOLDER: Final = "read-only"
+CHANGES_NOTHING: Final = ("--sandbox", "read-only", "--ask-for-approval", "never")
+DIRECTIONS_SETTING: Final = "developer_instructions"
 SET_UP_SECONDS: Final = 300
 CHECK_SECONDS: Final = 60
+
+
+@dataclass(frozen=True)
+class Seat:
+    root: Path
+    environment: dict[str, str]
+    given: list[Direction]
+    checkout: Path
+
+
+@dataclass(frozen=True)
+class Harness:
+    name: str
+    checked: Callable[[str, Seat], list[str]]
+    resume: tuple[str, ...]
+    resume_last: tuple[str, ...]
+
+
+class AsCodexSaidIt(RootModel[dict[str, Any]]):
+    pass
 
 
 def seat_root() -> Path:
@@ -54,9 +100,14 @@ def is_current(settings: Path) -> bool:
     return f"{SEAT}/" in settings.read_text() and all(source.stat().st_mtime <= written for source in sources)
 
 
+def make_private(folder: Path) -> None:
+    for missing in reversed([place for place in (folder, *folder.parents) if not place.exists()]):
+        missing.mkdir(mode=0o700, exist_ok=True)
+
+
 def set_up(folder: Path, app_env: str) -> None:
     say(f"Setting up the bot's gh and git in {folder}.")
-    folder.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    make_private(folder.parent)
     options = ["--folder", str(folder), "--app-env", app_env, "--person-gh-config-dir", os.environ.get("GH_CONFIG_DIR", "")]
     said_by("seat/set-up.py", [sys.executable, str(SEAT / "set-up.py"), *options], SET_UP_SECONDS)
 
@@ -126,19 +177,19 @@ def require_blockers_that_run() -> None:
         said_by(f"the blocker {script.name}", ["/bin/sh", "-c", blocker_command(script)], CHECK_SECONDS, HARMLESS)
 
 
-def login_folder() -> Path:
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+def login_folder(harness: str) -> Path:
+    return Path(os.environ.get(PROFILE_VARIABLES[harness]) or Path.home() / f".{harness}").resolve()
 
 
-def session_folder(root: Path, environment: dict[str, str], given: list[Direction]) -> Path:
-    settings = json.loads(claude_worker_settings(login_folder())) | {"env": environment, "hooks": blocker_hooks()}
+def claude_folder(root: Path, environment: dict[str, str], given: list[Direction]) -> Path:
+    settings = json.loads(claude_worker_settings(login_folder("claude"))) | {"env": environment, "hooks": blocker_hooks()}
     files = {
         ".claude-plugin/plugin.json": json.dumps({"name": PLUGIN}) + "\n",
         "settings.json": json.dumps(settings, indent=2, ensure_ascii=False) + "\n",
         "DIRECTION.md": "\n".join(map(told_to_the_worker, given)),
     }
     folder = root / "starts" / hashlib.sha256(json.dumps(files).encode()).hexdigest()[:12]
-    (folder / ".claude-plugin").mkdir(mode=0o700, parents=True, exist_ok=True)
+    make_private(folder / ".claude-plugin")
     for name, text in files.items():
         (folder / name).write_text(text)
     skills = folder / "skills"
@@ -147,12 +198,12 @@ def session_folder(root: Path, environment: dict[str, str], given: list[Directio
     return folder
 
 
-def session_flags(folder: Path) -> list[str]:
+def claude_flags(folder: Path) -> list[str]:
     files = ("--settings", str(folder / "settings.json"), "--append-system-prompt-file", str(folder / "DIRECTION.md"))
     return [*CLAUDE_REPOSITORY_FILES_ONLY, NO_BROWSER_OF_THE_PERSON, *FULL_PROMPT_ON_RESUME, *files, "--plugin-dir", str(folder)]
 
 
-def answers_from(claude: str, flags: list[str]) -> dict[str, Any]:
+def answers_from_claude(claude: str, flags: list[str]) -> dict[str, Any]:
     asked = "".join(
         json.dumps({"type": "control_request", "request_id": question, "request": {"subtype": question}}) + "\n"
         for question in QUESTIONS
@@ -167,7 +218,11 @@ def is_inside(path: str, *folders: Path) -> bool:
     return any(Path(path).resolve().is_relative_to(folder) for folder in folders)
 
 
-def what_should_not_load(answers: dict[str, Any], checkout: Path) -> list[str]:
+def skills_not_in(loaded: set[Path]) -> list[str]:
+    return [f"the skill {skill.parent.name}" for skill in sorted(SKILLS.glob("*/SKILL.md")) if skill not in loaded]
+
+
+def what_claude_should_not_load(answers: dict[str, Any], checkout: Path) -> list[str]:
     usage = answers["get_context_usage"]
     skills = [skill for skill in usage["skills"]["skillFrontmatter"] if skill["source"] != "built-in"]
     return [
@@ -182,54 +237,219 @@ def what_should_not_load(answers: dict[str, Any], checkout: Path) -> list[str]:
     ]
 
 
-def what_is_missing(answers: dict[str, Any]) -> list[str]:
+def what_claude_is_missing(answers: dict[str, Any]) -> list[str]:
     loaded = {Path(skill.get("path") or "/").resolve() for skill in answers["get_context_usage"]["skills"]["skillFrontmatter"]}
     given = [found["settings"] for found in answers["get_settings"]["sources"] if found["source"] == "flagSettings"]
     has_blockers = any(settings.get("hooks") == blocker_hooks() for settings in given)
-    return [
-        *(f"the skill {skill.parent.name}" for skill in sorted(SKILLS.glob("*/SKILL.md")) if skill not in loaded),
-        *([] if has_blockers else ["the blockers"]),
-    ]
+    return [*skills_not_in(loaded), *([] if has_blockers else ["the blockers"])]
 
 
-def require_only_this_catalog(answers: dict[str, Any], checkout: Path) -> None:
+def require_only_this_catalog(name: str, compared: Callable[[], tuple[list[str], list[str]]]) -> None:
     try:
-        foreign, missing = what_should_not_load(answers, checkout), what_is_missing(answers)
-    except (KeyError, TypeError) as error:
-        message = f"Claude Code's answer about what it loads has no {error} where this check looks, so the session is unchecked"
+        foreign, missing = compared()
+    except (IndexError, KeyError, TypeError) as error:
+        message = f"{name}'s answer about what it loads has no {error} where this check looks, so the session is unchecked"
         raise RefusedError(message) from error
     if foreign:
-        message = f"Claude Code would also load {', '.join(foreign)}"
+        message = f"{name} would also load {', '.join(foreign)}"
         raise RefusedError(message)
     if missing:
-        message = f"Claude Code did not load {', '.join(missing)} from this catalog"
+        message = f"{name} did not load {', '.join(missing)} from this catalog"
         raise RefusedError(message)
 
 
-def resumed(options: argparse.Namespace) -> list[str]:
-    if options.continue_last:
-        return ["--continue"]
-    return [] if options.resume is None else ["--resume", *filter(None, [options.resume])]
+def checked_claude(claude: str, seat: Seat) -> list[str]:
+    flags = claude_flags(claude_folder(seat.root, seat.environment, seat.given))
+    answers = answers_from_claude(claude, flags)
+    require_only_this_catalog(
+        "Claude Code", lambda: (what_claude_should_not_load(answers, seat.checkout), what_claude_is_missing(answers))
+    )
+    return [claude, *flags]
 
 
-def leave_ctrl_c_to_claude_code(_signal: int, _frame: object) -> None:
+def leave_ctrl_c_to_the_session(_signal: int, _frame: object) -> None:
     pass
 
 
+def ended_by_the_person(command: list[str]) -> int:
+    before = signal.signal(signal.SIGINT, leave_ctrl_c_to_the_session)
+    ended = subprocess.run(command, check=False)  # noqa: S603 the agent from the caller's PATH
+    signal.signal(signal.SIGINT, before)
+    return ended.returncode
+
+
+def codex_home(root: Path) -> Path:
+    login = login_folder("codex")
+    home = root / "codex" / hashlib.sha256(str(login).encode()).hexdigest()[:12]
+    make_private(home / "skills")
+    if not (home / CODEX_LOGIN).is_symlink():
+        link_codex_login(home, login)
+    skills = home / "skills" / PLUGIN
+    if not skills.is_symlink() or skills.readlink() != SKILLS:
+        skills.unlink(missing_ok=True)
+        skills.symlink_to(SKILLS)
+    return home
+
+
+def codex_home_settings(login: dict[str, Any], environment: dict[str, str]) -> dict[str, Any]:
+    return {
+        **{key: login.get(key) for key in CODEX_WORK_SETTINGS},
+        "features.apps": login["features"]["apps"],
+        "skills.config": login.get("skills", {}).get("config", []),
+        "hooks.PreToolUse": blocker_hooks()["PreToolUse"],
+        "shell_environment_policy.set": environment,
+        "check_for_update_on_startup": False,
+    }
+
+
+def answers_from_codex(codex: str, asked: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    with CodexClient(CodexConfig(codex_bin=codex, client_name=PLUGIN)) as server:
+        deadline = threading.Timer(CHECK_SECONDS, server.close)
+        deadline.start()
+        try:
+            server.initialize()
+            return {method: server.request(method, given, response_model=AsCodexSaidIt).root for method, given in asked.items()}
+        except (CodexError, OSError) as error:
+            message = f"Codex's app server did not answer what it loads: {' '.join(str(error).split())[-300:]}"
+            raise UnavailableError(message) from error
+        finally:
+            deadline.cancel()
+
+
+def answered_in_the_session(profile: Path) -> dict[str, Any]:
+    saved = tomllib.loads(profile.read_text()) if profile.is_file() else {}
+    return {key: value for key, value in saved.items() if key != DIRECTIONS_SETTING}
+
+
+def write_codex_settings(codex: str, answered: dict[str, Any], settings: dict[str, Any]) -> None:
+    edits = [
+        {"keyPath": key, "value": value, "mergeStrategy": strategy}
+        for strategy, values in (("upsert", answered), ("replace", settings))
+        for key, value in values.items()
+    ]
+    answers_from_codex(codex, {"config/batchWrite": {"edits": edits}})
+
+
+def write_for_the_person_only(file: Path, text: str) -> None:
+    with tempfile.NamedTemporaryFile("w", dir=file.parent, delete=False) as written:
+        written.write(text)
+    Path(written.name).replace(file)
+
+
+def is_in_the_prompt(instructions: str, codex: str, profile: str) -> bool:
+    command = [codex, "--profile", profile, "debug", "prompt-input"]
+    prompt = json.loads(said_by("Codex, asked for its prompt,", command, CHECK_SECONDS))
+    return any(part.get("text") == instructions for message in prompt for part in message.get("content", []))
+
+
+def what_codex_loads(codex: str) -> dict[str, Any]:
+    here = str(Path.cwd())
+    asked: dict[str, dict[str, Any]] = {
+        "hooks/list": {"cwds": [here]},
+        "skills/list": {"cwds": [here]},
+        "mcpServerStatus/list": {},
+        "thread/start": {"cwd": here, "ephemeral": True, "sandbox": SO_CODEX_SAVES_NO_TRUST_IN_THE_FOLDER},
+    }
+    return answers_from_codex(codex, asked)
+
+
+def what_codex_should_not_load(answers: dict[str, Any], checkout: Path) -> list[str]:
+    skills = [skill for skill in answers["skills/list"]["data"][0]["skills"] if skill["enabled"] and skill["scope"] != "system"]
+    blocking = {blocker_command(script) for script in blockers()}
+    return [
+        *(f"the MCP server {server['name']}" for server in answers["mcpServerStatus/list"]["data"]),
+        *(f"the instructions {path}" for path in answers["thread/start"]["instructionSources"] if not is_inside(path, checkout)),
+        *(f"the skill {skill['name']}" for skill in skills if not is_inside(skill["path"], checkout, SKILLS)),
+        *(
+            f"the hook {hook['key']}"
+            for hook in answers["hooks/list"]["data"][0]["hooks"]
+            if not hook["isManaged"] and hook["source"] != "project" and hook.get("command") not in blocking
+        ),
+    ]
+
+
+def what_codex_is_missing(answers: dict[str, Any]) -> list[str]:
+    skills = answers["skills/list"]["data"][0]["skills"]
+    commands = {hook.get("command") for hook in answers["hooks/list"]["data"][0]["hooks"]}
+    return [
+        *skills_not_in({Path(skill["path"]).resolve() for skill in skills if skill["enabled"]}),
+        *(f"the blocker {script.name}" for script in blockers() if blocker_command(script) not in commands),
+    ]
+
+
+def blockers_codex_skips(answers: dict[str, Any]) -> list[str]:
+    hooks = answers["hooks/list"]["data"][0]["hooks"]
+    run = {hook.get("command") for hook in hooks if hook["enabled"] and hook["trustStatus"] == "trusted"}
+    return [script.name for script in blockers() if blocker_command(script) not in run]
+
+
+def let_the_person_trust(command: list[str], skipped: list[str]) -> None:
+    say(
+        f"Codex runs a blocker only once you trust it, and {len(skipped)} of this catalog's are new, changed or turned off.\n"
+        "Codex opens now for that alone, and its commands can change no file. Choose 'Trust all and continue', or turn a blocker "
+        "back on in /hooks, then type /quit.\n"
+        "Your session starts after that. It asks again only when a blocker is added or this catalog moves."
+    )
+    ended_by_the_person([*command, *CHANGES_NOTHING])
+
+
+def checked_codex(codex: str, seat: Seat) -> list[str]:
+    login = tomllib.loads(codex_worker_settings(login_folder("codex")))
+    home = codex_home(seat.root)
+    os.environ[PROFILE_VARIABLES["codex"]] = str(home)
+    profile = f"directions-{hashlib.sha256(seat.given[-1].repository.encode()).hexdigest()[:12]}"
+    file = home / f"{profile}.config.toml"
+    write_codex_settings(codex, answered_in_the_session(file), codex_home_settings(login, seat.environment))
+    instructions = "\n".join(map(told_to_the_worker, seat.given))
+    write_for_the_person_only(file, toml_text(DIRECTIONS_SETTING, instructions))
+    without_directions = [] if is_in_the_prompt(instructions, codex, profile) else ["the directions"]
+    command = [codex, NO_SHARED_BACKGROUND_SERVER]
+
+    def checked() -> list[str]:
+        answers = what_codex_loads(codex)
+        require_only_this_catalog(
+            "Codex",
+            lambda: (what_codex_should_not_load(answers, seat.checkout), [*what_codex_is_missing(answers), *without_directions]),
+        )
+        return blockers_codex_skips(answers)
+
+    skipped = checked()
+    if skipped:
+        let_the_person_trust(command, skipped)
+        skipped = checked()
+    if skipped:
+        message = f"Codex would not run {', '.join(skipped)}, which are not trusted or are turned off"
+        raise RefusedError(message)
+    return [*command, "--profile", profile]
+
+
+HARNESSES: Final = {
+    "claude": Harness("Claude Code", checked_claude, resume=("--resume",), resume_last=("--continue",)),
+    "codex": Harness("Codex", checked_codex, resume=("resume",), resume_last=("resume", "--last")),
+}
+
+
+def resumed(options: argparse.Namespace) -> list[str]:
+    harness = HARNESSES[options.harness]
+    if options.continue_last:
+        return [*harness.resume_last]
+    return [] if options.resume is None else [*harness.resume, *filter(None, [options.resume])]
+
+
 def started(options: argparse.Namespace) -> int:
-    claude = installed_agent("claude")
+    harness = HARNESSES[options.harness]
+    program = installed_agent(options.harness)
     checkout = Path(
         said_by("git rev-parse --show-toplevel", ["git", "rev-parse", "--show-toplevel"], CHECK_SECONDS).strip()
     ).resolve()
     root = seat_root()
     environment = seat_environment(root, options.app_env)
     act_as_the_bot_from_here_on(environment)
-    say("Checking the bot, the directions and what Claude Code loads.")
+    say(f"Checking the bot, the directions and what {harness.name} loads.")
     require_the_bot(environment["GIT_AUTHOR_NAME"])
     given = both_directions()
     require_blockers_that_run()
-    flags = session_flags(session_folder(root, environment, given))
-    require_only_this_catalog(answers_from(claude, flags), checkout)
+    command = harness.checked(program, Seat(root, environment, given, checkout))
     say(f"gh and git act as {environment['GIT_AUTHOR_NAME']}.")
     for direction in given:
         say(
@@ -237,20 +457,22 @@ def started(options: argparse.Namespace) -> int:
             if direction.text
             else told_to_the_worker(direction).strip()
         )
-    say("It loads this catalog's skills and blockers and nothing of your own Claude Code setup.")
-    signal.signal(signal.SIGINT, leave_ctrl_c_to_claude_code)
-    ended = subprocess.run([claude, *flags, *resumed(options)], check=False)  # noqa: S603 claude from the caller's PATH
-    say(f"To resume on this catalog, run here: {SEAT / 'start.py'} --resume\nA plain claude --resume brings back your own setup.")
-    return ended.returncode
+    say(f"It loads this catalog's skills and blockers and nothing of your own {harness.name} setup.")
+    exit_code = ended_by_the_person([*command, *resumed(options)])
+    again = f"{SEAT / 'start.py'} --harness {options.harness} --resume"
+    plain = " ".join((options.harness, *harness.resume))
+    say(f"To resume on this catalog, run here: {again}\nA plain {plain} is your own setup, without the bot or this catalog.")
+    return exit_code
 
 
 def parsed_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Start a Claude Code session here that acts as the bot and loads this catalog instead of your own setup."
+        description="Start a session here that acts as the bot and loads this catalog instead of your own setup."
     )
+    parser.add_argument("--harness", choices=HARNESSES, default="claude", help="the agent to start (default: claude)")
     resuming = parser.add_mutually_exclusive_group()
     resuming.add_argument(
-        "--resume", nargs="?", const="", metavar="SESSION", help="resume a session, by its id or from Claude Code's list"
+        "--resume", nargs="?", const="", metavar="SESSION", help="resume a session, by its id or from the agent's own list"
     )
     resuming.add_argument("--continue", action="store_true", dest="continue_last", help="resume this checkout's latest session")
     parser.add_argument("--app-env", metavar="FILE", help="the bot's App settings file, needed only the first time")
@@ -258,10 +480,11 @@ def parsed_arguments() -> argparse.Namespace:
 
 
 def main() -> int:
+    options = parsed_arguments()
     try:
-        return started(parsed_arguments())
+        return started(options)
     except (RefusedError, UnavailableError) as error:
-        say(f"Not started: {error}.\nYour own setup is unchanged. To work the old way, start claude as you did before.")
+        say(f"Not started: {error}.\nYour own setup is unchanged. To work the old way, start {options.harness} as you did before.")
         return 1
 
 

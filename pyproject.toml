@@ -26,6 +26,7 @@ dev = [
     "openai-codex==0.177.4",
     "polyfactory",
     "psutil==7.2.2",
+    "pydantic==2.14.4",
     "pyright",
     "pytest",
     "pytest-xdist",
