@@ -38,13 +38,46 @@ case "$1" in
 esac
 exit 64
 """
-GH = """#!/bin/sh
-case "$1 $2" in
-"repo view") name=${3##*:}; echo "${name%.git}"; exit ;;
-esac
-for word; do case "$word" in owner=*) owner=${word#owner=} ;; name=*) name=${word#name=} ;; esac; done
-[ "$name" != "$GH_REFUSES" ] || { echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1; }
-if [ -e "$MERGED/$owner/$name" ]; then cat "$MERGED/$owner/$name"; else echo; fi
+GH = f"""#!{sys.executable}
+import os
+import sys
+from pathlib import Path
+
+from graphql import build_schema, graphql_sync
+
+SCHEMA = build_schema(
+    "type Query {{ repository(owner: String!, name: String!): Repository }}"
+    "type Repository {{ object(expression: String): GitObject }}"
+    "interface GitObject {{ oid: ID }}"
+    "type Blob implements GitObject {{ oid: ID text: String }}"
+)
+MERGED = Path(os.environ["MERGED"])
+
+
+def repository(info, owner, name):
+    with (MERGED / "asked").open("a") as asked:
+        asked.write(f"{{owner}}/{{name}}\\n")
+    if name == os.environ.get("GH_REFUSES"):
+        sys.exit("gh: Bad credentials (HTTP 401)")
+
+    def named(info, expression):
+        file = MERGED / owner / name / expression
+        return {{"__typename": "Blob", "text": file.read_text()}} if file.is_file() else None
+
+    return {{"object": named}}
+
+
+if sys.argv[1:3] == ["repo", "view"]:
+    print(sys.argv[3].rpartition(":")[2].removesuffix(".git"))
+    sys.exit()
+given = dict(word.split("=", 1) for word in sys.argv if "=" in word)
+answer = graphql_sync(SCHEMA, given.pop("query"), {{"repository": repository}}, variable_values=given)
+if answer.errors:
+    sys.exit(f"gh: {{answer.errors[0].message}}")
+shown = {{"data": answer.data}}
+for key in sys.argv[sys.argv.index("--jq") + 1].split(".")[1:]:
+    shown = shown and shown[key]
+print(shown or "")
 """
 OVERALL = 'Overall "first" rule.\n' + "A rule with a \\\\ and an é in it.\n" * 600 + "Overall last rule."
 OWN = "Own first rule.\n" + "Another rule.\n" * 600 + "Own last rule."
@@ -194,8 +227,8 @@ def seat(tmp_path: Path) -> Generator[Seat]:
     made.stand_in("context-panel", CONTEXT_PANEL)
     made.stand_in("gh", GH)
     for repository, text in (("cbusillo/direction", OVERALL), ("example/project", OWN)):
-        (tmp_path / "merged" / repository).parent.mkdir(parents=True)
-        (tmp_path / "merged" / repository).write_text(text)
+        (tmp_path / "merged" / repository).mkdir(parents=True)
+        (tmp_path / "merged" / repository / "HEAD:DIRECTION.md").write_text(text)
     made.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
     made.seat_file(entry(CLAUDE_ACCOUNT, made.profile("claude-work")), entry(CODEX_ACCOUNT, made.profile("codex-main")))
     (made.profiles / "codex-main" / "auth.json").write_text("the login")
@@ -597,7 +630,7 @@ def test_a_worker_outside_any_repository_is_told_its_own_direction_is_missing_an
 
 @needs_tmux
 def test_a_repository_without_a_direction_file_says_so_in_one_line_rather_than_as_a_failure(seat: Seat) -> None:
-    (seat.folder / "merged" / "example" / "project").unlink()
+    (seat.folder / "merged" / "example" / "project" / "HEAD:DIRECTION.md").unlink()
     starting = seat.start_in(seat.checkout(), "claude")
 
     for told in (seat.instructions_given_to("claude"), starting.stdout):
@@ -606,11 +639,12 @@ def test_a_repository_without_a_direction_file_says_so_in_one_line_rather_than_a
 
 
 @needs_tmux
-def test_a_worker_in_the_overall_direction_repository_gets_that_file_once(seat: Seat) -> None:
+def test_a_worker_in_the_overall_direction_repository_gets_that_file_once_from_one_request(seat: Seat) -> None:
     starting = seat.start_in(seat.checkout("cbusillo/direction"), "claude")
 
     assert seat.instructions_given_to("claude").count(OVERALL) == 1
     assert starting.stdout.count("DIRECTION.md of cbusillo/direction") == 1
+    assert (seat.folder / "merged" / "asked").read_text().splitlines() == ["cbusillo/direction"]
 
 
 @needs_tmux

@@ -49,6 +49,11 @@ def install_shell_files(folder: Path) -> None:
     shutil.copytree(SEAT / "shell", folder, dirs_exist_ok=True)
 
 
+def is_free_or_already_set_up(folder: Path) -> bool:
+    login = folder / "gh" / "hosts.yml"
+    return not folder.exists() or not any(folder.iterdir()) or (login.is_file() and login.read_bytes() == NOT_A_LOGIN.encode())
+
+
 def write_a_login_github_refuses(folder: Path) -> None:
     folder.mkdir(mode=0o700, exist_ok=True)
     folder.chmod(0o700)
@@ -64,17 +69,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Set up a folder whose settings make a session's gh and git act as the bot, or stop."
     )
-    parser.add_argument("--folder", type=Path, required=True, help="a folder outside every checkout, kept for these sessions")
+    parser.add_argument(
+        "--folder", type=Path, required=True, help="a new or empty folder outside every checkout, or one set up before"
+    )
     parser.add_argument("--app-env", type=Path, required=True, help="the file that names the App's id, installation and key file")
     parser.add_argument("--bot-login", required=True, help="NAME[bot]")
     parser.add_argument("--bot-email", required=True, help="ID+NAME[bot]@users.noreply.github.com")
     parser.add_argument("--person-gh-config-dir", default="", help="the person's own GH_CONFIG_DIR, only if they set one")
     options = parser.parse_args()
     folder: Path = options.folder.expanduser().resolve()
+    if not is_free_or_already_set_up(folder):
+        sys.exit(f"Nothing was set up, because {folder} holds files this script did not write. Name a new or empty folder.")
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_a_login_github_refuses(folder / "gh")
     install_program(folder)
     install_shell_files(folder / "shell")
-    write_a_login_github_refuses(folder / "gh")
     environment = filled_settings(
         {
             "app_env": str(options.app_env.expanduser().resolve()),

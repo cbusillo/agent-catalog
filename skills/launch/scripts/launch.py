@@ -633,16 +633,12 @@ def merged_direction(repository: str) -> Direction:
         return Direction(repository, problem=str(error))
 
 
-def own_direction(cwd: Path) -> Direction:
-    try:
-        return merged_direction(repository_at(cwd))
-    except UnavailableError as error:
-        return Direction(f"the repository at {cwd}", problem=str(error))
-
-
 def directions(cwd: Path) -> list[Direction]:
-    overall, own = merged_direction(OVERALL_DIRECTION), own_direction(cwd)
-    return [overall] if own.repository == overall.repository else [overall, own]
+    try:
+        own = repository_at(cwd)
+    except UnavailableError as error:
+        return [merged_direction(OVERALL_DIRECTION), Direction(f"the repository at {cwd}", problem=str(error))]
+    return [merged_direction(repository) for repository in dict.fromkeys((OVERALL_DIRECTION, own))]
 
 
 def told_to_the_worker(direction: Direction) -> str:

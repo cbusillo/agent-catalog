@@ -13,6 +13,7 @@ ASKS_FOR_HELP: Final = frozenset({"help", "--help", "-h", "version", "--version"
 GIT_ASKS: Final = ["auth", "git-credential"]
 GIT_STOPS_ASKING: Final = "quit=1\n"
 LAUNCHER_HEAD: Final = 4096
+SESSION_TOKENS: Final = frozenset({"GH_TOKEN", "GITHUB_TOKEN"})
 FOLDER_WITH_NO_LOGINS: Final = "/var/empty"
 
 
@@ -50,7 +51,8 @@ def lists_every_login(arguments: list[str]) -> bool:
 
 def is_one_command_as_the_person() -> bool:
     chosen = os.environ.get("GH_CONFIG_DIR")
-    return chosen is not None and chosen == os.environ.get("PERSON_GH_CONFIG_DIR")
+    is_the_persons = chosen is not None and chosen == os.environ.get("PERSON_GH_CONFIG_DIR")
+    return is_the_persons and SESSION_TOKENS.isdisjoint(os.environ)
 
 
 def login_for(arguments: list[str]) -> dict[str, str]:

@@ -457,6 +457,13 @@ def test_the_documented_switch_leaves_one_command_the_persons_login_and_the_next
     assert (seat.reached("login") or b"").startswith(f"{BOTS_LOGIN}|".encode())
 
 
+@pytest.mark.parametrize("persons_folder", ["", "/a/persons/gh"])
+def test_the_persons_gh_folder_alone_as_a_start_file_exports_it_does_not_choose_their_login(seat: Seat, persons_folder: str) -> None:
+    seat.run("gh", "pr", "comment", "5", "--body", "Hi", GH_CONFIG_DIR=persons_folder, PERSON_GH_CONFIG_DIR=persons_folder)
+
+    assert seat.reached("login") == f"{BOTS_LOGIN}||{persons_folder}".encode()
+
+
 @pytest.mark.skipif(REAL_GH is None, reason="the real gh reads the login")
 def test_the_real_gh_called_by_its_full_path_finds_the_login_github_refuses_before_the_persons(seat: Seat) -> None:
     assert REAL_GH is not None
@@ -499,27 +506,69 @@ def test_an_extension_that_calls_gh_by_name_or_by_gh_path_gets_the_program(seat:
 
 
 @pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh reads the start files")
-@pytest.mark.parametrize("option", ["-c", "-lc"])
-def test_a_persons_zsh_start_files_that_put_homebrew_first_still_leave_the_program_first(seat: Seat, option: str) -> None:
-    for name in (".zshenv", ".zprofile"):
-        (seat.folder / "home" / name).write_text(f'export PATH="{seat.folder / "homebrew"}:$PATH" FROM_THE_PERSON=yes\n')
+@pytest.mark.parametrize(("option", "files_read"), [("-c", ".zshenv"), ("-lc", ".zshenv.zprofile")])
+@pytest.mark.parametrize("persons_zsh_folder", ["", "dotfiles"])
+def test_a_persons_zsh_start_files_are_read_and_leave_the_program_first_and_every_setting_as_it_was(
+    seat: Seat, option: str, files_read: str, persons_zsh_folder: str
+) -> None:
+    home = seat.folder / "home"
+    settings: dict[str, str] = json.loads((SEAT / "bot-identity.json").read_text())
+    changes = "".join(f"export {name}=the-persons\n" for name in settings if name != "ZDOTDIR")
+    changes += f'export PATH="{seat.folder / "homebrew"}:$PATH"\n'
+    moved = f"export ZDOTDIR={home / persons_zsh_folder}\n" if persons_zsh_folder else ""
+    (home / persons_zsh_folder).mkdir(exist_ok=True)
+    (home / ".zshenv").write_text(f"{changes}{moved}export READ=.zshenv\n")
+    (home / persons_zsh_folder / ".zprofile").write_text(f"{changes}export READ=$READ.zprofile\n")
 
-    done = seat.run("zsh", option, 'command -v gh; echo "$FROM_THE_PERSON"')
+    done = seat.run("zsh", option, 'printf "%s\\0" "$(command -v gh)" "$READ"; env -0')
 
-    assert done.stdout.decode().splitlines() == [str(seat.gh), "yes"]
+    program_first, read, *environment = done.stdout.decode().split("\0")
+    left = dict(variable.split("=", 1) for variable in environment if variable)
+    assert (program_first, read) == (str(seat.gh), files_read)
+    assert {name: left.get(name) for name in settings} == {name: seat.environment[name] for name in settings}
+
+
+def test_input_that_cannot_be_kept_for_the_real_gh_stops_the_command_rather_than_sending_an_empty_text(
+    seat: Seat, github: GitHub
+) -> None:
+    done = seat.run("sh", "-c", "ulimit -f 0; exec gh issue edit 5 --body-file -", given=b"The whole new text")
+
+    assert (done.returncode, seat.reached("arguments"), github.asked) == (1, None, [])
+    assert done.stderr.decode().startswith(f"{STOPPED}its input could not be read and kept for the real gh (")
+
+
+def run_set_up(folder: Path, scratch: Path) -> subprocess.CompletedProcess[str]:
+    program(scratch / "stubs" / "uv", '#!/bin/sh\nmkdir -p "$UV_TOOL_BIN_DIR"\necho installed > "$UV_TOOL_BIN_DIR/gh"\n')
+    options = ["--folder", str(folder), "--app-env", str(scratch / "app.env"), "--bot-login", "a[bot]", "--bot-email", "1+a[bot]@x"]
+    command = [sys.executable, str(SEAT / "set-up.py"), *options]
+    environment = os.environ | {"PATH": f"{scratch / 'stubs'}:{os.environ['PATH']}"}
+    return subprocess.run(command, env=environment, capture_output=True, text=True, check=False)  # noqa: S603 the catalog's own script
+
+
+def files_in(folder: Path) -> dict[str, tuple[int, bytes]]:
+    return {str(file): (stat.S_IMODE(file.stat().st_mode), file.read_bytes()) for file in folder.rglob("*") if file.is_file()}
+
+
+@pytest.mark.parametrize("theirs", ["gh/hosts.yml", "gh/config.yml", "bin/gh", "shell/.zshenv", "claude.json"])
+def test_a_folder_with_files_set_up_did_not_write_is_refused_and_left_as_it_was(tmp_path: Path, theirs: str) -> None:
+    folder = tmp_path / ".config"
+    program(folder / theirs, "the person's own")
+    before = files_in(folder)
+
+    done = run_set_up(folder, tmp_path)
+
+    assert done.returncode == 1
+    assert "Name a new or empty folder" in done.stderr
+    assert files_in(folder) == before
+    assert stat.S_IMODE((folder / theirs).parent.stat().st_mode) & stat.S_IWUSR
 
 
 def test_setting_up_twice_leaves_the_same_read_only_login_and_settings_both_harnesses_can_read(tmp_path: Path) -> None:
-    program(tmp_path / "stubs" / "uv", '#!/bin/sh\nmkdir -p "$UV_TOOL_BIN_DIR"\necho installed > "$UV_TOOL_BIN_DIR/gh"\n')
     folder = tmp_path / "bot"
-    options = ["--folder", str(folder), "--app-env", str(tmp_path / "app.env"), "--bot-login", "a[bot]", "--bot-email", "1+a[bot]@x"]
-    command = [sys.executable, str(SEAT / "set-up.py"), *options]
-    environment = os.environ | {"PATH": f"{tmp_path / 'stubs'}:{os.environ['PATH']}"}
 
     def everything() -> dict[str, tuple[int, bytes]]:
-        subprocess.run(command, env=environment, check=True, capture_output=True)  # noqa: S603 the catalog's own script
-        files = [file for file in folder.rglob("*") if file.is_file()]
-        return {str(file): (stat.S_IMODE(file.stat().st_mode), file.read_bytes()) for file in files}
+        run_set_up(folder, tmp_path).check_returncode()
+        return files_in(folder)
 
     first, second = everything(), everything()
     claude = json.loads((folder / "claude.json").read_text())["env"]
