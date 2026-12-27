@@ -7,7 +7,7 @@ CATALOG/seat/start.py
 CATALOG/seat/start.py --harness codex
 ```
 
-The session runs on the login the terminal already uses (`CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or `~/.codex`). It acts as the bot through the [bot identity](bot-identity.md). It has the merged DIRECTION.md of `cbusillo/direction` and of the checkout's repository, every skill of this catalog and every blocker. It loads the repository's own files and nothing of the person's own setup.
+The session runs on the login the terminal already uses (`CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or `~/.codex`). It acts as the bot through the [bot identity](bot-identity.md). It has the merged DIRECTION.md of `cbusillo/direction` and of the checkout's repository, every skill of this catalog and every blocker. It loads the repository's own files and nothing of the person's own setup. Claude Code keeps how it looks: the login's status line, theme, screen, editing mode and time format, which put nothing before the model.
 
 **The first time**, add `--app-env FILE`, the App settings file that [bot identity](bot-identity.md#setting-up-a-session) describes. Nothing else is asked. The bot's folder is made in `~/.agent-seat`, or in the folder `AGENT_SEAT_ROOT` names. When a file in `seat` is newer than that folder's settings, or the settings point to another checkout of this catalog, the next start sets the bot up again by itself. A session that is running then may find its `gh` missing for a moment.
 

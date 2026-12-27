@@ -230,7 +230,8 @@ def desk(tmp_path: Path) -> Desk:
         "permissions": limits,
         "skipDangerousModePermissionPrompt": True,
         "enabledPlugins": {"old@old": True},
-        "statusLine": {},
+        "statusLine": {"type": "command", "command": "a-line"},
+        "theme": "dark",
     }
     (desk.login / "settings.json").write_text(json.dumps(persons))
     (desk.folder / "home/.agents/skills/old/SKILL.md").write_text("The person's own skill.")
@@ -244,7 +245,7 @@ def files_under(*folders: Path) -> dict[str, bytes]:
     return {str(file): file.read_bytes() for folder in folders for file in folder.rglob("*") if file.is_file()}
 
 
-def test_a_session_acts_as_the_bot_with_both_directions_every_blocker_and_only_its_logins_limits(desk: Desk) -> None:
+def test_a_session_acts_as_the_bot_with_both_directions_every_blocker_and_only_its_logins_limits_and_look(desk: Desk) -> None:
     done = desk.first_start()
 
     session = desk.session()
@@ -257,7 +258,8 @@ def test_a_session_acts_as_the_bot_with_both_directions_every_blocker_and_only_i
     assert {hook["command"].split('"')[1] for hook in hooks} == BLOCKERS
     assert settings["permissions"]["deny"] == ["Bash(ssh *)"]
     assert settings["skipDangerousModePermissionPrompt"] is True
-    assert not {"enabledPlugins", "statusLine"} & set(settings)
+    assert (settings["statusLine"]["command"], settings["theme"]) == ("a-line", "dark")
+    assert "enabledPlugins" not in settings
     assert done.returncode == SESSIONS_OWN_EXIT
 
 
