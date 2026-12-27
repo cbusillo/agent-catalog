@@ -879,11 +879,11 @@ def test_the_way_back_from_a_session_nothing_was_said_in_names_no_id_because_cla
     assert "To come back, run here: claude-catalog --account work --resume\n" in done.stdout
 
 
-def test_a_claude_session_can_switch_to_bypassing_permissions_but_does_not_start_there(desk: Desk) -> None:
+def test_a_claude_session_starts_without_asking_for_permission(desk: Desk) -> None:
     desk.first_start()
 
-    assert "--allow-dangerously-skip-permissions" in desk.session()["words"]
-    assert "--dangerously-skip-permissions" not in desk.session()["words"]
+    words = desk.session()["words"]
+    assert words[words.index("--permission-mode") + 1] == "bypassPermissions"
 
 
 @pytest.mark.parametrize("option", ["--continue", "--acc", "1234"])

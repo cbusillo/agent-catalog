@@ -73,7 +73,7 @@ SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": 
 FULL_PROMPT_ON_RESUME: Final = ("--system-prompt-snapshot", "off")
 THE_PERSONS_LOOK: Final = ("statusLine", "theme", "tui", "editorMode", "timeFormat")
 NO_BROWSER_OF_THE_PERSON: Final = "--no-chrome"
-BYPASS_AVAILABLE_BUT_OFF: Final = "--allow-dangerously-skip-permissions"
+NOT_ASKING_FOR_PERMISSION: Final = ("--permission-mode", "bypassPermissions")
 ENDED: Final = "AGENT_SEAT_ENDED"
 ANSWER_WITHOUT_A_MODEL: Final = ("-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose")
 QUESTIONS: Final = ("get_context_usage", "mcp_status", "get_settings")
@@ -296,7 +296,7 @@ def claude_folder(seat: Seat) -> Path:
 
 def claude_flags(folder: Path) -> list[str]:
     files = ("--settings", str(folder / "settings.json"), "--append-system-prompt-file", str(folder / "DIRECTION.md"))
-    chosen = (NO_BROWSER_OF_THE_PERSON, BYPASS_AVAILABLE_BUT_OFF)
+    chosen = (NO_BROWSER_OF_THE_PERSON, *NOT_ASKING_FOR_PERMISSION)
     return [*CLAUDE_REPOSITORY_FILES_ONLY, *chosen, *FULL_PROMPT_ON_RESUME, *files, "--plugin-dir", str(folder)]
 
 
