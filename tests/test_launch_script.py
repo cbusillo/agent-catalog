@@ -571,6 +571,7 @@ def test_a_codex_worker_keeps_its_logins_limits_model_and_effort_but_no_personal
 def test_a_claude_worker_keeps_its_logins_limits_model_and_effort_but_loads_only_the_repositorys_files(seat: Seat) -> None:
     kept = {
         "permissions": {"defaultMode": "plan", "deny": ["Bash(rm *)"]},
+        "skipDangerousModePermissionPrompt": True,
         "autoMode": {"allow": ["reading"]},
         "sandbox": {"enabled": True},
         "model": "chosen",

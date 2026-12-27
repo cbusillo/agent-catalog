@@ -38,6 +38,12 @@ echo "warned by the real gh" >&2
 [ -z "$THEN" ] || eval "$THEN"
 exit 7
 """
+BOTS_GH: Final = """\
+#!/bin/sh
+[ -z "$BOT_REFUSED" ] || { echo "there is no bot token" >&2; exit 1; }
+[ "$AGENT_GITHUB_APP_ENV $GH_CONFIG_DIR" = "$APP_ENV_ASKED $LOGIN_ASKED" ] || { echo "asked with other settings" >&2; exit 1; }
+case "$2" in graphql) echo 'a[bot]';; 'users/a[bot]') echo 7;; esac
+"""
 
 
 @pytest.fixture(scope="session")
@@ -537,11 +543,15 @@ def test_input_that_cannot_be_kept_for_the_real_gh_stops_the_command_rather_than
     assert done.stderr.decode().startswith(f"{STOPPED}its input could not be read and kept for the real gh (")
 
 
-def run_set_up(folder: Path, scratch: Path) -> subprocess.CompletedProcess[str]:
-    program(scratch / "stubs" / "uv", '#!/bin/sh\nmkdir -p "$UV_TOOL_BIN_DIR"\necho installed > "$UV_TOOL_BIN_DIR/gh"\n')
-    options = ["--folder", str(folder), "--app-env", str(scratch / "app.env"), "--bot-login", "a[bot]", "--bot-email", "1+a[bot]@x"]
+def run_set_up(folder: Path, scratch: Path, **changed: str) -> subprocess.CompletedProcess[str]:
+    program(scratch / "stubs" / "installed-gh", BOTS_GH)
+    program(
+        scratch / "stubs" / "uv", '#!/bin/sh\nmkdir -p "$UV_TOOL_BIN_DIR"\ncp "$(dirname "$0")/installed-gh" "$UV_TOOL_BIN_DIR/gh"\n'
+    )
+    options = ["--folder", str(folder), "--app-env", str(scratch / "app.env")]
     command = [sys.executable, str(SEAT / "set-up.py"), *options]
-    environment = os.environ | {"PATH": f"{scratch / 'stubs'}:{os.environ['PATH']}"}
+    asked = {"APP_ENV_ASKED": str((scratch / "app.env").resolve()), "LOGIN_ASKED": str(folder.resolve() / "gh")}
+    environment = os.environ | {"PATH": f"{scratch / 'stubs'}:{os.environ['PATH']}"} | asked | changed
     return subprocess.run(command, env=environment, capture_output=True, text=True, check=False)  # noqa: S603 the catalog's own script
 
 
@@ -563,6 +573,14 @@ def test_a_folder_with_files_set_up_did_not_write_is_refused_and_left_as_it_was(
     assert stat.S_IMODE((folder / theirs).parent.stat().st_mode) & stat.S_IWUSR
 
 
+def test_a_bot_github_does_not_name_leaves_no_settings_for_a_session_to_start_on(tmp_path: Path) -> None:
+    done = run_set_up(tmp_path / "bot", tmp_path, BOT_REFUSED="yes")
+
+    assert done.returncode == 1
+    assert "there is no bot token" in done.stderr
+    assert not (tmp_path / "bot" / "claude.json").exists()
+
+
 def test_setting_up_twice_leaves_the_same_read_only_login_and_settings_both_harnesses_can_read(tmp_path: Path) -> None:
     folder = tmp_path / "bot"
 
@@ -576,6 +594,7 @@ def test_setting_up_twice_leaves_the_same_read_only_login_and_settings_both_harn
 
     assert first == second
     assert claude == codex
+    assert (claude["GIT_AUTHOR_NAME"], claude["GIT_AUTHOR_EMAIL"]) == ("a[bot]", "7+a[bot]@users.noreply.github.com")
     assert (Path(claude["ZDOTDIR"]), Path(claude["CLAUDE_ENV_FILE"]).parent) == (folder / "shell", folder / "shell")
     assert "${" not in json.dumps({name: value for name, value in claude.items() if name != "GIT_SSH_COMMAND"})
     assert first[str(folder / "gh" / "hosts.yml")][0] == stat.S_IRUSR

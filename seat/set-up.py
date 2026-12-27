@@ -54,6 +54,20 @@ def is_free_or_already_set_up(folder: Path) -> bool:
     return not folder.exists() or not any(folder.iterdir()) or (login.is_file() and login.read_bytes() == NOT_A_LOGIN.encode())
 
 
+def bot_of_the_app(folder: Path, app_env: Path) -> tuple[str, str]:
+    environment = os.environ | {"AGENT_GITHUB_APP_ENV": str(app_env), "GH_CONFIG_DIR": str(folder / "gh")}
+
+    def said(*arguments: str) -> str:
+        command = [str(folder / "bin" / "gh"), "api", *arguments]
+        done = subprocess.run(command, env=environment, capture_output=True, text=True, check=False)  # noqa: S603 the program just installed
+        if done.returncode != 0:
+            sys.exit(f"GitHub did not say who the App's bot is, so nothing uses {folder} yet: {done.stderr.strip()}")
+        return done.stdout.strip()
+
+    login = said("graphql", "-f", "query={viewer{login}}", "--jq", ".data.viewer.login")
+    return login, f"{said(f'users/{login}', '--jq', '.id')}+{login}@users.noreply.github.com"
+
+
 def write_a_login_github_refuses(folder: Path) -> None:
     folder.mkdir(mode=0o700, exist_ok=True)
     folder.chmod(0o700)
@@ -76,8 +90,6 @@ def main() -> int:
         help="a new or empty folder outside every checkout, or one set up before, where this script writes its files anew",
     )
     parser.add_argument("--app-env", type=Path, required=True, help="the file that names the App's id, installation and key file")
-    parser.add_argument("--bot-login", required=True, help="NAME[bot]")
-    parser.add_argument("--bot-email", required=True, help="ID+NAME[bot]@users.noreply.github.com")
     parser.add_argument("--person-gh-config-dir", default="", help="the person's own GH_CONFIG_DIR, only if they set one")
     options = parser.parse_args()
     folder: Path = options.folder.expanduser().resolve()
@@ -87,11 +99,13 @@ def main() -> int:
     write_a_login_github_refuses(folder / "gh")
     install_program(folder)
     install_shell_files(folder / "shell")
+    app_env = options.app_env.expanduser().resolve()
+    bot_login, bot_email = bot_of_the_app(folder, app_env)
     environment = filled_settings(
         {
-            "app_env": str(options.app_env.expanduser().resolve()),
-            "bot_login": options.bot_login,
-            "bot_email": options.bot_email,
+            "app_env": str(app_env),
+            "bot_login": bot_login,
+            "bot_email": bot_email,
             "gh_config_dir": str(folder / "gh"),
             "gh_folder": str(folder / "bin"),
             "person_gh_config_dir": options.person_gh_config_dir,

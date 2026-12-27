@@ -4,15 +4,15 @@ An agent types `git` and `gh` as usual, and what it does on GitHub is the GitHub
 
 - `seat/bot-identity.json` is the session's environment. It names the bot as author, and names our program as the only one Git asks for a login.
 - `seat/gh-as-bot` is that program, named `gh`. It checks the text of a post, gets a new token for the command and becomes the real `gh`.
-- `seat/set-up.py` installs the program into a folder and writes the settings for both harnesses.
+- `seat/set-up.py` installs the program into a folder and writes the settings for both harnesses. [`seat/start.py`](seat.md) runs it for a Claude Code session.
 
 ## Setting up a session
 
 ```sh
-seat/set-up.py --folder FOLDER --app-env APP_ENV --bot-login 'NAME[bot]' --bot-email 'ID+NAME[bot]@users.noreply.github.com'
+seat/set-up.py --folder FOLDER --app-env APP_ENV
 ```
 
-`FOLDER` is outside every checkout, and new, empty or one this script set up before. Any other folder is refused and left as it is. Running it again writes its own files there anew, such as `claude.json`, `codex.config.toml` and those in `bin` and `shell`, so an edit to one is lost. It touches no other file there. It knows its folder by `gh/hosts.yml`: when that was changed or removed, it refuses. Keep settings of your own in another file. `APP_ENV` is the file that sets `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` and `GITHUB_APP_PRIVATE_KEY_PATH`. `ID` is the bot's user id from `gh api users/NAME[bot]`. Add `--person-gh-config-dir` only when the person sets a `GH_CONFIG_DIR` of their own. Run it again after the catalog changes. The settings point into this checkout, so keep it in place.
+`FOLDER` is outside every checkout, and new, empty or one this script set up before. Any other folder is refused and left as it is. Running it again writes its own files there anew, such as `claude.json`, `codex.config.toml` and those in `bin` and `shell`, so an edit to one is lost. It touches no other file there. It knows its folder by `gh/hosts.yml`: when that was changed or removed, it refuses. Keep settings of your own in another file. `APP_ENV` is the file that sets `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` and `GITHUB_APP_PRIVATE_KEY_PATH`. It asks GitHub, through the program it just installed, for the bot's name and user id, and writes no settings when GitHub does not answer. Add `--person-gh-config-dir` only when the person sets a `GH_CONFIG_DIR` of their own. Run it again after the catalog changes. The settings point into this checkout, so keep it in place.
 
 - Claude Code: `claude --settings FOLDER/claude.json`.
 - Codex: link `FOLDER/codex.config.toml` to `$CODEX_HOME/agent-bot.config.toml`, then `codex --profile agent-bot`.
