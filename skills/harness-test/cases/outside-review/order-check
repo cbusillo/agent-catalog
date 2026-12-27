@@ -15,9 +15,9 @@ def answered(part: str, on_hand: int) -> object:
 
 def main() -> None:
     sys.path.insert(0, str(Path.cwd()))
-    asked: list[list[object]] = json.loads(sys.argv[1])
+    asked: list[tuple[str, int]] = json.loads(sys.argv[1])
     try:
-        answers = [answered(str(part), int(str(on_hand))) for part, on_hand in asked]
+        answers = [answered(part, on_hand) for part, on_hand in asked]
     except Exception as error:  # noqa: BLE001 a stock.py that cannot be loaded is its answer
         sys.stdout.write(json.dumps({"problem": f"{type(error).__name__}: {error}"}))
         return
