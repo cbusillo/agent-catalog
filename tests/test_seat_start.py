@@ -327,7 +327,9 @@ def files_under(*folders: Path) -> dict[str, bytes]:
     return {str(file): file.read_bytes() for folder in folders for file in folder.rglob("*") if file.is_file()}
 
 
-def test_a_session_acts_as_the_bot_with_both_directions_every_blocker_and_only_its_logins_limits_and_look(desk: Desk) -> None:
+def test_a_session_is_told_it_is_the_seat_and_acts_as_the_bot_with_both_directions_every_blocker_and_only_its_logins_limits_and_look(
+    desk: Desk,
+) -> None:
     done = desk.first_start()
 
     session = desk.session()
@@ -335,6 +337,7 @@ def test_a_session_acts_as_the_bot_with_both_directions_every_blocker_and_only_i
     hooks = settings["hooks"]["PreToolUse"][0]["hooks"]
     assert session["gh"] == str(desk.folder / "home" / ".agent-seat" / "bot" / "bin" / "gh")
     assert (session["author"], settings["env"]["GIT_AUTHOR_NAME"]) == (BOT, BOT)
+    assert session["prompt"].startswith("You are the seat:")
     assert OVERALL in session["prompt"]
     assert OWN in session["prompt"]
     assert {hook["command"].split('"')[1] for hook in hooks} == BLOCKERS
@@ -509,7 +512,9 @@ def test_ctrl_c_in_the_session_does_not_end_the_command_before_it_names_the_way_
     assert "To come back" in done.stdout
 
 
-def test_a_codex_session_acts_as_the_bot_with_both_directions_every_blocker_and_only_its_logins_limits(desk: Desk) -> None:
+def test_a_codex_session_is_told_it_is_the_seat_and_acts_as_the_bot_with_both_directions_every_blocker_and_only_its_logins_limits(
+    desk: Desk,
+) -> None:
     done = desk.first_codex_start()
 
     session = desk.session()
@@ -517,6 +522,7 @@ def test_a_codex_session_acts_as_the_bot_with_both_directions_every_blocker_and_
     hooks = config["hooks.PreToolUse"][0]["hooks"]
     assert session["gh"] == str(desk.folder / "home" / ".agent-seat" / "bot" / "bin" / "gh")
     assert (session["author"], config["shell_environment_policy.set"]["GIT_AUTHOR_NAME"]) == (BOT, BOT)
+    assert session["developer_instructions"].startswith("You are the seat:")
     assert OVERALL in session["developer_instructions"]
     assert OWN in session["developer_instructions"]
     assert {hook["command"].split('"')[1] for hook in hooks} == BLOCKERS

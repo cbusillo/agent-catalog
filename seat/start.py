@@ -56,6 +56,7 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     directions,
     existing_folder,
     installed_agent,
+    instructions,
     link_codex_login,
     login_settings,
     receipt_problem,
@@ -67,6 +68,7 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
 )
 
 ROOT: Final = "AGENT_SEAT_ROOT"
+TOLD_IT_IS_THE_SEAT: Final = "You are the seat: the session Chris talks to."
 USUAL_ACCOUNTS: Final = ".config/agent-catalog/accounts.json"
 PLUGIN: Final = "agent-catalog"
 SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": "sessions"}
@@ -282,7 +284,7 @@ def claude_folder(seat: Seat) -> Path:
     files = {
         ".claude-plugin/plugin.json": json.dumps({"name": PLUGIN}) + "\n",
         "settings.json": json.dumps(settings, indent=2, ensure_ascii=False) + "\n",
-        "DIRECTION.md": "\n".join(map(told_to_the_worker, seat.given)),
+        "DIRECTION.md": instructions(TOLD_IT_IS_THE_SEAT, seat.given),
     }
     folder = seat.root / "starts" / hashlib.sha256(json.dumps(files).encode()).hexdigest()[:12]
     make_private(folder / ".claude-plugin")
@@ -435,10 +437,10 @@ def write_for_the_person_only(file: Path, text: str) -> None:
     Path(written.name).replace(file)
 
 
-def is_in_the_prompt(instructions: str, codex: str, profile: str) -> bool:
+def is_in_the_prompt(told: str, codex: str, profile: str) -> bool:
     command = [codex, "--profile", profile, "debug", "prompt-input"]
     prompt = json.loads(said_by("Codex, asked for its prompt,", command, CHECK_SECONDS))
-    return any(part.get("text") == instructions for message in prompt for part in message.get("content", []))
+    return any(part.get("text") == told for message in prompt for part in message.get("content", []))
 
 
 def what_codex_loads(codex: str) -> dict[str, Any]:
@@ -499,9 +501,9 @@ def checked_codex(codex: str, seat: Seat) -> list[str]:
     profile = f"directions-{hashlib.sha256(seat.given[-1].repository.encode()).hexdigest()[:12]}"
     file = home / f"{profile}.config.toml"
     write_codex_settings(codex, answered_in_the_session(file), codex_home_settings(login, seat.environment))
-    instructions = "\n".join(map(told_to_the_worker, seat.given))
-    write_for_the_person_only(file, toml_text(DIRECTIONS_SETTING, instructions))
-    without_directions = [] if is_in_the_prompt(instructions, codex, profile) else ["the directions"]
+    told = instructions(TOLD_IT_IS_THE_SEAT, seat.given)
+    write_for_the_person_only(file, toml_text(DIRECTIONS_SETTING, told))
+    without_directions = [] if is_in_the_prompt(told, codex, profile) else ["the directions"]
     command = [codex, NO_SHARED_BACKGROUND_SERVER]
 
     def checked() -> list[str]:

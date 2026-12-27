@@ -40,6 +40,7 @@ CLAUDE_WORK_SETTINGS: Final = (
 CODEX_WORK_SETTINGS: Final = ("approval_policy", "approvals_reviewer", "sandbox_mode", "model", "model_reasoning_effort")
 CODEX_UNPASSED_LIMITS: Final = ("sandbox_workspace_write", "default_permissions")
 CODEX_LOGIN: Final = "auth.json"
+TOLD_IT_IS_A_BUILDER: Final = "You are a builder: another session started you on a brief."
 HARNESSES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec"]}
 SETTINGS_FILES: Final = {"claude": "settings.json", "codex": "config.toml"}
 TMUX_SECONDS: Final = 30
@@ -676,6 +677,10 @@ def told_to_the_worker(direction: Direction) -> str:
     )
 
 
+def instructions(role: str, given: list[Direction]) -> str:
+    return "\n".join((f"{role}\n", *map(told_to_the_worker, given)))
+
+
 def told_at_the_start(direction: Direction) -> str:
     if direction.problem:
         return f"\nIts worker is MISSING the DIRECTION.md of {direction.repository}: {direction.problem}."
@@ -695,7 +700,7 @@ class Worker:
     folder: Path | None = None
 
 
-def prepared_worker(root: Path, name: str, choice: Choice, settings: str, instructions: str) -> Worker:
+def prepared_worker(root: Path, name: str, choice: Choice, settings: str, told: str) -> Worker:
     harness, account = choice.harness, choice.account
     if account.profile is None:
         return Worker(("--settings", json.dumps(CLAUDE_SETTINGS)) if harness == "claude" else ())
@@ -704,10 +709,10 @@ def prepared_worker(root: Path, name: str, choice: Choice, settings: str, instru
     if harness == "claude":
         file.write_text(settings)
         prompt = folder / "DIRECTION.md"
-        prompt.write_text(instructions)
+        prompt.write_text(told)
         words = (*CLAUDE_REPOSITORY_FILES_ONLY, "--settings", str(file), "--append-system-prompt-file", str(prompt))
         return Worker(words, ("-e", f"{PROFILE_VARIABLES[harness]}={account.profile}"), folder)
-    file.write_text(toml_text("developer_instructions", instructions) + settings)
+    file.write_text(toml_text("developer_instructions", told) + settings)
     link_codex_login(folder, account.profile)
     return Worker((), ("-e", f"{PROFILE_VARIABLES[harness]}={folder}"), folder)
 
@@ -787,7 +792,7 @@ def start(options: argparse.Namespace) -> Outcome:
         path = socket_for(root, options.name)
         require_unrecorded(root, options.name)
         require_unused(path)
-        worker = prepared_worker(root, options.name, choice, settings, "\n".join(map(told_to_the_worker, given)))
+        worker = prepared_worker(root, options.name, choice, settings, instructions(TOLD_IT_IS_A_BUILDER, given))
         command = agent_command(program, choice, options.model, brief, worker)
         record: dict[str, Any] = {
             "name": options.name,

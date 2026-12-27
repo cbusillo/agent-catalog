@@ -76,7 +76,7 @@ A start on a profile, chosen by Use next or named with `--profile`, uses that pr
 
 ## The direction
 
-A worker on a profile has two files in its instructions without opening them: the DIRECTION.md of `cbusillo/direction`, then the one of the repository it starts in. In `cbusillo/direction` itself it has that one file once. A start with no account chosen is unchanged, since it keeps the caller's personal instructions.
+A worker on a profile is told first that it is a builder, started by another session on a brief. A [seat](seat.md) is told that it is the seat, so neither guesses. Then it has two files in its instructions without opening them: the DIRECTION.md of `cbusillo/direction`, then the one of the repository it starts in. In `cbusillo/direction` itself it has that one file once. A start with no account chosen is unchanged, since it keeps the caller's personal instructions.
 
 - **Where the text comes from.** Each start asks GitHub for the file on the repository's default branch, with the `gh` on the caller's `PATH` and its login. The repository is the one the start folder's `origin` remote names. The files in the checkout are never read, so a worktree or an old checkout gets the merged text. There is no list of repositories. The text is written only into the session's own folder, and no later start reads it.
 - **When it cannot be read.** The worker starts all the same. Its instructions and the start's message both name the missing file and the reason, such as no login, no network, no `origin` remote or 20 seconds without an answer. A repository without a DIRECTION.md is not a failure: both say so in one line.
