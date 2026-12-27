@@ -28,7 +28,15 @@ RECORD: Final = "LAUNCH_RECORD"
 NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 CLAUDE_SETTINGS: Final = {"attribution": {"commit": "", "pr": ""}}
 CLAUDE_REPOSITORY_FILES_ONLY: Final = ("--setting-sources", "project", "--strict-mcp-config")
-CLAUDE_WORK_SETTINGS: Final = ("permissions", "autoMode", "sandbox", "model", "modelSettings", "effortLevel")
+CLAUDE_WORK_SETTINGS: Final = (
+    "permissions",
+    "skipDangerousModePermissionPrompt",
+    "autoMode",
+    "sandbox",
+    "model",
+    "modelSettings",
+    "effortLevel",
+)
 CODEX_WORK_SETTINGS: Final = ("approval_policy", "approvals_reviewer", "sandbox_mode", "model", "model_reasoning_effort")
 CODEX_UNPASSED_LIMITS: Final = ("sandbox_workspace_write", "default_permissions")
 CODEX_LOGIN: Final = "auth.json"
