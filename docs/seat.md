@@ -1,25 +1,35 @@
 # Seat
 
-`seat/start.py` starts the session a person talks to, in Claude Code or in Codex. Run it in a checkout:
+`claude-catalog` and `codex-catalog` start the session a person talks to, in Claude Code or in Codex, in the current folder of any repository. Load them with one line in `.zshrc`, after everything else there, because a later `compinit` forgets the Tab completion:
 
 ```sh
-CATALOG/seat/start.py
-CATALOG/seat/start.py --harness codex
+source CATALOG/seat/catalog.zsh
 ```
 
-The session runs on the login the terminal already uses (`CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or `~/.codex`). It acts as the bot through the [bot identity](bot-identity.md). It has the merged DIRECTION.md of `cbusillo/direction` and of the checkout's repository, every skill of this catalog and every blocker. It loads the repository's own files and no instructions, skills, hooks or plugins of the person's own. Claude Code keeps how it looks: the login's status line, theme, screen, editing mode and time format, which put nothing before the model.
+```sh
+claude-catalog                          # a new session, on the account Use next picks
+codex-catalog --account work            # a new session, on the account named work
+claude-catalog --resume                 # the tool's own list of sessions
+codex-catalog --account work --resume ID
+```
+
+The session acts as the bot through the [bot identity](bot-identity.md). It has the merged DIRECTION.md of `cbusillo/direction` and of the checkout's repository, every skill of this catalog and every blocker. It loads the repository's own files and no instructions, skills, hooks or plugins of the person's own. Claude Code keeps how it looks: the login's status line, theme, screen, editing mode and time format, which put nothing before the model. Its mode that bypasses permissions can be switched to, and is on from the start only when the login's settings say so.
+
+**The account.** Without `--account`, Context Panel's Use next picks it from the launcher's [account file](launch.md#the-account), and the command says which and why before the session opens. The file is `~/.config/agent-catalog/accounts.json`, or the one `AGENT_ACCOUNTS` names. When Context Panel cannot answer, the command says so, lists the names and asks for one. It never guesses. An account's name is its profile folder's name up to any `@`, so `work@example.com` is `work`. `--account` takes it only whole, and does not ask Context Panel. A name that is unknown, or that two accounts of the tool share, stops the start and lists the names to use. The session does not get another login from the terminal: the command drops the same variables as the [launcher](launch.md#the-account). Once a session has started on an account Use next picked, Context Panel gets one receipt for it. If that fails, the command says so after the session.
 
 **The first time**, add `--app-env FILE`, the App settings file that [bot identity](bot-identity.md#setting-up-a-session) describes. Nothing else is asked. The bot's folder is made in `~/.agent-seat`, or in the folder `AGENT_SEAT_ROOT` names. When a file in `seat` is newer than that folder's settings, or the settings point to another checkout of this catalog, the next start sets the bot up again by itself. A session that is running then may find its `gh` missing for a moment.
 
 **The first time with Codex**, it also asks for trust, because Codex runs a blocker only after a person trusts its exact definition. The command says so and opens Codex for that alone, in a sandbox where commands can write nothing. Choose "Trust all and continue", then type `/quit`. The command checks again and starts the session. Without that trust it starts none. Codex keeps the answer for each login. It asks again when a blocker is added, removed or renamed, or when this catalog moves to another folder, but not when only a blocker's script changes. Codex also asks once for each repository whether to trust its folder.
 
-**Resume** with `CATALOG/seat/start.py --resume`, which shows the harness's own list, `--resume SESSION`, or `--continue` for the checkout's latest, which may be one still open in another window. Name the harness again for Codex. A resume is checked like a start and gets the same settings and today's DIRECTION.md files, in Codex [from its next summary on](#known-limits). When a session ends, the harness prints its own resume command. That is the old way: in Claude Code it brings back the person's own setup, without the bot or the directions, and in Codex it does not find the session. The command prints the right line below it.
+**Resume** with `--resume`, which shows the tool's own list, or `--resume ID`. In Claude Code any account can resume when the logins share one `projects` folder, as they do here, so Use next picks. Codex keeps the sessions of each login apart, so without `--account` the command lists the names and asks. A resume is checked like a start and gets the same settings and today's DIRECTION.md files, in Codex [from its next summary on](#known-limits).
+
+**The way back.** When a session ends, the command prints the line that resumes it: the command, the account and, when it is known, the session's ID. Claude Code reports the ID of the session that ended, also after a `/clear`, and keeps nothing of a session in which nothing was said. For Codex only an ID given with `--resume` is known. The line above it is the tool's own, which is the old way: in Claude Code it brings back the person's own setup, without the bot or the directions, and in Codex it does not find the session.
 
 **The old way** needs nothing undone. The command changes neither the checkout nor the login's settings. As always, Claude Code keeps the session's transcript and its own state in the login's folder. Codex keeps them in the seat's [Codex home](#how-it-is-put-together), so a session started here is not in the list of a plain `codex resume`, and an old one is not in this command's list.
 
 ## The check
 
-It takes a few seconds and no model call. Claude Code answers three control requests, started with the same flags but without a terminal. Codex's app server answers four requests on the same home, and `codex debug prompt-input` prints the prompt that Codex would send with the session's directions. A failed check starts nothing, names the cause and says how to work the old way. It stops when:
+A folder that is not in a checkout, or whose repository has no `origin`, is named before anything else. The rest takes a few seconds and no model call. Claude Code answers three control requests, started with the same flags but without a terminal. Codex's app server answers four requests on the same home, and `codex debug prompt-input` prints the prompt that Codex would send with the session's directions. A failed check starts nothing, names the cause and says how to work the old way. It stops when:
 
 - `gh` answers as anyone but the bot, or not at all;
 - either DIRECTION.md cannot be read as the bot. A repository without one is not a failure, and the start says so. The bot's App needs read access to `cbusillo/direction`;
@@ -31,6 +41,8 @@ It takes a few seconds and no model call. Claude Code answers three control requ
 ## How it is put together
 
 - **One rule, one place.** The bot, the directions, the list of blockers, the check that they run and the messages are the same code for both harnesses. What a clean start leaves out, which limits it keeps from the login and how it reads the directions are the [launch](../skills/launch/SKILL.md) skill's, imported from its script. The look is added here, since a worker has no one looking. That skill is installed as a copy and must run alone, so the shared code lives there, and `seat`, which runs only from this checkout, reads it.
+- **The shell part**, `seat/catalog.zsh`, holds the two commands and their Tab completion. It finds `seat/start.py` beside itself and asks it for the names, so it sets nothing.
+- **The ID that ended** comes from a `SessionEnd` hook beside the blockers, which writes what Claude Code tells it into a temporary file of that start. An ID chosen at the start would be the wrong one after a `/clear`.
 - **Skills in Claude Code** load as a plugin for that session only, so their names start with `agent-catalog:`. The plugin links to this checkout's `skills`, so nothing is installed and nothing goes stale. `--add-dir` loads them too, but in a terminal Claude Code then asks at every start whether to trust the folder, with "No, start without it" chosen.
 - **The directions in Claude Code** are appended to the system prompt with `--system-prompt-snapshot off`. With Claude Code's default, a resumed conversation keeps the prompt recorded at its first request until its next summary, so a session begun the old way would have no direction.
 - **The person's browser** is off with `--no-chrome`. In a terminal, Claude Code otherwise offers the Chrome the person is signed in to, and a check without a terminal does not show it.
@@ -41,7 +53,9 @@ It takes a few seconds and no model call. Claude Code answers three control requ
 - **What Codex saves in that profile.** With a profile in use, Codex saves the person's answers there, such as trust in a folder or a blocker turned off. Each start moves them into the home's `config.toml` before it replaces the file, so nothing is asked twice and the check sees a blocker that is off. Codex's app server refuses a profile, so it is asked without one, and the prompt is checked by its own command.
 - **No shared server, no update.** `--no-daemon` keeps the session off Codex's background server, which has the environment it was started with. Codex's offer to update is off, because its installer would put the new version in the seat's home. Update Codex the old way.
 
-Checked on Claude Code 2.1.358 on December 27, 2026, with the real App: a start, the bot's `gh`, a blocker, both directions after a real `/compact`, and a resume. Ctrl-Z was checked with a stand-in for the bot.
+Checked on Claude Code 2.1.358 on December 27, 2026, with stand-ins for the bot and Context Panel: Tab completion of an account, a start on Use next's account, the way back after a `/clear` and after a session in which nothing was said, and a resume on the printed line.
+
+Checked the same day with the real App: a start, the bot's `gh`, a blocker, both directions after a real `/compact`, and a resume. Ctrl-Z was checked with a stand-in for the bot.
 
 Checked on Codex 0.180.0 on December 27, 2026, with a stand-in for the bot: trust refused and given, a start, the bot's name and `gh`, a blocker, both directions after a real `/compact`, a resume without another question, changed directions after its `/compact`, and a blocker turned off in a session, which the next start caught.
 
