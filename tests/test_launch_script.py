@@ -38,6 +38,16 @@ case "$1" in
 esac
 exit 64
 """
+GH = """#!/bin/sh
+case "$1 $2" in
+"repo view") name=${3##*:}; echo "${name%.git}"; exit ;;
+esac
+for word; do case "$word" in name=*) name=${word#name=} ;; esac; done
+[ "$name" != "$GH_REFUSES" ] || { echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1; }
+if [ -e "$MERGED/$name" ]; then cat "$MERGED/$name"; else echo; fi
+"""
+OVERALL = 'Overall "first" rule.\n' + "A rule with a \\\\ and an é in it.\n" * 600 + "Overall last rule."
+OWN = "Own first rule.\n" + "Another rule.\n" * 600 + "Own last rule."
 CLAUDE_ACCOUNT = {"id": "anthropic-0001", "provider": "anthropic", "configurationID": "claude-source", "label": "work"}
 CODEX_ACCOUNT = {"id": "openai-0001", "provider": "openai", "configurationID": "codex-source", "label": "main"}
 UNREACHED_TMUX = "#!/bin/sh\necho 'the launcher reached tmux' >&2\nexit 1\n"
@@ -70,6 +80,7 @@ class Seat:
             "PANEL_SNAPSHOT": str(self.folder / "snapshot.json"),
             "PANEL_RECEIPTS": str(self.folder / "receipts.jsonl"),
             "PANEL_CALLS": str(self.folder / "panel-calls"),
+            "MERGED": str(self.folder / "merged"),
             **extra,
         }
 
@@ -110,6 +121,26 @@ class Seat:
         folder = self.profiles / name
         folder.mkdir(parents=True, exist_ok=True)
         return str(folder)
+
+    def checkout(self, repository: str = "example/project") -> str:
+        folder = self.folder / "checkout"
+        folder.mkdir()
+        for arguments in (["init", "-q"], ["remote", "add", "origin", f"git@github.com:{repository}.git"]):
+            command = ["git", "-C", str(folder), *arguments]
+            subprocess.run(command, check=True)  # noqa: S603 git on a folder the test made
+        return str(folder)
+
+    def start_in(self, checkout: str, harness: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        self.stand_in("codex", AGENT)
+        why = ("--harness", harness, "--because", "a test")
+        return self.launch("start", "demo", "--brief", "brief.md", "--cwd", checkout, *why, **extra)
+
+    def instructions_given_to(self, harness: str) -> str:
+        if harness == "codex":
+            home = Path(self.saw(".profile").split()[1])
+            return tomllib.loads((home / "config.toml").read_text())["developer_instructions"]
+        given = self.record()["command"]
+        return Path(given[given.index("--append-system-prompt-file") + 1]).read_text()
 
     def receipts(self) -> list[dict[str, Any]]:
         path = self.folder / "receipts.jsonl"
@@ -161,6 +192,10 @@ def seat(tmp_path: Path) -> Generator[Seat]:
     made.tools.mkdir()
     made.stand_in("claude", AGENT)
     made.stand_in("context-panel", CONTEXT_PANEL)
+    made.stand_in("gh", GH)
+    (tmp_path / "merged").mkdir()
+    (tmp_path / "merged" / "direction").write_text(OVERALL)
+    (tmp_path / "merged" / "project").write_text(OWN)
     made.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
     made.seat_file(entry(CLAUDE_ACCOUNT, made.profile("claude-work")), entry(CODEX_ACCOUNT, made.profile("codex-main")))
     (made.profiles / "codex-main" / "auth.json").write_text("the login")
@@ -495,6 +530,7 @@ def test_a_codex_worker_keeps_its_logins_limits_model_and_effort_but_no_personal
     [rule] = tomllib.loads((home / "config.toml").read_text())["skills"]["config"]
     assert (Path(rule["path"]).resolve(), rule["enabled"]) == (skill.resolve(), False)
     config = tomllib.loads((home / "config.toml").read_text())
+    assert config.pop("developer_instructions")
     assert config == {**kept, "features": {"apps": False}, "skills": {"config": [rule]}}
 
 
@@ -514,6 +550,67 @@ def test_a_claude_worker_keeps_its_logins_limits_model_and_effort_but_loads_only
 
     assert claude_worker_settings(seat) == kept | {"attribution": {"commit": "", "pr": ""}, "autoMemoryEnabled": False}
     assert seat.saw(".arguments").startswith("-p\n--setting-sources\nproject\n--strict-mcp-config\n--settings\n")
+
+
+@needs_tmux
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_worker_has_the_whole_merged_direction_of_both_repositories_not_its_old_checkouts(seat: Seat, harness: str) -> None:
+    checkout = seat.checkout()
+    (Path(checkout) / "DIRECTION.md").write_text("An old rule.")
+    starting = seat.start_in(checkout, harness)
+    given = seat.instructions_given_to(harness)
+
+    assert starting.returncode == 0, starting.stdout
+    assert given.index("DIRECTION.md of cbusillo/direction") < given.index(OVERALL) < given.index("DIRECTION.md of example/project")
+    assert given.index("DIRECTION.md of example/project") < given.index(OWN)
+    assert "An old rule." not in given
+    assert "has the DIRECTION.md of cbusillo/direction" in starting.stdout
+    assert "has the DIRECTION.md of example/project" in starting.stdout
+    assert "Overall last rule." not in (seat.root / "demo.json").read_text() + (seat.folder / "launch.jsonl").read_text()
+
+
+@needs_tmux
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize(
+    ("refused", "missing", "kept"), [("direction", "cbusillo/direction", OWN), ("project", "example/project", OVERALL)]
+)
+def test_a_direction_that_cannot_be_read_still_starts_a_worker_and_both_are_told_which_one_is_missing(
+    seat: Seat, harness: str, refused: str, missing: str, kept: str
+) -> None:
+    starting = seat.start_in(seat.checkout(), harness, GH_REFUSES=refused)
+    given = seat.instructions_given_to(harness)
+
+    assert starting.returncode == 0, starting.stdout
+    assert f"DIRECTION.md of {missing} is MISSING" in given
+    assert "Bad credentials" in given
+    assert kept in given
+    assert f"MISSING the DIRECTION.md of {missing}" in starting.stdout
+
+
+@needs_tmux
+def test_a_worker_outside_any_repository_is_told_its_own_direction_is_missing_and_why(seat: Seat) -> None:
+    starting = seat.start_in(str(seat.folder), "claude")
+
+    assert "not a git repository" in seat.instructions_given_to("claude")
+    assert f"MISSING the DIRECTION.md of the repository at {seat.folder.resolve()}" in starting.stdout
+
+
+@needs_tmux
+def test_a_repository_without_a_direction_file_says_so_in_one_line_rather_than_as_a_failure(seat: Seat) -> None:
+    (seat.folder / "merged" / "project").unlink()
+    starting = seat.start_in(seat.checkout(), "claude")
+
+    for told in (seat.instructions_given_to("claude"), starting.stdout):
+        assert "example/project has no DIRECTION.md." in told.splitlines()
+        assert "MISSING" not in told
+
+
+@needs_tmux
+def test_a_worker_in_the_overall_direction_repository_gets_that_file_once(seat: Seat) -> None:
+    starting = seat.start_in(seat.checkout("cbusillo/direction"), "claude")
+
+    assert seat.instructions_given_to("claude").count(OVERALL) == 1
+    assert starting.stdout.count("DIRECTION.md of cbusillo/direction") == 1
 
 
 @needs_tmux
