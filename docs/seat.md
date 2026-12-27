@@ -7,7 +7,7 @@ CATALOG/seat/start.py
 CATALOG/seat/start.py --harness codex
 ```
 
-The session runs on the login the terminal already uses (`CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or `~/.codex`). It acts as the bot through the [bot identity](bot-identity.md). It has the merged DIRECTION.md of `cbusillo/direction` and of the checkout's repository, every skill of this catalog and every blocker. It loads the repository's own files and nothing of the person's own setup.
+The session runs on the login the terminal already uses (`CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or `~/.codex`). It acts as the bot through the [bot identity](bot-identity.md). It has the merged DIRECTION.md of `cbusillo/direction` and of the checkout's repository, every skill of this catalog and every blocker. It loads the repository's own files and no instructions, skills, hooks or plugins of the person's own. Claude Code keeps how it looks: the login's status line, theme, screen, editing mode and time format, which put nothing before the model.
 
 **The first time**, add `--app-env FILE`, the App settings file that [bot identity](bot-identity.md#setting-up-a-session) describes. Nothing else is asked. The bot's folder is made in `~/.agent-seat`, or in the folder `AGENT_SEAT_ROOT` names. When a file in `seat` is newer than that folder's settings, or the settings point to another checkout of this catalog, the next start sets the bot up again by itself. A session that is running then may find its `gh` missing for a moment.
 
@@ -30,7 +30,7 @@ It takes a few seconds and no model call. Claude Code answers three control requ
 
 ## How it is put together
 
-- **One rule, one place.** The bot, the directions, the list of blockers, the check that they run and the messages are the same code for both harnesses. What a clean start leaves out, what it keeps from the login and how it reads the directions are the [launch](../skills/launch/SKILL.md) skill's, imported from its script. That skill is installed as a copy and must run alone, so the shared code lives there, and `seat`, which runs only from this checkout, reads it.
+- **One rule, one place.** The bot, the directions, the list of blockers, the check that they run and the messages are the same code for both harnesses. What a clean start leaves out, which limits it keeps from the login and how it reads the directions are the [launch](../skills/launch/SKILL.md) skill's, imported from its script. The look is added here, since a worker has no one looking. That skill is installed as a copy and must run alone, so the shared code lives there, and `seat`, which runs only from this checkout, reads it.
 - **Skills in Claude Code** load as a plugin for that session only, so their names start with `agent-catalog:`. The plugin links to this checkout's `skills`, so nothing is installed and nothing goes stale. `--add-dir` loads them too, but in a terminal Claude Code then asks at every start whether to trust the folder, with "No, start without it" chosen.
 - **The directions in Claude Code** are appended to the system prompt with `--system-prompt-snapshot off`. With Claude Code's default, a resumed conversation keeps the prompt recorded at its first request until its next summary, so a session begun the old way would have no direction.
 - **The person's browser** is off with `--no-chrome`. In a terminal, Claude Code otherwise offers the Chrome the person is signed in to, and a check without a terminal does not show it.

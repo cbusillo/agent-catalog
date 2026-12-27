@@ -46,6 +46,7 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     directions,
     installed_agent,
     link_codex_login,
+    login_settings,
     said_by,
     say,
     told_to_the_worker,
@@ -56,6 +57,7 @@ ROOT: Final = "AGENT_SEAT_ROOT"
 PLUGIN: Final = "agent-catalog"
 SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": "sessions"}
 FULL_PROMPT_ON_RESUME: Final = ("--system-prompt-snapshot", "off")
+THE_PERSONS_LOOK: Final = ("statusLine", "theme", "tui", "editorMode", "timeFormat")
 NO_BROWSER_OF_THE_PERSON: Final = "--no-chrome"
 ANSWER_WITHOUT_A_MODEL: Final = ("-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose")
 QUESTIONS: Final = ("get_context_usage", "mcp_status", "get_settings")
@@ -182,7 +184,10 @@ def login_folder(harness: str) -> Path:
 
 
 def claude_folder(root: Path, environment: dict[str, str], given: list[Direction]) -> Path:
-    settings = json.loads(claude_worker_settings(login_folder("claude"))) | {"env": environment, "hooks": blocker_hooks()}
+    login = login_folder("claude")
+    persons = login_settings(login, "claude", json.loads)
+    look = {name: persons[name] for name in THE_PERSONS_LOOK if name in persons}
+    settings = look | json.loads(claude_worker_settings(login)) | {"env": environment, "hooks": blocker_hooks()}
     files = {
         ".claude-plugin/plugin.json": json.dumps({"name": PLUGIN}) + "\n",
         "settings.json": json.dumps(settings, indent=2, ensure_ascii=False) + "\n",
@@ -457,7 +462,7 @@ def started(options: argparse.Namespace) -> int:
             if direction.text
             else told_to_the_worker(direction).strip()
         )
-    say(f"It loads this catalog's skills and blockers and nothing of your own {harness.name} setup.")
+    say("It loads this catalog's skills and blockers, and no instructions, skills, hooks or plugins of your own.")
     exit_code = ended_by_the_person([*command, *resumed(options)])
     again = f"{SEAT / 'start.py'} --harness {options.harness} --resume"
     plain = " ".join((options.harness, *harness.resume))
