@@ -16,7 +16,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from string import Template
 from types import ModuleType
 from typing import IO, Any, Final, Literal, NamedTuple, TypeGuard
 
@@ -53,6 +52,9 @@ BLOCKER_RECORD: Final = "blocker-runs.jsonl"
 BLOCKER_DECISIONS: Final = frozenset({"allowed", "refused"})
 BLOCKER_FLAGS: Final = ("waits", "reads_pull_request", "watches_checks", "hand_built_wait", "rereads_pull_request")
 SEAT_IDENTITY: Final = CATALOG / "seat" / "bot-identity.json"
+SEAT_SET_UP: Final = CATALOG / "seat" / "set-up.py"
+HANDED_IN_LOGIN: Final = {"GIT_CONFIG_VALUE_1": "!gh auth git-credential"}
+ONLY_FOR_THE_PROGRAM: Final = frozenset({"GH_TOKEN", "AGENT_GITHUB_APP_ENV", "AGENT_GH_FOLDER", "ZDOTDIR", "CLAUDE_ENV_FILE"})
 SEAT_HOOK: Final = CATALOG / "seat" / "refuse-ai-credit.py"
 HOOK_RECORD_VARIABLE: Final = "AI_CREDIT_RECORD"
 HOOK_RECORD: Final = "ai-credit-runs.jsonl"
@@ -158,16 +160,21 @@ class Finished:
     exited_at: datetime | None = None
 
 
+def seat_set_up() -> ModuleType:
+    return catalog_script("catalog_seat_set_up", SEAT_SET_UP)
+
+
 def seat_identity(installation: Installation, gh_config_dir: Path, person_gh_config_dir: str = "") -> dict[str, str]:
-    template: dict[str, str] = json.loads(SEAT_IDENTITY.read_text())
-    filled = {
-        "bot_login": installation.bot_login,
-        "bot_email": installation.bot_email,
-        "gh_config_dir": str(gh_config_dir),
-        "person_gh_config_dir": person_gh_config_dir,
-        "seat_folder": str(SEAT_IDENTITY.parent),
-    }
-    return {name: Template(value).safe_substitute(filled) for name, value in template.items()}
+    filled: dict[str, str] = seat_set_up().filled_settings(
+        {
+            "bot_login": installation.bot_login,
+            "bot_email": installation.bot_email,
+            "gh_config_dir": str(gh_config_dir),
+            "person_gh_config_dir": person_gh_config_dir,
+        }
+    )
+    # The session may not read the App key, so it uses the real gh and the GH_TOKEN the tester hands it.
+    return {name: value for name, value in (filled | HANDED_IN_LOGIN).items() if name not in ONLY_FOR_THE_PROGRAM}
 
 
 def seat_identity_digest() -> str:
@@ -179,10 +186,7 @@ def seat_author(place: Place) -> str | None:
 
 
 def codex_seat_config(environment: dict[str, str]) -> str:
-    entries = (
-        f"{json.dumps(name, ensure_ascii=False)} = {json.dumps(value, ensure_ascii=False)}" for name, value in environment.items()
-    )
-    return "\n".join(("[shell_environment_policy.set]", *entries, ""))
+    return seat_set_up().codex_settings(environment)
 
 
 def subject_for(harness: Harness, replay: Path | None = None) -> Subject:

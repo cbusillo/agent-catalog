@@ -17,10 +17,12 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "cryptography",
     "githubkit-schemas==26.12.12",
     "githubkit[auth-app]==0.18.0",
     "graphql-core==3.3.2",
     "httpx2==2.18.1",
+    "markdown-it-py==4.4.0",
     "openai-codex==0.177.4",
     "polyfactory",
     "psutil==7.2.2",
@@ -40,11 +42,14 @@ line-length = 133
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.15"
-extraPaths = ["src", "skills/harness-test/scripts", "skills/checks-watch/scripts"]
+extraPaths = ["src", "skills/harness-test/scripts", "skills/checks-watch/scripts", "seat/gh-as-bot/src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["skills/harness-test/scripts", "skills/checks-watch/scripts"]
+pythonpath = ["skills/harness-test/scripts", "skills/checks-watch/scripts", "seat/gh-as-bot/src"]
+
+[tool.uv.workspace]
+members = ["seat/gh-as-bot"]
 
 [tool.uv.build-backend]
 module-name = "python_inspection"
