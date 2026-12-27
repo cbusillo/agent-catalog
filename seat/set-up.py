@@ -73,7 +73,7 @@ def main() -> int:
         "--folder",
         type=Path,
         required=True,
-        help="a new or empty folder outside every checkout, or one set up before, whose files are written anew",
+        help="a new or empty folder outside every checkout, or one set up before, where this script writes its files anew",
     )
     parser.add_argument("--app-env", type=Path, required=True, help="the file that names the App's id, installation and key file")
     parser.add_argument("--bot-login", required=True, help="NAME[bot]")
