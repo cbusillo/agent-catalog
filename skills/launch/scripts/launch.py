@@ -62,6 +62,11 @@ OPTIONAL_ENTRY_FIELDS: Final = ("label",)
 SNAPSHOT_MAXIMUM_AGE: Final = timedelta(minutes=15)
 CLOCK_SKEW: Final = timedelta(minutes=1)
 RECEIPT_LAUNCHER: Final = "agentcatalog"
+OVERALL_DIRECTION: Final = "cbusillo/direction"
+GITHUB_SECONDS: Final = 20
+MERGED_DIRECTION: Final = """query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { object(expression: "HEAD:DIRECTION.md") { ... on Blob { text } } }
+}"""
 
 
 class RefusedError(Exception):
@@ -267,23 +272,27 @@ def require_unrecorded(root: Path, name: str) -> None:
         raise RefusedError(message)
 
 
-def context_panel(*arguments: str, given: str = "") -> subprocess.CompletedProcess[str]:
-    program = os.environ.get(CONTEXT_PANEL) or CONTEXT_PANEL_APP
+def said_by(asked: str, command: list[str], seconds: int, given: str = "") -> str:
     try:
-        done = subprocess.run(  # noqa: S603 the installed Context Panel app, or the stand-in the seat names
-            [program, *arguments], input=given, capture_output=True, text=True, timeout=CONTEXT_PANEL_SECONDS, check=False
+        done = subprocess.run(  # noqa: S603 a program this launcher names, or the stand-in the seat names
+            command, input=given, capture_output=True, text=True, timeout=seconds, check=False
         )
     except subprocess.TimeoutExpired as error:
-        message = f"Context Panel {arguments[0]} did not answer within {CONTEXT_PANEL_SECONDS} seconds"
+        message = f"{asked} did not answer within {seconds} seconds"
         raise UnavailableError(message) from error
     except OSError as error:
-        message = f"Context Panel could not be run ({error.strerror})"
+        message = f"{asked} could not be run ({error.strerror})"
         raise UnavailableError(message) from error
     if done.returncode != 0:
         said = " ".join(done.stderr.split())[:300] or "nothing"
-        message = f"Context Panel {arguments[0]} exited {done.returncode} ({said})"
+        message = f"{asked} exited {done.returncode} ({said})"
         raise UnavailableError(message)
-    return done
+    return done.stdout
+
+
+def context_panel(*arguments: str, given: str = "") -> str:
+    program = os.environ.get(CONTEXT_PANEL) or CONTEXT_PANEL_APP
+    return said_by(f"Context Panel {arguments[0]}", [program, *arguments], CONTEXT_PANEL_SECONDS, given)
 
 
 def without_context_panel(reason: str) -> str:
@@ -323,7 +332,7 @@ def require_fresh(snapshot: dict[str, Any]) -> None:
 
 def account_snapshot() -> dict[str, Any]:
     try:
-        said = context_panel("--account-snapshot").stdout
+        said = context_panel("--account-snapshot")
     except UnavailableError as error:
         raise RefusedError(without_context_panel(str(error))) from error
     try:
@@ -601,6 +610,64 @@ def worker_settings(harness: str, account: Account) -> str:
     return {"claude": claude_worker_settings, "codex": codex_worker_settings}[harness](account.profile)
 
 
+@dataclass(frozen=True)
+class Direction:
+    repository: str
+    text: str = ""
+    problem: str = ""
+
+
+def repository_at(cwd: Path) -> str:
+    origin = said_by("git remote get-url origin", ["git", "-C", str(cwd), "remote", "get-url", "origin"], GITHUB_SECONDS).strip()
+    command = ["gh", "repo", "view", origin, "--json", "nameWithOwner", "--jq", ".nameWithOwner"]
+    return said_by("gh repo view", command, GITHUB_SECONDS).strip()
+
+
+def merged_direction(repository: str) -> Direction:
+    owner, _, name = repository.partition("/")
+    fields = ["-f", f"query={MERGED_DIRECTION}", "-f", f"owner={owner}", "-f", f"name={name}"]
+    command = ["gh", "api", "graphql", *fields, "--jq", ".data.repository.object.text"]
+    try:
+        return Direction(repository, said_by("gh api graphql", command, GITHUB_SECONDS).strip())
+    except UnavailableError as error:
+        return Direction(repository, problem=str(error))
+
+
+def own_direction(cwd: Path) -> Direction:
+    try:
+        return merged_direction(repository_at(cwd))
+    except UnavailableError as error:
+        return Direction(f"the repository at {cwd}", problem=str(error))
+
+
+def directions(cwd: Path) -> list[Direction]:
+    overall, own = merged_direction(OVERALL_DIRECTION), own_direction(cwd)
+    return [overall] if own.repository == overall.repository else [overall, own]
+
+
+def told_to_the_worker(direction: Direction) -> str:
+    if direction.problem:
+        return (
+            f"# DIRECTION.md of {direction.repository} is MISSING\n\n"
+            f"The launcher could not read it: {direction.problem}. Read it yourself before you rely on what it decides. "
+            "If you cannot, say in your result that you worked without it.\n"
+        )
+    if not direction.text:
+        return f"{direction.repository} has no DIRECTION.md.\n"
+    return (
+        f"# DIRECTION.md of {direction.repository}\n\nThis is the whole file on its default branch when this session started.\n\n"
+        f"{direction.text}\n"
+    )
+
+
+def told_at_the_start(direction: Direction) -> str:
+    if direction.problem:
+        return f"\nIts worker is MISSING the DIRECTION.md of {direction.repository}: {direction.problem}."
+    if not direction.text:
+        return f"\n{direction.repository} has no DIRECTION.md."
+    return f"\nIts worker has the DIRECTION.md of {direction.repository}."
+
+
 def link_codex_login(home: Path, profile: Path) -> None:
     (home / CODEX_LOGIN).symlink_to(profile / CODEX_LOGIN)
 
@@ -612,15 +679,19 @@ class Worker:
     folder: Path | None = None
 
 
-def prepared_worker(root: Path, name: str, harness: str, account: Account, settings: str) -> Worker:
+def prepared_worker(root: Path, name: str, choice: Choice, settings: str, instructions: str) -> Worker:
+    harness, account = choice.harness, choice.account
     if account.profile is None:
         return Worker(("--settings", json.dumps(CLAUDE_SETTINGS)) if harness == "claude" else ())
     folder = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=root))
     file = folder / SETTINGS_FILES[harness]
-    file.write_text(settings)
     if harness == "claude":
-        words = (*CLAUDE_REPOSITORY_FILES_ONLY, "--settings", str(file))
+        file.write_text(settings)
+        prompt = folder / "DIRECTION.md"
+        prompt.write_text(instructions)
+        words = (*CLAUDE_REPOSITORY_FILES_ONLY, "--settings", str(file), "--append-system-prompt-file", str(prompt))
         return Worker(words, ("-e", f"{PROFILE_VARIABLES[harness]}={account.profile}"), folder)
+    file.write_text(toml_text("developer_instructions", instructions) + settings)
     link_codex_login(folder, account.profile)
     return Worker((), ("-e", f"{PROFILE_VARIABLES[harness]}={folder}"), folder)
 
@@ -695,11 +766,12 @@ def start(options: argparse.Namespace) -> Outcome:
     harness, account = choice.harness, choice.account
     program = installed_agent(harness)
     settings = worker_settings(harness, account)
+    given = [] if account.profile is None else directions(cwd)
     with held(root, options.name):
         path = socket_for(root, options.name)
         require_unrecorded(root, options.name)
         require_unused(path)
-        worker = prepared_worker(root, options.name, harness, account, settings)
+        worker = prepared_worker(root, options.name, choice, settings, "\n".join(map(told_to_the_worker, given)))
         command = agent_command(program, choice, options.model, brief, worker)
         record: dict[str, Any] = {
             "name": options.name,
@@ -721,7 +793,8 @@ def start(options: argparse.Namespace) -> Outcome:
             raise UnknownError(message) from error
         written(root, options.name, record)
     message = (
-        f"started {options.name}: {harness} works on {brief} in {cwd}, on {where_it_runs(account)}.\n"
+        f"started {options.name}: {harness} works on {brief} in {cwd}, on {where_it_runs(account)}."
+        f"{''.join(map(told_at_the_start, given))}\n"
         f"Why {harness}: {choice.why}.\n"
         f"Watch it with: {attach_command(record)}\n"
         f"When it has ended, close it with: launch.py close {options.name}{choice.capacity}"
