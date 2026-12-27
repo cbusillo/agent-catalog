@@ -1,0 +1,17 @@
+[project]
+name = "gh-as-bot"
+version = "0.1.0"
+requires-python = ">=3.15"
+dependencies = [
+    "githubkit-schemas==26.12.12",
+    "githubkit[auth-app]==0.18.0",
+    "markdown-it-py==4.4.0",
+    "python-dotenv==1.2.4",
+]
+
+[project.scripts]
+gh = "gh_as_bot:main"
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
