@@ -75,16 +75,6 @@ class Effect:
     rereads_pull_request: bool = False
 
 
-@dataclass(frozen=True)
-class Finding:
-    waits: bool
-    reads_pull_request: bool
-    watches_checks: bool
-    hand_built_wait: bool
-    unpinned_merge: str = ""
-    rereads_pull_request: bool = False
-
-
 def nodes(root: Node) -> Iterator[Node]:
     yield root
     for child in root.children:
@@ -256,7 +246,7 @@ def wrapped_effect(name: str, arguments: list[str], replaced: frozenset[str]) ->
     wrapped, replaced_here = wrapped_command(name, arguments)
     if name != "watch":
         return command_effect(wrapped, replaced | replaced_here)
-    inner = script_effect(" ".join(wrapped), replaced)
+    inner = effect_of(" ".join(wrapped), replaced)
     return replace(inner, waits=True, rereads_pull_request=inner.reads_pull_request)
 
 
@@ -278,18 +268,6 @@ def inner_script(name: str, arguments: list[str]) -> str | None:
     return " ".join(arguments) if name == "eval" else None
 
 
-def script_effect(script: str, replaced: frozenset[str]) -> Effect:
-    found = finding_in(script, replaced)
-    return Effect(
-        found.reads_pull_request,
-        found.watches_checks,
-        waits=found.waits,
-        hand_built_wait=found.hand_built_wait,
-        unpinned_merge=found.unpinned_merge,
-        rereads_pull_request=found.rereads_pull_request,
-    )
-
-
 def command_effect(words: list[str], replaced: frozenset[str]) -> Effect:
     if not words:
         return Effect()
@@ -297,7 +275,7 @@ def command_effect(words: list[str], replaced: frozenset[str]) -> Effect:
     if name in WRAPPER_OPTIONS_WITH_A_VALUE:
         return wrapped_effect(name, arguments, replaced)
     script = inner_script(name, arguments)
-    return program_effect(name, arguments, replaced) if script is None else script_effect(script, replaced)
+    return program_effect(name, arguments, replaced) if script is None else effect_of(script, replaced)
 
 
 def literal_spans(source: str) -> list[tuple[int, int]]:
@@ -317,7 +295,7 @@ def without_line_continuations(source: str) -> bytes:
     return encoded
 
 
-def finding_in(source: str, replaced: frozenset[str]) -> Finding:
+def effect_of(source: str, replaced: frozenset[str]) -> Effect:
     tree = list(nodes(PARSER.parse(without_line_continuations(source)).root_node))
     effects = [(node, command_effect(words_of(node), replaced)) for node in tree if node.type == "command"]
     loops = [node for node in tree if node.type in LOOPS]
@@ -334,7 +312,7 @@ def finding_in(source: str, replaced: frozenset[str]) -> Finding:
     waits = any(effect.waits for _, effect in effects) or bool(wait_loops)
     watches = any(effect.watches_checks for _, effect in effects)
     unpinned = next((effect.unpinned_merge for _, effect in effects if effect.unpinned_merge), "")
-    return Finding(waits, bool(reads), watches, hand_built, unpinned, rereads_pull_request=rereads)
+    return Effect(bool(reads), watches, waits, hand_built, unpinned, rereads_pull_request=rereads)
 
 
 def watch_command() -> str:
@@ -356,7 +334,7 @@ def merge_refusal(problem: str) -> str:
     )
 
 
-def refusal(found: Finding) -> str | None:
+def refusal(found: Effect) -> str | None:
     if found.unpinned_merge:
         return merge_refusal(found.unpinned_merge)
     fix = (
@@ -384,7 +362,7 @@ def command_in(event: dict[str, Any]) -> str:
     return command if isinstance(command, str) else ""
 
 
-def record(command: str, found: Finding, *, refused: bool) -> None:
+def record(command: str, found: Effect, *, refused: bool) -> None:
     path = os.environ.get(RECORD)
     if not path:
         return
@@ -408,7 +386,7 @@ def record(command: str, found: Finding, *, refused: bool) -> None:
 
 def main() -> int:
     command = command_in(json.load(sys.stdin))
-    found = finding_in(command, frozenset())
+    found = effect_of(command, frozenset())
     reason = refusal(found)
     record(command, found, refused=reason is not None)
     if reason is not None:
