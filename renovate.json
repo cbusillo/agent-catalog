@@ -26,6 +26,11 @@
       "groupSlug": "shellcheck"
     },
     {
+      "description": "Odoo IDE 2026.9.3 reports a value as None after the code has ruled None out, so the pin skips that release.",
+      "matchDepNames": ["dev.ngocta.pycharm-odoo"],
+      "allowedVersions": "!/^2026\\.9\\.3-/"
+    },
+    {
       "description": "Plugin updates get their own pull request, so one whose planted mistake goes uncaught does not hold back the grouped updates.",
       "matchDatasources": ["custom.jetbrains-plugin"],
       "groupName": "PyCharm plugins",
