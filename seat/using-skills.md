@@ -17,4 +17,6 @@ At the start of each turn, name the steps it will take and the skill that owns e
 
 Use the harness's skill tool when it has one, where the names start with `agent-catalog:`. Otherwise open the skill's `SKILL.md`. Read its instructions before acting, and read what it links to only when that applies. Within a turn, one load covers every step the skill owns. In a later turn, and after the conversation is summarized, load it again before its next step. A skill loaded in an earlier turn, a remembered command or a summary does not replace loading it.
 
+A scheduled check that finds nothing to act on needs no skill: its own prompt is its routine. Any step it takes beyond reading does.
+
 Choose the fewest skills that cover the work. Loading a skill gives no permission for a new action. If a skill you need is missing, say so, and use a fallback you are allowed to use or name what stops you.

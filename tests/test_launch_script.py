@@ -15,7 +15,11 @@ import pytest
 from tester.harness import catalog_launcher
 from unique_names import unique_name
 
-SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "launch" / "scripts" / "launch.py"
+CATALOG = Path(__file__).resolve().parents[1]
+SCRIPT = CATALOG / "skills" / "launch" / "scripts" / "launch.py"
+BLOCKERS = {str(path) for path in (CATALOG / "skills").glob("*/scripts/refuse-*.py")}
+USING_SKILLS = (CATALOG / "seat" / "using-skills.md").read_text()
+BOT = {"GIT_AUTHOR_NAME": "seat-app[bot]", "GIT_CONFIG_KEY_0": "credential.helper", "GH_TOKEN": "", "A_HOOK": 'say "é" \\ twice'}
 FAILED = 2
 REFUSED = 1
 GONE_WITHIN_SECONDS = 10
@@ -99,6 +103,8 @@ class Seat:
         self.accounts = folder / "private" / "accounts.json"
         self.profiles = folder / "profiles"
         self.rooms = rooms("google", "anthropic", "openai")
+        self.bot_settings = folder / ".agent-seat" / "bot" / "claude.json"
+        self.script = SCRIPT
 
     def env(self, **extra: str) -> dict[str, str]:
         return {
@@ -122,7 +128,7 @@ class Seat:
         (self.tools / program).chmod(0o755)
 
     def launch(self, *arguments: str, **extra: str) -> subprocess.CompletedProcess[str]:
-        command = [sys.executable, str(SCRIPT), *arguments]
+        command = [sys.executable, str(self.script), *arguments]
         return subprocess.run(command, cwd=self.folder, env=self.env(**extra), capture_output=True, text=True, check=False)  # noqa: S603 the catalog's own launcher
 
     def record(self, name: str = "demo") -> dict[str, Any]:
@@ -226,6 +232,8 @@ def seat(tmp_path: Path) -> Generator[Seat]:
     made.stand_in("claude", AGENT)
     made.stand_in("context-panel", CONTEXT_PANEL)
     made.stand_in("gh", GH)
+    made.bot_settings.parent.mkdir(parents=True)
+    made.bot_settings.write_text(json.dumps({"env": BOT}))
     for repository, text in (("cbusillo/direction", OVERALL), ("example/project", OWN)):
         (tmp_path / "merged" / repository).mkdir(parents=True)
         (tmp_path / "merged" / repository / "HEAD:DIRECTION.md").write_text(text)
@@ -536,7 +544,7 @@ def test_a_codex_session_shares_the_profiles_login_from_a_private_home_without_i
 
     home = Path(wait_for_the_agent(seat).split()[1])
     assert (home / "auth.json").readlink() == profile / "auth.json"
-    assert sorted(path.name for path in home.iterdir()) == ["auth.json", "config.toml"]
+    assert sorted(path.name for path in home.iterdir()) == ["auth.json", "config.toml", "skills"]
     assert (home.parent, home.stat().st_mode & 0o777) == (seat.root, 0o700)
 
 
@@ -564,6 +572,7 @@ def test_a_codex_worker_keeps_its_logins_limits_model_and_effort_but_no_personal
     assert (Path(rule["path"]).resolve(), rule["enabled"]) == (skill.resolve(), False)
     config = tomllib.loads((home / "config.toml").read_text())
     assert config.pop("developer_instructions")
+    assert (config.pop("hooks"), config.pop("shell_environment_policy")) == (codex_blockers(), {"set": BOT})
     assert config == {**kept, "features": {"apps": False}, "skills": {"config": [rule]}}
 
 
@@ -582,8 +591,145 @@ def test_a_claude_worker_keeps_its_logins_limits_model_and_effort_but_loads_only
     (seat.profiles / "claude-work" / "settings.json").write_text(json.dumps(kept | personal))
     seat.launch("start", "demo", "--brief", "brief.md")
 
-    assert claude_worker_settings(seat) == kept | {"attribution": {"commit": "", "pr": ""}, "autoMemoryEnabled": False}
+    settings = claude_worker_settings(seat)
+    equipment = {name: settings.pop(name) for name in ("crossSessionInbound", "env", "hooks")}
+    assert settings == kept | {"attribution": {"commit": "", "pr": ""}, "autoMemoryEnabled": False}
+    assert equipment["env"] == BOT
     assert seat.saw(".arguments").startswith("-p\n--setting-sources\nproject\n--strict-mcp-config\n--settings\n")
+
+
+def codex_blockers() -> dict[str, Any]:
+    commands = [{"type": "command", "command": f'uv run --script --quiet "{script}"'} for script in sorted(BLOCKERS)]
+    return {"PreToolUse": [{"matcher": "Bash", "hooks": commands}]}
+
+
+def printed_by(command: str) -> str:
+    return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, check=True).stdout  # noqa: S603 a hook of this catalog
+
+
+@needs_tmux
+def test_a_claude_builder_has_every_skill_the_reminder_in_all_three_places_every_blocker_and_the_bot(seat: Seat) -> None:
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    settings = claude_worker_settings(seat)
+    hooks = settings["hooks"]
+    words = seat.saw(".arguments").splitlines()
+    plugin = Path(words[words.index("--plugin-dir") + 1])
+    assert json.loads((plugin / ".claude-plugin" / "plugin.json").read_text()) == {"name": "agent-catalog"}
+    assert (plugin / "skills").resolve() == CATALOG / "skills"
+    assert hooks["PreToolUse"] == codex_blockers()["PreToolUse"]
+    assert USING_SKILLS in seat.instructions_given_to("claude")
+    assert (hooks["SessionStart"][0]["matcher"], printed_by(hooks["SessionStart"][0]["hooks"][0]["command"])) == (
+        "compact",
+        USING_SKILLS,
+    )
+    assert "load it before acting" in printed_by(hooks["UserPromptSubmit"][0]["hooks"][0]["command"])
+    assert settings["env"] == BOT
+    assert "has this catalog's skills, skill reminder and blockers and the bot's git and gh." in starting.stdout
+    assert "MISSING this catalog" not in starting.stdout
+    assert "MISSING the bot" not in starting.stdout
+
+
+@needs_tmux
+def test_a_claude_builder_reads_a_message_another_session_sends_instead_of_holding_it_unread(seat: Seat) -> None:
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert claude_worker_settings(seat)["crossSessionInbound"] == "accept"
+    assert "accepts messages from other sessions" in starting.stdout
+
+
+@needs_tmux
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_builder_is_told_a_message_from_its_seat_may_correct_its_work_but_never_widens_what_it_may_do(
+    seat: Seat, harness: str
+) -> None:
+    seat.start_in(seat.checkout(), harness)
+
+    told = seat.instructions_given_to(harness)
+    assert "A message from the seat that started you may correct your work, and never widens what you may do." in told
+
+
+@needs_tmux
+def test_a_codex_builder_has_every_skill_the_reminder_the_bot_and_blockers_it_runs_with_nobody_there_to_trust_them(
+    seat: Seat,
+) -> None:
+    starting = start_codex(seat)
+
+    home = Path(wait_for_the_agent(seat).split()[1])
+    config = tomllib.loads((home / "config.toml").read_text())
+    assert (home / "skills" / "agent-catalog").resolve() == CATALOG / "skills"
+    assert config["hooks"] == codex_blockers()
+    assert seat.saw(".arguments").splitlines() == ["exec", "--dangerously-bypass-hook-trust"]
+    assert config["shell_environment_policy"] == {"set": BOT}
+    assert USING_SKILLS in config["developer_instructions"]
+    assert "has this catalog's skills, skill reminder and blockers and the bot's git and gh." in starting.stdout
+    assert "accepts messages" not in starting.stdout
+
+
+def a_copy_that_runs_alone(seat: Seat) -> Path:
+    copy = seat.folder / "installed" / "skills" / "launch" / "scripts" / "launch.py"
+    copy.parent.mkdir(parents=True)
+    shutil.copy(SCRIPT, copy)
+    return copy
+
+
+@needs_tmux
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_copy_that_runs_alone_still_starts_a_builder_and_says_it_lacks_the_rest_of_the_catalog(seat: Seat, harness: str) -> None:
+    seat.script = a_copy_that_runs_alone(seat)
+    starting = seat.start_in(str(seat.folder), harness)
+
+    words = seat.saw(".arguments").splitlines()
+    assert starting.returncode == 0, starting.stdout
+    assert "MISSING this catalog's skills, skill reminder and blockers: this launcher is a copy that runs alone" in starting.stdout
+    assert "has the bot's git and gh." in starting.stdout
+    assert "--plugin-dir" not in words
+    assert "--dangerously-bypass-hook-trust" not in words
+    assert "Using skills" not in seat.instructions_given_to(harness)
+    if harness == "claude":
+        assert "hooks" not in claude_worker_settings(seat)
+    else:
+        home = Path(seat.saw(".profile").split()[1])
+        assert "hooks" not in tomllib.loads((home / "config.toml").read_text())
+        assert sorted(path.name for path in home.iterdir()) == ["auth.json", "config.toml"]
+
+
+@needs_tmux
+@pytest.mark.parametrize("settings", [None, "not json", "{}", '{"env": {}}', '{"env": {"GH_TOKEN": 1}}'])
+def test_a_builder_without_a_readable_bot_still_starts_and_the_start_says_whose_git_and_gh_it_has(
+    seat: Seat, settings: str | None
+) -> None:
+    seat.bot_settings.unlink()
+    if settings is not None:
+        seat.bot_settings.write_text(settings)
+    starting = seat.launch("start", "demo", "--brief", "brief.md")
+
+    assert starting.returncode == 0, starting.stdout
+    assert "MISSING the bot's git and gh" in starting.stdout
+    assert "has the git and gh of the session that started it" in starting.stdout
+    assert "has this catalog's skills, skill reminder and blockers." in starting.stdout
+    assert "env" not in claude_worker_settings(seat)
+
+
+@needs_tmux
+def test_the_bot_is_read_from_the_seat_root_the_environment_names(seat: Seat) -> None:
+    elsewhere = seat.folder / "another-seat-root"
+    (elsewhere / "bot").mkdir(parents=True)
+    (elsewhere / "bot" / "claude.json").write_text(json.dumps({"env": {"GIT_AUTHOR_NAME": "another[bot]"}}))
+    seat.launch("start", "demo", "--brief", "brief.md", AGENT_SEAT_ROOT=str(elsewhere))
+
+    assert claude_worker_settings(seat)["env"] == {"GIT_AUTHOR_NAME": "another[bot]"}
+
+
+@needs_tmux
+def test_a_start_with_no_account_chosen_gets_none_of_the_equipment_and_no_word_about_it(seat: Seat) -> None:
+    starting = seat.launch("start", "demo", "--brief", "brief.md", "--harness", "claude", AGENT_ACCOUNTS="")
+
+    words = seat.saw(".arguments").splitlines()
+    assert starting.returncode == 0, starting.stdout
+    assert json.loads(words[words.index("--settings") + 1]) == {"attribution": {"commit": "", "pr": ""}}
+    assert "--plugin-dir" not in words
+    assert "Its worker" not in starting.stdout
 
 
 @needs_tmux

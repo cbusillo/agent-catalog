@@ -32,8 +32,7 @@ from openai_codex.errors import CodexError
 from pydantic import RootModel
 
 SEAT: Final = Path(__file__).resolve().parent
-SKILLS: Final = SEAT.parent / "skills"
-sys.path.append(str(SKILLS / "launch" / "scripts"))
+sys.path.append(str(SEAT.parent / "skills" / "launch" / "scripts"))
 
 from launch import (  # noqa: E402 the launch skill's own script, found through the line above
     ACCOUNTS,
@@ -42,40 +41,49 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     CODEX_WORK_SETTINGS,
     CREDENTIAL_OVERRIDES,
     OVERALL_DIRECTION,
+    PLUGIN,
     PROFILE_VARIABLES,
     PROVIDERS,
+    SKILLS,
     Account,
     Direction,
     NoPickError,
     RefusedError,
     UnavailableError,
     account_snapshot,
+    blocker_command,
+    blocker_hooks,
+    blockers,
     chosen_by_use_next,
     claude_worker_settings,
     codex_worker_settings,
     directions,
+    environment_in,
     existing_folder,
     installed_agent,
-    instructions,
+    instructions_with_the_skill_reminder,
+    is_json_object,
     link_codex_login,
+    link_skills,
     login_settings,
+    plugin_files,
     receipt_problem,
     said_by,
     say,
     seat_entries,
+    seat_root,
+    skill_reminders,
     told_to_the_worker,
     toml_text,
 )
 
-ROOT: Final = "AGENT_SEAT_ROOT"
 TOLD_IT_IS_THE_SEAT: Final = "You are the seat: the session Chris talks to."
 USUAL_ACCOUNTS: Final = ".config/agent-catalog/accounts.json"
-PLUGIN: Final = "agent-catalog"
-USING_SKILLS: Final = Path(__file__).resolve().with_name("using-skills.md")
-WITH_EACH_PROMPT: Final = f"Name each step's owning skill and load it before acting; see {USING_SKILLS}."
 SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": "sessions"}
 FULL_PROMPT_ON_RESUME: Final = ("--system-prompt-snapshot", "off")
 THE_PERSONS_LOOK: Final = ("statusLine", "theme", "tui", "editorMode", "timeFormat")
+THE_PERSONS_WAY_OF_WORKING: Final = ("switchModelsOnFlag", "crossSessionInbound", "voice", "voiceEnabled")
+THE_PERSONS_ENVIRONMENT: Final = ("CLAUDE_CODE_DISABLE_ARTIFACT", "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG")
 NO_SUMMARY_WHILE_IDLE: Final = {"idleCompaction": False}
 NO_BROWSER_OF_THE_PERSON: Final = "--no-chrome"
 NOT_ASKING_FOR_PERMISSION: Final = ("--permission-mode", "bypassPermissions")
@@ -188,10 +196,6 @@ def use_only_this_login(agent: str, profile: Path) -> None:
     os.environ[PROFILE_VARIABLES[agent]] = str(profile)
 
 
-def seat_root() -> Path:
-    return Path(os.environ.get(ROOT) or Path.home() / ".agent-seat").resolve()
-
-
 def is_current(settings: Path) -> bool:
     written = settings.stat().st_mtime
     sources = [path for path in SEAT.rglob("*") if path.is_file() and path.suffix != ".pyc" and path.name != Path(__file__).name]
@@ -208,11 +212,6 @@ def set_up(folder: Path, app_env: str) -> None:
     make_private(folder.parent)
     options = ["--folder", str(folder), "--app-env", app_env, "--person-gh-config-dir", os.environ.get("GH_CONFIG_DIR", "")]
     said_by("seat/set-up.py", [sys.executable, str(SEAT / "set-up.py"), *options], SET_UP_SECONDS)
-
-
-def environment_in(settings: Path) -> dict[str, str]:
-    environment: dict[str, str] = json.loads(settings.read_text())["env"]
-    return environment
 
 
 def bot_environment(folder: Path, app_env: str | None) -> dict[str, str]:
@@ -257,31 +256,9 @@ def both_directions() -> list[Direction]:
     return given
 
 
-def blockers() -> list[Path]:
-    return sorted(SKILLS.glob("*/scripts/refuse-*.py"))
-
-
-def blocker_command(script: Path) -> str:
-    return f'uv run --script --quiet "{script}"'
-
-
-def blocker_hooks() -> dict[str, Any]:
-    commands = [{"type": "command", "command": blocker_command(script)} for script in blockers()]
-    return {"PreToolUse": [{"matcher": "Bash", "hooks": commands}]}
-
-
 def require_blockers_that_run() -> None:
     for script in blockers():
         said_by(f"the blocker {script.name}", ["/bin/sh", "-c", blocker_command(script)], CHECK_SECONDS, HARMLESS)
-
-
-def skill_reminders() -> dict[str, Any]:
-    after_a_summary = {"type": "command", "command": shlex.join(["cat", str(USING_SKILLS)])}
-    with_each_prompt = {"type": "command", "command": shlex.join(["echo", WITH_EACH_PROMPT])}
-    return {
-        "SessionStart": [{"matcher": "compact", "hooks": [after_a_summary]}],
-        "UserPromptSubmit": [{"hooks": [with_each_prompt]}],
-    }
 
 
 def claude_hooks() -> dict[str, Any]:
@@ -290,16 +267,25 @@ def claude_hooks() -> dict[str, Any]:
 
 
 def told_to_the_seat(given: list[Direction]) -> str:
-    return f"{instructions(TOLD_IT_IS_THE_SEAT, given)}\n{USING_SKILLS.read_text()}"
+    return instructions_with_the_skill_reminder(TOLD_IT_IS_THE_SEAT, given)
+
+
+def kept_of_the_persons(persons: dict[str, Any]) -> dict[str, Any]:
+    return {name: persons[name] for name in (*THE_PERSONS_LOOK, *THE_PERSONS_WAY_OF_WORKING) if name in persons}
+
+
+def kept_of_the_persons_environment(persons: dict[str, Any]) -> dict[str, str]:
+    environment = persons.get("env")
+    found: dict[str, Any] = environment if is_json_object(environment) else {}
+    return {name: str(found[name]) for name in THE_PERSONS_ENVIRONMENT if name in found}
 
 
 def claude_folder(seat: Seat) -> Path:
     persons = login_settings(seat.profile, "claude", json.loads)
-    look = {name: persons[name] for name in THE_PERSONS_LOOK if name in persons}
     worker = json.loads(claude_worker_settings(seat.profile))
-    settings = look | worker | NO_SUMMARY_WHILE_IDLE | {"env": seat.environment, "hooks": claude_hooks()}
-    files = {
-        ".claude-plugin/plugin.json": json.dumps({"name": PLUGIN}) + "\n",
+    environment = kept_of_the_persons_environment(persons) | seat.environment
+    settings = kept_of_the_persons(persons) | worker | NO_SUMMARY_WHILE_IDLE | {"env": environment, "hooks": claude_hooks()}
+    files = plugin_files() | {
         "settings.json": json.dumps(settings, indent=2, ensure_ascii=False) + "\n",
         "DIRECTION.md": told_to_the_seat(seat.given),
     }
@@ -307,9 +293,7 @@ def claude_folder(seat: Seat) -> Path:
     make_private(folder / ".claude-plugin")
     for name, text in files.items():
         (folder / name).write_text(text)
-    skills = folder / "skills"
-    if not skills.is_symlink():
-        skills.symlink_to(SKILLS)
+    link_skills(folder / "skills")
     return folder
 
 
@@ -402,10 +386,7 @@ def codex_home(root: Path, login: Path) -> Path:
     make_private(home / "skills")
     if not (home / CODEX_LOGIN).is_symlink():
         link_codex_login(home, login)
-    skills = home / "skills" / PLUGIN
-    if not skills.is_symlink() or skills.readlink() != SKILLS:
-        skills.unlink(missing_ok=True)
-        skills.symlink_to(SKILLS)
+    link_skills(home / "skills" / PLUGIN)
     return home
 
 

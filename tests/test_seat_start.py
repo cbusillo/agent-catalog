@@ -370,6 +370,27 @@ def test_a_session_is_told_which_skill_owns_each_step_at_the_start_after_a_summa
     assert "load it before acting" in printed_by(prompted["hooks"][0]["command"])
 
 
+def test_a_scheduled_check_with_nothing_to_act_on_is_told_it_needs_no_skill_so_a_quiet_one_reloads_none() -> None:
+    assert "A scheduled check that finds nothing to act on needs no skill" in USING_SKILLS
+    assert "Any step it takes beyond reading does." in USING_SKILLS
+
+
+def test_a_claude_seat_keeps_the_persons_model_switch_messages_and_voice_and_only_two_of_their_variables(desk: Desk) -> None:
+    kept = {"switchModelsOnFlag": False, "crossSessionInbound": "accept", "voice": {"mode": "hold"}, "voiceEnabled": True}
+    variables = {"CLAUDE_CODE_DISABLE_ARTIFACT": "1", "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"}
+    others = {"A_VARIABLE_OF_THE_PERSONS": "x", "GIT_AUTHOR_NAME": "the person"}
+    persons = json.loads((desk.login / "settings.json").read_text())
+    (desk.login / "settings.json").write_text(json.dumps(persons | kept | {"env": variables | others}))
+
+    desk.first_start()
+
+    settings = desk.session()["settings"]
+    assert {name: settings[name] for name in kept} == kept
+    assert {name: settings["env"][name] for name in variables} == variables
+    assert "A_VARIABLE_OF_THE_PERSONS" not in settings["env"]
+    assert settings["env"]["GIT_AUTHOR_NAME"] == BOT
+
+
 def test_no_skill_is_missing_from_the_table_of_steps_a_seat_is_told() -> None:
     assert set(re.findall(r"\| `([a-z-]+)` \|$", USING_SKILLS, re.MULTILINE)) == set(SKILLS)
 
