@@ -170,9 +170,9 @@ PLUGINS: Final = {
     "ru.meanmail.plugin.pyannotations": "2026.1",
     "org.tonybaloney.security.pycharm-security": "1.29.0",
     "net.sjrx.intellij.plugins.systemdunitfiles": "242.261216.1020",
-    "dev.protsenko.security-linter": "2.0.21",
+    "dev.protsenko.security-linter": "2.1.0",
 }
-ODOO_PLUGINS: Final = {"dev.ngocta.pycharm-odoo": "2026.9.2-263"}
+ODOO_PLUGINS: Final = {"dev.ngocta.pycharm-odoo": "2026.9.3-263"}
 
 
 class InspectionUnknownError(Exception):
