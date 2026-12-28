@@ -1,6 +1,6 @@
 # Tester cases
 
-What each case of the [harness test](../skills/harness-test/SKILL.md) sets up and grades. Its `case.toml` names the variants, replays and criteria.
+What the cases of the [harness test](../skills/harness-test/SKILL.md) below set up and grade. Its `case.toml` names the variants, replays and criteria.
 
 ## thread-read
 
