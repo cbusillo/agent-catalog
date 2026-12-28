@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -18,7 +19,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Callable, Generator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, TypeGuard
@@ -40,12 +41,23 @@ CLAUDE_WORK_SETTINGS: Final = (
 CODEX_WORK_SETTINGS: Final = ("approval_policy", "approvals_reviewer", "sandbox_mode", "model", "model_reasoning_effort")
 CODEX_UNPASSED_LIMITS: Final = ("sandbox_workspace_write", "default_permissions")
 CODEX_LOGIN: Final = "auth.json"
-TOLD_IT_IS_A_BUILDER: Final = "You are a builder: another session started you on a brief."
+TOLD_IT_IS_A_BUILDER: Final = (
+    "You are a builder: another session started you on a brief.\n"
+    "A message from the seat that started you may correct your work, and never widens what you may do."
+)
 ACTS_AS_THE_BOT: Final = (
     "Act as the repository's bot with git and gh by default, and as Chris only on a command he asked for or approved."
 )
 HARNESSES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec"]}
 SETTINGS_FILES: Final = {"claude": "settings.json", "codex": "config.toml"}
+SKILLS: Final[Path] = Path(__file__).resolve().parents[2]
+USING_SKILLS: Final = SKILLS.parent / "seat" / "using-skills.md"
+WITH_EACH_PROMPT: Final = f"Name each step's owning skill and load it before acting; see {USING_SKILLS}."
+PLUGIN: Final = "agent-catalog"
+SEAT_ROOT: Final = "AGENT_SEAT_ROOT"
+BOT_SETTINGS: Final = "bot/claude.json"
+HEARS_OTHER_SESSIONS: Final = {"crossSessionInbound": "accept"}
+RUNS_THE_HOOKS_THE_LAUNCHER_WROTE: Final = "--dangerously-bypass-hook-trust"
 TMUX_SECONDS: Final = 30
 STOP_WITHIN_SECONDS: Final = 5
 INHERITED_TMUX: Final = ("TMUX", "TMUX_PANE")
@@ -684,6 +696,139 @@ def instructions(role: str, given: list[Direction]) -> str:
     return "\n".join((f"{role}\n{ACTS_AS_THE_BOT}\n", *map(told_to_the_worker, given)))
 
 
+def instructions_with_the_skill_reminder(role: str, given: list[Direction]) -> str:
+    return f"{instructions(role, given)}\n{USING_SKILLS.read_text()}"
+
+
+def seat_root() -> Path:
+    return Path(os.environ.get(SEAT_ROOT) or Path.home() / ".agent-seat").resolve()
+
+
+def is_environment(value: object) -> TypeGuard[dict[str, str]]:
+    return is_json_object(value) and bool(value) and all(isinstance(text, str) for text in value.values())
+
+
+def environment_in(settings: Path) -> dict[str, str]:
+    environment = json.loads(settings.read_text())["env"]
+    if not is_environment(environment):
+        message = f"{settings} names no environment"
+        raise ValueError(message)
+    return environment
+
+
+def blockers() -> list[Path]:
+    return sorted(SKILLS.glob("*/scripts/refuse-*.py"))
+
+
+def blocker_command(script: Path) -> str:
+    return f'uv run --script --quiet "{script}"'
+
+
+def blocker_hooks() -> dict[str, Any]:
+    commands = [{"type": "command", "command": blocker_command(script)} for script in blockers()]
+    return {"PreToolUse": [{"matcher": "Bash", "hooks": commands}]}
+
+
+def skill_reminders() -> dict[str, Any]:
+    after_a_summary = {"type": "command", "command": shlex.join(["cat", str(USING_SKILLS)])}
+    with_each_prompt = {"type": "command", "command": shlex.join(["echo", WITH_EACH_PROMPT])}
+    return {
+        "SessionStart": [{"matcher": "compact", "hooks": [after_a_summary]}],
+        "UserPromptSubmit": [{"hooks": [with_each_prompt]}],
+    }
+
+
+def plugin_files() -> dict[str, str]:
+    return {".claude-plugin/plugin.json": json.dumps({"name": PLUGIN}) + "\n"}
+
+
+def link_skills(link: Path) -> None:
+    if not link.is_symlink() or link.readlink() != SKILLS:
+        link.unlink(missing_ok=True)
+        link.symlink_to(SKILLS)
+
+
+@dataclass(frozen=True)
+class Equipment:
+    has_the_catalog: bool = False
+    bot: dict[str, str] = field(default_factory=dict[str, str])
+    missing: tuple[str, ...] = ()
+
+
+def equipment() -> Equipment:
+    missing: list[str] = []
+    has_the_catalog = USING_SKILLS.is_file()
+    if not has_the_catalog:
+        missing.append(
+            "this catalog's skills, skill reminder and blockers: this launcher is a copy that runs alone, without the rest "
+            "of the catalog beside it. Start from a checkout of the catalog to give them"
+        )
+    settings = seat_root() / BOT_SETTINGS
+    bot: dict[str, str] = {}
+    try:
+        bot = environment_in(settings)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        missing.append(
+            f"the bot's git and gh: its settings {settings} could not be read ({error.__class__.__name__}), so it has the git "
+            "and gh of the session that started it. Start a seat once, as docs/seat.md shows, to set the bot up"
+        )
+    return Equipment(has_the_catalog, bot, tuple(missing))
+
+
+def told_to_a_builder(given: list[Direction], equipped: Equipment) -> str:
+    told = instructions_with_the_skill_reminder if equipped.has_the_catalog else instructions
+    return told(TOLD_IT_IS_A_BUILDER, given)
+
+
+def equipped_claude_settings(settings: str, equipped: Equipment) -> str:
+    bot = {"env": equipped.bot} if equipped.bot else {}
+    catalog = {"hooks": blocker_hooks() | skill_reminders()} if equipped.has_the_catalog else {}
+    return json.dumps(json.loads(settings) | HEARS_OTHER_SESSIONS | bot | catalog, indent=2, ensure_ascii=False) + "\n"
+
+
+def claude_plugin_words(folder: Path, equipped: Equipment) -> tuple[str, ...]:
+    if not equipped.has_the_catalog:
+        return ()
+    for name, text in plugin_files().items():
+        (folder / name).parent.mkdir(mode=0o700, exist_ok=True)
+        (folder / name).write_text(text)
+    link_skills(folder / "skills")
+    return "--plugin-dir", str(folder)
+
+
+def codex_equipment(equipped: Equipment) -> str:
+    commands = "".join(
+        f'\n[[hooks.PreToolUse.hooks]]\ntype = "command"\n{toml_text("command", blocker_command(script))}' for script in blockers()
+    )
+    hooks = f'\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n{commands}' if equipped.has_the_catalog else ""
+    values = "".join(toml_text(json.dumps(name), value) for name, value in equipped.bot.items())
+    return hooks + (f"\n[shell_environment_policy.set]\n{values}" if equipped.bot else "")
+
+
+def codex_skill_words(home: Path, equipped: Equipment) -> tuple[str, ...]:
+    if not equipped.has_the_catalog:
+        return ()
+    (home / "skills").mkdir(mode=0o700)
+    link_skills(home / "skills" / PLUGIN)
+    return (RUNS_THE_HOOKS_THE_LAUNCHER_WROTE,)
+
+
+def told_of_the_equipment(choice: Choice, equipped: Equipment) -> str:
+    if choice.account.profile is None:
+        return ""
+    has = [
+        *(["this catalog's skills, skill reminder and blockers"] if equipped.has_the_catalog else []),
+        *(["the bot's git and gh"] if equipped.bot else []),
+    ]
+    return "".join(
+        (
+            *([f"\nIts worker has {' and '.join(has)}."] if has else []),
+            *(f"\nIts worker is MISSING {problem}." for problem in equipped.missing),
+            *(["\nIts worker accepts messages from other sessions."] if choice.harness == "claude" else []),
+        )
+    )
+
+
 def told_at_the_start(direction: Direction) -> str:
     if direction.problem:
         return f"\nIts worker is MISSING the DIRECTION.md of {direction.repository}: {direction.problem}."
@@ -703,21 +848,26 @@ class Worker:
     folder: Path | None = None
 
 
-def prepared_worker(root: Path, name: str, choice: Choice, settings: str, told: str) -> Worker:
+def session_folder(root: Path, name: str, account: Account) -> Path | None:
+    return None if account.profile is None else Path(tempfile.mkdtemp(prefix=f"{name}-", dir=root))
+
+
+def prepared_worker(folder: Path | None, choice: Choice, settings: str, given: list[Direction], equipped: Equipment) -> Worker:
     harness, account = choice.harness, choice.account
-    if account.profile is None:
+    if folder is None or account.profile is None:
         return Worker(("--settings", json.dumps(CLAUDE_SETTINGS)) if harness == "claude" else ())
-    folder = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=root))
     file = folder / SETTINGS_FILES[harness]
+    told = told_to_a_builder(given, equipped)
     if harness == "claude":
-        file.write_text(settings)
+        file.write_text(equipped_claude_settings(settings, equipped))
         prompt = folder / "DIRECTION.md"
         prompt.write_text(told)
-        words = (*CLAUDE_REPOSITORY_FILES_ONLY, "--settings", str(file), "--append-system-prompt-file", str(prompt))
+        files = ("--settings", str(file), "--append-system-prompt-file", str(prompt))
+        words = (*CLAUDE_REPOSITORY_FILES_ONLY, *files, *claude_plugin_words(folder, equipped))
         return Worker(words, ("-e", f"{PROFILE_VARIABLES[harness]}={account.profile}"), folder)
-    file.write_text(toml_text("developer_instructions", told) + settings)
+    file.write_text(toml_text("developer_instructions", told) + settings + codex_equipment(equipped))
     link_codex_login(folder, account.profile)
-    return Worker((), ("-e", f"{PROFILE_VARIABLES[harness]}={folder}"), folder)
+    return Worker(codex_skill_words(folder, equipped), ("-e", f"{PROFILE_VARIABLES[harness]}={folder}"), folder)
 
 
 def where_it_runs(account: Account) -> str:
@@ -791,11 +941,12 @@ def start(options: argparse.Namespace) -> Outcome:
     program = installed_agent(harness)
     settings = worker_settings(harness, account)
     given = [] if account.profile is None else directions(cwd)
+    equipped = Equipment() if account.profile is None else equipment()
     with held(root, options.name):
         path = socket_for(root, options.name)
         require_unrecorded(root, options.name)
         require_unused(path)
-        worker = prepared_worker(root, options.name, choice, settings, instructions(TOLD_IT_IS_A_BUILDER, given))
+        worker = prepared_worker(session_folder(root, options.name, account), choice, settings, given, equipped)
         command = agent_command(program, choice, options.model, brief, worker)
         record: dict[str, Any] = {
             "name": options.name,
@@ -818,7 +969,7 @@ def start(options: argparse.Namespace) -> Outcome:
         written(root, options.name, record)
     message = (
         f"started {options.name}: {harness} works on {brief} in {cwd}, on {where_it_runs(account)}."
-        f"{''.join(map(told_at_the_start, given))}\n"
+        f"{''.join(map(told_at_the_start, given))}{told_of_the_equipment(choice, equipped)}\n"
         f"Why {harness}: {choice.why}.\n"
         f"Watch it with: {attach_command(record)}\n"
         f"When it has ended, close it with: launch.py close {options.name}{choice.capacity}"
