@@ -61,7 +61,7 @@ These need something other than a seat setting:
 
 ## Acting as a person
 
-Acting as a person stays a choice made on one command, and holds only for that command. Use it only on a command the person asked for or approved.
+Acting as a person stays a choice made on one command, and holds only for that command. Use it only on a command the person asked for or approved. A seat, and a [worker on a profile](launch.md#the-worker), is told this rule when it starts.
 
 - Commit: `GIT_AUTHOR_NAME=NAME GIT_AUTHOR_EMAIL=ADDRESS GIT_COMMITTER_NAME=NAME GIT_COMMITTER_EMAIL=ADDRESS git commit ...`
 - Push and `gh`: the program lets one command through with no token when that command sets `GH_CONFIG_DIR` to the person's and removes both token variables. `GH_CONFIG_DIR` alone, which a start file may export, changes nothing. Start the command with `env -u GH_TOKEN -u GITHUB_TOKEN GH_CONFIG_DIR="$PERSON_GH_CONFIG_DIR"`, as in `... git push` or `... gh pr comment`. `gh`, and Git through it, then use the person's stored `gh` login: from their own `GH_CONFIG_DIR` when the seat recorded one, otherwise wherever `gh` keeps it, `XDG_CONFIG_HOME` included.

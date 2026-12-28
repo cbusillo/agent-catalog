@@ -338,9 +338,11 @@ def test_a_session_is_told_it_is_the_seat_and_acts_as_the_bot_with_both_directio
     assert session["gh"] == str(desk.folder / "home" / ".agent-seat" / "bot" / "bin" / "gh")
     assert (session["author"], settings["env"]["GIT_AUTHOR_NAME"]) == (BOT, BOT)
     assert session["prompt"].startswith("You are the seat:")
+    assert "as Chris only on a command he asked for or approved" in session["prompt"]
     assert OVERALL in session["prompt"]
     assert OWN in session["prompt"]
     assert {hook["command"].split('"')[1] for hook in hooks} == BLOCKERS
+    assert settings["hooks"]["PreToolUse"][0]["matcher"] == "Bash"
     assert settings["permissions"]["deny"] == ["Bash(ssh *)"]
     assert settings["skipDangerousModePermissionPrompt"] is True
     assert (settings["statusLine"]["command"], settings["theme"]) == ("a-line", "dark")
@@ -523,9 +525,11 @@ def test_a_codex_session_is_told_it_is_the_seat_and_acts_as_the_bot_with_both_di
     assert session["gh"] == str(desk.folder / "home" / ".agent-seat" / "bot" / "bin" / "gh")
     assert (session["author"], config["shell_environment_policy.set"]["GIT_AUTHOR_NAME"]) == (BOT, BOT)
     assert session["developer_instructions"].startswith("You are the seat:")
+    assert "as Chris only on a command he asked for or approved" in session["developer_instructions"]
     assert OVERALL in session["developer_instructions"]
     assert OWN in session["developer_instructions"]
     assert {hook["command"].split('"')[1] for hook in hooks} == BLOCKERS
+    assert config["hooks.PreToolUse"][0]["matcher"] == "Bash"
     assert (config["model"], config["sandbox_mode"]) == ("the-logins-model", "workspace-write")
     assert done.returncode == SESSIONS_OWN_EXIT
 

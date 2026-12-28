@@ -598,6 +598,7 @@ def test_a_worker_is_told_it_is_a_builder_and_has_the_whole_merged_direction_of_
 
     assert starting.returncode == 0, starting.stdout
     assert given.startswith("You are a builder:")
+    assert "as Chris only on a command he asked for or approved" in given
     assert given.index("DIRECTION.md of cbusillo/direction") < given.index(OVERALL) < given.index("DIRECTION.md of example/project")
     assert given.index("DIRECTION.md of example/project") < given.index(OWN)
     assert "An old rule." not in given

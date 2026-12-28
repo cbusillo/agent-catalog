@@ -41,6 +41,9 @@ CODEX_WORK_SETTINGS: Final = ("approval_policy", "approvals_reviewer", "sandbox_
 CODEX_UNPASSED_LIMITS: Final = ("sandbox_workspace_write", "default_permissions")
 CODEX_LOGIN: Final = "auth.json"
 TOLD_IT_IS_A_BUILDER: Final = "You are a builder: another session started you on a brief."
+ACTS_AS_THE_BOT: Final = (
+    "Act as the repository's bot with git and gh by default, and as Chris only on a command he asked for or approved."
+)
 HARNESSES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec"]}
 SETTINGS_FILES: Final = {"claude": "settings.json", "codex": "config.toml"}
 TMUX_SECONDS: Final = 30
@@ -678,7 +681,7 @@ def told_to_the_worker(direction: Direction) -> str:
 
 
 def instructions(role: str, given: list[Direction]) -> str:
-    return "\n".join((f"{role}\n", *map(told_to_the_worker, given)))
+    return "\n".join((f"{role}\n{ACTS_AS_THE_BOT}\n", *map(told_to_the_worker, given)))
 
 
 def told_at_the_start(direction: Direction) -> str:
