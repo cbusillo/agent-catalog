@@ -588,13 +588,16 @@ def test_a_claude_worker_keeps_its_logins_limits_model_and_effort_but_loads_only
 
 @needs_tmux
 @pytest.mark.parametrize("harness", ["claude", "codex"])
-def test_a_worker_has_the_whole_merged_direction_of_both_repositories_not_its_old_checkouts(seat: Seat, harness: str) -> None:
+def test_a_worker_is_told_it_is_a_builder_and_has_the_whole_merged_direction_of_both_repositories_not_its_old_checkouts(
+    seat: Seat, harness: str
+) -> None:
     checkout = seat.checkout()
     (Path(checkout) / "DIRECTION.md").write_text("An old rule.")
     starting = seat.start_in(checkout, harness)
     given = seat.instructions_given_to(harness)
 
     assert starting.returncode == 0, starting.stdout
+    assert given.startswith("You are a builder:")
     assert given.index("DIRECTION.md of cbusillo/direction") < given.index(OVERALL) < given.index("DIRECTION.md of example/project")
     assert given.index("DIRECTION.md of example/project") < given.index(OWN)
     assert "An old rule." not in given
