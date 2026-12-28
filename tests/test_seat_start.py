@@ -314,7 +314,7 @@ def desk(tmp_path: Path) -> Desk:
         "enabledPlugins": {"old@old": True},
         "statusLine": {"type": "command", "command": "a-line"},
         "theme": "dark",
-        "idleCompaction": False,
+        "idleCompaction": True,
     }
     (desk.login / "settings.json").write_text(json.dumps(persons))
     (desk.folder / "home/.agents/skills/old/SKILL.md").write_text("The person's own skill.")
