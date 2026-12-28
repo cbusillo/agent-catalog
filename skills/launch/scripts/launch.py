@@ -27,6 +27,8 @@ from typing import Any, Final, TypeGuard
 ROOT: Final = "AGENT_SESSION_ROOT"
 RECORD: Final = "LAUNCH_RECORD"
 NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+ISSUE: Final = re.compile(r"(?P<repository>[\w.-]+/[\w.-]+)?#?(?P<number>[1-9]\d*)")
+STARTED_BY: Final = "AGENT_SEAT"
 CLAUDE_SETTINGS: Final = {"attribution": {"commit": "", "pr": ""}}
 CLAUDE_REPOSITORY_FILES_ONLY: Final = ("--setting-sources", "project", "--strict-mcp-config")
 CLAUDE_WORK_SETTINGS: Final = (
@@ -70,7 +72,17 @@ PANES: Final = "#{server_sessions} #{session_windows} #{window_panes} #{pane_id}
 HAS_ENDED: Final = "#{!=:#{pane_dead_status}#{pane_dead_signal},}"
 LEFT_ALONE: Final = "left alone"
 TEXT_FIELDS: Final = ("name", "harness", "brief", "cwd", "socket", "started_at")
-OPTIONAL_TEXT_FIELDS: Final = ("model", "session_id", "pane_id", "pid", "server_pid", "server_started", "closed_at")
+OPTIONAL_TEXT_FIELDS: Final = (
+    "model",
+    "session_id",
+    "pane_id",
+    "pid",
+    "server_pid",
+    "server_started",
+    "closed_at",
+    "issue",
+    "seat",
+)
 ACCOUNTS: Final = "AGENT_ACCOUNTS"
 CONTEXT_PANEL: Final = "CONTEXT_PANEL"
 CONTEXT_PANEL_APP: Final = "/Applications/Context Panel.app/Contents/MacOS/Context Panel"
@@ -912,6 +924,28 @@ def overrides_of(harness: str, account: Account) -> tuple[str, ...]:
     return () if account.profile is None else CREDENTIAL_OVERRIDES[harness]
 
 
+def issue_named(given: str | None) -> str | None:
+    if given is None:
+        return None
+    found = ISSUE.fullmatch(given)
+    if found is None:
+        message = f"{given!r} names no issue: give --issue a number, such as 215, or OWNER/REPOSITORY#215 for another repository"
+        raise RefusedError(message)
+    return f"{found['repository'] or ''}#{found['number']}"
+
+
+def seat_of(folder: Path) -> str | None:
+    command = ["git", "-C", str(folder), "rev-parse", "--path-format=absolute", "--git-common-dir"]
+    try:
+        return said_by("git rev-parse --git-common-dir", command, GITHUB_SECONDS).strip() or None
+    except UnavailableError:
+        return None
+
+
+def seat_that_starts() -> str | None:
+    return seat_of(Path(os.environ.get(STARTED_BY) or Path.cwd()))
+
+
 def started_ids(path: Path, name: str, command: list[str], cwd: Path, environment: tuple[str, ...]) -> dict[str, Any]:
     chained = ["start-server", ";", "set-option", "-g", "remain-on-exit", "on", ";"]
     session = ["new-session", "-d", "-s", name, "-c", str(cwd), *environment, "-P", "-F", STARTED_FORMAT]
@@ -928,6 +962,7 @@ def start(options: argparse.Namespace) -> Outcome:
     root = session_root()
     require_name(options.name)
     require_unrecorded(root, options.name)
+    issue = issue_named(options.issue)
     brief = Path(options.brief).resolve()
     if not brief.is_file():
         message = f"there is no brief at {brief}; write the task for the session into a file and name it with --brief"
@@ -955,6 +990,8 @@ def start(options: argparse.Namespace) -> Outcome:
             "model": options.model,
             "brief": str(brief),
             "cwd": str(cwd),
+            "issue": issue,
+            "seat": seat_that_starts(),
             "command": command,
             "files": str(worker.folder) if worker.folder else None,
             "socket": str(path),
@@ -1023,11 +1060,6 @@ def not_gone(record: dict[str, Any]) -> str | None:
 
 def status(options: argparse.Namespace) -> Outcome:
     root = session_root()
-    if options.name is None:
-        names = sorted(path.stem for path in root.glob("*.json"))
-        records = {name: recorded(root, name) for name in names}
-        lines = [f"{name}: {state_of(record)}" for name, record in records.items() if record is not None]
-        return Outcome("status", "listed", "", "\n".join(lines) or f"no sessions are recorded in {root}")
     require_name(options.name)
     record = recorded(root, options.name)
     if record is None:
@@ -1171,9 +1203,10 @@ def parsed(arguments: list[str]) -> argparse.Namespace:
     starting.add_argument("--because", help="why --harness, when Context Panel could choose the provider")
     starting.add_argument("--model", help="the model the agent runs, as its harness names it")
     starting.add_argument("--cwd", help="the folder the session works in (default the current folder)")
+    starting.add_argument("--issue", help="the issue the session works for: a number, or OWNER/REPOSITORY#NUMBER")
     starting.add_argument("--profile", help="the profile folder to run on, instead of the account Context Panel's Use next chooses")
-    checking = actions.add_parser("status", help="say whether recorded sessions are running, ended or closed")
-    checking.add_argument("name", nargs="?", help="one session; without it, every recorded session")
+    checking = actions.add_parser("status", help="say whether a recorded session is running, ended or closed")
+    checking.add_argument("name")
     closing = actions.add_parser("close", help="close a recorded session that has ended, keeping its output")
     closing.add_argument("name")
     return parser.parse_args(arguments)
