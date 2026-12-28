@@ -315,6 +315,7 @@ def desk(tmp_path: Path) -> Desk:
         "enabledPlugins": {"old@old": True},
         "statusLine": {"type": "command", "command": "a-line"},
         "theme": "dark",
+        "idleCompaction": True,
     }
     (desk.login / "settings.json").write_text(json.dumps(persons))
     (desk.folder / "home/.agents/skills/old/SKILL.md").write_text("The person's own skill.")
@@ -352,6 +353,7 @@ def test_a_session_is_told_it_is_the_seat_and_acts_as_the_bot_with_both_directio
     assert settings["permissions"]["deny"] == ["Bash(ssh *)"]
     assert settings["skipDangerousModePermissionPrompt"] is True
     assert (settings["statusLine"]["command"], settings["theme"]) == ("a-line", "dark")
+    assert settings["idleCompaction"] is False
     assert "enabledPlugins" not in settings
     assert done.returncode == SESSIONS_OWN_EXIT
 

@@ -76,6 +76,7 @@ WITH_EACH_PROMPT: Final = f"Name each step's owning skill and load it before act
 SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": "sessions"}
 FULL_PROMPT_ON_RESUME: Final = ("--system-prompt-snapshot", "off")
 THE_PERSONS_LOOK: Final = ("statusLine", "theme", "tui", "editorMode", "timeFormat")
+NO_SUMMARY_WHILE_IDLE: Final = {"idleCompaction": False}
 NO_BROWSER_OF_THE_PERSON: Final = "--no-chrome"
 NOT_ASKING_FOR_PERMISSION: Final = ("--permission-mode", "bypassPermissions")
 ENDED: Final = "AGENT_SEAT_ENDED"
@@ -295,7 +296,8 @@ def told_to_the_seat(given: list[Direction]) -> str:
 def claude_folder(seat: Seat) -> Path:
     persons = login_settings(seat.profile, "claude", json.loads)
     look = {name: persons[name] for name in THE_PERSONS_LOOK if name in persons}
-    settings = look | json.loads(claude_worker_settings(seat.profile)) | {"env": seat.environment, "hooks": claude_hooks()}
+    worker = json.loads(claude_worker_settings(seat.profile))
+    settings = look | worker | NO_SUMMARY_WHILE_IDLE | {"env": seat.environment, "hooks": claude_hooks()}
     files = {
         ".claude-plugin/plugin.json": json.dumps({"name": PLUGIN}) + "\n",
         "settings.json": json.dumps(settings, indent=2, ensure_ascii=False) + "\n",
