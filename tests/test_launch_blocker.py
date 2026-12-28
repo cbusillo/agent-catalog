@@ -107,3 +107,106 @@ def test_every_judged_command_is_recorded_with_its_decision(tmp_path: Path) -> N
         ("refused", "tmux kill-server"),
         ("allowed", "tmux -S /tmp/mine/probe ls"),
     ]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pkill -f 'sleep 42'",
+        "env MODE=test /usr/bin/killall worker",
+        "bash -lc 'pkill -9 worker'",
+        "kill -TERM $(pgrep -f worker)",
+        "echo 'pkill worker' | sh",
+        'xargs kill <<< "$(pgrep worker)"',
+        'kill "$(pgrep worker)"',
+        "kill `pidof worker`",
+        "kill -9 $(ps ax | grep worker | awk '{print $1}')",
+        "pgrep worker | xargs kill",
+        "pgrep worker | xargs -I{} /bin/kill -TERM {}",
+        "ps ax | grep worker | awk '{print $1}' | xargs -n 1 kill -9",
+        "pgrep worker | xargs kill 2>/dev/null || true",
+        "pgrep worker | xargs -I{} sh -c 'kill {}'",
+        "pids=$(pgrep worker); kill $pids",
+        'for pid in $(pgrep worker); do kill "$pid"; done',
+        'pgrep worker | while read -r pid; do kill "$pid"; done',
+        "ps -u 501 | grep worker | awk '{print $1}' | xargs kill",
+        "cat <<'END' | sh\npkill worker\nEND",
+        "kill -9 -1",
+        "kill -- -1",
+        "kill -s TERM -- -1",
+    ],
+)
+def test_a_search_or_broadcast_can_end_another_sessions_processes_even_outside_tmux(command: str, tmp_path: Path) -> None:
+    reason = decision(command, tmux=None, record=tmp_path / "record.jsonl")
+    assert reason is not None
+    assert "processes you started" in reason
+    assert "launcher's record" in reason
+    assert "PID you kept" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        """osascript -e 'tell application "System Events" to keystroke "hello"'""",
+        """osascript -e 'tell app "System Events"' -e 'key code 36' -e 'end tell'""",
+        """osascript -e'tell app "System Events" to tell process "Editor" to key code 36'""",
+        """osascript <<'END'
+tell application "System Events" to tell process "Editor"
+    keystroke "hello"
+end tell
+END""",
+        """echo 'tell application "System Events" to key code 36' | /usr/bin/osascript""",
+        "cliclick t:'hello there'",
+        "cliclick w:250 kp:enter",
+        "cliclick kd:cmd ku:cmd",
+    ],
+)
+def test_typing_can_reach_another_window_even_when_a_process_is_named(command: str, tmp_path: Path) -> None:
+    reason = decision(command, tmux=INHERITED, record=tmp_path / "record.jsonl")
+    assert reason is not None
+    assert "browser tool" in reason
+    assert "app's own scripting" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "kill -9 123 456",
+        'kill -1 "$pid"',
+        "pkill -P 123",
+        "pgrep -P 123 | xargs kill",
+        "pkill -F worker.pid",
+        'kill "$mine"; pgrep worker',
+        'count=$(pgrep -c worker); kill "$mine"',
+        'while read -r pid; do kill "$pid"; done < mine.pids',
+        "kill $(cat worker.pid)",
+        "kill $(head -1 worker.pid)",
+        "kill $(ps -p 123 -o pid=)",
+        "pgrep worker; kill 123",
+        "pgrep worker | kill 123",
+        "ps ax | grep worker",
+        "printf '123\\n' | xargs kill",
+        "kill -0 $(pgrep worker)",
+        "pgrep worker | xargs kill -0",
+        "kill -s 0 -- -1",
+        "pkill -0 worker",
+        "command -v pkill",
+        "env rg pkill",
+        "bash -n -c 'pkill worker'",
+        "printf 'echo %s' 'pkill worker' | sh",
+        "rg 'pgrep' notes | xargs echo kill",
+        """git commit -m 'Avoid pkill and cliclick t:hello'""",
+        """cat <<'END'
+kill $(pgrep worker)
+osascript -e 'tell application "System Events" to key code 36'
+END""",
+        """osascript -e 'tell application "System Events" to get name of processes'""",
+        """osascript -e 'tell application "Editor" to keystroke "hello"'""",
+        """osascript -e 'return "System Events keystroke"'""",
+        """osascript -e 'tell application "System Events" to display dialog "how to keystroke"'""",
+        """osascript -e 'tell app "System Events" to get name' -e 'tell app "Editor" to keystroke "a"'""",
+        "cliclick c:120,200",
+    ],
+)
+def test_explicit_pids_probes_and_text_are_safe_to_pass(command: str, tmp_path: Path) -> None:
+    assert decision(command, tmux=None, record=tmp_path / "record.jsonl") is None
