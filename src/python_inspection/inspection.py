@@ -34,7 +34,7 @@ from xml.parsers import expat
 PACKAGE: Final = Path(__file__).resolve().parent
 # Wrong arguments exit with the same status, as argparse does.
 UNKNOWN_EXIT: Final = 2
-PYCHARM_BUILD: Final = "263.8311.194"
+PYCHARM_BUILD: Final = "263.9005.85"
 INSPECTOR_HOME: Final = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).absolute()
 PYCHARM: Final = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
 INSPECTOR: Final = PYCHARM / "Contents" / "bin" / "inspect.sh"
@@ -170,7 +170,7 @@ PLUGINS: Final = {
     "ru.meanmail.plugin.pyannotations": "2026.1",
     "org.tonybaloney.security.pycharm-security": "1.29.0",
     "net.sjrx.intellij.plugins.systemdunitfiles": "242.261216.1020",
-    "dev.protsenko.security-linter": "2.0.21",
+    "dev.protsenko.security-linter": "2.1.0",
 }
 ODOO_PLUGINS: Final = {"dev.ngocta.pycharm-odoo": "2026.9.2-263"}
 
