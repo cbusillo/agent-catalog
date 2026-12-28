@@ -73,7 +73,7 @@ USUAL_ACCOUNTS: Final = ".config/agent-catalog/accounts.json"
 PLUGIN: Final = "agent-catalog"
 SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": "sessions"}
 FULL_PROMPT_ON_RESUME: Final = ("--system-prompt-snapshot", "off")
-THE_PERSONS_LOOK: Final = ("statusLine", "theme", "tui", "editorMode", "timeFormat")
+KEPT_FROM_THE_PERSON: Final = ("statusLine", "theme", "tui", "editorMode", "timeFormat", "idleCompaction")
 NO_BROWSER_OF_THE_PERSON: Final = "--no-chrome"
 NOT_ASKING_FOR_PERMISSION: Final = ("--permission-mode", "bypassPermissions")
 ENDED: Final = "AGENT_SEAT_ENDED"
@@ -279,8 +279,8 @@ def claude_hooks() -> dict[str, Any]:
 
 def claude_folder(seat: Seat) -> Path:
     persons = login_settings(seat.profile, "claude", json.loads)
-    look = {name: persons[name] for name in THE_PERSONS_LOOK if name in persons}
-    settings = look | json.loads(claude_worker_settings(seat.profile)) | {"env": seat.environment, "hooks": claude_hooks()}
+    kept = {name: persons[name] for name in KEPT_FROM_THE_PERSON if name in persons}
+    settings = kept | json.loads(claude_worker_settings(seat.profile)) | {"env": seat.environment, "hooks": claude_hooks()}
     files = {
         ".claude-plugin/plugin.json": json.dumps({"name": PLUGIN}) + "\n",
         "settings.json": json.dumps(settings, indent=2, ensure_ascii=False) + "\n",
