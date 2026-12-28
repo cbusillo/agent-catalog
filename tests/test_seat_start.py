@@ -21,6 +21,7 @@ START: Final = CATALOG / "seat" / "start.py"
 SHELL_PART: Final = CATALOG / "seat" / "catalog.zsh"
 BOT: Final = "seat-app[bot]"
 SKILLS: Final = {path.parent.name for path in (CATALOG / "skills").glob("*/SKILL.md")}
+USING_SKILLS: Final = (CATALOG / "seat" / "using-skills.md").read_text()
 BLOCKERS: Final = {str(path) for path in (CATALOG / "skills").glob("*/scripts/refuse-*.py")}
 OVERALL: Final = "The overall direction, told whole."
 OWN: Final = "The project's own direction, told whole."
@@ -323,6 +324,11 @@ def desk(tmp_path: Path) -> Desk:
     return desk
 
 
+def printed_by(command: str) -> str:
+    shell = ["/bin/sh", "-c", command]
+    return subprocess.run(shell, capture_output=True, text=True, check=True).stdout  # noqa: S603 a hook of this catalog
+
+
 def files_under(*folders: Path) -> dict[str, bytes]:
     return {str(file): file.read_bytes() for folder in folders for file in folder.rglob("*") if file.is_file()}
 
@@ -348,6 +354,22 @@ def test_a_session_is_told_it_is_the_seat_and_acts_as_the_bot_with_both_directio
     assert (settings["statusLine"]["command"], settings["theme"]) == ("a-line", "dark")
     assert "enabledPlugins" not in settings
     assert done.returncode == SESSIONS_OWN_EXIT
+
+
+def test_a_session_is_told_which_skill_owns_each_step_at_the_start_after_a_summary_and_with_each_prompt(desk: Desk) -> None:
+    desk.first_start()
+
+    session = desk.session()
+    hooks = session["settings"]["hooks"]
+    summarized, prompted = hooks["SessionStart"][0], hooks["UserPromptSubmit"][0]
+    assert USING_SKILLS in session["prompt"]
+    assert summarized["matcher"] == "compact"
+    assert printed_by(summarized["hooks"][0]["command"]) == USING_SKILLS
+    assert "load it before acting" in printed_by(prompted["hooks"][0]["command"])
+
+
+def test_no_skill_is_missing_from_the_table_of_steps_a_seat_is_told() -> None:
+    assert set(re.findall(r"\| `([a-z-]+)` \|$", USING_SKILLS, re.MULTILINE)) == set(SKILLS)
 
 
 def test_a_session_cannot_use_the_persons_signed_in_browser_which_the_check_cannot_see(desk: Desk) -> None:
@@ -528,6 +550,7 @@ def test_a_codex_session_is_told_it_is_the_seat_and_acts_as_the_bot_with_both_di
     assert "as Chris only on a command he asked for or approved" in session["developer_instructions"]
     assert OVERALL in session["developer_instructions"]
     assert OWN in session["developer_instructions"]
+    assert USING_SKILLS in session["developer_instructions"]
     assert {hook["command"].split('"')[1] for hook in hooks} == BLOCKERS
     assert config["hooks.PreToolUse"][0]["matcher"] == "Bash"
     assert (config["model"], config["sandbox_mode"]) == ("the-logins-model", "workspace-write")

@@ -71,6 +71,8 @@ ROOT: Final = "AGENT_SEAT_ROOT"
 TOLD_IT_IS_THE_SEAT: Final = "You are the seat: the session Chris talks to."
 USUAL_ACCOUNTS: Final = ".config/agent-catalog/accounts.json"
 PLUGIN: Final = "agent-catalog"
+USING_SKILLS: Final = Path(__file__).resolve().with_name("using-skills.md")
+WITH_EACH_PROMPT: Final = f"Name each step's owning skill and load it before acting; see {USING_SKILLS}."
 SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": "sessions"}
 FULL_PROMPT_ON_RESUME: Final = ("--system-prompt-snapshot", "off")
 THE_PERSONS_LOOK: Final = ("statusLine", "theme", "tui", "editorMode", "timeFormat")
@@ -272,9 +274,22 @@ def require_blockers_that_run() -> None:
         said_by(f"the blocker {script.name}", ["/bin/sh", "-c", blocker_command(script)], CHECK_SECONDS, HARMLESS)
 
 
+def skill_reminders() -> dict[str, Any]:
+    after_a_summary = {"type": "command", "command": shlex.join(["cat", str(USING_SKILLS)])}
+    with_each_prompt = {"type": "command", "command": shlex.join(["echo", WITH_EACH_PROMPT])}
+    return {
+        "SessionStart": [{"matcher": "compact", "hooks": [after_a_summary]}],
+        "UserPromptSubmit": [{"hooks": [with_each_prompt]}],
+    }
+
+
 def claude_hooks() -> dict[str, Any]:
     says_which_session_ended = {"type": "command", "command": f'cat > "${{{ENDED}:-/dev/null}}"'}
-    return blocker_hooks() | {"SessionEnd": [{"hooks": [says_which_session_ended]}]}
+    return blocker_hooks() | skill_reminders() | {"SessionEnd": [{"hooks": [says_which_session_ended]}]}
+
+
+def told_to_the_seat(given: list[Direction]) -> str:
+    return f"{instructions(TOLD_IT_IS_THE_SEAT, given)}\n{USING_SKILLS.read_text()}"
 
 
 def claude_folder(seat: Seat) -> Path:
@@ -284,7 +299,7 @@ def claude_folder(seat: Seat) -> Path:
     files = {
         ".claude-plugin/plugin.json": json.dumps({"name": PLUGIN}) + "\n",
         "settings.json": json.dumps(settings, indent=2, ensure_ascii=False) + "\n",
-        "DIRECTION.md": instructions(TOLD_IT_IS_THE_SEAT, seat.given),
+        "DIRECTION.md": told_to_the_seat(seat.given),
     }
     folder = seat.root / "starts" / hashlib.sha256(json.dumps(files).encode()).hexdigest()[:12]
     make_private(folder / ".claude-plugin")
@@ -340,7 +355,7 @@ def what_claude_is_missing(answers: dict[str, Any]) -> list[str]:
     loaded = {Path(skill.get("path") or "/").resolve() for skill in answers["get_context_usage"]["skills"]["skillFrontmatter"]}
     given = [found["settings"] for found in answers["get_settings"]["sources"] if found["source"] == "flagSettings"]
     has_blockers = any(settings.get("hooks") == claude_hooks() for settings in given)
-    return [*skills_not_in(loaded), *([] if has_blockers else ["the blockers"])]
+    return [*skills_not_in(loaded), *([] if has_blockers else ["the blockers and the skill reminder"])]
 
 
 def require_only_this_catalog(name: str, compared: Callable[[], tuple[list[str], list[str]]]) -> None:
@@ -501,7 +516,7 @@ def checked_codex(codex: str, seat: Seat) -> list[str]:
     profile = f"directions-{hashlib.sha256(seat.given[-1].repository.encode()).hexdigest()[:12]}"
     file = home / f"{profile}.config.toml"
     write_codex_settings(codex, answered_in_the_session(file), codex_home_settings(login, seat.environment))
-    told = instructions(TOLD_IT_IS_THE_SEAT, seat.given)
+    told = told_to_the_seat(seat.given)
     write_for_the_person_only(file, toml_text(DIRECTIONS_SETTING, told))
     without_directions = [] if is_in_the_prompt(told, codex, profile) else ["the directions"]
     command = [codex, NO_SHARED_BACKGROUND_SERVER]
