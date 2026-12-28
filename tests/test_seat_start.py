@@ -17,6 +17,7 @@ from typing import Any, Final
 import pytest
 
 CATALOG: Final = Path(__file__).resolve().parents[1]
+LOOK_MAY_TAKE_SECONDS: Final = 30
 START: Final = CATALOG / "seat" / "start.py"
 SHELL_PART: Final = CATALOG / "seat" / "catalog.zsh"
 BOT: Final = "seat-app[bot]"
@@ -368,6 +369,23 @@ def test_a_session_is_told_which_skill_owns_each_step_at_the_start_after_a_summa
     assert summarized["matcher"] == "compact"
     assert printed_by(summarized["hooks"][0]["command"]) == USING_SKILLS
     assert "load it before acting" in printed_by(prompted["hooks"][0]["command"])
+
+
+def test_a_claude_seat_looks_at_every_start_resume_and_summary_without_being_asked_and_cannot_be_held_up_for_long(
+    desk: Desk,
+) -> None:
+    desk.first_start()
+
+    looks = desk.session()["settings"]["hooks"]["SessionStart"][1]
+    assert "matcher" not in looks
+    assert looks["hooks"][0]["command"].split('"')[1] == str(CATALOG / "skills" / "launch" / "scripts" / "look.py")
+    assert looks["hooks"][0]["timeout"] == LOOK_MAY_TAKE_SECONDS
+
+
+def test_a_seats_launcher_is_told_which_checkout_the_seat_works_in(desk: Desk) -> None:
+    desk.first_start()
+
+    assert desk.session()["settings"]["env"]["AGENT_SEAT"] == str(desk.checkout.resolve())
 
 
 def test_a_scheduled_check_with_nothing_to_act_on_is_told_it_needs_no_skill_so_a_quiet_one_reloads_none() -> None:

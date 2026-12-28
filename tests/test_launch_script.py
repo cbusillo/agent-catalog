@@ -440,10 +440,10 @@ def test_a_name_too_long_for_a_socket_path_is_refused_before_anything_is_recorde
 
 @pytest.mark.skipif(shutil.which("uv") is None, reason="uv runs the catalog's scripts")
 def test_the_launcher_runs_with_no_network_and_an_empty_uv_cache(seat: Seat) -> None:
-    command = ["uv", "run", "--script", "--quiet", "--offline", "--python", sys.executable, str(SCRIPT), "status"]
+    command = ["uv", "run", "--script", "--quiet", "--offline", "--python", sys.executable, str(SCRIPT), "status", "demo"]
     env = seat.env(UV_CACHE_DIR=str(seat.folder / "cache"))
     done = subprocess.run(command, env=env, capture_output=True, text=True, check=False)  # noqa: S603 the catalog's own launcher
-    assert (done.returncode, done.stderr) == (0, "")
+    assert (done.returncode, done.stderr) == (REFUSED, "")
 
 
 def test_a_start_tmux_answered_unclearly_keeps_its_record_and_answers_unknown(seat: Seat) -> None:

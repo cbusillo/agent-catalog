@@ -45,6 +45,7 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     PROFILE_VARIABLES,
     PROVIDERS,
     SKILLS,
+    STARTED_BY,
     Account,
     Direction,
     NoPickError,
@@ -99,6 +100,8 @@ CHANGES_NOTHING: Final = ("--sandbox", "read-only", "--ask-for-approval", "never
 DIRECTIONS_SETTING: Final = "developer_instructions"
 SET_UP_SECONDS: Final = 300
 CHECK_SECONDS: Final = 60
+LOOK: Final = SKILLS / "launch" / "scripts" / "look.py"
+LOOK_SECONDS: Final = 30
 
 
 @dataclass(frozen=True)
@@ -263,7 +266,14 @@ def require_blockers_that_run() -> None:
 
 def claude_hooks() -> dict[str, Any]:
     says_which_session_ended = {"type": "command", "command": f'cat > "${{{ENDED}:-/dev/null}}"'}
-    return blocker_hooks() | skill_reminders() | {"SessionEnd": [{"hooks": [says_which_session_ended]}]}
+    reminders = skill_reminders()
+    looks = {"type": "command", "command": f'uv run --script --quiet "{LOOK}"', "timeout": LOOK_SECONDS}
+    at_each_start_and_after_a_summary = [*reminders["SessionStart"], {"hooks": [looks]}]
+    return (
+        blocker_hooks()
+        | reminders
+        | {"SessionStart": at_each_start_and_after_a_summary, "SessionEnd": [{"hooks": [says_which_session_ended]}]}
+    )
 
 
 def told_to_the_seat(given: list[Direction]) -> str:
@@ -582,7 +592,7 @@ def started(options: argparse.Namespace) -> int:
     say(f"Account: {login.name}. {login.why.removesuffix('.')}.")
     use_only_this_login(harness.agent, login.profile)
     root = seat_root()
-    environment = seat_environment(root, options.app_env)
+    environment = seat_environment(root, options.app_env) | {STARTED_BY: str(checkout)}
     act_as_the_bot_from_here_on(environment)
     say(f"Checking the bot, the directions and what {harness.name} loads.")
     require_the_bot(environment["GIT_AUTHOR_NAME"])

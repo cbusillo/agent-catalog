@@ -8,8 +8,10 @@ Start every separate agent session with `scripts/launch.py` in the folder this S
 **Start.** Write the session's whole task into a brief file, then run:
 
 ```sh
-uv run --script --quiet SKILL_FOLDER/scripts/launch.py start NAME --brief BRIEF [--harness claude|codex --because REASON] [--model MODEL] [--cwd FOLDER] [--profile FOLDER]
+uv run --script --quiet SKILL_FOLDER/scripts/launch.py start NAME --brief BRIEF [--issue NUMBER] [--harness claude|codex --because REASON] [--model MODEL] [--cwd FOLDER] [--profile FOLDER]
 ```
+
+**The issue.** Pass `--issue` with the issue the session works for: a number, or `OWNER/REPOSITORY#NUMBER` for another repository. The record keeps it, with the checkout of the seat that started the session, so `look` can say what each builder is for and whose it is.
 
 **One job, one session.** A session stays with its change until it lands, fixes to that change included, then ends. Start a new one for the next job, and put what it must know in the job's issue, not in a session kept open. A session that holds a conversation with a person is different.
 
@@ -19,7 +21,9 @@ uv run --script --quiet SKILL_FOLDER/scripts/launch.py start NAME --brief BRIEF 
 
 `NAME` is short, such as `fix-login`, in lowercase letters, digits and dashes. The launcher writes the session's record, `NAME.json`, in the folder the seat names in `AGENT_SESSION_ROOT`, and refuses when that is not set or a session of that name was already launched. Then it runs the agent headless on the brief (`claude -p` or `codex exec`, reading the brief on its standard input; a Claude session has Claude Code's own co-author trailer and pull request credit turned off for that session only) in a tmux server of the session's own, and prints how to watch it. Every tmux call it makes names that server's socket with `-S` and runs without `TMUX` and `TMUX_PANE`, so it never acts on a tmux server this session runs in; the session it starts gets neither variable either. The record keeps the process ids of the server and the agent and the server's start time, and the launcher later acts on the server only while tmux itself answers with the same ones. If tmux gives no clear answer to the start, the launcher answers `UNKNOWN`, keeps the record and says how to look. The session works until it has done its brief and then ends by itself; its terminal stays so its output can be read.
 
-**Check.** `uv run --script --quiet SKILL_FOLDER/scripts/launch.py status NAME` says whether the session is `running`, has `ended` (with its last lines) or is `closed`, read from the session's tmux server each time: a session counts as ended only once that server reports the agent's exit, or both processes are gone. It is `unknown` when the server does not answer and one of them still exists. Without `NAME` it lists every recorded session.
+**Check.** `uv run --script --quiet SKILL_FOLDER/scripts/launch.py status NAME` says whether the session is `running`, has `ended` (with its last lines) or is `closed`, read from the session's tmux server each time: a session counts as ended only once that server reports the agent's exit, or both processes are gone. It is `unknown` when the server does not answer and one of them still exists.
+
+**Look.** `uv run --script --quiet SKILL_FOLDER/scripts/look.py`, run in the repository you work in, says what is true now and changes nothing: every builder your seat started that is not closed, with its issue, how long it has run and whether it is `working`, `quiet`, `ended` or `unknown`; unsaved work in their worktrees and this repository's others; this repository's open pull requests and the checks on its main branch; and open issues and pull requests whose last word is not yours. What needs you comes first. `quiet` only says how long the builder has written nothing, which a long command also causes: read its output before you judge it. A part it cannot read says `UNKNOWN` and why, and the rest is still printed. A Claude Code seat is given it at each start, resume and summary. Run it yourself whenever you need to know where things stand, and never answer that from memory.
 
 **Close.** When status says it ended, run:
 
