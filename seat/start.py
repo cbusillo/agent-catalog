@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.15"
 # dependencies = [
-#     "openai-codex==0.177.4",
+#     "openai-codex==0.179.0",
 #     "pydantic==2.14.4",
 # ]
 #
