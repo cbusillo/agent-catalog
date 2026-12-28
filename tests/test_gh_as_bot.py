@@ -26,8 +26,7 @@ REFUSED_LOGIN: Final = "not-a-login-agent-catalog-refuses-this"
 ASKED_BY_GIT: Final = b"protocol=https\nhost=github.com\n\n"
 STOPPED: Final = "agent-catalog's gh stopped this command before GitHub's gh started: "
 SEAT: Final = CATALOG / "seat"
-WITHOUT_THE_SEATS_GH: Final = [folder for folder in os.get_exec_path() if folder != os.environ.get("AGENT_GH_FOLDER")]
-REAL_GH: Final = shutil.which("gh", path=os.pathsep.join(WITHOUT_THE_SEATS_GH))
+REAL_GH: Final = shutil.which("gh")
 STAND_IN_GH: Final = """\
 #!/bin/sh
 printf '%s\\0' "$@" > "$STAND_IN/arguments"

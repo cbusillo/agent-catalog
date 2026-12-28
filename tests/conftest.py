@@ -1,7 +1,17 @@
+import os
 from pathlib import Path
 
 import pytest
 from tester import prove
+
+
+def leave_the_seats_gh_off_the_path() -> None:
+    folders = [folder for folder in os.get_exec_path() if folder != os.environ.get("AGENT_GH_FOLDER")]
+    os.environ["PATH"] = os.pathsep.join(folders)
+
+
+# Test modules look up the real gh when they are imported, before any fixture runs.
+leave_the_seats_gh_off_the_path()
 
 
 @pytest.fixture(autouse=True)
