@@ -24,7 +24,8 @@ WIDTH = 240
 LONG_AGO = "2026-01-01T00:00:00Z"
 NEVER_A_PROCESS = "99999999"
 CLAUDE_ACCOUNT = {"id": "anthropic-0001", "provider": "anthropic", "configurationID": "claude-source", "label": "work"}
-A_STALLED_READ_SECONDS = 30
+A_STALLED_READ_SECONDS = 15
+ANSWER_WITHIN_SECONDS = 3
 
 
 @pytest.fixture
@@ -465,13 +466,21 @@ def test_a_strangers_title_never_reaches_the_seat_which_sees_this_at_every_start
     assert "#4 Update a package" in said
 
 
-def test_a_read_that_stalls_holds_up_neither_the_answer_nor_the_seat(seat: Seat, checkout: Path) -> None:
-    github_says(seat, [], [])
-    waits_for_ever = "import time\nfrom concurrent.futures import ThreadPoolExecutor\nThreadPoolExecutor(1).submit(time.sleep, 60)\n"
-    ends = "look.leave_without_waiting_for_a_stalled_read(look.main())"
-    program = f"import sys\nsys.path.insert(0, {str(LOOK.parent)!r})\nimport look\n{waits_for_ever}{ends}"
+def test_a_stalled_search_for_the_seat_uses_up_no_other_reads_time_and_the_rest_is_printed(seat: Seat, checkout: Path) -> None:
+    github_says(seat, [pull_request(7)], [])
+    seat.stand_in("git", f"#!/bin/sh\nexec sleep {A_STALLED_READ_SECONDS}\n")
+    program = (
+        f"import sys\nsys.path.insert(0, {str(LOOK.parent)!r})\nimport look\nlook.ANSWER_WITHIN_SECONDS = {ANSWER_WITHIN_SECONDS}\n"
+        "look.leave_without_waiting_for_a_stalled_read(look.main())"
+    )
+    places = {"GH_CALLS": str(seat.folder / "gh-calls"), "GH_ANSWER": str(seat.folder / "gh-answer.json")}
     started = time.monotonic()
 
-    subprocess.run([sys.executable, "-c", program], cwd=checkout, env=seat.env(), capture_output=True, check=False)  # noqa: S603 the catalog's own script
+    done = subprocess.run(  # noqa: S603 the catalog's own script
+        [sys.executable, "-c", program], cwd=checkout, env=seat.env(**places), capture_output=True, text=True, check=True
+    )
 
     assert time.monotonic() - started < A_STALLED_READ_SECONDS
+    assert "#7 Change 7  checks passed, no conflict" in done.stdout
+    assert f"Builders: UNKNOWN: did not answer within {ANSWER_WITHIN_SECONDS} seconds" in done.stdout
+    assert f"Unsaved work: UNKNOWN: did not answer within {ANSWER_WITHIN_SECONDS} seconds" in done.stdout

@@ -573,7 +573,8 @@ def raw_contents(primary: Path, paths: list[Path]) -> dict[Path, str]:
     files = [path for path in paths if path not in links and path.is_file() and can_be_named_to_git(path)]
     listed = git_output(primary, "hash-object", "--no-filters", "--stdin-paths", given=one_per_line([str(path) for path in files]))
     hashed = dict(zip(files, listed.split(), strict=True))
-    return hashed | {link: git_output(primary, "hash-object", "--stdin", given=str(link.readlink())).strip() for link in links}
+    texts = {link: os.readlink(link) for link in links}  # noqa: PTH115 a Path drops a leading ./ and a trailing slash
+    return hashed | {link: git_output(primary, "hash-object", "--stdin", given=text).strip() for link, text in texts.items()}
 
 
 def is_inside(path: Path, folders: set[Path]) -> bool:
