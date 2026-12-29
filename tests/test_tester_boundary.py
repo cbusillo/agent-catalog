@@ -16,6 +16,7 @@ from collections.abc import Callable, Generator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Final
 
 import pytest
 from openai_codex.errors import CodexError
@@ -52,6 +53,7 @@ from tester.harness import (
 from tester.sessions import launcher_socket_folder, made_socket_folder
 from unique_names import is_one_tests_own, unique_name
 
+READS_ONE_REQUEST: Final = "read -r request\n"
 needs_seatbelt = pytest.mark.skipif(shutil.which("sandbox-exec") is None, reason="the Seatbelt boundary exists on macOS only")
 BOT = "tester-app[bot]"
 TOKEN = "ghs_" + "t" * 36
@@ -929,7 +931,9 @@ def test_codex_trust_client_starts_its_app_server_inside_the_boundary(tmp_path: 
     guard, place = guarded_place(tmp_path)
     key, seen = guard.protected[1].path, place.session / "seen"
     codex = tmp_path / "codex"
-    codex.write_text(f"#!/bin/sh\nhead -c 1 '{key}' > /dev/null 2>&1 && echo read > '{seen}' || echo refused > '{seen}'\n")
+    codex.write_text(
+        f"#!/bin/sh\nhead -c 1 '{key}' > /dev/null 2>&1 && echo read > '{seen}' || echo refused > '{seen}'\n{READS_ONE_REQUEST}"
+    )
     codex.chmod(0o700)
 
     def stand_in_codex(_name: str) -> str:
@@ -948,7 +952,7 @@ def test_codex_trust_client_gets_no_github_token_from_the_caller(tmp_path: Path,
     guard, place = guarded_place(tmp_path)
     seen = place.session / "environment"
     codex = tmp_path / "codex"
-    codex.write_text(f"#!/bin/sh\n/usr/bin/env > '{seen}'\n")
+    codex.write_text(f"#!/bin/sh\n/usr/bin/env > '{seen}'\n{READS_ONE_REQUEST}")
     codex.chmod(0o700)
 
     def stand_in_codex(_name: str) -> str:
