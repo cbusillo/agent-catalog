@@ -922,6 +922,37 @@ def test_a_second_retire_finishes_a_removal_git_left_halfway_and_deletes_the_tas
     assert recorded(seat)[-1]["decision"] == "retired"
 
 
+@pytest.mark.parametrize("name", ["build", "dist"])
+def test_a_leftovers_only_copy_of_work_is_not_deleted_because_its_folder_became_ignored_since(seat: Seat, name: str) -> None:
+    tree = leftover(seat)
+    (tree / ".gitignore").unlink(missing_ok=True)
+    (tree / name).mkdir()
+    (tree / name / "notes.txt").write_text("Only here.\n")
+    commit_file(seat, seat.clone, ".gitignore", f"{(seat.clone / '.gitignore').read_text()}{name}/\n")
+    git(seat, seat.clone, "push", "-q", "origin", "main")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert f"{name}/notes.txt (not on a remote)" in done.stderr
+    assert (tree / name / "notes.txt").read_text() == "Only here.\n"
+    assert (tree / ".venv").is_dir()
+
+
+def test_a_leftovers_ignored_build_folder_is_kept_since_a_lost_ignore_file_may_have_made_an_exception(seat: Seat) -> None:
+    tree = leftover(seat)
+    (tree / ".gitignore").write_text("build/\n.venv/\n")
+    (tree / "src" / "build").mkdir(parents=True)
+    (tree / "src" / "build" / "notes.txt").write_text("Only here.\n")
+    commit_file(seat, seat.clone, ".gitignore", "build/\n.venv/\n")
+    git(seat, seat.clone, "push", "-q", "origin", "main")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert (tree / "src" / "build" / "notes.txt").read_text() == "Only here.\n"
+
+
 def test_a_leftovers_link_goes_when_a_remote_has_it(seat: Seat) -> None:
     (seat.clone / "latest").symlink_to("notes.txt")
     git(seat, seat.clone, "add", "latest")

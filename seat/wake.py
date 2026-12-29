@@ -56,18 +56,19 @@ def last_used(request: Request, thread: dict[str, Any]) -> int:
     return created
 
 
-def idle_thread(request: Request, pending: str | None) -> dict[str, Any] | None:
+def loaded_conversations(request: Request) -> list[dict[str, Any]]:
     loaded = request("thread/loaded/list", {})
-    users: list[dict[str, Any]] = []
-    for thread_id in loaded["data"]:
-        thread = request("thread/read", {"threadId": thread_id})["thread"]
-        if not thread["ephemeral"] and not thread["parentThreadId"] and thread["threadSource"] == "user":
-            users.append(thread)
-    if pending:
-        users = [user for user in users if user["id"] == pending]
+    threads = [request("thread/read", {"threadId": thread_id})["thread"] for thread_id in loaded["data"]]
+    users = [
+        thread for thread in threads if not thread["ephemeral"] and not thread["parentThreadId"] and thread["threadSource"] == "user"
+    ]
     if not users or loaded.get("nextCursor"):
         problem = "Codex does not identify one visible conversation. Reopen this seat with --resume"
         raise UnavailableError(problem)
+    return users
+
+
+def idle_thread(request: Request, users: list[dict[str, Any]]) -> dict[str, Any] | None:
     thread = users[0] if len(users) == 1 else max(users, key=lambda user: last_used(request, user))
     if thread["status"]["type"] not in {"idle", "systemError"}:
         return None
@@ -79,6 +80,13 @@ def idle_thread(request: Request, pending: str | None) -> dict[str, Any] | None:
 
 def last_turns(request: Request, thread: str) -> list[dict[str, Any]]:
     return request("thread/turns/list", {"threadId": thread, "limit": 5})["data"]
+
+
+def turns_left_by(request: Request, unloaded_thread: str) -> list[dict[str, Any]]:
+    try:
+        return last_turns(request, unloaded_thread)
+    except UnavailableError:
+        return []
 
 
 def out_of_room(turn: dict[str, Any]) -> bool:
@@ -125,7 +133,14 @@ class Watcher:
         if not self.pending and not changed and time.monotonic() < self.due:
             self.seen = needs
             return
-        thread = idle_thread(request, self.pending.thread if self.pending else None)
+        users = loaded_conversations(request)
+        if self.pending:
+            woken = self.pending.thread
+            users = [user for user in users if user["id"] == woken]
+            if not users:
+                self.finish(turns_left_by(request, woken))
+                return
+        thread = idle_thread(request, users)
         if not thread or session.poll() is not None:
             return
         info = {"threadId": thread["id"]}

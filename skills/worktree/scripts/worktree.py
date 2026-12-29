@@ -28,6 +28,7 @@ OPERATIONS = {
     "sequencer": "a cherry-pick or revert sequence",
 }
 REBUILDABLE = frozenset({".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "build", "dist"})
+ALSO_NAMES_OF_WORK = frozenset({"build", "dist"})
 ENVIRONMENT_FILES = (":(glob)**/.env", ":(glob)**/.env.*")
 SAVED_REFS = ("refs/heads/", "refs/tags/")
 PROJECT_IGNORE_FILES = ":(glob)**/.gitignore"
@@ -327,6 +328,11 @@ def rebuildable_folders(target: Path, entries: list[tuple[str, str]]) -> set[str
     return ignored_by_the_project(target, [path for code, path in entries if is_named_like_a_rebuildable_folder(code, path)])
 
 
+def surely_rebuildable_folders(target: Path) -> set[str]:
+    folders = rebuildable_folders(target, status_entries(target))
+    return {path for path in folders if Path(path).name not in ALSO_NAMES_OF_WORK}
+
+
 def uncommitted(target: Path) -> list[Leftover]:
     entries = status_entries(target)
     rebuildable = rebuildable_folders(target, entries)
@@ -581,9 +587,9 @@ def is_inside(path: Path, folders: set[Path]) -> bool:
     return not folders.isdisjoint(path.parents)
 
 
-def found_nowhere_else(primary: Path, target: Path, seen: Seen, rules_from: str, saved: set[str]) -> list[Leftover]:
-    with read_as_a_checkout_of(primary, target, rules_from):
-        rebuildable = rebuildable_folders(target, status_entries(target))
+def found_nowhere_else(primary: Path, target: Path, seen: Seen, checked: str | None, saved: set[str]) -> list[Leftover]:
+    with read_as_a_checkout_of(primary, target, checked or default_tip(primary)):
+        rebuildable = rebuildable_folders(target, status_entries(target)) if checked else surely_rebuildable_folders(target)
         held = repositories_inside(target, rebuildable) + environment_files(target)
         removable = {target / ".git", *(target / link for link in rebuildable_links(target))}
     folders = {target / folder for folder in rebuildable}
@@ -605,11 +611,11 @@ def remove_only(target: Path, seen: Seen) -> None:
         target.rmdir()
 
 
-def remove_leftover(primary: Path, target: Path, rules_from: str, remotes: Remotes) -> list[Leftover]:
+def remove_leftover(primary: Path, target: Path, checked: str | None, remotes: Remotes) -> list[Leftover]:
     saved = contents_on_remotes(primary, remotes)
     for _ in range(REMOVAL_PASSES):
         seen = files_in(target)
-        if unsaved := found_nowhere_else(primary, target, seen, rules_from, saved):
+        if unsaved := found_nowhere_else(primary, target, seen, checked, saved):
             return unsaved
         remove_only(target, seen)
         if not target.exists():
@@ -653,7 +659,7 @@ def finish_retiring(target: Path) -> Outcome:
     primary = primary_checkout(Path.cwd())
     require_a_leftover_of_this_repository(target, primary)
     remotes = remote_tips(primary)
-    if unsaved := remove_leftover(primary, target, default_tip(primary), remotes):
+    if unsaved := remove_leftover(primary, target, None, remotes):
         return leftover_refused(target, None, None, unsaved, remotes)
     branch, tip, kept = delete_task_branch(primary, target, remotes)
     sys.stdout.write(f"Finished retiring {target}, which an earlier removal left behind{kept}.\n")
