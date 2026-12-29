@@ -51,6 +51,7 @@ REPO: Final = "--repo"
 HELP_FLAG: Final = "--help"
 DISABLE_AUTO: Final = "--disable-auto"
 MERGE: Final = ("pr", "merge")
+RUN_WATCH: Final = ("run", "watch")
 GH_SHORT_FLAGS: Final = {"-R": REPO, "-h": HELP_FLAG, "-t": "--subject", "-b": "--body", "-F": "--body-file", "-A": "--author-email"}
 GH_VALUED_FLAGS: Final = frozenset({REPO, PIN, "--subject", "--body", "--body-file", "--author-email"})
 ON_WORDS: Final = frozenset({"1", "t", "T", "true", "TRUE", "True"})
@@ -73,6 +74,7 @@ class Effect:
     hand_built_wait: bool = False
     unpinned_merge: str = ""
     rereads_pull_request: bool = False
+    watches_a_run: bool = False
 
 
 def nodes(root: Node) -> Iterator[Node]:
@@ -193,6 +195,8 @@ def gh_effect(arguments: list[str], replaced: frozenset[str]) -> Effect:
         return Effect()
     if is_a_merge(command):
         return Effect(unpinned_merge=pin_problem(command, replaced))
+    if command.words[:2] == RUN_WATCH:
+        return Effect(watches_a_run=True)
     group, action = [*command.words, "", ""][:2]
     if group == "pr" and action in PULL_REQUEST_READS:
         return Effect(reads_pull_request=True, watches_checks=action == "checks" and is_on(command, "--watch"))
@@ -311,13 +315,18 @@ def effect_of(source: str, replaced: frozenset[str]) -> Effect:
     )
     waits = any(effect.waits for _, effect in effects) or bool(wait_loops)
     watches = any(effect.watches_checks for _, effect in effects)
+    watches_a_run = any(effect.watches_a_run for _, effect in effects)
     unpinned = next((effect.unpinned_merge for _, effect in effects if effect.unpinned_merge), "")
-    return Effect(bool(reads), watches, waits, hand_built, unpinned, rereads_pull_request=rereads)
+    return Effect(bool(reads), watches, waits, hand_built, unpinned, rereads_pull_request=rereads, watches_a_run=watches_a_run)
 
 
 def watch_command() -> str:
     watch = Path(__file__).resolve().with_name("watch.py")
     return f"python3 {shlex.quote(str(watch))} [<number> | <url> | <branch>] [-R OWNER/REPO] [--timeout 30m]"
+
+
+def merged_command() -> str:
+    return f"python3 {shlex.quote(str(Path(__file__).resolve().with_name('watch.py')))} URL --merged"
 
 
 def ready_command() -> str:
@@ -330,13 +339,27 @@ def merge_refusal(problem: str) -> str:
         f"Refused: {problem}. "
         f"Run Ready on the head you will merge, right before merging: {ready_command()}. "
         f"Then merge only the SHA it handed off, written out in the command itself: gh pr merge URL --merge {PIN} SHA, "
-        "or --squash or --rebase where the repository merges that way. GitHub refuses it if the head has moved."
+        "or --squash or --rebase where the repository merges that way. GitHub refuses it if the head has moved. "
+        f"Once it is merged, follow the base branch's own run to its end: {merged_command()}."
+    )
+
+
+def run_watch_refusal() -> str:
+    return (
+        "Refused: gh run watch ends well when the run failed, unless --exit-status is given and nothing after it hides that. "
+        f"After a merge, follow the base branch's own run with the catalog's checks watch: {merged_command()}, "
+        "or with a commit's SHA in place of URL. It says passed, failed with the line that shows why, or UNKNOWN. "
+        f"For a pull request's checks: {watch_command()}. "
+        "To read a run once, use gh run view. For a run neither follows, such as one started by hand, "
+        "loop on gh run view until its status is completed, and print its conclusion."
     )
 
 
 def refusal(found: Effect) -> str | None:
     if found.unpinned_merge:
         return merge_refusal(found.unpinned_merge)
+    if found.watches_a_run:
+        return run_watch_refusal()
     fix = (
         f"Wait with the catalog's checks watch instead, run once and left to end by itself: {watch_command()}. "
         "It waits for the pull request's newest head after a push and reports passed, failed or UNKNOWN for it. "

@@ -3,9 +3,11 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +21,8 @@ DURATION: Final = re.compile(r"0*(\d{1,6})([smh]?)")
 UNITS: Final = {"": 1, "s": 1, "m": 60, "h": 3600}
 TIMESTAMP: Final = re.compile(r"^﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ")
 COLOR: Final = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
+ERROR_LINE: Final = "##[error]"
+NEVER_BLOCKING: Final = re.compile(r"advisory: .*, never blocking:")
 ANY_APP: Final = -1
 RECORD: Final = "CHECKS_WATCH_RECORD"
 TRANSIENT: Final = re.compile(
@@ -29,6 +33,9 @@ SECONDARY_LIMIT: Final = re.compile(r"secondary rate limit", re.IGNORECASE)
 LONGEST_BACKOFF: Final = 60.0
 SECONDARY_LIMIT_WAIT: Final = 60.0
 FAILED_LOGS_SECONDS: Final = 20.0
+RUN_STARTS_WITHIN: Final = 300
+COMMIT: Final = re.compile(r"[0-9a-fA-F]{7,40}")
+ON_THE_BRANCH: Final = frozenset({"identical", "behind"})
 
 
 def say(message: str) -> None:
@@ -110,12 +117,32 @@ class Pull:
     url: str
 
 
+@dataclass(frozen=True)
+class Merged:
+    host: str
+    repo: str
+    commit: str
+    branch: str
+
+
+type Place = Pull | Merged
+
+
+@dataclass(frozen=True)
+class Landing:
+    snap: Snapshot
+    has_a_push_run: bool
+    cancelled: tuple[str, ...]
+    tip: str = field(compare=False)
+
+
 @dataclass
 class Watch:
     options: argparse.Namespace
     deadline: float
     head: str = ""
     pull: Pull | None = None
+    merged: Merged | None = None
     said: str = ""
     told_required: str = ""
     apps: dict[str, int | None] = field(default_factory=dict[str, int | None])
@@ -124,6 +151,9 @@ class Watch:
     last: Snapshot | None = None
     backoff: float = 0.0
     limited: float = 0.0
+
+    def and_branch(self) -> str:
+        return f", {self.merged.branch}" if self.merged else ""
 
     def seconds_left(self) -> float:
         return self.deadline - time.monotonic()
@@ -197,7 +227,8 @@ class Watch:
         return self.limited
 
     def reset_of(self, bucket: str) -> float | None:
-        host = ["--hostname", self.pull.host] if self.pull else []
+        place = self.pull or self.merged
+        host = ["--hostname", place.host] if place else []
         try:
             limits = self.decoded(dict, "api", *host, "rate_limit")
         except GitHubReadError:
@@ -205,11 +236,11 @@ class Watch:
         limit: dict[str, Any] = limits.get("resources", {}).get(bucket, {})
         return float(limit["reset"]) if limit.get("remaining") == 0 else None
 
-    def api(self, path: str, pull: Pull) -> dict[str, Any]:
-        return self.read_json(dict, "api", "--hostname", pull.host, path)
+    def api(self, path: str, place: Place) -> dict[str, Any]:
+        return self.read_json(dict, "api", "--hostname", place.host, path)
 
-    def pages(self, path: str, pull: Pull) -> list[Any]:
-        return self.read_json(list, "api", "--hostname", pull.host, "--paginate", "--slurp", path)
+    def pages(self, path: str, place: Place) -> list[Any]:
+        return self.read_json(list, "api", "--hostname", place.host, "--paginate", "--slurp", path)
 
     def say_once(self, message: str) -> None:
         if message != self.said:
@@ -239,7 +270,7 @@ def is_rate_limited(failure: str) -> bool:
 
 
 def bucket_of(arguments: tuple[str, ...]) -> str:
-    return "graphql" if arguments[:2] == ("pr", "view") or arguments[-1] == "graphql" else "core"
+    return "graphql" if arguments[:2] in {("pr", "view"), ("repo", "view")} or arguments[-1] == "graphql" else "core"
 
 
 def read_named(arguments: tuple[str, ...]) -> str:
@@ -274,11 +305,21 @@ def with_durations(options: argparse.Namespace) -> argparse.Namespace:
 
 
 def parsed_options() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="watch.py", description="Wait for a pull request's checks on its current head.")
+    parser = argparse.ArgumentParser(
+        prog="watch.py", description="Wait for a pull request's checks on its current head, or for its merge's own runs."
+    )
     add_pull_request_arguments(parser, "pr checks")
     parser.add_argument("--required", action="store_true", help="only the checks the base branch requires")
     parser.add_argument("--watch", action="store_true", help="accepted as gh pr checks takes it; the watch always waits")
+    parser.add_argument(
+        "--merged",
+        action="store_true",
+        help="after the merge: the runs of the commit the pull request's merge made on its base branch, "
+        "or of a commit given by its SHA on the default branch",
+    )
     options = parser.parse_args()
+    if options.merged and options.required:
+        parser.error("--required is about a pull request; --merged counts every run the merge started")
     try:
         return with_durations(options)
     except UnknownError as error:
@@ -366,8 +407,8 @@ def settled_head(watch: Watch, pull: Pull) -> Shown | None:
     return shown
 
 
-def check_runs(watch: Watch, pull: Pull, head: str) -> list[Check]:
-    pages = watch.pages(f"repos/{pull.repo}/commits/{head}/check-runs?per_page=100", pull)
+def check_runs(watch: Watch, place: Place, head: str) -> list[Check]:
+    pages = watch.pages(f"repos/{place.repo}/commits/{head}/check-runs?per_page=100", place)
     return [
         Check(
             run["name"],
@@ -384,23 +425,23 @@ def check_runs(watch: Watch, pull: Pull, head: str) -> list[Check]:
     ]
 
 
-def app_of_bot(watch: Watch, pull: Pull, creator: dict[str, Any]) -> int | None:
+def app_of_bot(watch: Watch, place: Place, creator: dict[str, Any]) -> int | None:
     login = str(creator.get("login") or "")
     if creator.get("type") != "Bot" or not login.endswith("[bot]"):
         return None
     if login not in watch.apps:
-        watch.apps[login] = watch.api(f"apps/{quote(login.removesuffix('[bot]'), safe='')}", pull)["id"]
+        watch.apps[login] = watch.api(f"apps/{quote(login.removesuffix('[bot]'), safe='')}", place)["id"]
     return watch.apps[login]
 
 
-def status_app(watch: Watch, pull: Pull, status: dict[str, Any], required: Required) -> int | None:
+def status_app(watch: Watch, place: Place, status: dict[str, Any], required: Required) -> int | None:
     if not any(status["context"] == name and app is not None for name, app in required.checks):
         return None
-    return app_of_bot(watch, pull, status.get("creator") or {})
+    return app_of_bot(watch, place, status.get("creator") or {})
 
 
-def statuses(watch: Watch, pull: Pull, head: str, required: Required) -> tuple[list[Check], bool]:
-    pages = watch.pages(f"repos/{pull.repo}/commits/{head}/status?per_page=100", pull)
+def statuses(watch: Watch, place: Place, head: str, required: Required) -> tuple[list[Check], bool]:
+    pages = watch.pages(f"repos/{place.repo}/commits/{head}/status?per_page=100", place)
     contexts = [status for page in pages for status in page["statuses"]]
     pending = bool(pages) and pages[0]["total_count"] > 0 and pages[0]["state"] == "pending"
     return [
@@ -408,7 +449,7 @@ def statuses(watch: Watch, pull: Pull, head: str, required: Required) -> tuple[l
             status["context"],
             status["state"] != "pending",
             status["state"],
-            status_app(watch, pull, status, required),
+            status_app(watch, place, status, required),
             status.get("target_url") or "",
             producer=f"status:{status['context']}",
         )
@@ -416,8 +457,8 @@ def statuses(watch: Watch, pull: Pull, head: str, required: Required) -> tuple[l
     ], pending
 
 
-def workflow_runs(watch: Watch, pull: Pull, head: str) -> list[dict[str, Any]]:
-    pages = watch.pages(f"repos/{pull.repo}/actions/runs?head_sha={head}&per_page=100", pull)
+def workflow_runs(watch: Watch, place: Place, head: str) -> list[dict[str, Any]]:
+    pages = watch.pages(f"repos/{place.repo}/actions/runs?head_sha={head}&per_page=100", place)
     return [run for page in pages for run in page["workflow_runs"]]
 
 
@@ -493,12 +534,28 @@ def waiting_for(watch: Watch, snap: Snapshot) -> str | None:
     return None
 
 
-def failed_step_log(watch: Watch, pull: Pull, job: int, logs_until: float) -> list[str]:
+def up_to_the_error(lines: list[str]) -> list[str]:
+    # gh gives the whole job's log, cleanup included, when GitHub does not name its steps.
+    errors = [index for index, line in enumerate(lines) if line.startswith(ERROR_LINE)]
+    return lines[: errors[-1] + 1] if errors else lines
+
+
+def without_advice(lines: list[str]) -> list[str]:
+    kept: list[str] = []
+    in_advice = False
+    for line in lines:
+        in_advice = NEVER_BLOCKING.fullmatch(line) is not None or (in_advice and not line.startswith("##["))
+        if not in_advice:
+            kept.append(line)
+    return kept
+
+
+def failed_step_log(watch: Watch, place: Place, job: int, logs_until: float) -> list[str]:
     within = logs_until - time.monotonic()
     if within <= 0:
         return ["Its log was not read: the time for failed jobs' logs had run out."]
     try:
-        log = watch.gh_once("run", "view", "--job", str(job), "--repo", f"{pull.host}/{pull.repo}", "--log-failed", within=within)
+        log = watch.gh_once("run", "view", "--job", str(job), "--repo", f"{place.host}/{place.repo}", "--log-failed", within=within)
     except GitHubReadError as error:
         return [f"Its log could not be read: {error}"]
     lines = [COLOR.sub("", TIMESTAMP.sub("", line.split("\t", 2)[-1])) for line in log.splitlines()]
@@ -511,21 +568,21 @@ def failed_step_log(watch: Watch, pull: Pull, job: int, logs_until: float) -> li
             in_command = False
         elif not in_command:
             shown.append(line)
-    return ["End of its failed step's log:", *shown[-LOG_LINES:]]
+    return ["End of its failed step's log:", *without_advice(up_to_the_error(shown))[-LOG_LINES:]]
 
 
-def result_lines(watch: Watch, pull: Pull, snap: Snapshot) -> tuple[int, list[str]]:
+def result_lines(watch: Watch, place: Place, snap: Snapshot, covers: str) -> tuple[int, list[str]]:
     counted = considered(watch, snap)
     failed = any(check.finished and not check.passed for check in counted)
-    lines = [f"checks-watch: {'failed' if failed else 'passed'} on {snap.head}"]
+    lines = [f"checks-watch: {'failed' if failed else 'passed'} on {snap.head}{watch.and_branch()}"]
     # Every failed job's log shares one budget of at most half the time left, so the result can still be read again.
     logs_until = time.monotonic() + min(FAILED_LOGS_SECONDS, watch.seconds_left() / 2)
     for check in counted:
         lines.append(f"{check.name}: {check.conclusion if check.finished else 'running'} {check.link}".rstrip())
         job = check.job
         if check.finished and not check.passed and job is not None:
-            lines += [f"  {line}" for line in failed_step_log(watch, pull, job, logs_until)]
-    lines.append(coverage(watch, snap))
+            lines += [f"  {line}" for line in failed_step_log(watch, place, job, logs_until)]
+    lines.append(covers)
     return (1 if failed else 0), lines
 
 
@@ -547,10 +604,14 @@ def watched(watch: Watch) -> int:
     pull = pull_request(watch)
     watch.pull = pull
     say(f"Watching pull request #{pull.number} ({pull.url}) for up to {watch.options.timeout}.")
+    return answered(lambda: settled_result(watch, pull))
+
+
+def answered(settled: Callable[[], tuple[int, list[str]] | None]) -> int:
     result = None
     while result is None:
         try:
-            result = settled_result(watch, pull)
+            result = settled()
         except ReadAgainError:
             result = None
     status, lines = result
@@ -587,13 +648,152 @@ def settled_result(watch: Watch, pull: Pull) -> tuple[int, list[str]] | None:
     if is_nothing_required(watch, snap):
         message = f"{snap.shown.base} requires no checks, so --required has none to wait for; run the watch without --required"
         raise UnknownError(message)
-    result = result_lines(watch, pull, snap)
+    result = result_lines(watch, pull, snap, coverage(watch, snap))
     if snapshot(watch, pull) != snap:
         return None
+    require_time_left(watch, snap)
+    return result
+
+
+def require_time_left(watch: Watch, snap: Snapshot) -> None:
     if watch.seconds_left() <= 0:
         message = f"the result for {snap.head} came after --timeout {watch.options.timeout} ran out"
         raise UnknownError(message)
-    return result
+
+
+def merged_command(selector: str, *repo: str) -> str:
+    return shlex.join(["python3", str(Path(__file__).resolve()), selector, *repo, "--merged"])
+
+
+def place_of(url: str) -> tuple[str, str]:
+    parts = urlsplit(url)
+    return parts.hostname or "github.com", "/".join(parts.path.strip("/").split("/")[:2])
+
+
+def merge_of_a_pull_request(watch: Watch) -> Merged:
+    selector = [watch.options.pull] if watch.options.pull else []
+    repo = ["--repo", watch.options.repo] if watch.options.repo else []
+    while True:
+        found = watch.read_until_answered("pr", "view", *selector, *repo, "--json", "url,state,mergeCommit,baseRefName")
+        if found["state"] != "MERGED":
+            message = f"{found['url']} is {found['state'].lower()}, not merged, so it has made no commit to follow"
+            raise UnknownError(message)
+        if found["mergeCommit"]:
+            return Merged(*place_of(found["url"]), found["mergeCommit"]["oid"], found["baseRefName"])
+        watch.pause(f"GitHub does not say yet which commit the merge of {found['url']} made")
+
+
+def commit_on_the_default_branch(watch: Watch) -> Merged:
+    repo = [watch.options.repo] if watch.options.repo else []
+    found = watch.read_until_answered("repo", "view", *repo, "--json", "url,defaultBranchRef")
+    host, name = place_of(found["url"])
+    commit = watch.read_until_answered("api", "--hostname", host, f"repos/{name}/commits/{watch.options.pull}")
+    return Merged(host, name, commit["sha"], found["defaultBranchRef"]["name"])
+
+
+def tip_of_the_branch_holding(watch: Watch, merged: Merged) -> str:
+    path = f"repos/{merged.repo}/compare/{quote(merged.branch, safe='')}...{merged.commit}?per_page=1"
+    found = watch.api(path, merged)
+    if found["status"] not in ON_THE_BRANCH:
+        message = f"this commit is not on {merged.branch}, which is at {found['base_commit']['sha']}"
+        raise UnknownError(message)
+    return found["base_commit"]["sha"]
+
+
+def is_the_branchs_own(run: dict[str, Any], branch: str) -> bool:
+    return run["head_branch"] == branch and not run["event"].startswith("pull_request")
+
+
+def failed_or_cancelled(run: dict[str, Any]) -> bool:
+    return run["status"] == "completed" and run["conclusion"] not in PASSING
+
+
+def run_as_check(run: dict[str, Any]) -> Check:
+    return Check(
+        f"workflow run {run['name']}", finished=True, conclusion=run["conclusion"], link=run["html_url"], producer=f"run:{run['id']}"
+    )
+
+
+def checks_of(own: list[dict[str, Any]], shown: list[Check]) -> list[Check]:
+    cancelled = {run["check_suite_id"] for run in own if run["conclusion"] == "cancelled"}
+    suites = {run["check_suite_id"] for run in own}
+    counted = [
+        check
+        for check in shown
+        if (check.job is None or check.suite in suites) and (check.suite not in cancelled or not check.finished or check.passed)
+    ]
+    explained = {check.suite for check in counted if check.finished and not check.passed}
+    unexplained = [run for run in own if failed_or_cancelled(run) and run["check_suite_id"] not in explained]
+    return [*counted, *map(run_as_check, unexplained)]
+
+
+def landing(watch: Watch, merged: Merged) -> Landing:
+    tip = tip_of_the_branch_holding(watch, merged)
+    contexts, pending = statuses(watch, merged, merged.commit, Required())
+    shown = [*check_runs(watch, merged, merged.commit), *contexts]
+    own = [run for run in workflow_runs(watch, merged, merged.commit) if is_the_branchs_own(run, merged.branch)]
+    checks = tuple(sorted(checks_of(own, shown), key=lambda check: (check.name, check.link)))
+    queued = tuple(sorted({run["name"] for run in own if run["status"] != "completed"}))
+    snap = Snapshot(Shown(merged.commit, merged.branch), Required(), checks, pending, queued)
+    cancelled = tuple(sorted({run["name"] for run in own if run["conclusion"] == "cancelled"}))
+    return Landing(snap, any(run["event"] == "push" for run in own), cancelled, tip)
+
+
+def moved_on(merged: Merged, tip: str) -> str:
+    if tip == merged.commit:
+        return ""
+    newer = merged_command(tip, "-R", f"{merged.host}/{merged.repo}")
+    return f" {merged.branch} has moved on to {tip}, which holds this commit. Follow its run too: {newer}"
+
+
+def landing_waits_for(watch: Watch, merged: Merged, found: Landing) -> str | None:
+    if found.has_a_push_run:
+        return waiting_for(watch, found.snap)
+    if watch.options.bound - watch.seconds_left() >= RUN_STARTS_WITHIN:
+        message = (
+            f"no run of {merged.branch}'s own started on this commit in {RUN_STARTS_WITHIN // 60} minutes, which is not a pass. "
+            f"Its push may start no workflow, or a newer one may have overtaken it.{moved_on(merged, found.tip)}"
+        )
+        raise UnknownError(message)
+    return f"No run of {merged.branch}'s own has started on {merged.commit} yet"
+
+
+def only_cancelled(found: Landing) -> bool:
+    failed = [check for check in found.snap.checks if check.finished and not check.passed]
+    return bool(found.cancelled) and all(check.conclusion == "cancelled" for check in failed)
+
+
+def cancelled_before_it_ended(merged: Merged, found: Landing) -> str:
+    said = f"its run was cancelled before it could answer: {', '.join(found.cancelled)}."
+    still = f" No newer commit is on {merged.branch}, so see who cancelled it, and run it again."
+    return said + (moved_on(merged, found.tip) or still)
+
+
+def landed_result(watch: Watch, merged: Merged) -> tuple[int, list[str]] | None:
+    found = landing(watch, merged)
+    watch.last = found.snap
+    if (waiting := landing_waits_for(watch, merged, found)) is not None:
+        watch.pause(waiting)
+        return None
+    if landing(watch, merged) != found:
+        return None
+    if only_cancelled(found):
+        raise UnknownError(cancelled_before_it_ended(merged, found))
+    covers = f"This covers {merged.branch}'s own runs on this commit, as far as GitHub showed them, and no pull request's."
+    exit_code, lines = result_lines(watch, merged, found.snap, covers)
+    if (last := landing(watch, merged)) != found:
+        return None
+    require_time_left(watch, found.snap)
+    *before, covered = lines
+    return exit_code, [*before, covered + moved_on(merged, last.tip)]
+
+
+def watched_after_the_merge(watch: Watch) -> int:
+    by_commit = watch.options.pull and COMMIT.fullmatch(watch.options.pull)
+    merged = commit_on_the_default_branch(watch) if by_commit else merge_of_a_pull_request(watch)
+    watch.merged, watch.head = merged, merged.commit
+    say(f"Watching {merged.branch}'s own runs on {merged.commit} ({merged.repo}) for up to {watch.options.timeout}.")
+    return answered(lambda: landed_result(watch, merged))
 
 
 def main() -> int:
@@ -601,9 +801,9 @@ def main() -> int:
     options = parsed_options()
     watch = Watch(options, time.monotonic() + options.bound)
     try:
-        status = watched(watch)
+        status = watched_after_the_merge(watch) if options.merged else watched(watch)
     except UnknownError as error:
-        say(f"checks-watch: UNKNOWN on {watch.head or 'no head yet'}: {error}")
+        say(f"checks-watch: UNKNOWN on {watch.head or 'no head yet'}{watch.and_branch()}: {error}")
         status = 2
     record_run(watch, status, started_at)
     return status

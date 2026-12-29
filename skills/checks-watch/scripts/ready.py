@@ -220,11 +220,17 @@ def handed_off(watch: Watch, pull: Pull) -> Outcome:
         message = f"the checks on {snap.head}, or what {snap.shown.base} requires, changed after they passed; run ready again"
         raise RefusedError(message)
     if earlier is not None:
+        say_what_follows(pull, snap)
         say(f"ready: handed off {snap.head} at {earlier}, which this account posted earlier; this run posted nothing")
         return Outcome("found", snap.head, pull.url, earlier)
     posted = handoff_posted(pull, snap.head)
+    say_what_follows(pull, snap)
     say(f"ready: handed off {snap.head} at {posted}")
     return Outcome("posted", snap.head, pull.url, posted)
+
+
+def say_what_follows(pull: Pull, snap: Snapshot) -> None:
+    say(f"Once it is merged, follow {snap.shown.base}'s own run to its end: {checks_watch.merged_command(pull.url)}")
 
 
 def handoff_posted(pull: Pull, head: str) -> str:
