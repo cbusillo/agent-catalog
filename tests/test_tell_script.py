@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -9,7 +10,19 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_launch_script import CONTEXT_PANEL, FAILED, REFUSED, Seat, end_every_server, is_alive, needs_tmux
+from test_launch_script import (
+    CLAUDE_ACCOUNT,
+    CODEX_ACCOUNT,
+    CONTEXT_PANEL,
+    FAILED,
+    REFUSED,
+    Seat,
+    end_every_server,
+    entry,
+    is_alive,
+    needs_tmux,
+    tmux_on,
+)
 
 CATALOG = Path(__file__).resolve().parents[1]
 SCRIPTS = CATALOG / "skills" / "launch" / "scripts"
@@ -17,6 +30,17 @@ HEAR = SCRIPTS / "hear.py"
 LOOK = SCRIPTS / "look.py"
 NOT_YET = 3
 CODEX_CONVERSATION = "01a2bf1a-fe66-74c0-84bc-b6aefcd9647c"
+CODEX_LIMIT = {
+    "timestamp": "2026-12-28T12:00:00.000Z",
+    "type": "event_msg",
+    "payload": {
+        "type": "task_complete",
+        "turn_id": "turn-2",
+        "last_agent_message": None,
+        "error": {"message": "No room", "codex_error_info": "usage_limit_exceeded"},
+    },
+}
+CLAUDE_LIMIT = {"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "quotaLimits": {"status": "rejected"}}
 WITHIN_SECONDS = 10
 AT_ONCE_SECONDS = 3
 THE_START_AND_ONE_MESSAGE = 2
@@ -82,7 +106,9 @@ class Desk(Seat):
         return super().env(BUILDER_DESK=str(self.folder), **extra)
 
     def start(self, harness: str, name: str = "demo", **extra: str) -> None:
-        started = self.launch("start", name, "--brief", "brief.md", "--harness", harness, "--because", "a test", **extra)
+        started = self.launch(
+            "start", name, "--brief", "brief.md", "--harness", harness, "--because", "a test", "--issue", "73", **extra
+        )
         assert started.returncode == 0, started.stdout
         self.runs_of_the_builder(1)
 
@@ -112,6 +138,25 @@ class Desk(Seat):
         deadline = time.monotonic() + WITHIN_SECONDS
         while "running" in self.launch("status", name).stdout.splitlines()[0] and time.monotonic() < deadline:
             time.sleep(0.05)
+
+    def lose_server(self) -> None:
+        record = self.record()
+        tmux_on(Path(record["socket"]), "kill-server").check_returncode()
+        deadline = time.monotonic() + WITHIN_SECONDS
+        while is_alive(record["server_pid"]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    def change_pick(self, harness: str) -> Path:
+        original = CLAUDE_ACCOUNT if harness == "claude" else CODEX_ACCOUNT
+        chosen = original | {"id": f"{original['provider']}-second", "configurationID": "next", "label": "second"}
+        self.use_next(chosen, picks=(chosen["id"],))
+        profile = Path(self.profile("second"))
+        self.seat_file(entry(chosen, str(profile)))
+        if harness == "claude":
+            (profile / "projects").symlink_to(self.profiles / "claude-work" / "projects")
+        else:
+            (profile / "auth.json").touch()
+        return profile
 
     def asks(self, question: str) -> None:
         (self.folder / "answer").write_text(question)
@@ -499,13 +544,14 @@ def test_an_unanswered_question_survives_a_builder_that_cannot_be_continued(desk
     desk.start(harness)
     desk.asks("QUESTION: which colour?")
     desk.ended()
-    socket = desk.record()["socket"]
-    subprocess.run(["tmux", "-S", socket, "kill-server"], check=True)  # noqa: S603, S607 the server this test's builder ran in
+    desk.lose_server()
+    desk.use_next(picks=())
 
-    told = desk.tell("BLUE.")
+    told = desk.tell("BLUE.", "--use-next")
 
     assert told.returncode == REFUSED, told.stdout
-    assert "its tmux server is gone" in told.stdout
+    assert "Use next names no" in told.stdout
+    assert not list((desk.files() / "told").iterdir())
     assert (desk.files() / "question.md").read_text().startswith("QUESTION: which colour?")
     assert len(desk.runs_of_the_builder(1)) == 1
 
@@ -523,3 +569,275 @@ def test_a_message_the_builder_took_is_not_given_again_by_itself_when_no_transcr
     assert told.returncode != 0
     assert status.startswith("demo: ended")
     assert len(desk.runs_of_the_builder(1)) == 1
+
+
+@needs_tmux
+@both
+def test_a_lost_server_can_continue_the_same_builder_and_deliver_an_answer_only_once(desk: Desk, harness: str) -> None:
+    desk.start(harness)
+    desk.asks("QUESTION: which colour?")
+    desk.ended()
+    before = desk.record()
+    desk.lose_server()
+    (desk.folder / "answer").write_text("Done.")
+
+    assert desk.tell("Blue, please.").returncode == 0
+    desk.ended()
+    assert desk.tell("Blue, please.").returncode == 0
+
+    first, second = desk.runs_of_the_builder(2)
+    after = desk.record()
+    assert after["issue"] == "#73"
+    assert after["server_pid"] != before["server_pid"]
+    assert after["pid"] == str(second["pid"])
+    assert all(after[key] == before[key] for key in ("conversation", "cwd", "files", "continues", "issue", "seat"))
+    assert first["seen"] == second["seen"]
+    assert second["cwd"] == first["cwd"]
+    assert desk.transcript().count("Blue, please.") == 1
+    assert desk.launch("close", "demo").returncode == 0
+
+
+@needs_tmux
+def test_a_pid_reused_after_a_reboot_does_not_prevent_recovery(desk: Desk) -> None:
+    desk.start("codex")
+    desk.ended()
+    desk.lose_server()
+    reused = desk.record() | {"pid": str(os.getpid())}
+    (desk.root / "demo.json").write_text(json.dumps(reused))
+    assert desk.tell("Continue.").returncode == FAILED
+
+    (desk.root / "demo.json").write_text(json.dumps(reused | {"boot": "00000000-0000-0000-0000-000000000001"}))
+
+    assert desk.tell("Continue.").returncode == 0
+    assert desk.record()["boot"] == reused["boot"]
+    assert desk.record()["pid"] == str(desk.runs_of_the_builder(2)[1]["pid"])
+
+
+@needs_tmux
+def test_a_lost_answer_to_a_restart_cannot_launch_a_second_copy(desk: Desk) -> None:
+    desk.start("codex")
+    desk.ended()
+    desk.lose_server()
+    (desk.folder / "may-end").unlink()
+    desk.stand_in("tmux", f'#!/bin/sh\n{shutil.which("tmux")} "$@" >/dev/null\n')
+
+    assert desk.tell("Continue.").returncode == FAILED
+    assert desk.tell("Continue.").returncode == FAILED
+    assert desk.launch("close", "demo").returncode == FAILED
+    assert len(desk.runs_of_the_builder(2)) == THE_START_AND_ONE_MESSAGE
+
+
+@needs_tmux
+@both
+def test_an_account_change_cannot_interrupt_a_running_builder_or_leave_it_a_message(desk: Desk, harness: str) -> None:
+    desk.start(harness)
+
+    told = desk.tell("Continue.", "--use-next")
+
+    assert told.returncode == REFUSED
+    assert not (desk.files() / "told").exists()
+    assert len(desk.runs_of_the_builder(1)) == 1
+
+
+@needs_tmux
+@both
+def test_an_explicit_account_change_after_server_loss_also_applies_to_the_next_resume(desk: Desk, harness: str) -> None:
+    desk.start(harness)
+    desk.ended()
+    desk.lose_server()
+    profile = desk.change_pick(harness)
+
+    told = desk.tell("Continue.", "--use-next")
+    assert told.returncode == 0, told.stdout
+    desk.ended()
+    assert desk.tell("One more.").returncode == 0
+
+    first, second, third = desk.runs_of_the_builder(3)
+    assert first["cwd"] == second["cwd"] == third["cwd"]
+    assert second["words"] == third["words"]
+    assert second["seen"] == third["seen"]
+    assert [receipt["accountID"] for receipt in desk.receipts()] == [
+        "anthropic-0001" if harness == "claude" else "openai-0001",
+        "anthropic-second" if harness == "claude" else "openai-second",
+    ]
+    if harness == "claude":
+        assert second["seen"]["CLAUDE_CONFIG_DIR"] == str(profile)
+        assert "--allow-account-switch" in second["words"]
+    else:
+        assert second["seen"]["CODEX_HOME"] == first["seen"]["CODEX_HOME"]
+        assert (desk.files() / "auth.json").readlink() == profile / "auth.json"
+    assert str(profile) not in (desk.root / "demo.json").read_text()
+
+
+@needs_tmux
+@pytest.mark.parametrize(
+    ("harness", "failure"),
+    [
+        ("claude", CLAUDE_LIMIT),
+        ("codex", CODEX_LIMIT),
+    ],
+)
+def test_only_a_terminal_limit_report_selects_use_next_and_is_shown_everywhere(
+    desk: Desk, harness: str, failure: dict[str, Any]
+) -> None:
+    desk.start(harness)
+    desk.ended()
+    folder = desk.files() / "sessions" if harness == "codex" else desk.profiles / "claude-work" / "projects"
+    [transcript] = folder.rglob("*.jsonl")
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "assistant", "text": "usage_limit_exceeded quotaLimits rate_limit"}) + "\n")
+        stream.write(json.dumps({"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit"}) + "\n")
+    assert desk.launch("status", "demo").stdout.startswith("demo: ended")
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(failure) + "\n")
+    desk.change_pick(harness)
+    assert desk.launch("status", "demo").stdout.startswith("demo: limited")
+    assert "its login ran out" in desk.launch("wait").stdout
+    looked = subprocess.run([sys.executable, str(LOOK)], cwd=desk.folder, env=desk.env(), capture_output=True, text=True, check=True)  # noqa: S603 the catalog's own script
+    assert "limited  demo" in looked.stdout
+    assert desk.tell("Continue.").returncode == 0
+    desk.ended()
+    assert desk.receipts()[-1]["accountID"].endswith("-second")
+    with transcript.open("a") as stream:
+        stream.write(
+            json.dumps({"type": "assistant"} if harness == "claude" else {"type": "event_msg", "payload": {"type": "task_complete"}})
+            + "\n"
+        )
+    assert desk.launch("status", "demo").stdout.startswith("demo: ended")
+
+
+@needs_tmux
+@pytest.mark.parametrize("limited", [True, False])
+def test_an_earlier_delivery_of_the_same_words_cannot_mask_a_requested_account_change(desk: Desk, *, limited: bool) -> None:
+    desk.start("codex")
+    assert desk.tell("Continue.").returncode == 0
+    desk.ended()
+    if limited:
+        [transcript] = (desk.files() / "sessions").rglob("*.jsonl")
+        with transcript.open("a") as stream:
+            stream.write(json.dumps(CODEX_LIMIT) + "\n")
+    profile = desk.change_pick("codex")
+
+    told = desk.tell("Continue.", *([] if limited else ["--use-next"]))
+
+    assert told.returncode == 0, told.stdout
+    assert desk.transcript().count("Continue.") == THE_START_AND_ONE_MESSAGE
+    assert (desk.files() / "auth.json").readlink() == profile / "auth.json"
+
+
+@needs_tmux
+def test_after_a_reset_a_limit_does_not_lock_a_builder_out_of_its_own_conversation(desk: Desk) -> None:
+    desk.start("claude")
+    desk.ended()
+    [transcript] = (desk.profiles / "claude-work" / "projects").rglob("*.jsonl")
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(CLAUDE_LIMIT) + "\n")
+    (desk.change_pick("claude") / "projects").unlink()
+
+    refused = desk.tell("Continue.")
+
+    assert refused.returncode == REFUSED
+    assert "--same-account" in refused.stdout
+    assert desk.tell("Continue.", "--same-account").returncode == 0
+    first, again = desk.runs_of_the_builder(2)
+    assert first["seen"] == again["seen"]
+
+
+@needs_tmux
+def test_a_missing_worktree_cannot_send_a_builder_home_or_change_its_login(desk: Desk) -> None:
+    desk.start("codex")
+    desk.ended()
+    desk.change_pick("codex")
+    link = desk.files() / "auth.json"
+    before = link.readlink()
+    record = desk.record() | {"cwd": str(desk.folder / "missing")}
+    (desk.root / "demo.json").write_text(json.dumps(record))
+
+    refused = desk.tell("Try again.", "--use-next")
+
+    assert refused.returncode == REFUSED
+    assert "working folder" in refused.stdout
+    assert link.readlink() == before
+    assert not (desk.files() / "told").exists()
+    assert desk.record() == record
+
+
+@needs_tmux
+def test_missing_tmux_does_not_leave_an_unconfirmed_start_or_a_pending_message(desk: Desk) -> None:
+    desk.start("codex")
+    desk.ended()
+    desk.lose_server()
+    record = desk.record()
+
+    refused = desk.launch("tell", "demo", "brief.md", PATH=str(desk.tools))
+
+    assert refused.returncode == REFUSED
+    assert "tmux" in refused.stdout
+    assert desk.record() == record
+    assert not (desk.files() / "told").exists()
+
+
+@needs_tmux
+def test_a_clear_respawn_refusal_keeps_the_old_login_and_leaves_the_message_for_retry(desk: Desk) -> None:
+    desk.start("codex")
+    desk.ended()
+    desk.change_pick("codex")
+    link = desk.files() / "auth.json"
+    before = link.readlink()
+    record = desk.record()
+    desk.stand_in(
+        "tmux",
+        f"""#!/bin/sh
+if [ "$5" = respawn-pane ]; then
+    echo 'respawn pane failed: unavailable' >&2
+    exit 1
+fi
+exec {shutil.which("tmux")} "$@"
+""",
+    )
+
+    refused = desk.tell("One more.", "--use-next")
+
+    assert refused.returncode == FAILED
+    assert "refused" in refused.stdout
+    assert desk.record() == record
+    assert link.readlink() == before
+    [pending] = (desk.files() / "told").glob("*.md")
+    assert "One more." in pending.read_text()
+    (desk.tools / "tmux").unlink()
+    assert desk.tell("One more.", "--use-next").returncode == 0
+    assert desk.transcript().count("One more.") == 1
+
+
+@needs_tmux
+def test_a_continuation_still_running_at_the_deadline_is_never_reported_as_ended(desk: Desk) -> None:
+    desk.start("codex")
+    desk.ended()
+    desk.lose_server()
+    (desk.folder / "writes-no-transcript").touch()
+    (desk.folder / "may-end").unlink()
+
+    late = desk.tell("Keep going.", "--within", "0")
+
+    assert late.returncode == FAILED
+    assert "UNKNOWN" in late.stdout
+    assert "running" in desk.launch("status", "demo").stdout
+
+
+@needs_tmux
+@both
+def test_the_same_answer_reaches_a_second_question_once(desk: Desk, harness: str) -> None:
+    desk.start(harness)
+    desk.asks("QUESTION: Paint the door?")
+    desk.ended()
+    (desk.folder / "answer").write_text("QUESTION: Paint the frame too?")
+    assert desk.tell("Yes, go ahead.").returncode == 0
+    desk.ended()
+    assert "frame" in desk.launch("status", "demo").stdout
+    (desk.folder / "answer").write_text("Done.")
+
+    assert desk.tell("Yes, go ahead.").returncode == 0
+    desk.ended()
+    assert desk.tell("Yes, go ahead.").returncode == 0
+
+    assert desk.transcript().count("Yes, go ahead.") == THE_START_AND_ONE_MESSAGE

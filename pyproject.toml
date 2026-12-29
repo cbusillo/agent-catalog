@@ -27,6 +27,7 @@ dev = [
     "polyfactory",
     "psutil==7.2.2",
     "pydantic==2.14.4",
+    "websocat==1.13.0",
     "pyright",
     "pytest",
     "pytest-xdist",

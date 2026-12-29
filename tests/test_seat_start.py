@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 import pty
 import re
+import runpy
 import select
 import shutil
 import subprocess
@@ -13,7 +15,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
+from unittest.mock import Mock
 
+import psutil
 import pytest
 
 CATALOG: Final = Path(__file__).resolve().parents[1]
@@ -109,16 +113,23 @@ from pathlib import Path
 words, state, home = sys.argv[1:], Path(os.environ["STATE"]), Path(os.environ["CODEX_HOME"])
 written = home / "written.json"
 config = json.loads(written.read_text()) if written.is_file() else {{}}
-profile = home / f"{{words[words.index('--profile') + 1]}}.config.toml" if "--profile" in words else None
-layered = tomllib.loads(profile.read_text()) if profile else {{}}
-trusted = home / "trusted.json"
-hooks = config.get("hooks.PreToolUse", [{{"hooks": []}}])[0]["hooks"]
-if "prompt-input" in words:
-    parts = [{{"text": layered.get("developer_instructions")}}, {{"text": "<skills_instructions>"}}]
-    exec(os.environ.get("CODEX_PROMPT_ALSO", ""))
-    print(json.dumps([{{"type": "additional_tools"}}, {{"type": "message", "role": "developer", "content": parts}}]))
+if "--listen" in words and words[-1].startswith("unix://"):
+    import socket, time
+    address = Path(words[-1].removeprefix("unix://"))
+    os.chdir(address.parent)
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(address.name)
+    (state / "seat").write_text(os.environ["AGENT_SEAT"])
+    time.sleep(60)
     sys.exit()
-if "app-server" not in words:
+bridge = Path(sys.argv[0]).name == "websocat"
+if bridge:
+    endpoint = Path(words[-1].removeprefix("ws-c:unix:"))
+    assert endpoint.is_socket()
+    (state / "checked").write_text(str(endpoint))
+trusted = home / "trusted.json"
+hooks = [hook for key, groups in config.items() if key.startswith("hooks.") for group in groups for hook in group["hooks"]]
+if not bridge and "app-server" not in words:
     if "--sandbox" in words:
         (state / "trust-windows").open("a").write(" ".join(words[-4:]) + "\\n")
         if "TRUSTS" in os.environ:
@@ -126,10 +137,10 @@ if "app-server" not in words:
         sys.exit()
     seen = {{"words": words, "config": config, "home": str(home), "gh": shutil.which("gh"), "author": os.environ["GIT_AUTHOR_NAME"]}}
     seen |= {{"credentials": [name for name in {CREDENTIALS} if name in os.environ]}}
-    seen |= layered | {{"readable_by": oct(profile.stat().st_mode)[-3:]}}
+    assert words[:2] == ["--remote", "unix://" + (state / "checked").read_text()]
+    directions = Path(os.environ["AGENT_SEAT_DIRECTIONS"])
+    seen |= {{"developer_instructions": directions.read_text(), "readable_by": oct(directions.stat().st_mode)[-3:]}}
     (state / "session.json").write_text(json.dumps(seen))
-    if "ANSWERED" in os.environ:
-        profile.open("a").write(os.environ["ANSWERED"])
     print("codex resume 1234", flush=True)
     sys.exit({SESSIONS_OWN_EXIT})
 approved = json.loads(trusted.read_text()) if trusted.is_file() else []
@@ -142,12 +153,16 @@ skills = [
 BUILT_IN = {{"name": "imagegen", "path": str(home / "skills/.system/imagegen/SKILL.md"), "enabled": True, "scope": "system"}}
 listed = [
     {{"key": str(at), "command": hook["command"], "source": "user", "isManaged": False, "enabled": True,
+     "eventName": "userPromptSubmit" if "AGENT_SEAT_WARNING" in hook["command"] else (
+         "sessionStart" if "additionalContextLimit" in hook else "preToolUse"),
+     "matcher": None if "additionalContextLimit" in hook else "Bash", "additionalContextLimit": hook.get("additionalContextLimit"),
      "trustStatus": "trusted" if hook in approved else "untrusted"}}
     for at, hook in enumerate(hooks)
 ]
 answers = {{
     "initialize": {{}},
     "config/batchWrite": {{}},
+    "config/read": {{"config": {{"shell_environment_policy": {{"set": config.get("shell_environment_policy.set", {{}})}}}}}},
     "hooks/list": {{"data": [{{"hooks": listed}}]}},
     "skills/list": {{"data": [{{"skills": [BUILT_IN, *skills]}}]}},
     "mcpServerStatus/list": {{"data": [] if config.get("features.apps") is False else [{{"name": "codex_apps"}}]}},
@@ -162,6 +177,8 @@ for line in sys.stdin:
             kept = config.get(edit["keyPath"]) if edit["mergeStrategy"] == "upsert" else None
             config[edit["keyPath"]] = kept | edit["value"] if isinstance(kept, dict) else edit["value"]
         written.write_text(json.dumps(config))
+    if asked["method"] not in ("config/batchWrite", "initialize", "initialized"):
+        assert bridge
     if asked["method"] == "thread/start" and given["sandbox"] != "read-only":
         (state / "folder-trusted-unasked").touch()
     if "id" in asked:
@@ -295,7 +312,14 @@ def desk(tmp_path: Path) -> Desk:
     desk = Desk(tmp_path.resolve())
     for folder in ("bin", "home/.agents/skills/old", "state", "checkout/inner", *(folder for _, folder in ACCOUNTS.values())):
         (desk.folder / folder).mkdir(parents=True)
-    for name, text in {"uv": UV, "bots-gh": BOTS_GH, "claude": CLAUDE, "codex": CODEX, "context-panel": CONTEXT_PANEL}.items():
+    for name, text in {
+        "uv": UV,
+        "bots-gh": BOTS_GH,
+        "claude": CLAUDE,
+        "codex": CODEX,
+        "websocat": CODEX,
+        "context-panel": CONTEXT_PANEL,
+    }.items():
         (desk.folder / "bin" / name).write_text(text)
         (desk.folder / "bin" / name).chmod(0o700)
     git = shutil.which("git") or "git"
@@ -629,6 +653,19 @@ def test_codex_opens_for_trust_alone_where_no_command_can_write_and_never_asks_a
     assert (desk.state / "trust-windows").read_text() == "--sandbox read-only --ask-for-approval never\n"
 
 
+def test_codex_looks_on_all_starts_including_resume_and_compact_without_truncating_the_answer(desk: Desk) -> None:
+    desk.first_codex_start()
+
+    [group] = desk.session()["config"]["hooks.SessionStart"]
+    directions, hook = group["hooks"]
+    assert directions["additionalContextLimit"] == 0
+    assert "AGENT_SEAT_DIRECTIONS" in directions["command"]
+    assert "matcher" not in group
+    assert hook["command"].split('"')[1] == str(CATALOG / "skills" / "launch" / "scripts" / "look.py")
+    assert hook["additionalContextLimit"] == 0
+    assert hook["timeout"] == LOOK_MAY_TAKE_SECONDS
+
+
 def test_blockers_the_person_did_not_trust_start_no_codex_session(desk: Desk) -> None:
     done = desk.start_codex("--app-env", str(desk.folder / "app.env"))
 
@@ -665,6 +702,11 @@ def test_anything_of_the_persons_codex_setup_stops_the_start_and_is_named(desk: 
     [
         ("answers['skills/list']['data'][0]['skills'] = [BUILT_IN]", "the skill worktree"),
         ("del listed[:1]", "the blocker refuse-"),
+        ("listed[:] = [h for h in listed if h['eventName'] != 'userPromptSubmit']", "wake warnings"),
+        ("if bridge: config['shell_environment_policy.set'].pop('GIT_AUTHOR_NAME')", "the bot and seat environment"),
+        ("for h in listed: h['additionalContextLimit'] = 100", "the directions"),
+        ("for h in listed: h['matcher'] = 'startup' if h['eventName'] == 'sessionStart' else 'Bash'", "the directions"),
+        ("listed[:] = [hook for hook in listed if 'look.py' not in hook['command']]", "the SessionStart hook for look.py"),
     ],
 )
 def test_anything_of_this_catalog_codex_did_not_load_stops_the_start(desk: Desk, also: str, named: str) -> None:
@@ -675,15 +717,15 @@ def test_anything_of_this_catalog_codex_did_not_load_stops_the_start(desk: Desk,
     assert named in done.stdout
 
 
-def test_directions_missing_from_the_prompt_codex_would_send_stop_the_start_and_a_resume(desk: Desk) -> None:
-    lost = "del parts[0]"
-    first = desk.first_codex_start(CODEX_PROMPT_ALSO=lost)
-    resume = desk.start_codex("--account", "main", "--resume", TRUSTS="yes", CODEX_PROMPT_ALSO=lost)
+def test_a_direction_hook_that_lost_the_text_stops_the_start_and_a_resume(desk: Desk) -> None:
+    lost = """if bridge: Path(os.environ['AGENT_SEAT_DIRECTIONS']).write_text('incomplete')"""
+    first = desk.first_codex_start(CODEX_ALSO=lost)
+    resume = desk.start_codex("--account", "main", "--resume", TRUSTS="yes", CODEX_ALSO=lost)
 
     assert desk.is_refused(first, "codex")
     assert desk.is_refused(resume, "codex")
-    assert "Codex did not load the directions" in first.stdout
-    assert "Codex did not load the directions" in resume.stdout
+    assert "hook did not deliver both directions" in first.stdout
+    assert "hook did not deliver both directions" in resume.stdout
 
 
 def test_the_directions_are_in_a_file_only_the_person_can_read_and_on_no_command_line(desk: Desk) -> None:
@@ -722,17 +764,21 @@ def test_codex_sessions_in_different_repositories_keep_their_own_directions_in_t
     other = desk.session()
     assert other["home"] == first["home"]
     assert other["words"] != first["words"]
-    kept = Path(first["home"]) / f"{first['words'][first['words'].index('--profile') + 1]}.config.toml"
-    assert "example/project" in kept.read_text()
-    assert "example/other" not in kept.read_text()
+    assert "example/project" in first["developer_instructions"]
+    assert "example/other" not in first["developer_instructions"]
+    assert "example/other" in other["developer_instructions"]
+    assert desk.times_asked_for_trust() == 1
 
 
-def test_what_the_person_answered_in_a_codex_session_outlives_the_next_starts_new_directions(desk: Desk) -> None:
-    desk.first_codex_start(ANSWERED='[projects."/checkout"]\ntrust_level = "trusted"\n')
-    desk.start_codex()
-    desk.show_repository("example/other")
-    desk.start_codex(ANSWERED='[projects."/other"]\ntrust_level = "trusted"\n')
-
+def test_what_the_person_answered_in_a_codex_profile_survives_the_move_to_session_hooks(desk: Desk) -> None:
+    desk.first_codex_start()
+    home = Path(desk.session()["home"])
+    for repository, folder in (("example/project", "/checkout"), ("example/other", "/other")):
+        desk.show_repository(repository)
+        profile = home / f"directions-{hashlib.sha256(repository.encode()).hexdigest()[:12]}.config.toml"
+        profile.write_text(f'developer_instructions = "stale"\n[projects."{folder}"]\ntrust_level = "trusted"\n')
+        desk.start_codex()
+        assert not profile.exists()
     desk.start_codex()
 
     session = desk.session()
@@ -761,7 +807,9 @@ def test_a_codex_session_neither_joins_a_server_started_the_old_way_nor_installs
     desk.first_codex_start()
 
     session = desk.session()
-    assert "--no-daemon" in session["words"]
+    assert session["words"][0] == "--remote"
+    assert session["words"][1].startswith("unix://")
+    assert not Path(session["words"][1].removeprefix("unix://")).exists()
     assert session["config"]["check_for_update_on_startup"] is False
 
 
@@ -790,7 +838,7 @@ def test_a_codex_resume_uses_the_same_home_with_todays_direction(desk: Desk, res
     assert again["words"][-len(words) :] == words
     assert "The project's newer direction." in again["developer_instructions"]
     assert f"To come back, run here: codex-catalog --account main {' '.join(resuming)}\n" in done.stdout
-    assert "Type /compact to get them at once." in done.stdout
+    assert "/compact" not in done.stdout
 
 
 def test_each_codex_login_keeps_a_home_of_its_own(desk: Desk) -> None:
@@ -1047,3 +1095,226 @@ def test_tab_offers_every_option_the_command_has_and_no_other(desk: Desk) -> Non
         said = shown(screen, "--resume ")
 
     assert set(re.findall(r"^(--[a-z-]+)", said, re.MULTILINE)) == options
+
+
+def test_a_second_repository_cannot_replace_the_first_servers_builder_owner(desk: Desk) -> None:
+    desk.first_codex_start()
+
+    assert (desk.state / "seat").read_text() == str(desk.checkout)
+    shared = desk.session()["config"]["shell_environment_policy.set"]
+    assert not {"AGENT_SEAT", "AGENT_WORKTREE_ROOT", "AGENT_SESSION_ROOT"}.intersection(shared)
+
+
+def test_stopping_the_server_also_stops_a_command_in_a_different_process_group() -> None:
+    command = (
+        "import subprocess; child = subprocess.Popen(['sleep','60'], start_new_session=True); "
+        "print(child.pid,flush=True); child.wait()"
+    )
+    guard = [sys.executable, str(START.with_name("child.py")), str(os.getpid()), sys.executable, "-c", command]
+    with subprocess.Popen(guard, stdout=subprocess.PIPE) as process:  # noqa: S603 our own stand-in server
+        assert process.stdout
+        child = psutil.Process(int(process.stdout.readline()))
+        try:
+            process.terminate()
+            process.wait(timeout=10)
+            assert not child.is_running()
+        finally:
+            if child.is_running():
+                child.kill()
+
+
+@pytest.fixture
+def watcher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    monkeypatch.setenv("AGENT_SESSION_ROOT", str(tmp_path))
+    monkeypatch.setattr(sys, "path", [str(CATALOG / "skills/launch/scripts"), *sys.path])
+    watch = runpy.run_path(str(START.with_name("wake.py")))["watch"]
+    namespace = watch.__globals__
+    namespace["seat_that_starts"] = Mock(return_value="project")
+    namespace["time"] = Mock()
+    namespace["time"].monotonic.return_value = 0
+    namespace["warning"] = tmp_path / "warning"
+    return namespace
+
+
+def polling_terminal(polls: int) -> Mock:
+    session = Mock()
+    session.wait.side_effect = [*[subprocess.TimeoutExpired("terminal", 1) for _ in range(polls)], 0]
+    session.poll.return_value = None
+    return session
+
+
+class AppServer:
+    def __init__(self) -> None:
+        self.loaded = ["loaded"]
+        self.history: dict[str, list[dict[str, Any]]] = {}
+        self.status = "idle"
+        self.queue: list[str] = []
+        self.sent: list[dict[str, Any]] = []
+        self.failure = ""
+        self.timeout = False
+
+    def __call__(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        match method:
+            case "thread/loaded/list":
+                return {"data": self.loaded}
+            case "thread/read":
+                thread = {
+                    "id": params["threadId"],
+                    "ephemeral": False,
+                    "parentThreadId": None,
+                    "threadSource": "user",
+                    "preview": "prompt" if params["threadId"] in self.history else "",
+                    "status": {"type": self.status},
+                }
+                return {"thread": thread}
+            case "thread/queue/list":
+                return {"data": self.queue}
+            case "thread/turns/list":
+                if params["threadId"] in self.history:
+                    return {"data": self.history[params["threadId"]]}
+                items = [{"clientId": self.sent[-1]["clientUserMessageId"]}] if self.sent else []
+                error = {"codexErrorInfo": self.failure} if self.failure else None
+                return {"data": [{"status": "failed" if error else "completed", "error": error, "items": items}]}
+            case "thread/queue/add":
+                self.sent.append(params)
+                if self.timeout:
+                    raise TimeoutError
+                return {}
+            case _:
+                raise AssertionError(method)
+
+
+def test_a_builder_that_asks_during_a_turn_wakes_the_seat_once_when_idle(watcher: dict[str, Any]) -> None:
+    builder = {"name": "paint", "pid": "42"}
+    watcher["waited_for"] = Mock(return_value=([builder], []))
+    watcher["need_of"] = Mock(side_effect=["running", "asks", "asks", "asks", "asks"])
+    server = AppServer()
+    server.status = "active"
+    session = polling_terminal(4)
+
+    def after_turn(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        result = server(method, params)
+        if method == "thread/read":
+            server.status = "idle"
+        return result
+
+    watcher["watch"](session, after_turn, watcher["warning"])
+
+    [sent] = server.sent
+    assert sent["threadId"] == "loaded"
+    assert "paint" in sent["input"][0]["text"]
+    assert "asks" in sent["input"][0]["text"]
+
+
+def test_a_builder_already_in_the_startup_look_costs_no_wake_turn(watcher: dict[str, Any]) -> None:
+    watcher["needs_attention"] = Mock(return_value={"paint": "asks"})
+    server = AppServer()
+    watcher["watch"](polling_terminal(2), server, watcher["warning"])
+    assert not server.sent
+
+
+def test_a_quiet_half_hour_costs_one_check_and_no_prompt_before_it(watcher: dict[str, Any]) -> None:
+    server = AppServer()
+    watcher["time"].monotonic.side_effect = [0, 1799, 1800, 1800, 1801]
+    watcher["watch"](polling_terminal(4), server, watcher["warning"])
+
+    [sent] = server.sent
+    prompt = sent["input"][0]["text"]
+    assert prompt.startswith("Half-hour check.")
+    assert str(CATALOG / "skills/launch/scripts/look.py") in prompt
+    assert "answer in one line and load no skill" in prompt
+
+
+@pytest.mark.parametrize(("status", "queue"), [("active", []), ("idle", ["pending"])])
+def test_a_check_waits_for_both_a_running_turn_and_queued_input(watcher: dict[str, Any], status: str, queue: list[str]) -> None:
+    server = AppServer()
+    server.status, server.queue = status, queue
+    watcher["time"].monotonic.side_effect = [0, 1800]
+    watcher["watch"](polling_terminal(1), server, watcher["warning"])
+
+    assert not server.sent
+
+
+def test_closing_during_the_idle_check_never_sends_a_prompt_to_a_closed_seat(watcher: dict[str, Any]) -> None:
+    server = AppServer()
+    session = polling_terminal(1)
+    session.poll.return_value = 0
+    watcher["time"].monotonic.side_effect = [0, 1800]
+
+    watcher["watch"](session, server, watcher["warning"])
+
+    assert not server.sent
+
+
+def test_no_loaded_conversation_gives_one_warning_only_after_close(watcher: dict[str, Any]) -> None:
+    server = AppServer()
+    server.loaded = []
+    session = polling_terminal(3)
+    watcher["needs_attention"] = Mock(side_effect=[{}, *[{"paint": "ended"}] * 3])
+    reported: list[int] = []
+
+    def report(_text: str) -> None:
+        reported.append(session.wait.call_count)
+
+    watcher["say"] = report
+    watcher["watch"](session, server, watcher["warning"])
+
+    assert not server.sent
+    assert "visible conversation" in watcher["warning"].read_text()
+    assert reported == [session.wait.call_count]
+    pauses = [call.kwargs["timeout"] for call in session.wait.call_args_list]
+    assert pauses[0] < pauses[1] < pauses[2]
+
+
+def test_a_queue_timeout_after_acceptance_never_sends_the_same_prompt_again(watcher: dict[str, Any]) -> None:
+    server = AppServer()
+    server.timeout = True
+    watcher["needs_attention"] = Mock(side_effect=[{}, *[{"paint": "asks"}] * 4])
+    watcher["watch"](polling_terminal(4), server, watcher["warning"])
+    assert len(server.sent) == 1
+
+
+@pytest.mark.parametrize(("failure", "attempts"), [("usageLimitExceeded", 0), ("internalServerError", 2), ("rateLimitExceeded", 2)])
+def test_a_failed_wake_gets_one_retry_and_a_quota_failure_gets_none(watcher: dict[str, Any], failure: str, attempts: int) -> None:
+    server = AppServer()
+    server.status, server.failure = "systemError", failure
+    watcher["needs_attention"] = Mock(side_effect=[{}, *[{"paint": "asks"}] * 6])
+    watcher["watch"](polling_terminal(6), server, watcher["warning"])
+    assert len(server.sent) == attempts
+
+
+def test_a_fresh_conversation_gets_the_wake_until_the_person_types_in_the_old_one(watcher: dict[str, Any]) -> None:
+    server = AppServer()
+    older = "00000000-03e8-7000-8000-000000000001"
+    newer = "00000000-0bb8-7000-8000-000000000002"
+    server.loaded = [older, newer]
+    server.history[older] = [{"items": [{"type": "userMessage", "startedAtMs": 2000}]}]
+    watcher["needs_attention"] = Mock(side_effect=[{}, {"paint": "asks"}])
+    watcher["watch"](polling_terminal(1), server, watcher["warning"])
+    assert server.sent[0]["threadId"] == newer
+
+    server.history[older].insert(0, {"items": [{"type": "userMessage", "startedAtMs": 4000}]})
+    wake = {"type": "userMessage", "clientId": server.sent[0]["clientUserMessageId"], "startedAtMs": 5000}
+    server.history[newer] = [{"items": [wake]}]
+    watcher["needs_attention"] = Mock(side_effect=[{}, {"trim": "asks"}])
+    watcher["watch"](polling_terminal(1), server, watcher["warning"])
+    assert server.sent[1]["threadId"] == older
+
+
+def test_interrupting_a_wake_then_switching_threads_neither_warns_nor_repeats_it(watcher: dict[str, Any]) -> None:
+    server = AppServer()
+    watcher["needs_attention"] = Mock(side_effect=[{}, *[{"paint": "asks"}] * 3])
+    watcher["say"] = Mock()
+
+    def interrupt(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        result = server(method, params)
+        if method == "thread/queue/add":
+            server.loaded = ["new", "loaded"]
+            server.history["loaded"] = [{"status": "interrupted", "items": [{"clientId": params["clientUserMessageId"]}]}]
+        return result
+
+    watcher["watch"](polling_terminal(3), interrupt, watcher["warning"])
+
+    assert len(server.sent) == 1
+    watcher["say"].assert_not_called()
+    assert not watcher["warning"].exists()

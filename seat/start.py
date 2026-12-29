@@ -3,13 +3,16 @@
 # requires-python = ">=3.15"
 # dependencies = [
 #     "openai-codex==0.179.0",
+#     "psutil==7.2.2",
 #     "pydantic==2.14.4",
+#     "websocat==1.13.0",
 # ]
 #
 # [tool.uv]
 # override-dependencies = ["openai-codex-cli-bin ; sys_platform == 'never'"]
 # ///
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -19,9 +22,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -75,8 +79,8 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     seat_root,
     skill_reminders,
     told_to_the_worker,
-    toml_text,
 )
+from wake import LOOK, watch  # noqa: E402 wake uses the same launch script
 
 TOLD_IT_IS_THE_SEAT: Final = (
     "You are the seat: the session Chris talks to, and the Supervisor of the work he asks for.\n"
@@ -103,8 +107,13 @@ CHANGES_NOTHING: Final = ("--sandbox", "read-only", "--ask-for-approval", "never
 DIRECTIONS_SETTING: Final = "developer_instructions"
 SET_UP_SECONDS: Final = 300
 CHECK_SECONDS: Final = 60
-LOOK: Final = SKILLS / "launch" / "scripts" / "look.py"
 LOOK_SECONDS: Final = 30
+WARNING: Final = "AGENT_SEAT_WARNING"
+REPORT_WARNING: Final = 'if test -s "$AGENT_SEAT_WARNING"; then cat "$AGENT_SEAT_WARNING"; fi'
+DIRECTIONS: Final = "AGENT_SEAT_DIRECTIONS"
+GIVE_DIRECTIONS: Final = (
+    """cat "$AGENT_SEAT_DIRECTIONS" || echo '{"continue":false,"stopReason":"Cannot load directions. Restart the seat."}'"""
+)
 
 
 @dataclass(frozen=True)
@@ -120,10 +129,9 @@ class Seat:
 class Harness:
     agent: str
     name: str
-    checked: Callable[[str, Seat], list[str]]
+    checked: Callable[[str, Seat], contextlib.AbstractContextManager[list[str]]]
     resume: str
     keeps_sessions_by_login: str = ""
-    told_on_resume: str = ""
 
 
 @dataclass(frozen=True)
@@ -267,11 +275,14 @@ def require_blockers_that_run() -> None:
         said_by(f"the blocker {script.name}", ["/bin/sh", "-c", blocker_command(script)], CHECK_SECONDS, HARMLESS)
 
 
+def look_hook() -> dict[str, Any]:
+    return {"type": "command", "command": f'uv run --script --quiet "{LOOK}"', "timeout": LOOK_SECONDS}
+
+
 def claude_hooks() -> dict[str, Any]:
     says_which_session_ended = {"type": "command", "command": f'cat > "${{{ENDED}:-/dev/null}}"'}
     reminders = skill_reminders()
-    looks = {"type": "command", "command": f'uv run --script --quiet "{LOOK}"', "timeout": LOOK_SECONDS}
-    at_each_start_and_after_a_summary = [*reminders["SessionStart"], {"hooks": [looks]}]
+    at_each_start_and_after_a_summary = [*reminders["SessionStart"], {"hooks": [look_hook()]}]
     return (
         blocker_hooks()
         | reminders
@@ -371,13 +382,14 @@ def require_only_this_catalog(name: str, compared: Callable[[], tuple[list[str],
         raise RefusedError(message)
 
 
-def checked_claude(claude: str, seat: Seat) -> list[str]:
+@contextlib.contextmanager
+def checked_claude(claude: str, seat: Seat) -> Generator[list[str]]:
     flags = claude_flags(claude_folder(seat))
     answers = answers_from_claude(claude, flags)
     require_only_this_catalog(
         "Claude Code", lambda: (what_claude_should_not_load(answers, seat.checkout), what_claude_is_missing(answers))
     )
-    return [claude, *flags]
+    yield [claude, *flags]
 
 
 def leave_ctrl_c_to_the_session(_signal: int, _frame: object) -> None:
@@ -386,8 +398,16 @@ def leave_ctrl_c_to_the_session(_signal: int, _frame: object) -> None:
 
 def ended_by_the_person(command: list[str], pick: Account | None = None) -> int:
     before = signal.signal(signal.SIGINT, leave_ctrl_c_to_the_session)
-    with subprocess.Popen(command) as session:  # noqa: S603 the agent from the caller's PATH
+    remote = "--remote" in command
+    with subprocess.Popen(guarded(command) if remote else command) as session:  # noqa: S603 the agent from the caller's PATH
         unsent = receipt_problem(pick, datetime.now(UTC)) if pick else None
+        if remote:
+            socket = Path(command[2].removeprefix("unix://"))
+            watch(
+                session,
+                lambda method, params: answers_from_codex(command[0], {method: params}, socket)[method],
+                Path(os.environ[WARNING]),
+            )
     signal.signal(signal.SIGINT, before)
     if unsent:
         say(f"Context Panel was not told of this start: {unsent}. Use next counts it once it next reads that account.")
@@ -403,19 +423,33 @@ def codex_home(root: Path, login: Path) -> Path:
     return home
 
 
+def shared_environment(environment: dict[str, str]) -> dict[str, str]:
+    return {name: value for name, value in environment.items() if name not in (*SKILL_ROOTS, STARTED_BY)}
+
+
 def codex_home_settings(login: dict[str, Any], environment: dict[str, str]) -> dict[str, Any]:
     return {
         **{key: login.get(key) for key in CODEX_WORK_SETTINGS},
         "features.apps": login["features"]["apps"],
         "skills.config": login.get("skills", {}).get("config", []),
         "hooks.PreToolUse": blocker_hooks()["PreToolUse"],
-        "shell_environment_policy.set": environment,
+        "hooks.SessionStart": [
+            {
+                "hooks": [
+                    {"type": "command", "command": GIVE_DIRECTIONS, "additionalContextLimit": 0},
+                    look_hook() | {"additionalContextLimit": 0},
+                ]
+            }
+        ],
+        "hooks.UserPromptSubmit": [{"hooks": [{"type": "command", "command": REPORT_WARNING}]}],
+        "shell_environment_policy.set": shared_environment(environment),
         "check_for_update_on_startup": False,
     }
 
 
-def answers_from_codex(codex: str, asked: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    with CodexClient(CodexConfig(codex_bin=codex, client_name=PLUGIN)) as server:
+def answers_from_codex(codex: str, asked: dict[str, dict[str, Any]], socket: Path | None = None) -> dict[str, Any]:
+    transport = ("websocat", "-E", "-t", "-B", "16777216", "-", f"ws-c:unix:{socket.resolve()}") if socket else None
+    with CodexClient(CodexConfig(codex_bin=codex, client_name=PLUGIN, launch_args_override=transport)) as server:
         deadline = threading.Timer(CHECK_SECONDS, server.close)
         deadline.start()
         try:
@@ -448,26 +482,29 @@ def write_for_the_person_only(file: Path, text: str) -> None:
     Path(written.name).replace(file)
 
 
-def is_in_the_prompt(told: str, codex: str, profile: str) -> bool:
-    command = [codex, "--profile", profile, "debug", "prompt-input"]
-    prompt = json.loads(said_by("Codex, asked for its prompt,", command, CHECK_SECONDS))
-    return any(part.get("text") == told for message in prompt for part in message.get("content", []))
-
-
-def what_codex_loads(codex: str) -> dict[str, Any]:
+def what_codex_loads(codex: str, socket: Path) -> dict[str, Any]:
     here = str(Path.cwd())
     asked: dict[str, dict[str, Any]] = {
+        "config/read": {"cwd": here},
         "hooks/list": {"cwds": [here]},
         "skills/list": {"cwds": [here]},
         "mcpServerStatus/list": {},
         "thread/start": {"cwd": here, "ephemeral": True, "sandbox": SO_CODEX_SAVES_NO_TRUST_IN_THE_FOLDER},
     }
-    return answers_from_codex(codex, asked)
+    return answers_from_codex(codex, asked, socket)
+
+
+def codex_hooks() -> dict[str, str]:
+    return {blocker_command(script): script.name for script in blockers()} | {
+        look_hook()["command"]: LOOK.name,
+        GIVE_DIRECTIONS: "the directions",
+        REPORT_WARNING: "wake warnings",
+    }
 
 
 def what_codex_should_not_load(answers: dict[str, Any], checkout: Path) -> list[str]:
     skills = [skill for skill in answers["skills/list"]["data"][0]["skills"] if skill["enabled"] and skill["scope"] != "system"]
-    blocking = {blocker_command(script) for script in blockers()}
+    expected = codex_hooks()
     return [
         *(f"the MCP server {server['name']}" for server in answers["mcpServerStatus/list"]["data"]),
         *(f"the instructions {path}" for path in answers["thread/start"]["instructionSources"] if not is_inside(path, checkout)),
@@ -475,64 +512,110 @@ def what_codex_should_not_load(answers: dict[str, Any], checkout: Path) -> list[
         *(
             f"the hook {hook['key']}"
             for hook in answers["hooks/list"]["data"][0]["hooks"]
-            if not hook["isManaged"] and hook["source"] != "project" and hook.get("command") not in blocking
+            if not hook["isManaged"] and hook["source"] != "project" and hook.get("command") not in expected
         ),
     ]
 
 
-def what_codex_is_missing(answers: dict[str, Any]) -> list[str]:
+def what_codex_is_missing(answers: dict[str, Any], environment: dict[str, str]) -> list[str]:
     skills = answers["skills/list"]["data"][0]["skills"]
-    commands = {hook.get("command") for hook in answers["hooks/list"]["data"][0]["hooks"]}
+    loaded = answers["config/read"]["config"]["shell_environment_policy"]["set"]
+    hooks = answers["hooks/list"]["data"][0]["hooks"]
+    commands = {hook.get("command") for hook in hooks if hook.get("eventName") == "preToolUse" and hook["matcher"] == "Bash"}
+    starts = {
+        hook.get("command")
+        for hook in hooks
+        if hook.get("eventName") == "sessionStart" and not hook["matcher"] and hook["additionalContextLimit"] == 0
+    }
     return [
         *skills_not_in({Path(skill["path"]).resolve() for skill in skills if skill["enabled"]}),
         *(f"the blocker {script.name}" for script in blockers() if blocker_command(script) not in commands),
+        *([] if shared_environment(environment).items() <= loaded.items() else ["the bot and seat environment"]),
+        *(
+            []
+            if any(hook.get("command") == REPORT_WARNING and hook["eventName"] == "userPromptSubmit" for hook in hooks)
+            else ["wake warnings"]
+        ),
+        *([] if GIVE_DIRECTIONS in starts else ["the directions"]),
+        *([] if look_hook()["command"] in starts else ["the SessionStart hook for look.py"]),
     ]
 
 
-def blockers_codex_skips(answers: dict[str, Any]) -> list[str]:
+def hooks_codex_skips(answers: dict[str, Any]) -> list[str]:
     hooks = answers["hooks/list"]["data"][0]["hooks"]
     run = {hook.get("command") for hook in hooks if hook["enabled"] and hook["trustStatus"] == "trusted"}
-    return [script.name for script in blockers() if blocker_command(script) not in run]
+    return [name for command, name in codex_hooks().items() if command not in run]
 
 
 def let_the_person_trust(command: list[str], skipped: list[str]) -> None:
     say(
-        f"Codex runs a blocker only once you trust it, and {len(skipped)} of this catalog's are new, changed or turned off.\n"
-        "Codex opens now for that alone, and its commands can change no file. Choose 'Trust all and continue', or turn a blocker "
+        f"Codex runs a hook only once you trust it, and {len(skipped)} of this catalog's are new, changed or turned off.\n"
+        "Codex opens now for that alone, and its commands can change no file. Choose 'Trust all and continue', or turn a hook "
         "back on in /hooks, then type /quit.\n"
-        "Your session starts after that. It asks again only when a blocker is added or this catalog moves."
+        "Your session starts after that. It asks again for new or changed hooks, including when this catalog moves."
     )
     ended_by_the_person([*command, *CHANGES_NOTHING])
 
 
-def checked_codex(codex: str, seat: Seat) -> list[str]:
+def guarded(command: list[str]) -> list[str]:
+    return [sys.executable, str(SEAT / "child.py"), str(os.getpid()), *command]
+
+
+@contextlib.contextmanager
+def private_server(codex: str, folder: Path) -> Generator[Path]:
+    socket = folder / "server"
+    command = guarded([codex, "app-server", "--listen", f"unix://{socket}"])
+    deadline = time.monotonic() + CHECK_SECONDS
+    with subprocess.Popen(  # noqa: S603 the seat's own Codex
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
+    ) as server:
+        try:
+            while not socket.is_socket():
+                if server.poll() is not None or time.monotonic() >= deadline:
+                    problem = "Codex did not open its private socket. Check the installed app server"
+                    raise UnavailableError(problem)
+                time.sleep(0.05)
+            yield socket
+        finally:
+            server.terminate()
+
+
+def check_server(codex: str, socket: Path, seat: Seat) -> list[str]:
+    answers = what_codex_loads(codex, socket)
+    require_only_this_catalog(
+        "Codex", lambda: (what_codex_should_not_load(answers, seat.checkout), what_codex_is_missing(answers, seat.environment))
+    )
+    if said_by("the direction hook", ["/bin/sh", "-c", GIVE_DIRECTIONS], CHECK_SECONDS) != told_to_the_seat(seat.given):
+        problem = "the startup hook did not deliver both directions. Restart the seat"
+        raise RefusedError(problem)
+    return hooks_codex_skips(answers)
+
+
+@contextlib.contextmanager
+def checked_codex(codex: str, seat: Seat) -> Generator[list[str]]:
     login = tomllib.loads(codex_worker_settings(seat.profile))
     home = codex_home(seat.root, seat.profile.resolve())
     os.environ[PROFILE_VARIABLES["codex"]] = str(home)
     profile = f"directions-{hashlib.sha256(seat.given[-1].repository.encode()).hexdigest()[:12]}"
     file = home / f"{profile}.config.toml"
     write_codex_settings(codex, answered_in_the_session(file), codex_home_settings(login, seat.environment))
-    told = told_to_the_seat(seat.given)
-    write_for_the_person_only(file, toml_text(DIRECTIONS_SETTING, told))
-    without_directions = [] if is_in_the_prompt(told, codex, profile) else ["the directions"]
-    command = [codex, NO_SHARED_BACKGROUND_SERVER]
-
-    def checked() -> list[str]:
-        answers = what_codex_loads(codex)
-        require_only_this_catalog(
-            "Codex",
-            lambda: (what_codex_should_not_load(answers, seat.checkout), [*what_codex_is_missing(answers), *without_directions]),
-        )
-        return blockers_codex_skips(answers)
-
-    skipped = checked()
-    if skipped:
-        let_the_person_trust(command, skipped)
-        skipped = checked()
-    if skipped:
-        message = f"Codex would not run {', '.join(skipped)}, which are not trusted or are turned off"
-        raise RefusedError(message)
-    return [*command, "--profile", profile]
+    if file.exists():
+        file.unlink()
+    for attempt in range(2):
+        with tempfile.TemporaryDirectory(dir=home) as start:
+            folder = Path(start)
+            os.environ[WARNING] = str(folder / "warning")
+            os.environ[DIRECTIONS] = str(folder / "DIRECTION.md")
+            write_for_the_person_only(folder / "DIRECTION.md", told_to_the_seat(seat.given))
+            with private_server(codex, folder) as socket:
+                skipped = check_server(codex, socket, seat)
+                if not skipped:
+                    yield [codex, "--remote", f"unix://{socket}"]
+                    return
+            if attempt:
+                message = f"Codex would not run {', '.join(skipped)}, which are not trusted or are turned off"
+                raise RefusedError(message)
+            let_the_person_trust([codex, NO_SHARED_BACKGROUND_SERVER], skipped)
 
 
 HARNESSES: Final = {
@@ -543,7 +626,6 @@ HARNESSES: Final = {
         checked_codex,
         resume="resume",
         keeps_sessions_by_login="Codex keeps the sessions of each login apart, so resume on the account the session began on",
-        told_on_resume="Codex gives a resumed session today's directions at its next summary. Type /compact to get them at once.",
     ),
 }
 
@@ -601,18 +683,16 @@ def started(options: argparse.Namespace) -> int:
     require_the_bot(environment["GIT_AUTHOR_NAME"])
     given = both_directions()
     require_blockers_that_run()
-    command = harness.checked(program, Seat(root, environment, given, checkout, login.profile))
-    say(f"gh and git act as {environment['GIT_AUTHOR_NAME']}.")
-    for direction in given:
-        say(
-            f"The session has the DIRECTION.md of {direction.repository}."
-            if direction.text
-            else told_to_the_worker(direction).strip()
-        )
-    if options.resume is not None and harness.told_on_resume:
-        say(harness.told_on_resume)
-    say("It loads this catalog's skills and blockers, and no instructions, skills, hooks or plugins of your own.")
-    return run_to_its_end(command, login, options)
+    with harness.checked(program, Seat(root, environment, given, checkout, login.profile)) as command:
+        say(f"gh and git act as {environment['GIT_AUTHOR_NAME']}.")
+        for direction in given:
+            say(
+                f"The session has the DIRECTION.md of {direction.repository}."
+                if direction.text
+                else told_to_the_worker(direction).strip()
+            )
+        say("It loads this catalog's skills and blockers, and no instructions, skills, hooks or plugins of your own.")
+        return run_to_its_end(command, login, options)
 
 
 def parsed_arguments() -> argparse.Namespace:
