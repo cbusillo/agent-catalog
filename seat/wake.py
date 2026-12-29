@@ -1,16 +1,17 @@
 # ruff: noqa: INP001 (start.py loads this module from its own folder, which is not a package)
 import contextlib
+import fcntl
 import os
 import shlex
 import subprocess
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from launch import ROOT, SKILLS, UnavailableError, UnknownError, need_of, say, seat_that_starts, waited_for
+from launch import ROOT, SKILLS, WATCH, UnavailableError, UnknownError, need_of, say, seat_that_starts, waited_for
 
 CHECK_INTERVAL: Final = 30 * 60
 POLL_SECONDS: Final = 15
@@ -163,9 +164,21 @@ class Watcher:
         request("thread/queue/add", info | {"clientUserMessageId": message, "input": [{"type": "text", "text": prompt}]})
 
 
+@contextlib.contextmanager
+def locked_while_watching(file: Path) -> Generator[None]:
+    with file.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        yield
+
+
 def watch(session: subprocess.Popen[bytes], request: Request, warning: Path) -> None:
     seat = seat_that_starts()
     watcher = Watcher(needs_attention(seat), time.monotonic() + CHECK_INTERVAL)
+    with locked_while_watching(Path(os.environ[WATCH])) if seat else contextlib.nullcontext():
+        keep_watching(watcher, seat, session, request, warning)
+
+
+def keep_watching(watcher: Watcher, seat: str | None, session: subprocess.Popen[bytes], request: Request, warning: Path) -> None:
     pause = POLL_SECONDS
     report = ""
     while True:

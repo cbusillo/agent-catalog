@@ -23,7 +23,7 @@ uv run --script --quiet SKILL_FOLDER/scripts/launch.py start NAME --brief BRIEF 
 
 **Check.** `uv run --script --quiet SKILL_FOLDER/scripts/launch.py status NAME` says whether the session is `running`, has `ended` (with its last lines), `asks` (it ended on a question, shown with how to answer), is `limited` (it ended at the login's quota limit) or is `closed`, read from the session's tmux server each time: a session counts as ended only once that server reports the agent's exit, or both processes are gone. A different boot ID proves both processes are gone. Otherwise a missing server with either process ID still in use is `unknown`.
 
-**Wait.** Never write a loop or a sleep to learn that a builder is done. In Claude Code run this in the background to wake when it returns. An open `codex-catalog` seat watches its builders itself and wakes when idle.
+**Wait.** Never write a loop or a sleep to learn that a builder is done. In Claude Code run this in the background to wake when it returns. An open `codex-catalog` seat watches its builders itself and wakes when idle, so there `wait` ends at once, says so and exits 0: end your turn.
 
 ```sh
 uv run --script --quiet SKILL_FOLDER/scripts/launch.py wait [NAME ...]
