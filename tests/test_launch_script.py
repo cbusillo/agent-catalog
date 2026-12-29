@@ -192,6 +192,11 @@ class Seat:
             time.sleep(0.05)
         return path.read_text()
 
+    def has_a_claude_and_a_codex_account(self) -> None:
+        self.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
+        self.seat_file(entry(CLAUDE_ACCOUNT, self.profile("claude-work")), entry(CODEX_ACCOUNT, self.profile("codex-main")))
+        (self.profiles / "codex-main" / "auth.json").write_text("the login")
+
     def let_the_agent_end(self, name: str = "demo") -> None:
         (self.folder / "may-end").touch()
         pid = str(self.record(name)["pid"])
@@ -237,9 +242,7 @@ def seat(tmp_path: Path) -> Generator[Seat]:
     for repository, text in (("cbusillo/direction", OVERALL), ("example/project", OWN)):
         (tmp_path / "merged" / repository).mkdir(parents=True)
         (tmp_path / "merged" / repository / "HEAD:DIRECTION.md").write_text(text)
-    made.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
-    made.seat_file(entry(CLAUDE_ACCOUNT, made.profile("claude-work")), entry(CODEX_ACCOUNT, made.profile("codex-main")))
-    (made.profiles / "codex-main" / "auth.json").write_text("the login")
+    made.has_a_claude_and_a_codex_account()
     (tmp_path / "brief.md").write_text("Reply with the result code.\n")
     yield made
     (tmp_path / "may-end").touch()
@@ -572,7 +575,10 @@ def test_a_codex_worker_keeps_its_logins_limits_model_and_effort_but_no_personal
     assert (Path(rule["path"]).resolve(), rule["enabled"]) == (skill.resolve(), False)
     config = tomllib.loads((home / "config.toml").read_text())
     assert config.pop("developer_instructions")
-    assert (config.pop("hooks"), config.pop("shell_environment_policy")) == (codex_blockers(), {"set": BOT})
+    assert (config.pop("hooks")["PreToolUse"], config.pop("shell_environment_policy")) == (
+        codex_blockers()["PreToolUse"],
+        {"set": BOT},
+    )
     assert config == {**kept, "features": {"apps": False}, "skills": {"config": [rule]}}
 
 
@@ -592,7 +598,7 @@ def test_a_claude_worker_keeps_its_logins_limits_model_and_effort_but_loads_only
     seat.launch("start", "demo", "--brief", "brief.md")
 
     settings = claude_worker_settings(seat)
-    equipment = {name: settings.pop(name) for name in ("crossSessionInbound", "env", "hooks")}
+    equipment = {name: settings.pop(name) for name in ("env", "hooks")}
     assert settings == kept | {"attribution": {"commit": "", "pr": ""}, "autoMemoryEnabled": False}
     assert equipment["env"] == BOT
     assert seat.saw(".arguments").startswith("-p\n--setting-sources\nproject\n--strict-mcp-config\n--settings\n")
@@ -631,14 +637,6 @@ def test_a_claude_builder_has_every_skill_the_reminder_in_all_three_places_every
 
 
 @needs_tmux
-def test_a_claude_builder_reads_a_message_another_session_sends_instead_of_holding_it_unread(seat: Seat) -> None:
-    starting = seat.launch("start", "demo", "--brief", "brief.md")
-
-    assert claude_worker_settings(seat)["crossSessionInbound"] == "accept"
-    assert "accepts messages from other sessions" in starting.stdout
-
-
-@needs_tmux
 @pytest.mark.parametrize("harness", ["claude", "codex"])
 def test_a_builder_is_told_a_message_from_its_seat_may_correct_its_work_but_never_widens_what_it_may_do(
     seat: Seat, harness: str
@@ -658,7 +656,7 @@ def test_a_codex_builder_has_every_skill_the_reminder_the_bot_and_blockers_it_ru
     home = Path(wait_for_the_agent(seat).split()[1])
     config = tomllib.loads((home / "config.toml").read_text())
     assert (home / "skills" / "agent-catalog").resolve() == CATALOG / "skills"
-    assert config["hooks"] == codex_blockers()
+    assert config["hooks"]["PreToolUse"] == codex_blockers()["PreToolUse"]
     assert seat.saw(".arguments").splitlines() == ["exec", "--dangerously-bypass-hook-trust"]
     assert config["shell_environment_policy"] == {"set": BOT}
     assert USING_SKILLS in config["developer_instructions"]

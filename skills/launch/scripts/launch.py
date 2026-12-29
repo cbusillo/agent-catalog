@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -47,10 +48,25 @@ TOLD_IT_IS_A_BUILDER: Final = (
     "You are a builder: another session started you on a brief.\n"
     "A message from the seat that started you may correct your work, and never widens what you may do."
 )
+TOLD_HOW_IT_HEARS_AND_ASKS: Final = (
+    "Such a message begins `From the seat that started you`, and reaches you after a step or as your next prompt.\n"
+    "When you need an answer you cannot find, end your turn with the question and begin your last line with `QUESTION:`. "
+    "The seat answers in this conversation."
+)
 ACTS_AS_THE_BOT: Final = (
     "Act as the repository's bot with git and gh by default, and as Chris only on a command he asked for or approved."
 )
 HARNESSES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec"]}
+CONTINUES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec", "resume"]}
+HEAR: Final = Path(__file__).resolve().with_name("hear.py")
+TOLD: Final = "told"
+HEARD: Final = "heard"
+QUESTION: Final = "question.md"
+FROM_THE_SEAT: Final = "From the seat that started you"
+CODEX_CONVERSATION: Final = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+LONGEST_MESSAGE: Final = 4000
+TOLD_WITHIN_SECONDS: Final = 60
+LOOK_AGAIN_SECONDS: Final = 3
 SETTINGS_FILES: Final = {"claude": "settings.json", "codex": "config.toml"}
 SKILLS: Final[Path] = Path(__file__).resolve().parents[2]
 USING_SKILLS: Final = SKILLS.parent / "seat" / "using-skills.md"
@@ -58,7 +74,6 @@ WITH_EACH_PROMPT: Final = f"Name each step's owning skill and load it before act
 PLUGIN: Final = "agent-catalog"
 SEAT_ROOT: Final = "AGENT_SEAT_ROOT"
 BOT_SETTINGS: Final = "bot/claude.json"
-HEARS_OTHER_SESSIONS: Final = {"crossSessionInbound": "accept"}
 RUNS_THE_HOOKS_THE_LAUNCHER_WROTE: Final = "--dangerously-bypass-hook-trust"
 TMUX_SECONDS: Final = 30
 STOP_WITHIN_SECONDS: Final = 5
@@ -82,6 +97,7 @@ OPTIONAL_TEXT_FIELDS: Final = (
     "closed_at",
     "issue",
     "seat",
+    "conversation",
 )
 ACCOUNTS: Final = "AGENT_ACCOUNTS"
 CONTEXT_PANEL: Final = "CONTEXT_PANEL"
@@ -765,6 +781,7 @@ class Equipment:
     has_the_catalog: bool = False
     bot: dict[str, str] = field(default_factory=dict[str, str])
     missing: tuple[str, ...] = ()
+    hears: bool = False
 
 
 def equipment() -> Equipment:
@@ -784,18 +801,40 @@ def equipment() -> Equipment:
             f"the bot's git and gh: its settings {settings} could not be read ({error.__class__.__name__}), so it has the git "
             "and gh of the session that started it. Start a seat once, as docs/seat.md shows, to set the bot up"
         )
-    return Equipment(has_the_catalog, bot, tuple(missing))
+    if not HEAR.is_file():
+        missing.append(f"a way to be told anything while it runs: {HEAR.name} is not beside this launcher")
+    return Equipment(has_the_catalog, bot, tuple(missing), HEAR.is_file())
 
 
 def told_to_a_builder(given: list[Direction], equipped: Equipment) -> str:
     told = instructions_with_the_skill_reminder if equipped.has_the_catalog else instructions
-    return told(TOLD_IT_IS_A_BUILDER, given)
+    role = f"{TOLD_IT_IS_A_BUILDER}\n{TOLD_HOW_IT_HEARS_AND_ASKS}" if equipped.hears else TOLD_IT_IS_A_BUILDER
+    return told(role, given)
 
 
-def equipped_claude_settings(settings: str, equipped: Equipment) -> str:
+def hearing_command(folder: Path) -> str:
+    return f'uv run --script --quiet "{HEAR}" "{folder}"'
+
+
+def only_when_told_something(folder: Path) -> str:
+    return f'[ -z "$(ls "{folder / TOLD}" 2>/dev/null)" ] || {hearing_command(folder)}'
+
+
+def hearing_hooks(folder: Path) -> dict[str, Any]:
+    after_a_step = {"type": "command", "command": only_when_told_something(folder)}
+    as_a_turn_ends = {"type": "command", "command": hearing_command(folder)}
+    return {"PostToolUse": [{"hooks": [after_a_step]}], "Stop": [{"hooks": [as_a_turn_ends]}]}
+
+
+def hooks_of(folder: Path, equipped: Equipment) -> dict[str, Any]:
+    return (blocker_hooks() if equipped.has_the_catalog else {}) | (hearing_hooks(folder) if equipped.hears else {})
+
+
+def equipped_claude_settings(settings: str, folder: Path, equipped: Equipment) -> str:
     bot = {"env": equipped.bot} if equipped.bot else {}
-    catalog = {"hooks": blocker_hooks() | skill_reminders()} if equipped.has_the_catalog else {}
-    return json.dumps(json.loads(settings) | HEARS_OTHER_SESSIONS | bot | catalog, indent=2, ensure_ascii=False) + "\n"
+    hooks = hooks_of(folder, equipped) | (skill_reminders() if equipped.has_the_catalog else {})
+    added = bot | ({"hooks": hooks} if hooks else {})
+    return json.dumps(json.loads(settings) | added, indent=2, ensure_ascii=False) + "\n"
 
 
 def claude_plugin_words(folder: Path, equipped: Equipment) -> tuple[str, ...]:
@@ -808,21 +847,25 @@ def claude_plugin_words(folder: Path, equipped: Equipment) -> tuple[str, ...]:
     return "--plugin-dir", str(folder)
 
 
-def codex_equipment(equipped: Equipment) -> str:
+def codex_hook_group(event: str, group: dict[str, Any]) -> str:
+    matcher = toml_text("matcher", group["matcher"]) if "matcher" in group else ""
     commands = "".join(
-        f'\n[[hooks.PreToolUse.hooks]]\ntype = "command"\n{toml_text("command", blocker_command(script))}' for script in blockers()
+        f'\n[[hooks.{event}.hooks]]\ntype = "command"\n{toml_text("command", hook["command"])}' for hook in group["hooks"]
     )
-    hooks = f'\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n{commands}' if equipped.has_the_catalog else ""
+    return f"\n[[hooks.{event}]]\n{matcher}{commands}"
+
+
+def codex_equipment(home: Path, equipped: Equipment) -> str:
+    hooks = "".join(codex_hook_group(event, group) for event, groups in hooks_of(home, equipped).items() for group in groups)
     values = "".join(toml_text(json.dumps(name), value) for name, value in equipped.bot.items())
     return hooks + (f"\n[shell_environment_policy.set]\n{values}" if equipped.bot else "")
 
 
 def codex_skill_words(home: Path, equipped: Equipment) -> tuple[str, ...]:
-    if not equipped.has_the_catalog:
-        return ()
-    (home / "skills").mkdir(mode=0o700)
-    link_skills(home / "skills" / PLUGIN)
-    return (RUNS_THE_HOOKS_THE_LAUNCHER_WROTE,)
+    if equipped.has_the_catalog:
+        (home / "skills").mkdir(mode=0o700)
+        link_skills(home / "skills" / PLUGIN)
+    return (RUNS_THE_HOOKS_THE_LAUNCHER_WROTE,) if hooks_of(home, equipped) else ()
 
 
 def told_of_the_equipment(choice: Choice, equipped: Equipment) -> str:
@@ -836,7 +879,7 @@ def told_of_the_equipment(choice: Choice, equipped: Equipment) -> str:
         (
             *([f"\nIts worker has {' and '.join(has)}."] if has else []),
             *(f"\nIts worker is MISSING {problem}." for problem in equipped.missing),
-            *(["\nIts worker accepts messages from other sessions."] if choice.harness == "claude" else []),
+            *(["\nIts worker takes what launch.py tell gives it."] if equipped.hears else []),
         )
     )
 
@@ -871,13 +914,13 @@ def prepared_worker(folder: Path | None, choice: Choice, settings: str, given: l
     file = folder / SETTINGS_FILES[harness]
     told = told_to_a_builder(given, equipped)
     if harness == "claude":
-        file.write_text(equipped_claude_settings(settings, equipped))
+        file.write_text(equipped_claude_settings(settings, folder, equipped))
         prompt = folder / "DIRECTION.md"
         prompt.write_text(told)
         files = ("--settings", str(file), "--append-system-prompt-file", str(prompt))
         words = (*CLAUDE_REPOSITORY_FILES_ONLY, *files, *claude_plugin_words(folder, equipped))
         return Worker(words, ("-e", f"{PROFILE_VARIABLES[harness]}={account.profile}"), folder)
-    file.write_text(toml_text("developer_instructions", told) + settings + codex_equipment(equipped))
+    file.write_text(toml_text("developer_instructions", told) + settings + codex_equipment(folder, equipped))
     link_codex_login(folder, account.profile)
     return Worker(codex_skill_words(folder, equipped), ("-e", f"{PROFILE_VARIABLES[harness]}={folder}"), folder)
 
@@ -913,11 +956,19 @@ def installed_agent(harness: str) -> str:
     return found
 
 
-def agent_command(program: str, choice: Choice, model: str | None, brief: Path, worker: Worker) -> list[str]:
-    harness, account = choice.harness, choice.account
-    agent = [program, *HARNESSES[harness][1:], *worker.words, *(["--model", model] if model else [])]
-    unset = [word for variable in (*INHERITED_TMUX, *overrides_of(harness, account)) for word in ("-u", variable)]
-    return ["/usr/bin/env", *unset, NOBODY_AT_THE_TERMINAL, "/bin/sh", "-c", 'exec "$@" < "$0"', str(brief), *agent]
+def agent_words(program: str, how: list[str], model: str | None, worker: Worker) -> list[str]:
+    return [program, *how[1:], *worker.words, *(["--model", model] if model else [])]
+
+
+def reading(prompt: Path, agent: list[str], overrides: tuple[str, ...]) -> list[str]:
+    unset = [word for variable in (*INHERITED_TMUX, *overrides) for word in ("-u", variable)]
+    return ["/usr/bin/env", *unset, NOBODY_AT_THE_TERMINAL, "/bin/sh", "-c", 'exec "$@" < "$0"', str(prompt), *agent]
+
+
+def conversation_words(harness: str, conversation: str | None, *, continuing: bool) -> list[str]:
+    if harness != "claude" or conversation is None:
+        return []
+    return ["--resume" if continuing else "--session-id", conversation]
 
 
 def overrides_of(harness: str, account: Account) -> tuple[str, ...]:
@@ -982,7 +1033,12 @@ def start(options: argparse.Namespace) -> Outcome:
         require_unrecorded(root, options.name)
         require_unused(path)
         worker = prepared_worker(session_folder(root, options.name, account), choice, settings, given, equipped)
-        command = agent_command(program, choice, options.model, brief, worker)
+        conversation = str(uuid.uuid4()) if worker.folder else None
+        begins = agent_words(program, HARNESSES[harness], options.model, worker)
+        continues = agent_words(program, CONTINUES[harness], options.model, worker)
+        command = reading(
+            brief, begins + conversation_words(harness, conversation, continuing=False), overrides_of(harness, account)
+        )
         record: dict[str, Any] = {
             "name": options.name,
             "harness": harness,
@@ -993,6 +1049,8 @@ def start(options: argparse.Namespace) -> Outcome:
             "issue": issue,
             "seat": seat_that_starts(),
             "command": command,
+            "continues": continues + conversation_words(harness, conversation, continuing=True) if worker.folder else None,
+            "conversation": conversation,
             "files": str(worker.folder) if worker.folder else None,
             "socket": str(path),
             "started_at": datetime.now(UTC).isoformat(),
@@ -1058,21 +1116,291 @@ def not_gone(record: dict[str, Any]) -> str | None:
     )
 
 
+def question_of(record: dict[str, Any]) -> str:
+    try:
+        return (Path(record["files"]) / QUESTION).read_text() if record.get("files") else ""
+    except FileNotFoundError:
+        return ""
+
+
+def need_of(record: dict[str, Any]) -> str:
+    state = state_of(record)
+    return "asks" if state == "ended" and question_of(record) else state
+
+
+def moment_left(message: Path) -> float:
+    try:
+        return message.stat().st_mtime
+    except FileNotFoundError:
+        return 0
+
+
+def untaken(record: dict[str, Any]) -> list[Path]:
+    if not record.get("files"):
+        return []
+    return sorted(Path(record["files"]).glob(f"{TOLD}/*.md"), key=moment_left)
+
+
+def state_said(record: dict[str, Any]) -> tuple[str, str]:
+    name = record["name"]
+    state = need_of(record)
+    message = f"{name}: {state}"
+    if waiting := len(untaken(record)):
+        message += f"\n{waiting} of the messages it was told are not taken yet: it takes them after its step, or when told again"
+    if state == "ended" and is_recorded_server(record):
+        message += f"\nIts last lines:\n{last_lines(output_of(record))}"
+    if state == "asks":
+        message += f"\nIts last answer:\n{last_lines(question_of(record))}\nAnswer it with: launch.py tell {name} FILE"
+    if state == "ended":
+        message += f"\nClose it with: launch.py close {name}"
+    if state == "running" and is_recorded_server(record):
+        message += f"\nWatch it with: {attach_command(record)}"
+    return state.split(":")[0].split(" ")[0], message
+
+
 def status(options: argparse.Namespace) -> Outcome:
     root = session_root()
     require_name(options.name)
     record = recorded(root, options.name)
     if record is None:
         raise RefusedError(unrecorded(root, options.name))
-    state = state_of(record)
-    message = f"{options.name}: {state}"
-    if state == "ended" and is_recorded_server(record):
-        message += f"\nIts last lines:\n{last_lines(output_of(record))}"
-    if state == "ended":
-        message += f"\nClose it with: launch.py close {options.name}"
-    if state == "running" and is_recorded_server(record):
-        message += f"\nWatch it with: {attach_command(record)}"
-    return Outcome("status", state.split(":")[0].split(" ")[0], options.name, message)
+    decision, message = state_said(record)
+    return Outcome("status", decision, options.name, message)
+
+
+def profile_of(record: dict[str, Any]) -> Path:
+    variable = PROFILE_VARIABLES["claude"]
+    for scope in (("-t", record["session_id"]), ("-g",)):
+        said = answer(record, "show-environment", *scope, variable)
+        if said and said.startswith(f"{variable}="):
+            return Path(said.strip().partition("=")[2])
+    return Path.home() / ".claude"
+
+
+def transcripts_of(record: dict[str, Any]) -> list[Path]:
+    if record["harness"] == "codex":
+        return sorted(Path(record["files"]).glob("sessions/**/*.jsonl"))[:1]
+    return sorted(profile_of(record).glob(f"projects/*/{record['conversation']}.jsonl"))
+
+
+def is_in_its_transcript(record: dict[str, Any], message: str) -> bool:
+    return any(message.encode() in transcript.read_bytes() for transcript in transcripts_of(record))
+
+
+def message_name(text: str) -> str:
+    return f"tell-{hashlib.sha256(text.encode()).hexdigest()[:8]}"
+
+
+def message_from(file: Path) -> str:
+    try:
+        text = file.read_text().strip()
+    except (OSError, ValueError) as error:
+        message = f"the message {file} could not be read ({error.__class__.__name__}); write what to tell the builder into a file"
+        raise RefusedError(message) from error
+    if not text or len(text) > LONGEST_MESSAGE:
+        message = (
+            f"the message {file} holds {len(text)} characters, and a builder takes 1 to {LONGEST_MESSAGE} whole; "
+            "put longer material in a file it can read and name that file in the message"
+        )
+        raise RefusedError(message)
+    return text
+
+
+def tellable(root: Path, name: str) -> dict[str, Any]:
+    record = recorded(root, name)
+    if record is None:
+        raise RefusedError(unrecorded(root, name))
+    if record.get("closed_at"):
+        message = f"{name} was closed at {record['closed_at']}, and a closed builder is not reopened; start a new one for the work"
+        raise RefusedError(message)
+    if not (record.get("files") and record.get("continues")):
+        message = (
+            f"{name} has no folder of its own to be told in: it was started with no account chosen, or by a launcher "
+            "from before tell. Let it end and start the next one on a profile"
+        )
+        raise RefusedError(message)
+    return record
+
+
+def moment_written(file: Path) -> str | None:
+    try:
+        return datetime.fromtimestamp(file.stat().st_mtime, UTC).isoformat(timespec="seconds")
+    except FileNotFoundError:
+        return None
+
+
+def when_told_before(folder: Path, message: str) -> str | None:
+    return next(filter(None, (moment_written(folder / kept / f"{message}.md") for kept in (TOLD, HEARD))), None)
+
+
+def left_for_it(folder: Path, message: str, text: str) -> None:
+    for kept in (TOLD, HEARD):
+        (folder / kept).mkdir(mode=0o700, exist_ok=True)
+    partial = folder / f".{message}.partial"
+    partial.write_text(f"{FROM_THE_SEAT} ({message}):\n\n{text}\n")
+    partial.replace(folder / TOLD / f"{message}.md")
+
+
+def continuing_words(record: dict[str, Any]) -> list[str]:
+    if record["harness"] == "claude":
+        return record["continues"]
+    conversations = [named for path in transcripts_of(record) for named in CODEX_CONVERSATION.findall(path.stem)]
+    if not conversations:
+        message = f"{record['name']} left no transcript, so there is no conversation to continue; start a new builder"
+        raise RefusedError(message)
+    return [*record["continues"], conversations[0]]
+
+
+def continued_with(root: Path, record: dict[str, Any], message: Path) -> None:
+    if not is_recorded_server(record):
+        problem = f"{record['name']} ended and its tmux server is gone, so it cannot be continued; start a new builder for the rest"
+        raise RefusedError(problem)
+    words = continuing_words(record)
+    prompt = Path(record["files"]) / HEARD / message.name
+    message.replace(prompt)
+    command = reading(prompt, words, CREDENTIAL_OVERRIDES[record["harness"]])
+    done = tmux(Path(record["socket"]), "respawn-pane", "-t", record["pane_id"], "-c", record["cwd"], *command)
+    if done.returncode != 0:
+        prompt.replace(message)
+        problem = f"tmux did not continue {record['name']} ({' '.join(done.stderr.split()) or 'it gave no reason'}); tell it again"
+        raise UnknownError(problem)
+    (Path(record["files"]) / QUESTION).unlink(missing_ok=True)
+    pid = (answer(record, "display-message", "-p", "-t", record["pane_id"], "#{pane_pid}") or "").strip()
+    if pid:
+        written(root, record["name"], record | {"pid": pid})
+
+
+def given_back(folder: Path, message: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        (folder / HEARD / f"{message}.md").replace(folder / TOLD / f"{message}.md")
+
+
+def moved_along(root: Path, name: str, message: str, *, may_continue: bool, may_give_back: bool) -> bool:
+    with held(root, name):
+        record = tellable(root, name)
+        state = state_of(record)
+        if state.startswith("unknown"):
+            problem = f"whether {name} runs is unknown ({state.removeprefix('unknown: ')}), so nothing shows it has {message}"
+            raise UnknownError(problem)
+        if state != "ended" or not may_continue or is_in_its_transcript(record, message):
+            return False
+        if may_give_back:
+            given_back(Path(record["files"]), message)
+        waiting = untaken(record)
+        if not waiting:
+            return False
+        continued_with(root, record, waiting[0])
+        return True
+
+
+def left_once(root: Path, name: str, message: str, text: str) -> str:
+    with held(root, name):
+        record = tellable(root, name)
+        state = state_of(record)
+        if state.startswith("unknown"):
+            problem = f"{name} was told nothing, because whether it runs is unknown ({state.removeprefix('unknown: ')})"
+            raise UnknownError(problem)
+        before = when_told_before(Path(record["files"]), message)
+        if before is None:
+            left_for_it(Path(record["files"]), message, text)
+            return ""
+        return f"{name} was already told this text at {before}, so it was not told again. "
+
+
+def undelivered(record: dict[str, Any], message: str, within: int) -> Outcome:
+    name = record["name"]
+    if (Path(record["files"]) / TOLD / f"{message}.md").is_file():
+        said = (
+            f"not delivered yet: {name} is in the middle of a step and takes {message} when that step ends. "
+            "look counts it until then; run the same tell again to see whether it has it"
+        )
+        return Outcome("tell", "undelivered", name, said, exit_code=3)
+    if state_of(record) == "ended":
+        said = f"not delivered: {name} took {message} and ended, and its transcript does not show it. Read what it did first.\n"
+        return Outcome("tell", "undelivered", name, said + state_said(record)[1], exit_code=3)
+    problem = (
+        f"{message} was handed to {name}, but its transcript did not show it within {within} seconds. "
+        f"Run the same tell again; if it still does not show, read launch.py status {name}"
+    )
+    raise UnknownError(problem)
+
+
+def tell(options: argparse.Namespace) -> Outcome:
+    root = session_root()
+    require_name(options.name)
+    text = message_from(Path(options.file))
+    message = message_name(text)
+    again = left_once(root, options.name, message, text)
+    deadline = time.monotonic() + options.within
+    was_continued = False
+    while True:
+        record = tellable(root, options.name)
+        if is_in_its_transcript(record, message):
+            how = "; it had ended, and continues with it" if was_continued else ""
+            said = f"{again}delivered {message} to {options.name}: its own transcript shows the message{how}"
+            return Outcome("tell", "delivered", options.name, said)
+        was_continued = (
+            moved_along(root, options.name, message, may_continue=not was_continued, may_give_back=bool(again)) or was_continued
+        )
+        if time.monotonic() >= deadline:
+            late = undelivered(record, message, options.within)
+            return replace(late, message=again + late.message)
+        time.sleep(1)
+
+
+def is_this_seats(record: dict[str, Any], seat: str | None) -> bool:
+    return seat is None or record.get("seat") in {None, seat}
+
+
+def open_records(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    found: list[dict[str, Any]] = []
+    problems: list[str] = []
+    for path in sorted(path for path in root.iterdir() if path.suffix == ".json"):
+        try:
+            record = recorded(root, path.stem)
+        except FailedError as error:
+            problems.append(str(error))
+            continue
+        if record is not None and not record.get("closed_at"):
+            found.append(record)
+    return found, problems
+
+
+def waited_for(root: Path, names: list[str], seat: str | None) -> tuple[list[dict[str, Any]], list[str]]:
+    found, problems = open_records(root)
+    if not names:
+        return [record for record in found if is_this_seats(record, seat)], problems
+    missing = sorted(set(names) - {record["name"] for record in found})
+    if missing:
+        message = f"{', '.join(missing)} is no open builder in {root}, so there is nothing to wait for; look with look.py"
+        raise RefusedError(message)
+    return [record for record in found if record["name"] in names], []
+
+
+def what_it_needs(record: dict[str, Any]) -> str | None:
+    try:
+        decision, said = state_said(record)
+    except UnknownError as error:
+        decision, said = "unknown", f"{record['name']}: unknown: {error}"
+    if decision == "running":
+        return None
+    why = {"asks": "it asks", "ended": "it ended"}.get(decision, "it cannot be read")
+    return f"{record['name']} needs you: {why}.\n{said}"
+
+
+def wait(options: argparse.Namespace) -> Outcome:
+    root = session_root()
+    for name in options.names:
+        require_name(name)
+    seat = seat_that_starts()
+    while True:
+        builders, problems = waited_for(root, options.names, seat)
+        needs = [*(f"UNKNOWN: {problem}" for problem in problems), *filter(None, map(what_it_needs, builders))]
+        if needs:
+            return Outcome("wait", "needed", "", "\n\n".join(needs))
+        if not builders:
+            return Outcome("wait", "nothing", "", "no builder of this seat is open, so there is nothing to wait for")
+        time.sleep(LOOK_AGAIN_SECONDS)
 
 
 def unrecorded(root: Path, name: str) -> str:
@@ -1178,7 +1506,7 @@ def log_run(outcome: Outcome, options: argparse.Namespace) -> None:
         "script": str(script),
         "action": outcome.action,
         "decision": outcome.decision,
-        "name": outcome.name or options.name or "",
+        "name": outcome.name or getattr(options, "name", None) or "",
         "pid": outcome.pid,
         "began_at": outcome.began_at,
         "program": outcome.program,
@@ -1209,12 +1537,18 @@ def parsed(arguments: list[str]) -> argparse.Namespace:
     checking.add_argument("name")
     closing = actions.add_parser("close", help="close a recorded session that has ended, keeping its output")
     closing.add_argument("name")
+    telling = actions.add_parser("tell", help="give a builder a message in its conversation, and say whether it has it")
+    telling.add_argument("name")
+    telling.add_argument("file", help="the file holding the message")
+    telling.add_argument("--within", type=int, default=TOLD_WITHIN_SECONDS, help="seconds to wait for its transcript to show it")
+    waiting = actions.add_parser("wait", help="return when a builder of this seat ended, asks or cannot be read")
+    waiting.add_argument("names", nargs="*", help="wait for these builders only (default: every open one of this seat)")
     return parser.parse_args(arguments)
 
 
 def main() -> int:
     options = parsed(sys.argv[1:])
-    actions = {"start": start, "status": status, "close": close}
+    actions = {"start": start, "status": status, "close": close, "tell": tell, "wait": wait}
     name = getattr(options, "name", None) or ""
     try:
         outcome = actions[options.action](options)

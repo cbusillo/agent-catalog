@@ -15,19 +15,21 @@ from pathlib import Path
 from typing import Any, Final
 
 from launch import (
-    PROFILE_VARIABLES,
     ROOT,
     FailedError,
     UnavailableError,
     UnknownError,
     answer,
     is_json_object,
+    is_this_seats,
+    need_of,
     objects_in,
-    recorded,
+    open_records,
+    profile_of,
     said_by,
     say,
     seat_of,
-    state_of,
+    untaken,
 )
 
 QUIET_AFTER: Final = timedelta(minutes=5)
@@ -39,7 +41,7 @@ GIT_SECONDS: Final = 10
 AT_ONCE: Final = 8
 PULL_REQUESTS_READ: Final = 30
 ISSUES_READ: Final = 50
-NEED: Final = {"ended": 0, "unknown": 1, "quiet": 2, "working": 3}
+NEED: Final = {"asks": 0, "ended": 1, "unknown": 2, "quiet": 3, "working": 4}
 CHECKS: Final = {"FAILURE": "failed", "ERROR": "failed", "PENDING": "waiting", "EXPECTED": "waiting", "SUCCESS": "passed"}
 INSIDERS: Final = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 PULL_REQUEST_NEED: Final = {"failed": 0, "conflict": 1, "ready": 2, "draft": 3, "waiting": 4}
@@ -115,30 +117,16 @@ def since(moment: str, now: datetime) -> timedelta:
     return now - datetime.fromisoformat(moment)
 
 
-def is_this_seats(record: dict[str, Any], seat: str | None) -> bool:
-    return seat is None or record.get("seat") in {None, seat}
-
-
 def open_builders(seat: str | None) -> Builders:
     value = os.environ.get(ROOT, "")
     if not value:
         return Builders(unknown=f"{ROOT} is not set, so there is no folder of session records to read")
-    found: list[dict[str, Any]] = []
-    unreadable: list[str] = []
     try:
-        records = sorted(path for path in Path(value).iterdir() if path.suffix == ".json")
+        found, unreadable = open_records(Path(value))
     except FileNotFoundError:
-        records = []
+        found, unreadable = [], []
     except OSError as error:
         return Builders(unknown=f"the session records in {value} could not be read ({error.__class__.__name__})")
-    for path in records:
-        try:
-            record = recorded(Path(value), path.stem)
-        except FailedError as error:
-            unreadable.append(str(error))
-            continue
-        if record is not None and not record.get("closed_at"):
-            found.append(record)
     mine = tuple(record for record in found if is_this_seats(record, seat))
     return Builders(mine, tuple(unreadable), len(found) - len(mine), of_every_seat=seat is None)
 
@@ -148,19 +136,10 @@ def newest_write(files: Iterable[Path]) -> datetime | None:
     return datetime.fromtimestamp(max(times), UTC) if times else None
 
 
-def profile_of(record: dict[str, Any]) -> Path:
-    variable = PROFILE_VARIABLES["claude"]
-    for scope in (("-t", record["session_id"]), ("-g",)):
-        said = answer(record, "show-environment", *scope, variable)
-        if said and said.startswith(f"{variable}="):
-            return Path(said.strip().partition("=")[2])
-    return Path.home() / ".claude"
-
-
 def claude_last_wrote(record: dict[str, Any]) -> datetime | None:
     profile = profile_of(record)
     try:
-        session = json.loads((profile / "sessions" / f"{record['pid']}.json").read_text())["sessionId"]
+        session = record.get("conversation") or json.loads((profile / "sessions" / f"{record['pid']}.json").read_text())["sessionId"]
     except OSError, ValueError, KeyError, TypeError:
         return None
     projects = profile / "projects"
@@ -202,13 +181,17 @@ def what_an_ended_builder_did(record: dict[str, Any], now: datetime) -> str:
 
 def builder_line(record: dict[str, Any], now: datetime) -> tuple[int, str]:
     try:
-        state = state_of(record)
+        state = need_of(record)
         if state == "running":
             state, said = what_a_running_builder_does(record, now)
         elif state == "ended":
             said = what_an_ended_builder_did(record, now)
+        elif state == "asks":
+            said = f"{what_an_ended_builder_did(record, now)}, waits for an answer: launch.py tell {record['name']} FILE"
         else:
             state, said = "unknown", state.removeprefix("unknown: ")
+        if waiting := len(untaken(record)):
+            said += f", {counted(waiting, 'message', 'messages')} not taken yet"
     except UNREADABLE as error:
         state, said = "unknown", str(error)
     seat = "" if record.get("seat") else "  (seat not recorded)"

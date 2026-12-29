@@ -137,10 +137,14 @@ def start_a_claude_builder_on_a_profile(seat: Seat, checkout: Path, *more: str) 
     return profile
 
 
-def write_a_transcript(profile: Path, pid: str, written: timedelta) -> None:
+def name_the_conversation_as_claude_code_does(profile: Path, pid: str) -> str:
     (profile / "sessions").mkdir(exist_ok=True)
     (profile / "sessions" / f"{pid}.json").write_text(json.dumps({"pid": int(pid), "sessionId": "0000-1111"}))
-    transcript = profile / "projects" / "-some-folder" / "0000-1111.jsonl"
+    return "0000-1111"
+
+
+def write_a_transcript(profile: Path, conversation: str, written: timedelta) -> None:
+    transcript = profile / "projects" / "-some-folder" / f"{conversation}.jsonl"
     transcript.parent.mkdir(parents=True, exist_ok=True)
     transcript.write_text("{}\n")
     moment = time.time() - written.total_seconds()
@@ -156,7 +160,7 @@ def checkout(seat: Seat) -> Path:
 @needs_tmux
 def test_a_builder_whose_transcript_stood_still_is_called_quiet_with_how_long_and_never_stuck(seat: Seat, checkout: Path) -> None:
     profile = start_a_claude_builder_on_a_profile(seat, checkout, "--issue", "215")
-    write_a_transcript(profile, seat.record()["pid"], timedelta(minutes=12))
+    write_a_transcript(profile, seat.record()["conversation"], timedelta(minutes=12))
 
     said = look(seat, checkout).stdout
 
@@ -167,7 +171,19 @@ def test_a_builder_whose_transcript_stood_still_is_called_quiet_with_how_long_an
 @needs_tmux
 def test_a_builder_that_prints_nothing_but_writes_its_transcript_is_working(seat: Seat, checkout: Path) -> None:
     profile = start_a_claude_builder_on_a_profile(seat, checkout)
-    write_a_transcript(profile, seat.record()["pid"], timedelta(seconds=30))
+    write_a_transcript(profile, seat.record()["conversation"], timedelta(seconds=30))
+
+    assert "working  demo  no issue  claude  running for 0s, last wrote 30s ago" in look(seat, checkout).stdout
+
+
+@needs_tmux
+def test_a_builder_whose_record_names_no_conversation_is_found_through_the_name_claude_code_keeps_for_its_process(
+    seat: Seat, checkout: Path
+) -> None:
+    profile = start_a_claude_builder_on_a_profile(seat, checkout)
+    pid = seat.record()["pid"]
+    (seat.root / "demo.json").write_text(json.dumps(seat.record() | {"conversation": None}))
+    write_a_transcript(profile, name_the_conversation_as_claude_code_does(profile, pid), timedelta(seconds=30))
 
     assert "working  demo  no issue  claude  running for 0s, last wrote 30s ago" in look(seat, checkout).stdout
 
