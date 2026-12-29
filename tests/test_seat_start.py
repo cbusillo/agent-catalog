@@ -24,6 +24,9 @@ BOT: Final = "seat-app[bot]"
 SKILLS: Final = {path.parent.name for path in (CATALOG / "skills").glob("*/SKILL.md")}
 USING_SKILLS: Final = (CATALOG / "seat" / "using-skills.md").read_text()
 BLOCKERS: Final = {str(path) for path in (CATALOG / "skills").glob("*/scripts/refuse-*.py")}
+LOADS_SUPERVISE: Final = (
+    "Load the `supervise` skill before your first step, when you are resumed, and again after your conversation is summarized."
+)
 OVERALL: Final = "The overall direction, told whole."
 OWN: Final = "The project's own direction, told whole."
 SESSIONS_OWN_EXIT: Final = 3
@@ -369,6 +372,17 @@ def test_a_session_is_told_which_skill_owns_each_step_at_the_start_after_a_summa
     assert summarized["matcher"] == "compact"
     assert printed_by(summarized["hooks"][0]["command"]) == USING_SKILLS
     assert "load it before acting" in printed_by(prompted["hooks"][0]["command"])
+
+
+def test_a_seat_in_either_harness_is_told_to_load_supervise_at_its_start_and_after_a_summary(desk: Desk) -> None:
+    desk.first_start()
+    claude = desk.session()["prompt"]
+    desk.first_codex_start()
+    codex = desk.session()["developer_instructions"]
+
+    for told in (claude, codex):
+        assert LOADS_SUPERVISE in told.split("\n", 2)[1]
+        assert "| As the seat, never as a builder: start or resume a session, or go on after a summary | `supervise` |" in told
 
 
 def test_a_claude_seat_looks_at_every_start_resume_and_summary_without_being_asked_and_cannot_be_held_up_for_long(

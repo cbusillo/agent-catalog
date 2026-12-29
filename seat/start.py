@@ -78,7 +78,10 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     toml_text,
 )
 
-TOLD_IT_IS_THE_SEAT: Final = "You are the seat: the session Chris talks to."
+TOLD_IT_IS_THE_SEAT: Final = (
+    "You are the seat: the session Chris talks to, and the Supervisor of the work he asks for.\n"
+    "Load the `supervise` skill before your first step, when you are resumed, and again after your conversation is summarized."
+)
 USUAL_ACCOUNTS: Final = ".config/agent-catalog/accounts.json"
 SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": "sessions"}
 FULL_PROMPT_ON_RESUME: Final = ("--system-prompt-snapshot", "off")

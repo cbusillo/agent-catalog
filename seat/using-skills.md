@@ -8,6 +8,7 @@ At the start of each turn, name the steps it will take and the skill that owns e
 
 | Step | Owning skill |
 | --- | --- |
+| As the seat, never as a builder: start or resume a session, or go on after a summary | `supervise` |
 | Make the first edit of any change, or retire its worktree | `worktree` |
 | Start, check or close another agent session | `launch` |
 | Wait for a pull request's checks, hand it off as ready, or merge it | `checks-watch` |
