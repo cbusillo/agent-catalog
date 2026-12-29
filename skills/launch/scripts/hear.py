@@ -53,7 +53,9 @@ def note_how_the_turn_ended(folder: Path, answer: str) -> None:
 
 def main() -> int:
     given = json.load(sys.stdin)
-    event = given["hook_event_name"]
+    event = given.get("hook_event_name")
+    if event is None:
+        return 0
     folder = Path(sys.argv[1])
     text = the_oldest_taken(folder)
     if event == "Stop":

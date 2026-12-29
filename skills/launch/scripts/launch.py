@@ -1244,11 +1244,11 @@ def left_for_it(folder: Path, message: str, text: str) -> None:
 def continuing_words(record: dict[str, Any]) -> list[str]:
     if record["harness"] == "claude":
         return record["continues"]
-    first = [CODEX_CONVERSATION.search(path.stem) for path in transcripts_of(record)]
-    if not first or first[0] is None:
+    conversations = [named for path in transcripts_of(record) for named in CODEX_CONVERSATION.findall(path.stem)]
+    if not conversations:
         message = f"{record['name']} left no transcript, so there is no conversation to continue; start a new builder"
         raise RefusedError(message)
-    return [*record["continues"], first[0].group()]
+    return [*record["continues"], conversations[0]]
 
 
 def continued_with(root: Path, record: dict[str, Any], message: Path) -> None:
