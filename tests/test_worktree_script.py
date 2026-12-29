@@ -849,3 +849,342 @@ def test_add_cleans_up_nothing_when_it_cannot_tell_what_is_in_use(seat: Seat, tm
     made_tree(replace(seat, env=seat.env | {"PATH": f"{silent.parent}:{seat.env['PATH']}"}))
 
     assert finished.is_dir()
+
+
+FINDER_VIEW_SETTINGS = b"\0\0\0\1Bud1" + bytes(64)
+
+
+def stop_git_halfway(seat: Seat, tree: Path) -> None:
+    stuck = tree / ".venv" / "lib"
+    stuck.mkdir(parents=True, exist_ok=True)
+    (stuck / "site.py").write_text("rebuilt by uv sync\n")
+    stuck.chmod(0o500)
+    try:
+        done = subprocess.run(  # noqa: S603 git from the test's PATH on its own folders
+            ["git", "-C", str(seat.clone), "worktree", "remove", str(tree)],  # noqa: S607
+            env=seat.env,
+            capture_output=True,
+            check=False,
+        )
+    finally:
+        stuck.chmod(0o700)
+    assert done.returncode != 0
+    assert (stuck / "site.py").is_file()
+    assert str(tree) not in git(seat, seat.clone, "worktree", "list")
+
+
+def leftover(seat: Seat) -> Path:
+    tree = made_tree(seat)
+    stop_git_halfway(seat, tree)
+    return tree
+
+
+def script_run_by(seat: Seat, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    script = the_script()
+    monkeypatch.setitem(vars(script), "SECONDS_BETWEEN_PASSES", 0)
+    monkeypatch.chdir(seat.clone)
+    for name, value in seat.env.items():
+        monkeypatch.setenv(name, value)
+    return script
+
+
+def test_retire_finishes_in_the_same_run_when_git_drops_its_record_but_not_the_folder(
+    seat: Seat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = made_tree(seat)
+    script = script_run_by(seat, monkeypatch)
+
+    def stopped_halfway(primary: Path, target: Path) -> None:
+        stop_git_halfway(seat, target)
+        message = f"git worktree remove in {primary} failed: Directory not empty"
+        raise script.RefusedError(message)
+
+    monkeypatch.setitem(vars(script), "remove_worktree", stopped_halfway)
+
+    outcome = script.retire(str(tree))
+
+    assert outcome.decision == "retired"
+    assert not tree.exists()
+    assert not git(seat, seat.clone, "branch", "--list", "work/notes-line")
+
+
+def test_a_second_retire_finishes_a_removal_git_left_halfway_and_deletes_the_task_branch(seat: Seat) -> None:
+    tree = leftover(seat)
+    (tree / ".gitignore").unlink(missing_ok=True)
+    (tree / ".DS_Store").write_bytes(FINDER_VIEW_SETTINGS)
+    (tree / "notes.txt").write_text("Notes.\n")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 0, done.stderr
+    assert not tree.exists()
+    assert not git(seat, seat.clone, "branch", "--list", "work/notes-line")
+    assert recorded(seat)[-1]["decision"] == "retired"
+
+
+def test_a_leftovers_link_goes_when_a_remote_has_it(seat: Seat) -> None:
+    (seat.clone / "latest").symlink_to("notes.txt")
+    git(seat, seat.clone, "add", "latest")
+    git(seat, seat.clone, "commit", "-qm", "Link the notes")
+    git(seat, seat.clone, "push", "-q", "origin", "main")
+    tree = leftover(seat)
+    if not (tree / "latest").is_symlink():
+        (tree / "latest").symlink_to("notes.txt")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 0, done.stderr
+    assert not tree.exists()
+
+
+def test_a_leftover_with_its_git_file_gone_is_finished_too(seat: Seat) -> None:
+    tree = leftover(seat)
+    (tree / ".git").unlink(missing_ok=True)
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 0, done.stderr
+    assert not tree.exists()
+
+
+def test_a_leftovers_file_that_only_an_older_pushed_commit_holds_counts_as_saved(seat: Seat) -> None:
+    tree = leftover(seat)
+    (tree / "notes.txt").write_text("Notes.\n")
+    commit_file(seat, seat.clone, "notes.txt", "Notes, rewritten since.\n")
+    git(seat, seat.clone, "push", "-q", "origin", "main")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 0, done.stderr
+    assert not tree.exists()
+
+
+def file_in_a_submodules_folder(seat: Seat, tree: Path) -> str:
+    vendor_a_module_on_main(seat)
+    (tree / "vendored").mkdir()
+    (tree / "vendored" / "results.txt").write_text("Only here.\n")
+    return "vendored/results.txt (not on a remote)"
+
+
+def output_a_clean_filter_strips(seat: Seat, tree: Path) -> str:
+    git(seat, seat.clone, "config", "filter.strip.clean", "grep -v OUTPUT")
+    commit_file(seat, seat.clone, ".gitattributes", "*.nb filter=strip\n")
+    commit_file(seat, seat.clone, "report.nb", "code\n")
+    git(seat, seat.clone, "push", "-q", "origin", "main")
+    (tree / ".gitattributes").write_text("*.nb filter=strip\n")
+    (tree / "report.nb").write_text("code\nOUTPUT 42\n")
+    return "report.nb (not on a remote)"
+
+
+def edit_in_a_file_it_kept(seat: Seat, tree: Path) -> str:
+    return changed_tracked_file(seat, tree).replace("changed", "not on a remote")
+
+
+def new_file_in_it(seat: Seat, tree: Path) -> str:
+    return untracked_file(seat, tree).replace("untracked", "not on a remote")
+
+
+def environment_file_in_a_rebuildable_folder(seat: Seat, tree: Path) -> str:
+    del seat
+    (tree / ".venv" / ".env").write_text("SETTING=only-here\n")
+    return ".venv/.env (ignored)"
+
+
+def name_git_would_read_as_another(seat: Seat, tree: Path) -> str:
+    del seat
+    (tree / "notes.txt").write_text("Notes.\n")
+    (tree / "notes.txt\r").write_text("Only here.\n")
+    return "(not on a remote)"
+
+
+def nested_repository(seat: Seat, tree: Path) -> str:
+    subprocess.run(["git", "init", "-q", str(tree / ".venv" / "dependency")], env=seat.env, check=True)  # noqa: S603, S607 git from the test's PATH
+    return ".venv/dependency/ (a repository inside a rebuildable folder)"
+
+
+def committed_but_never_pushed(seat: Seat, tree: Path) -> str:
+    (tree / "notes.txt").write_text("Committed on main here, never pushed.\n")
+    commit_file(seat, seat.clone, "notes.txt", "Committed on main here, never pushed.\n")
+    return "notes.txt (not on a remote)"
+
+
+def link_to_somewhere(seat: Seat, tree: Path) -> str:
+    (tree / "shortcut").symlink_to(seat.clone / "notes.txt")
+    return "shortcut (not on a remote)"
+
+
+def finder_name_on_a_note(seat: Seat, tree: Path) -> str:
+    del seat
+    (tree / ".DS_Store").write_text("A note that only borrows the name.\n")
+    return ".DS_Store (not on a remote)"
+
+
+@pytest.mark.parametrize(
+    "unsaved",
+    [
+        edit_in_a_file_it_kept,
+        new_file_in_it,
+        ignored_file,
+        file_in_a_submodules_folder,
+        output_a_clean_filter_strips,
+        environment_file_in_a_rebuildable_folder,
+        name_git_would_read_as_another,
+        nested_repository,
+        committed_but_never_pushed,
+        link_to_somewhere,
+        finder_name_on_a_note,
+    ],
+)
+def test_retire_leaves_a_leftover_as_it_is_while_a_file_in_it_exists_nowhere_else(
+    seat: Seat, unsaved: Callable[[Seat, Path], str]
+) -> None:
+    tree = leftover(seat)
+    reason = unsaved(seat, tree)
+    before = sorted(tree.rglob("*"))
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert reason in done.stderr
+    assert sorted(tree.rglob("*")) == before
+    assert git(seat, seat.clone, "rev-parse", "--verify", "work/notes-line")
+    assert recorded(seat)[-1]["decision"] == "refused"
+
+
+def test_retire_refuses_a_leftover_when_no_remote_can_be_read_to_compare_it_with(seat: Seat) -> None:
+    tree = leftover(seat)
+    (tree / "notes.txt").write_text("Notes.\n")
+    seat.origin.rename(seat.origin.with_name("moved-away.git"))
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "These could not be read, so they may have them: origin" in done.stderr
+    assert tree.is_dir()
+
+
+def test_finishing_a_leftover_keeps_a_task_branch_with_commits_no_remote_has(seat: Seat) -> None:
+    tree = made_tree(seat)
+    local = commit_file(seat, tree, "notes.txt", "Committed, never pushed.\n")
+    stop_git_halfway(seat, tree)
+    (tree / "notes.txt").unlink(missing_ok=True)
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 0, done.stderr
+    assert "work/notes-line is kept, because it holds commits no remote has" in done.stdout
+    assert git(seat, seat.clone, "rev-parse", "work/notes-line") == local
+
+
+def test_finishing_never_deletes_a_file_written_after_the_check(seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:
+    tree = leftover(seat)
+    script = script_run_by(seat, monkeypatch)
+    real = vars(script)["found_nowhere_else"]
+    late = [tree / "late.txt", tree / ".venv" / "lib" / "site.py"]
+
+    def written_after_the_check(*arguments: object) -> object:
+        checked = real(*arguments)
+        for path in late:
+            path.write_text("Written by a program that was still running.\n")
+        return checked
+
+    monkeypatch.setitem(vars(script), "found_nowhere_else", written_after_the_check)
+    monkeypatch.setitem(vars(script), "REMOVAL_PASSES", 1)
+
+    with pytest.raises(script.RefusedError, match="is not empty after 1 passes"):
+        script.retire(str(tree))
+
+    assert all(path.is_file() for path in late)
+
+
+def test_retire_says_what_stops_it_when_the_folder_never_empties_and_a_later_retire_finishes(
+    seat: Seat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = leftover(seat)
+    script = script_run_by(seat, monkeypatch)
+    stuck = tree / ".venv" / "lib"
+    stuck.chmod(0o500)
+    try:
+        with pytest.raises(script.RefusedError, match="Close what has it open, such as a Finder window"):
+            script.retire(str(tree))
+    finally:
+        stuck.chmod(0o700)
+
+    assert script.retire(str(tree)).decision == "retired"
+    assert not tree.exists()
+
+
+def test_retire_refuses_a_leftover_of_another_repository(seat: Seat) -> None:
+    tree = leftover(seat)
+    (tree / ".git").write_text(f"gitdir: {seat.clone.parent / 'seed' / '.git' / 'worktrees' / 'notes-line'}\n")
+
+    done = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert "was a worktree of another repository" in done.stderr
+    assert tree.is_dir()
+
+
+def test_retire_names_the_repair_for_a_worktree_git_still_lists_but_whose_git_file_is_gone(seat: Seat) -> None:
+    tree = made_tree(seat)
+    (tree / ".git").unlink()
+
+    done = worktree(seat, "retire", str(tree))
+    git(seat, seat.clone, "worktree", "repair")
+    again = worktree(seat, "retire", str(tree))
+
+    assert done.returncode == 1
+    assert f"run git worktree repair in {seat.clone}" in done.stderr
+    assert again.returncode == 0, again.stderr
+
+
+def test_retire_removes_finders_own_view_settings_with_the_worktree_but_not_a_note_of_that_name(seat: Seat) -> None:
+    tree = made_tree(seat)
+    (tree / ".DS_Store").write_text("A note that only borrows the name.\n")
+
+    refused = worktree(seat, "retire", str(tree))
+    (tree / ".DS_Store").write_bytes(FINDER_VIEW_SETTINGS)
+    done = worktree(seat, "retire", str(tree))
+
+    assert refused.returncode == 1
+    assert ".DS_Store (untracked)" in refused.stderr
+    assert done.returncode == 0, done.stderr
+    assert not tree.exists()
+
+
+def vendor_a_module_on_main(seat: Seat) -> None:
+    git(seat, seat.clone, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendored")
+    git(seat, seat.clone, "commit", "-qm", "Vendor a module")
+    git(seat, seat.clone, "push", "-q", "origin", "main")
+
+
+def test_retire_never_loses_a_file_in_the_folder_of_a_submodule_that_is_not_initialized(seat: Seat) -> None:
+    vendor_a_module_on_main(seat)
+    tree = made_tree(seat)
+    results = tree / "vendored" / "runs" / "results.txt"
+    results.parent.mkdir(parents=True)
+    results.write_text("Only here.\n")
+
+    refused = worktree(seat, "retire", str(tree))
+    kept = results.is_file()
+    results.unlink()
+    done = worktree(seat, "retire", str(tree))
+
+    assert refused.returncode == 1
+    assert "vendored/runs/results.txt (in the folder of a submodule that is not initialized)" in refused.stderr
+    assert kept
+    assert done.returncode == 0, done.stderr
+
+
+def test_add_never_loses_a_file_in_the_folder_of_a_submodule_that_is_not_initialized(seat: Seat) -> None:
+    vendor_a_module_on_main(seat)
+    holding, empty = merged_tree(seat, "holding"), worktree(seat, "add", "empty")
+    empty_tree = Path(empty.stdout.splitlines()[-1])
+    (holding / "vendored" / "results.txt").write_text("Only here.\n")
+    for tree in (holding, empty_tree):
+        leave_for(seat, tree, 3)
+
+    made_tree(seat)
+
+    assert (holding / "vendored" / "results.txt").is_file()
+    assert not empty_tree.exists()

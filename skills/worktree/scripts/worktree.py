@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,9 +33,15 @@ SAVED_REFS = ("refs/heads/", "refs/tags/")
 PROJECT_IGNORE_FILES = ":(glob)**/.gitignore"
 HISTORY_AS_RECORDED = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
 STATUS_KINDS = {"??": "untracked", "!!": "ignored"}
+SUBMODULE_MODE = "160000 "
 HIDDEN_FROM_STATUS = re.compile(r"[a-zS] ")
 SHOWN = 10
+NOT_ONE_LINE_OF_TEXT = re.compile(r"[\r\n\ud800-\udfff]")
 IDLE_SECONDS = 2 * 24 * 60 * 60
+FINDER_FILE = ".DS_Store"
+FINDER_FILE_START = b"\0\0\0\1Bud1"
+REMOVAL_PASSES = 5
+SECONDS_BETWEEN_PASSES = 0.5
 
 
 class RefusedError(Exception):
@@ -249,6 +256,17 @@ def is_rebuildable_link(target: Path, code: str, path: str) -> bool:
     return code in STATUS_KINDS and Path(path).name in REBUILDABLE and (target / path).is_symlink()
 
 
+def is_written_by_finder(path: Path) -> bool:
+    if path.name != FINDER_FILE or path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as file:
+        return file.read(len(FINDER_FILE_START)) == FINDER_FILE_START
+
+
+def is_disposable(target: Path, code: str, path: str) -> bool:
+    return is_rebuildable_link(target, code, path) or (code in STATUS_KINDS and is_written_by_finder(target / path))
+
+
 def environment_files(target: Path) -> list[Leftover]:
     listed = git_output(target, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", *ENVIRONMENT_FILES)
     return [Leftover(path, "ignored") for path in listed.split("\0") if path]
@@ -257,6 +275,18 @@ def environment_files(target: Path) -> list[Leftover]:
 def hidden_from_status(target: Path) -> list[Leftover]:
     listed = git_output(target, "ls-files", "-v", "-z").split("\0")
     return [Leftover(entry[2:], "marked assume-unchanged or skip-worktree") for entry in listed if HIDDEN_FROM_STATUS.match(entry)]
+
+
+def files_in_uninitialized_submodules(target: Path) -> list[Leftover]:
+    listed = git_output(target, "ls-files", "--stage", "-z").split("\0")
+    folders = [target / entry.partition("\t")[2] for entry in listed if entry.startswith(SUBMODULE_MODE)]
+    uninitialized = [folder for folder in folders if folder.is_dir() and not os.path.lexists(folder / ".git")]
+    return [
+        Leftover(str(path.relative_to(target)), "in the folder of a submodule that is not initialized")
+        for folder in uninitialized
+        for path in files_in(folder)
+        if not is_written_by_finder(path)
+    ]
 
 
 def status_entries(target: Path) -> list[tuple[str, str]]:
@@ -293,17 +323,20 @@ def repositories_inside(target: Path, folders: set[str]) -> list[Leftover]:
     return found
 
 
+def rebuildable_folders(target: Path, entries: list[tuple[str, str]]) -> set[str]:
+    return ignored_by_the_project(target, [path for code, path in entries if is_named_like_a_rebuildable_folder(code, path)])
+
+
 def uncommitted(target: Path) -> list[Leftover]:
     entries = status_entries(target)
-    named = [path for code, path in entries if is_named_like_a_rebuildable_folder(code, path)]
-    rebuildable = ignored_by_the_project(target, named)
+    rebuildable = rebuildable_folders(target, entries)
     found = [
         Leftover(path, STATUS_KINDS.get(code, "changed"))
         for code, path in entries
-        if path not in rebuildable and not is_rebuildable_link(target, code, path)
+        if path not in rebuildable and not is_disposable(target, code, path)
     ]
     found += repositories_inside(target, rebuildable) + environment_files(target)
-    return list(dict.fromkeys(found)) + hidden_from_status(target)
+    return list(dict.fromkeys(found)) + hidden_from_status(target) + files_in_uninitialized_submodules(target)
 
 
 def operations_in_progress(target: Path) -> list[str]:
@@ -433,7 +466,7 @@ def as_ignore_rule(path: str) -> str:
 
 def remove_worktree(primary: Path, target: Path) -> None:
     with tempfile.NamedTemporaryFile("w", prefix="worktree-links-", suffix=".gitignore") as links:
-        links.write(one_per_line([as_ignore_rule(link) for link in rebuildable_links(target)]))
+        links.write(one_per_line([FINDER_FILE, *(as_ignore_rule(link) for link in rebuildable_links(target))]))
         links.flush()
         git(primary, "-c", f"core.excludesFile={links.name}", "worktree", "remove", str(target))
 
@@ -452,9 +485,193 @@ def forget_branch_settings(primary: Path, branch: str) -> None:
         git(primary, "config", "--remove-section", f"branch.{branch}")
 
 
+def is_recorded(primary: Path, target: Path) -> bool:
+    return f"worktree {target}" in git(primary, "worktree", "list", "--porcelain").splitlines()
+
+
+def recorded_git_folder(target: Path) -> Path | None:
+    link = target / ".git"
+    return target / link.read_text().strip().removeprefix("gitdir: ") if link.is_file() else None
+
+
+def lost_its_record(target: Path) -> bool:
+    if not target.is_dir() or checkout_holding(target) is not None:
+        return False
+    recorded = recorded_git_folder(target)
+    return not (recorded.exists() if recorded else os.path.lexists(target / ".git"))
+
+
+def require_a_leftover_of_this_repository(target: Path, primary: Path) -> None:
+    folder, recorded = repository_folder(primary), recorded_git_folder(target)
+    if target.parent != folder:
+        message = f"{target} is not directly in {folder}; this script retires only the worktrees it keeps there"
+        raise RefusedError(message)
+    if recorded is not None and recorded.resolve().parent != common_directory(primary) / "worktrees":
+        message = (
+            f"{target} was a worktree of another repository, or its repository moved: its .git names {recorded}, which is missing"
+        )
+        raise RefusedError(message)
+    if is_recorded(primary, target):
+        message = f"{target} lost its .git file; run git worktree repair in {primary}, then retire again"
+        raise RefusedError(message)
+
+
+def default_tip(primary: Path) -> str:
+    return git(primary, "rev-parse", "--verify", f"refs/remotes/origin/{default_branch(primary)}^{{commit}}")
+
+
+@contextlib.contextmanager
+def read_as_a_checkout_of(primary: Path, target: Path, commit: str) -> Generator[None]:
+    before = dict(os.environ)
+    with tempfile.TemporaryDirectory(prefix="worktree-index-") as folder:
+        settings = {"GIT_DIR": common_directory(primary), "GIT_WORK_TREE": target, "GIT_INDEX_FILE": Path(folder) / "index"}
+        os.environ.update({name: str(value) for name, value in settings.items()})
+        try:
+            git(target, "read-tree", commit)
+            use_committed_ignore_files_where_missing(target)
+            yield
+        finally:
+            os.environ.clear()
+            os.environ.update(before)
+
+
+def use_committed_ignore_files_where_missing(target: Path) -> None:
+    tracked = git_output(target, "ls-files", "-z", "--", PROJECT_IGNORE_FILES).split("\0")
+    missing = "".join(f"{path}\0" for path in tracked if path and not os.path.lexists(target / path))
+    git_output(target, "update-index", "-z", "--skip-worktree", "--stdin", given=missing)
+
+
+type Seen = dict[Path, tuple[int, int, int]]
+
+
+def as_seen_now(path: Path) -> tuple[int, int, int]:
+    status = path.lstat()
+    return status.st_ino, status.st_mtime_ns, status.st_size
+
+
+def files_in(target: Path) -> Seen:
+    seen: Seen = {}
+    for current, directories, names in os.walk(target, onerror=refuse_unreadable):
+        links = [name for name in directories if (Path(current) / name).is_symlink()]
+        for path in (Path(current) / name for name in (*names, *links)):
+            with contextlib.suppress(FileNotFoundError):
+                seen[path] = as_seen_now(path)
+    return seen
+
+
+def contents_on_remotes(primary: Path, remotes: Remotes) -> set[str]:
+    listed = git_output(primary, "rev-list", "--objects", "--no-object-names", "--stdin", given=one_per_line(list(remotes.tips)))
+    return set(listed.split())
+
+
+def can_be_named_to_git(path: Path) -> bool:
+    return NOT_ONE_LINE_OF_TEXT.search(str(path)) is None
+
+
+def raw_contents(primary: Path, paths: list[Path]) -> dict[Path, str]:
+    links = [path for path in paths if path.is_symlink()]
+    files = [path for path in paths if path not in links and path.is_file() and can_be_named_to_git(path)]
+    listed = git_output(primary, "hash-object", "--no-filters", "--stdin-paths", given=one_per_line([str(path) for path in files]))
+    hashed = dict(zip(files, listed.split(), strict=True))
+    return hashed | {link: git_output(primary, "hash-object", "--stdin", given=str(link.readlink())).strip() for link in links}
+
+
+def is_inside(path: Path, folders: set[Path]) -> bool:
+    return not folders.isdisjoint(path.parents)
+
+
+def found_nowhere_else(primary: Path, target: Path, seen: Seen, rules_from: str, saved: set[str]) -> list[Leftover]:
+    with read_as_a_checkout_of(primary, target, rules_from):
+        rebuildable = rebuildable_folders(target, status_entries(target))
+        held = repositories_inside(target, rebuildable) + environment_files(target)
+        removable = {target / ".git", *(target / link for link in rebuildable_links(target))}
+    folders = {target / folder for folder in rebuildable}
+    others = [path for path in seen if path not in removable and not is_inside(path, folders) and not is_written_by_finder(path)]
+    contents = raw_contents(primary, others)
+    unsaved = [Leftover(str(path.relative_to(target)), "not on a remote") for path in others if contents.get(path) not in saved]
+    return held + unsaved
+
+
+def remove_only(target: Path, seen: Seen) -> None:
+    for current, directories, names in os.walk(target, topdown=False):
+        for path in (Path(current) / name for name in (*names, *directories)):
+            with contextlib.suppress(OSError):
+                if path in seen and as_seen_now(path) == seen[path]:
+                    path.unlink()
+                elif path.is_dir() and not path.is_symlink():
+                    path.rmdir()
+    with contextlib.suppress(OSError):
+        target.rmdir()
+
+
+def remove_leftover(primary: Path, target: Path, rules_from: str, remotes: Remotes) -> list[Leftover]:
+    saved = contents_on_remotes(primary, remotes)
+    for _ in range(REMOVAL_PASSES):
+        seen = files_in(target)
+        if unsaved := found_nowhere_else(primary, target, seen, rules_from, saved):
+            return unsaved
+        remove_only(target, seen)
+        if not target.exists():
+            return []
+        time.sleep(SECONDS_BETWEEN_PASSES)
+    message = (
+        f"{target} is not empty after {REMOVAL_PASSES} passes, because something keeps writing there or a file cannot be deleted. "
+        "Close what has it open, such as a Finder window, an IDE or a server, then retire again to finish"
+    )
+    raise RefusedError(message)
+
+
+def leftover_refused(target: Path, branch: str | None, tip: str | None, files: list[Leftover], remotes: Remotes) -> Outcome:
+    unread = f"  These could not be read, so they may have them: {'; '.join(remotes.unreachable)}\n" if remotes.unreachable else ""
+    named = [f"{file.path} ({file.kind})" for file in files]
+    sys.stderr.write(
+        f"worktree: refused to finish retiring {target}, which Git no longer records: no remote has these files' contents:\n"
+        f"  {shown(named)}\n{unread}"
+        "They are left as they are. Move the ones you want to a folder outside every checkout, "
+        "and delete one only when you are sure nobody needs it. Then retire again.\n"
+    )
+    return Outcome(
+        "retire", "refused", target, branch, tip, (f"found nowhere else: {shown(named)}",), tuple(file.path for file in files)
+    )
+
+
+def delete_task_branch(primary: Path, target: Path, remotes: Remotes) -> tuple[str | None, str | None, str]:
+    branch = f"work/{target.name}"
+    found = git(primary, "for-each-ref", "--format=%(objectname) %(worktreepath)", f"refs/heads/{branch}")
+    if not found:
+        return None, None, f"; there is no local branch {branch} to delete, and one of another name is left as it is"
+    tip, _, used_in = found.partition(" ")
+    unsaved = git_output(primary, "rev-list", "--max-count=1", "--stdin", given=one_per_line([tip, "--not", *remotes.tips]))
+    if used_in or unsaved:
+        why = f"it is checked out in {used_in}" if used_in else "it holds commits no remote has"
+        return branch, tip, f"; branch {branch} is kept, because {why}"
+    return branch, tip, delete_branch_at(primary, branch, tip)
+
+
+def finish_retiring(target: Path) -> Outcome:
+    primary = primary_checkout(Path.cwd())
+    require_a_leftover_of_this_repository(target, primary)
+    remotes = remote_tips(primary)
+    if unsaved := remove_leftover(primary, target, default_tip(primary), remotes):
+        return leftover_refused(target, None, None, unsaved, remotes)
+    branch, tip, kept = delete_task_branch(primary, target, remotes)
+    sys.stdout.write(f"Finished retiring {target}, which an earlier removal left behind{kept}.\n")
+    return Outcome("retire", "retired", target, branch, tip)
+
+
+def remove_with_git(primary: Path, target: Path) -> None:
+    try:
+        remove_worktree(primary, target)
+    except RefusedError:
+        if is_recorded(primary, target):
+            raise
+
+
 def retire(path: str) -> Outcome:
     require_no_link(Path(path).absolute(), "the worktree's folder")
     target = Path(path).absolute()
+    if lost_its_record(target):
+        return finish_retiring(target)
     primary = primary_of_linked_worktree(target)
     require_this_repositorys_worktree(target, primary)
     require_unlocked(primary, target)
@@ -464,8 +681,10 @@ def retire(path: str) -> Outcome:
         return refused(target, branch, tip, unsaved)
     if (unsaved := changed_since_the_check(target, branch, tip, remotes)).reasons:
         return refused(target, branch, tip, unsaved)
-    remove_worktree(primary, target)
+    remove_with_git(primary, target)
     kept = "" if branch is None else delete_branch_at(primary, branch, tip)
+    if target.exists() and (left := remove_leftover(primary, target, tip, remotes)):
+        return leftover_refused(target, branch, tip, left, remotes)
     sys.stdout.write(f"Retired {target}{kept}. If your shell was inside it, cd {primary}\n")
     return Outcome("retire", "retired", target, branch, tip)
 
