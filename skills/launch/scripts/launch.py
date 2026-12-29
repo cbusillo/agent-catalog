@@ -1494,6 +1494,7 @@ def moved_along(root: Path, name: str, message: str, *, may_give_back: bool, cho
 def left_once(root: Path, name: str, text: str, *, choice: str | None) -> tuple[str, str]:
     with held(root, name):
         record = tellable(root, name)
+        require_tmux()
         state = state_of(record)
         if state.startswith("unknown"):
             problem = f"{name} was told nothing, because whether it runs is unknown ({state.removeprefix('unknown: ')})"
@@ -1535,7 +1536,6 @@ def tell(options: argparse.Namespace) -> Outcome:
     root = session_root()
     require_name(options.name)
     text = message_from(Path(options.file))
-    require_tmux()
     message, again = left_once(root, options.name, text, choice=options.choice)
     deadline = time.monotonic() + options.within
     was_continued = False
