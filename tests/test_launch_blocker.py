@@ -171,9 +171,28 @@ def test_typing_can_reach_another_window_even_when_a_process_is_named(command: s
 @pytest.mark.parametrize(
     "command",
     [
+        "pkill -v -P 123",
+        "pkill -TERM -fv -P 123",
+        "pkill --inverse --parent 123",
+        "pgrep -v -P 123 | xargs kill",
+        "pkill -P $(pgrep -f server)",
+        "P=$(pgrep -f server); pkill -P $P",
+        "pgrep -f server | xargs pkill -P",
+    ],
+)
+def test_a_parent_turned_around_or_found_by_name_does_not_make_pkill_safe(command: str, tmp_path: Path) -> None:
+    assert decision(command, tmux=None, record=tmp_path / "record.jsonl") is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "kill -9 123 456",
         'kill -1 "$pid"',
         "pkill -P 123",
+        "pkill -P $$",
+        "pkill -uvera -P 123",
+        "pgrep worker; pkill -P 123",
         "pgrep -P 123 | xargs kill",
         "pkill -F worker.pid",
         'kill "$mine"; pgrep worker',

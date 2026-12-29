@@ -7,7 +7,7 @@ import os
 import sys
 import threading
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -447,16 +447,22 @@ def printed(parts: list[Part], header: str, cost: str) -> str:
 
 
 def looked(here: Path, now: datetime) -> str:
-    seat = seat_of(here)
-    builders = open_builders(seat)
+    found: Future[tuple[str | None, Builders]] = Future()
+
+    def find_the_seat_and_its_builders() -> None:
+        named = seat_of(here)
+        found.set_result((named, open_builders(named)))
+
+    threading.Thread(target=find_the_seat_and_its_builders, daemon=True).start()
     late = f"did not answer within {ANSWER_WITHIN_SECONDS} seconds"
     asked: dict[str, Callable[[], tuple[list[Part], str]]] = {
-        "Builders": lambda: ([builders_part(builders, now)], ""),
-        "Unsaved work": lambda: ([unsaved_part(here, builders)], ""),
+        "Builders": lambda: ([builders_part(found.result()[1], now)], ""),
+        "Unsaved work": lambda: ([unsaved_part(here, found.result()[1])], ""),
         "Pull requests and comments": lambda: github_parts(now),
     }
     answers = together(asked, lambda name: ([Part(name, unknown=late)], "GitHub: 1 request, unanswered"))
-    parts = [part for found, _ in answers.values() for part in found]
+    parts = [part for listed, _ in answers.values() for part in listed]
+    seat = found.result()[0] if found.done() else None
     where = Path(seat).parent.name if seat else here.name
     return printed(parts, f"look at {where}, {now.astimezone():%H:%M}", answers["Pull requests and comments"][1])
 

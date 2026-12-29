@@ -30,6 +30,7 @@ WRAPPER_VALUES: Final = {
 PROGRAMS: Final = WRAPPERS | SHELLS | {"tmux", "eval", "xargs"}
 SERVER_OPTIONS: Final = frozenset("LS")
 OPTIONS_WITH_A_VALUE: Final = frozenset("cfLST")
+PROCESS_OPTIONS_WITH_A_VALUE: Final = frozenset("FGPUdgrstu")
 LOOKUPS: Final = frozenset({"-v", "-V"})
 READ_ONLY: Final = frozenset(
     {
@@ -302,8 +303,16 @@ def searches_processes(node: Node) -> bool:
     return name == "pidof" or (name == "pgrep" and not chooses_by_a_kept_pid(arguments))
 
 
+def chooses_all_the_others(argument: str) -> bool:
+    if argument.startswith("--"):
+        return argument.startswith("--inv")
+    return argument.startswith("-") and "v" in option_letters(argument, PROCESS_OPTIONS_WITH_A_VALUE)[0]
+
+
 def chooses_by_a_kept_pid(arguments: list[str]) -> bool:
-    return any(arg.startswith(("-P", "-F", "--parent", "--pidfile")) for arg in arguments)
+    return not any(map(chooses_all_the_others, arguments)) and any(
+        arg.startswith(("-P", "-F", "--parent", "--pidfile")) for arg in arguments
+    )
 
 
 def holds_a_search(nodes: list[Node]) -> bool:
@@ -365,8 +374,10 @@ def ends_nothing(name: str, arguments: list[str]) -> bool:
 def risks_other_processes(name: str, arguments: list[str], command: Command, *, via_xargs: bool) -> bool:
     if ends_nothing(name, arguments) or not (arguments or via_xargs):
         return False
+    if kills_search_results(command, via_xargs=via_xargs):
+        return True
     if name == "kill":
-        return "-1" in without_the_signal(arguments) or kills_search_results(command, via_xargs=via_xargs)
+        return "-1" in without_the_signal(arguments)
     return name == "killall" or not chooses_by_a_kept_pid(arguments)
 
 

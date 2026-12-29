@@ -29,7 +29,7 @@ uv run --script --quiet SKILL_FOLDER/scripts/launch.py start NAME --brief BRIEF 
 uv run --script --quiet SKILL_FOLDER/scripts/launch.py wait [NAME ...]
 ```
 
-It returns when a builder you started, or one you name, has ended, asks a question, hit a limit or cannot be read, says which and why, and prints its status. It returns at once while one already needs you, so close or answer that one, or name the others.
+It returns when a builder you started, or one you name, has ended, asks a question, hit a limit or cannot be read, says which and why, and prints its status. It returns at once while one already needs you, so close or answer that one, or name the others. Without names it refuses in a folder that names no seat, because it cannot tell whose builders they are.
 
 **Tell.** To correct a builder or answer its question, write the message into a file, at most 4,000 characters, and run:
 

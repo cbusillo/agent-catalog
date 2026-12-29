@@ -1597,6 +1597,9 @@ def wait(options: argparse.Namespace) -> Outcome:
     for name in options.names:
         require_name(name)
     seat = seat_that_starts()
+    if seat is None and not options.names:
+        message = "this folder names no seat, so which builders are yours is unknown. Name them, or run wait in the seat's checkout"
+        raise RefusedError(message)
     while True:
         builders, problems = waited_for(root, options.names, seat)
         needs = [*(f"UNKNOWN: {problem}" for problem in problems), *filter(None, map(what_it_needs, builders))]

@@ -27,6 +27,6 @@ Half an hour keeps the hour-long prompt cache warm. In Codex the open seat sched
 
 **9. Telling Chris.** Lead with the answer. Then what changed for him, what he can watch, what waits for him, and what is next. Stop where the repository's rule has him look first. When he raises a doubt, look before answering, and keep your recommendation unless evidence moves it.
 
-**10. Other seats.** The builders `look.py` shows are yours, also those an earlier session here started. Other seats' builders, pull requests, releases and questions are theirs: leave them, and put what one should act on in an issue in its repository.
+**10. Other seats.** The builders `look.py` shows are yours, also those an earlier session here started, except one whose seat it calls unknown or not recorded, and all of them when it says the folder names no seat. Other seats' builders, pull requests, releases and questions are theirs: leave them, and put what one should act on in an issue in its repository.
 
 **11. Handing over.** Write no handoff note, and give Chris nothing to carry to the next seat: GitHub, `look.py` and the worktrees show what runs, what is unsaved and what waits. Put what they cannot show on the issue it belongs to: its next line, an answer of Chris's not yet recorded, a doubt still open.

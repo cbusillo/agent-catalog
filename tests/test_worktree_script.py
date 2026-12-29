@@ -1013,6 +1013,15 @@ def link_to_somewhere(seat: Seat, tree: Path) -> str:
     return "shortcut (not on a remote)"
 
 
+def link_whose_text_only_a_path_reads_as_the_saved_one(seat: Seat, tree: Path) -> str:
+    (seat.clone / "latest").symlink_to("results")
+    git(seat, seat.clone, "add", "latest")
+    git(seat, seat.clone, "commit", "-qm", "Link the results")
+    git(seat, seat.clone, "push", "-q", "origin", "main")
+    (tree / "latest").symlink_to("./results/")
+    return "latest (not on a remote)"
+
+
 def finder_name_on_a_note(seat: Seat, tree: Path) -> str:
     del seat
     (tree / ".DS_Store").write_text("A note that only borrows the name.\n")
@@ -1032,6 +1041,7 @@ def finder_name_on_a_note(seat: Seat, tree: Path) -> str:
         nested_repository,
         committed_but_never_pushed,
         link_to_somewhere,
+        link_whose_text_only_a_path_reads_as_the_saved_one,
         finder_name_on_a_note,
     ],
 )

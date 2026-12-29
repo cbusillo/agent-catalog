@@ -358,7 +358,7 @@ def test_a_builder_that_ends_on_a_question_is_shown_as_asking_until_it_is_answer
     desk.ended()
 
     asking = desk.launch("status", "demo")
-    waited = desk.launch("wait")
+    waited = desk.launch("wait", "demo")
     (desk.folder / "answer").write_text("All done with BLUE.")
     answered = desk.tell("BLUE.")
     desk.ended()
@@ -438,7 +438,7 @@ def test_wait_returns_at_once_when_a_builder_has_already_ended_and_prints_what_s
     desk.ended()
 
     began = time.monotonic()
-    waited = desk.launch("wait")
+    waited = desk.launch("wait", "demo")
 
     assert time.monotonic() - began < AT_ONCE_SECONDS
     assert waited.returncode == 0
@@ -448,7 +448,7 @@ def test_wait_returns_at_once_when_a_builder_has_already_ended_and_prints_what_s
 @needs_tmux
 def test_wait_keeps_waiting_while_every_builder_runs_and_returns_within_seconds_of_one_ending(desk: Desk) -> None:
     desk.start("codex")
-    command = [sys.executable, str(desk.script), "wait"]
+    command = [sys.executable, str(desk.script), "wait", "demo"]
     waiting = subprocess.Popen(command, cwd=desk.folder, env=desk.env(), stdout=subprocess.PIPE, text=True)  # noqa: S603 the catalog's own launcher
     time.sleep(4)
     still_waiting = waiting.poll() is None
@@ -465,7 +465,7 @@ def test_wait_returns_for_a_builder_it_cannot_read_instead_of_waiting_on_it_fore
     desk.start("codex")
     Path(desk.record()["socket"]).unlink()
 
-    waited = desk.launch("wait")
+    waited = desk.launch("wait", "demo")
 
     assert waited.stdout.startswith("demo needs you: it cannot be read.\ndemo: unknown: its tmux server does not answer")
     assert is_alive(desk.record()["pid"])
@@ -486,8 +486,18 @@ def test_wait_is_not_woken_by_another_seats_builder_or_by_one_it_was_not_asked_a
     assert mine.stdout == "no builder of this seat is open, so there is nothing to wait for\n"
 
 
-def test_wait_with_no_open_builder_says_so_instead_of_waiting_forever(desk: Desk) -> None:
+def test_wait_from_a_folder_that_names_no_seat_refuses_instead_of_taking_every_seats_builders(desk: Desk) -> None:
     waited = desk.launch("wait")
+
+    assert waited.returncode == REFUSED
+    assert "this folder names no seat" in waited.stdout
+
+
+def test_wait_with_no_open_builder_says_so_instead_of_waiting_forever(desk: Desk) -> None:
+    checkout = desk.folder / "checkout"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)  # noqa: S603, S607 git on a folder the test made
+
+    waited = desk.launch("wait", AGENT_SEAT=str(checkout))
 
     assert (waited.returncode, waited.stdout) == (0, "no builder of this seat is open, so there is nothing to wait for\n")
 
@@ -692,7 +702,7 @@ def test_only_a_terminal_limit_report_selects_use_next_and_is_shown_everywhere(
         stream.write(json.dumps(failure) + "\n")
     desk.change_pick(harness)
     assert desk.launch("status", "demo").stdout.startswith("demo: limited")
-    assert "its login ran out" in desk.launch("wait").stdout
+    assert "its login ran out" in desk.launch("wait", "demo").stdout
     looked = subprocess.run([sys.executable, str(LOOK)], cwd=desk.folder, env=desk.env(), capture_output=True, text=True, check=True)  # noqa: S603 the catalog's own script
     assert "limited  demo" in looked.stdout
     assert desk.tell("Continue.").returncode == 0
