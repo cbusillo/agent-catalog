@@ -50,6 +50,7 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     PROVIDERS,
     SKILLS,
     STARTED_BY,
+    WATCH,
     Account,
     Direction,
     NoPickError,
@@ -605,6 +606,7 @@ def checked_codex(codex: str, seat: Seat) -> Generator[list[str]]:
         with tempfile.TemporaryDirectory(dir=home) as start:
             folder = Path(start)
             os.environ[WARNING] = str(folder / "warning")
+            os.environ[WATCH] = str(folder / "watch")
             os.environ[DIRECTIONS] = str(folder / "DIRECTION.md")
             write_for_the_person_only(folder / "DIRECTION.md", told_to_the_seat(seat.given))
             with private_server(codex, folder) as socket:

@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import shutil
@@ -6,6 +7,7 @@ import sys
 import time
 import tomllib
 from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -82,7 +84,8 @@ def hook(event, **given):
 
 
 with (desk / "runs").open("a") as runs:
-    seen = {{name: os.environ.get(name) for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_API_KEY", "TMUX")}}
+    names = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_API_KEY", "TMUX", "AGENT_SEAT_WATCH")
+    seen = {{name: os.environ.get(name) for name in names}}
     runs.write(json.dumps({{"words": words, "prompt": prompt, "pid": os.getpid(), "cwd": os.getcwd(), "seen": seen}}) + "\\n")
 write(prompt)
 while True:
@@ -121,9 +124,9 @@ class Desk(Seat):
                 return runs
             time.sleep(0.05)
 
-    def tell(self, text: str, *more: str, name: str = "demo") -> subprocess.CompletedProcess[str]:
+    def tell(self, text: str, *more: str, name: str = "demo", **extra: str) -> subprocess.CompletedProcess[str]:
         (self.folder / "message.md").write_text(text)
-        return self.launch("tell", name, "message.md", *more)
+        return self.launch("tell", name, "message.md", *more, **extra)
 
     def files(self, name: str = "demo") -> Path:
         return Path(self.record(name)["files"])
@@ -315,7 +318,8 @@ def test_a_closed_builder_is_not_reopened_by_a_message(desk: Desk) -> None:
 @needs_tmux
 def test_a_builder_whose_state_is_unknown_is_left_no_message_it_might_take_later(desk: Desk) -> None:
     desk.start("codex")
-    Path(desk.record()["socket"]).unlink()
+    socket = Path(desk.record()["socket"])
+    socket.rename(socket.with_name("moved"))
 
     told = desk.tell("Use GREEN from now on.")
 
@@ -464,7 +468,8 @@ def test_wait_keeps_waiting_while_every_builder_runs_and_returns_within_seconds_
 @needs_tmux
 def test_wait_returns_for_a_builder_it_cannot_read_instead_of_waiting_on_it_forever(desk: Desk) -> None:
     desk.start("codex")
-    Path(desk.record()["socket"]).unlink()
+    socket = Path(desk.record()["socket"])
+    socket.rename(socket.with_name("moved"))
 
     waited = desk.launch("wait", "demo")
 
@@ -501,6 +506,85 @@ def test_wait_with_no_open_builder_says_so_instead_of_waiting_forever(desk: Desk
     waited = desk.launch("wait", AGENT_SEAT=str(checkout))
 
     assert (waited.returncode, waited.stdout) == (0, "no builder of this seat is open, so there is nothing to wait for\n")
+
+
+@contextmanager
+def a_running_watch(desk: Desk) -> Generator[dict[str, str]]:
+    seat = desk.folder / "seat"
+    subprocess.run(["git", "init", "-q", str(seat)], check=True)  # noqa: S603, S607 git on a folder the test made
+    with (desk.folder / "watch").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        yield {"AGENT_SEAT": str(seat), "AGENT_SEAT_WATCH": held.name}
+
+
+def answer_at_once(desk: Desk, *names: str, **extra: str) -> subprocess.CompletedProcess[str] | None:
+    command = [sys.executable, str(desk.script), "wait", *names]
+    seat = desk.env(**extra)
+    try:
+        return subprocess.run(  # noqa: S603 the catalog's own launcher
+            command, cwd=desk.folder, env=seat, capture_output=True, text=True, timeout=AT_ONCE_SECONDS, check=False
+        )
+    except subprocess.TimeoutExpired:
+        return None
+
+
+@needs_tmux
+@pytest.mark.parametrize("names", [(), ("demo",)])
+def test_wait_does_not_hold_the_turn_of_a_codex_seat_whose_own_watch_wakes_it(desk: Desk, names: tuple[str, ...]) -> None:
+    with a_running_watch(desk) as seat:
+        desk.start("codex", **seat)
+
+        waited = answer_at_once(desk, *names, **seat)
+
+    assert waited is not None
+    assert waited.returncode == 0
+    assert waited.stdout.startswith("still running: demo. This seat's own watch is running and wakes it")
+    assert is_alive(desk.record()["pid"])
+
+
+@needs_tmux
+def test_a_running_watch_does_not_hide_a_builder_that_already_needs_its_seat(desk: Desk) -> None:
+    with a_running_watch(desk) as seat:
+        desk.start("codex", **seat)
+        desk.ended()
+
+        assert desk.launch("wait", **seat).stdout.startswith("demo needs you: it ended.")
+
+
+@needs_tmux
+@pytest.mark.parametrize("watch", ["stopped", "gone", "never there"])
+def test_wait_still_waits_where_no_watch_runs_as_in_claude_code_or_a_plain_shell(desk: Desk, watch: str) -> None:
+    with a_running_watch(desk) as seat:
+        desk.start("codex", **seat)
+    if watch == "gone":
+        Path(seat["AGENT_SEAT_WATCH"]).unlink()
+    if watch == "never there":
+        del seat["AGENT_SEAT_WATCH"]
+
+    assert answer_at_once(desk, **seat) is None
+
+
+@needs_tmux
+def test_wait_still_waits_for_another_seats_builder_which_this_watch_never_reports(desk: Desk) -> None:
+    with a_running_watch(desk) as seat:
+        desk.start("codex", **seat)
+        (desk.root / "demo.json").write_text(json.dumps(desk.record() | {"seat": "/another/seat/.git"}))
+
+        assert answer_at_once(desk, "demo", **seat) is None
+
+
+@needs_tmux
+@both
+def test_a_builder_does_not_take_its_seats_watch_for_its_own(desk: Desk, harness: str) -> None:
+    with a_running_watch(desk) as seat:
+        desk.start(harness, **seat)
+        desk.ended()
+        (desk.folder / "may-end").unlink()
+        desk.tell("Go on.", **seat)
+
+        runs = desk.runs_of_the_builder(THE_START_AND_ONE_MESSAGE)
+
+    assert [run["seen"]["AGENT_SEAT_WATCH"] for run in runs] == [None, None]
 
 
 def test_wait_refuses_a_name_that_is_no_open_builder(desk: Desk) -> None:

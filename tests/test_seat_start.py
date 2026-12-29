@@ -140,6 +140,15 @@ if not bridge and "app-server" not in words:
     assert words[:2] == ["--remote", "unix://" + (state / "checked").read_text()]
     directions = Path(os.environ["AGENT_SEAT_DIRECTIONS"])
     seen |= {{"developer_instructions": directions.read_text(), "readable_by": oct(directions.stat().st_mode)[-3:]}}
+    if "LAUNCH_SCRIPTS" in os.environ:
+        import time
+        sys.path.append(os.environ["LAUNCH_SCRIPTS"])
+        import launch
+        deadline = time.monotonic() + 10
+        watch = Path(os.environ[launch.WATCH])
+        while not (locked := launch.is_locked(watch)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        seen |= {{"watch": str(watch), "locked": locked}}
     (state / "session.json").write_text(json.dumps(seen))
     print("codex resume 1234", flush=True)
     sys.exit({SESSIONS_OWN_EXIT})
@@ -1137,9 +1146,17 @@ def test_stopping_the_server_also_stops_a_command_in_a_different_process_group()
                 child.kill()
 
 
+def test_an_open_codex_terminal_can_see_that_its_seats_watch_runs(desk: Desk) -> None:
+    desk.first_codex_start(LAUNCH_SCRIPTS=str(CATALOG / "skills/launch/scripts"))
+
+    assert desk.session()["locked"]
+    assert not Path(desk.session()["watch"]).exists()
+
+
 @pytest.fixture
 def watcher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
     monkeypatch.setenv("AGENT_SESSION_ROOT", str(tmp_path))
+    monkeypatch.setenv("AGENT_SEAT_WATCH", str(tmp_path / "watch"))
     monkeypatch.setattr(sys, "path", [str(CATALOG / "skills/launch/scripts"), *sys.path])
     watch = runpy.run_path(str(START.with_name("wake.py")))["watch"]
     namespace = watch.__globals__
@@ -1218,6 +1235,24 @@ def test_a_builder_that_asks_during_a_turn_wakes_the_seat_once_when_idle(watcher
     assert sent["threadId"] == "loaded"
     assert "paint" in sent["input"][0]["text"]
     assert "asks" in sent["input"][0]["text"]
+
+
+@pytest.mark.parametrize(("seat", "readings"), [("project", [False, True]), (None, [False, False])])
+def test_wait_can_trust_the_watch_only_after_its_first_reading_and_only_when_it_knows_its_seat(
+    watcher: dict[str, Any], seat: str | None, readings: list[bool]
+) -> None:
+    is_locked = runpy.run_path(str(CATALOG / "skills/launch/scripts/launch.py"))["is_locked"]
+    watcher["seat_that_starts"] = Mock(return_value=seat)
+    locked: list[bool] = []
+
+    def reading(_seat: str | None) -> dict[str, str]:
+        locked.append(is_locked(watcher["warning"].with_name("watch")))
+        return {}
+
+    watcher["needs_attention"] = reading
+    watcher["watch"](polling_terminal(1), AppServer(), watcher["warning"])
+
+    assert locked == readings
 
 
 def test_a_builder_already_in_the_startup_look_costs_no_wake_turn(watcher: dict[str, Any]) -> None:

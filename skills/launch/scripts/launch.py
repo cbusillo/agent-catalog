@@ -31,6 +31,7 @@ RECORD: Final = "LAUNCH_RECORD"
 NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 ISSUE: Final = re.compile(r"(?P<repository>[\w.-]+/[\w.-]+)?#?(?P<number>[1-9]\d*)")
 STARTED_BY: Final = "AGENT_SEAT"
+WATCH: Final = "AGENT_SEAT_WATCH"
 CLAUDE_SETTINGS: Final = {"attribution": {"commit": "", "pr": ""}}
 CLAUDE_REPOSITORY_FILES_ONLY: Final = ("--setting-sources", "project", "--strict-mcp-config")
 CLAUDE_WORK_SETTINGS: Final = (
@@ -995,7 +996,7 @@ def agent_words(program: str, how: list[str], model: str | None, worker: Worker)
 
 
 def reading(prompt: Path, agent: list[str], overrides: tuple[str, ...]) -> list[str]:
-    unset = [word for variable in (*INHERITED_TMUX, *overrides) for word in ("-u", variable)]
+    unset = [word for variable in (*INHERITED_TMUX, WATCH, *overrides) for word in ("-u", variable)]
     return ["/usr/bin/env", *unset, NOBODY_AT_THE_TERMINAL, "/bin/sh", "-c", 'exec "$@" < "$0"', str(prompt), *agent]
 
 
@@ -1612,6 +1613,22 @@ def what_it_needs(record: dict[str, Any]) -> str | None:
     return f"{record['name']} needs you: {why}.\n{said}"
 
 
+def is_locked(file: Path) -> bool:
+    try:
+        with file.open() as probe:
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def wakes_by_itself_for(builders: list[dict[str, Any]], seat: str | None) -> bool:
+    watch = os.environ.get(WATCH)
+    return bool(watch and seat) and all(is_this_seats(builder, seat) for builder in builders) and is_locked(Path(str(watch)))
+
+
 def wait(options: argparse.Namespace) -> Outcome:
     root = session_root()
     for name in options.names:
@@ -1627,6 +1644,13 @@ def wait(options: argparse.Namespace) -> Outcome:
             return Outcome("wait", "needed", "", "\n\n".join(needs))
         if not builders:
             return Outcome("wait", "nothing", "", "no builder of this seat is open, so there is nothing to wait for")
+        if wakes_by_itself_for(builders, seat):
+            names = ", ".join(builder["name"] for builder in builders)
+            message = (
+                f"still running: {names}. This seat's own watch is running and wakes it when one ended, asks or cannot be read, "
+                "once its turn has ended. Nothing is left to wait for in this turn, so it can end now"
+            )
+            return Outcome("wait", "watched", "", message)
         time.sleep(LOOK_AGAIN_SECONDS)
 
 
@@ -1773,7 +1797,7 @@ def parsed(arguments: list[str]) -> argparse.Namespace:
         "--same-account", dest="choice", action="store_const", const="same", help="retry on its own login after a limit"
     )
     telling.add_argument("--within", type=int, default=TOLD_WITHIN_SECONDS, help="seconds to wait for its transcript to show it")
-    waiting = actions.add_parser("wait", help="return when a builder of this seat ended, asks or cannot be read")
+    waiting = actions.add_parser("wait", help="return when a builder of this seat needs it; at once in a Codex seat that watches")
     waiting.add_argument("names", nargs="*", help="wait for these builders only (default: every open one of this seat)")
     return parser.parse_args(arguments)
 

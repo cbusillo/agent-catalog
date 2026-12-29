@@ -3,7 +3,9 @@ name: worktree
 description: Start every repository change in its own worktree made by this skill's script, and retire that worktree through the script when the change is pushed. Use before the first edit of an issue, fix or requested change, and again when the work is done. Reviews and read-only investigation can use the checkout they have.
 ---
 
-Never change the checkout you were given: no edits, new files, commits or branch switches there, and never use `git worktree add`, `remove`, `move` or `prune`, `rm` of a worktree or the folder holding it, or a harness's own worktree feature. Use the `scripts/worktree.py` in the folder this SKILL.md was loaded from, not the `local-path` its metadata may name, and run it with `python3`, because an installed copy is not executable. Call that folder `SKILL_FOLDER` below.
+**A builder started in a linked worktree**, where `git rev-parse --git-dir` and `git rev-parse --git-common-dir` differ, already has its own: work there, add no other, and leave retiring it to the seat.
+
+Otherwise, never change the checkout you were given: no edits, new files, commits or branch switches there. Never use `git worktree add`, `remove`, `move` or `prune`, `rm` of a worktree or the folder holding it, or a harness's own worktree feature. Use the `scripts/worktree.py` in the folder this SKILL.md was loaded from, not the `local-path` its metadata may name, and run it with `python3`, because an installed copy is not executable. Call that folder `SKILL_FOLDER` below.
 
 **Start.** From inside any checkout of the repository, run:
 

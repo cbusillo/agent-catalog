@@ -8,6 +8,7 @@ import time
 from collections.abc import Generator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import psutil
@@ -256,12 +257,16 @@ def tmux_status(path: Path, *arguments: str) -> int:
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="the launcher runs agent sessions in tmux")
-def test_the_tester_ends_the_runs_own_servers_and_nothing_else(tmp_path: Path, run_sockets: Path) -> None:
+def test_the_tester_ends_the_runs_own_servers_and_nothing_else(
+    tmp_path: Path, run_sockets: Path, request: pytest.FixtureRequest
+) -> None:
     session = tmp_path / "session"
     session.mkdir()
     decoy = run_sockets.with_name(f"decoy-{run_sockets.name}")
-    tmux_status(run_sockets / "demo", "new-session", "-d", "sleep", "300")
-    tmux_status(decoy, "new-session", "-d", "sleep", "300")
+    for server in (run_sockets / "demo", decoy):
+        request.addfinalizer(partial(server.unlink, missing_ok=True))
+        request.addfinalizer(partial(tmux_status, server, "kill-server"))
+        tmux_status(server, "new-session", "-d", "sleep", "300")
     (run_sockets / "linked").symlink_to(decoy)
     with socket.socket(socket.AF_UNIX) as listening:
         listening.bind(str(run_sockets / "live"))
@@ -277,8 +282,6 @@ def test_the_tester_ends_the_runs_own_servers_and_nothing_else(tmp_path: Path, r
     assert "linked" in left
     assert tmux_status(run_sockets / "demo", "ls") != 0
     assert tmux_status(decoy, "ls") == 0
-    tmux_status(decoy, "kill-server")
-    decoy.unlink(missing_ok=True)
 
 
 def test_only_a_running_stand_in_counts_as_one_not_a_process_naming_it_in_its_arguments(tmp_path: Path) -> None:
