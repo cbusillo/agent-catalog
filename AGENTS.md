@@ -31,6 +31,13 @@ Rules have names, not numbers. Refer to a rule by its name.
 - **Maintained.** Use a maintained library or client before writing your own. Do not write a protocol, a parser or a client that a maintained one already provides.
 - **Workaround.** When a tool or library needs a workaround, stop before writing it. First ask whether the choice that led here is wrong. If the choice was yours, make a better one. If it was Chris's, or you cannot find a better one, tell Chris what misbehaves.
 
+## The seat's recurring jobs
+
+The seat starts each at its first half-hour check after the time, as a builder with the launcher, after a fetch. The name holds that day's date, and the launcher refuses a name twice, so a job runs once. A builder does neither.
+
+- **`trap-read-YYYY-MM-DD`, every night from 9:30 PM Eastern.** [The trap read](seat/jobs/trap-read.md), by another provider than wrote most of the day's changes. Reproduce each finding before you believe it. Brief a builder on the real ones, and tell Chris in a few plain lines.
+- **`what-can-go-YYYY-MM-DD`, Sundays from 8 PM Eastern.** [What can go](seat/jobs/what-can-go.md). Bring Chris the removals that are his under "Yours and Chris's", as one question. Do plain tidying without asking.
+
 ## Issues and comments
 
 - **Step issue.** Each step has one issue in this repository: what is wanted, why, and how we will know it is done. It states what is true now. It is never a history.
