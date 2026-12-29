@@ -66,6 +66,13 @@ def test_ready_hands_off_the_full_sha_the_watch_passed_on_the_pull_request_it_re
     assert recorded["pull_request"] == PULL["url"]
 
 
+def test_ready_names_the_command_that_follows_the_base_branch_once_this_pull_request_is_merged(tmp_path: Path) -> None:
+    _, said, _, _ = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}))
+
+    watch = READY.with_name("watch.py")
+    assert said.splitlines()[-2] == f"Once it is merged, follow main's own run to its end: python3 {watch} {PULL['url']} --merged"
+
+
 def test_ready_never_puts_the_handoff_on_the_command_line(tmp_path: Path) -> None:
     _, _, [body], _ = ready(tmp_path, phases({"shown": NEW, "runs": {NEW: GREEN}}))
 

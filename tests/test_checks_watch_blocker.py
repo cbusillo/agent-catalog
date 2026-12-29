@@ -136,6 +136,13 @@ PINNED_OR_NOT_A_MERGE = [
     "env --split-string='gh pr merge 5' --merge --match-head-commit=abc123",
     "xargs -rn 1 echo gh pr merge --merge",
 ]
+RUN_WATCHES = [
+    "gh run watch 123",
+    'gh run watch 123 --exit-status >/dev/null 2>&1; echo "main run 123 exit $?"',
+    "gh run watch -R o/r 123 --interval 60",
+    "for r in 1 2; do gh run watch $r; done",
+    "timeout 600 gh run watch 123",
+]
 LEGITIMATE = [
     "gh pr checks",
     "gh pr checks --help",
@@ -145,7 +152,8 @@ LEGITIMATE = [
     "sleep 20 && date",
     "python3 .agents/skills/checks-watch/scripts/watch.py -i 5 --timeout 5m",
     "git commit -qam 'gh pr checks --watch later' && git push",
-    "gh run watch 123",
+    "gh run view 123 --json status,conclusion",
+    "gh run watch --help",
     "until curl -sf localhost:8000; do sleep 1; done; gh pr view 5",
     "gh pr checks --watch --help",
     "gh help pr checks",
@@ -208,6 +216,14 @@ def test_blocker_refuses_gh_pr_checks_watch_and_names_the_watch(command: str) ->
     assert reason is not None
     assert "gh pr checks --watch" in reason
     assert f"python3 {SCRIPTS / 'watch.py'}" in reason
+
+
+@pytest.mark.parametrize("command", RUN_WATCHES)
+def test_blocker_refuses_gh_run_watch_whose_result_a_later_command_hides_and_names_the_watch_for_a_merge(command: str) -> None:
+    reason = refusal_reason(command)
+
+    assert reason is not None
+    assert f"{SCRIPTS / 'watch.py'} URL --merged" in reason
 
 
 @pytest.mark.parametrize("command", LEGITIMATE)

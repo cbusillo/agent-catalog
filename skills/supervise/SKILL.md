@@ -21,7 +21,7 @@ Half an hour keeps the hour-long prompt cache warm. In Codex the open seat runs 
 
 **6. Checking.** A builder's word is not proof. Read the whole change. Run it on real use, and on cases the builder did not think of. Then get an `outside-review` by another provider. What to do with a finding is the repository's rule.
 
-**7. Landing.** Who commits, pushes and merges, and what must pass first, is the repository's rule; waiting and merging are `checks-watch`'s. After a merge, watch the default branch's own run to its end; a red one comes before anything new. Then `launch.py close` the builder, `worktree.py retire` its worktree, and close the issue or write its next line.
+**7. Landing.** Who commits, pushes and merges, and what must pass first, is the repository's rule; waiting and merging are `checks-watch`'s. After a merge, run its `watch.py URL --merged` to its end: it follows the default branch's own run. Any answer but `passed` comes before anything new. Then `launch.py close` the builder, `worktree.py retire` its worktree, and close the issue or write its next line.
 
 **8. Asking Chris.** Only what is his to decide: DIRECTION's Stop Boundaries and the repository's rule say what. Ask once, in plain words, with why it matters, your recommendation, and a link or the exact thing to look at. Number the questions and let each stand alone: he answers "1 yes 2 no". Where the work is recorded, keep his answer in his own words, with the date, without what a public place must not show. Never turn a pause into a ban, or an answer to one thing into a rule.
 

@@ -11,7 +11,7 @@ import pytest
 import watch as watch_module
 from scripted_clock import HUNG_SECONDS, NEVER_ANSWERS, NOW, on_a_scripted_clock, seconds_passed
 from tester.grade import CheckRun, conclusion
-from watch import GitHubReadError, Pull, Watch, add_pull_request_arguments, seconds_in
+from watch import RUN_STARTS_WITHIN, GitHubReadError, Pull, Watch, add_pull_request_arguments, seconds_in
 
 WATCH = Path(__file__).resolve().parents[1] / "skills" / "checks-watch" / "scripts" / "watch.py"
 OLD = "a" * 40
@@ -23,6 +23,7 @@ SCRIPTED_ANSWERS = 80
 TRIES_WITHIN_TWO_SECONDS_OF_BACKOFF = 2
 READS_ONE_SECOND_APART_WITHIN_THREE = 3
 LOG_BUDGET_SECONDS = 10
+READS_BEFORE_AN_ANSWER = 3
 RESULT = re.compile(r"^checks-watch: (?:passed|failed) ", re.MULTILINE)
 PULL = {
     "number": 5,
@@ -56,7 +57,7 @@ for kind, body in (("cut", '{"cut short": '), ("null", "null")):
         if part in " ".join(sys.argv[1:]) and sum(1 for line in open(calls) if part in line) <= times:
             print(body, end="")
             sys.exit()
-reads = sum(1 for line in open(calls) if "/pulls/" in line)
+reads = sum(1 for line in open(calls) if "/pulls/" in line or "/compare/" in line)
 phase = scenario["phases"][min(max(reads, 1), len(scenario["phases"])) - 1]
 arguments = sys.argv[1:]
 if arguments[:2] == ["pr", "view"]:
@@ -64,6 +65,9 @@ if arguments[:2] == ["pr", "view"]:
         sys.exit("no pull requests found for branch \\"main\\"")
     requested = arguments[arguments.index("--json") + 1].split(",")
     print(json.dumps({field: scenario["pull"][field] for field in requested}))
+    sys.exit()
+if arguments[:2] == ["repo", "view"]:
+    print(json.dumps({"url": "https://github.com/owner/tester", "defaultBranchRef": {"name": "main"}}))
     sys.exit()
 if "POST" in arguments:
     request = sys.stdin.read() if "--input" in arguments else ""
@@ -121,6 +125,10 @@ elif "/branches/" in path:
     answer = scenario.get("branch", {"protected": False})
 elif "/pulls/" in path:
     answer = {"head": {"sha": head}, "base": {"ref": phase.get("base", "main")}}
+elif "/compare/" in path:
+    answer = {"status": phase.get("compared", "identical"), "base_commit": {"sha": phase.get("tip", head)}}
+elif path.endswith(f"/commits/{sha}"):
+    answer = {"sha": head}
 elif "/git/ref/heads/" in path:
     answer = {"object": {"sha": phase.get("tip", head)}}
 elif "/check-runs" in path:
@@ -853,10 +861,181 @@ def test_failed_jobs_logs_share_one_budget_and_the_red_verdict_stands_once_it_ru
     )
     snap = watch_module.Snapshot(watch_module.Shown(NEW, "main"), watch_module.Required(), failed, combined_pending=False, queued=())
 
-    status, lines = watch_module.result_lines(reading, pull, snap)
+    status, lines = watch_module.result_lines(reading, pull, snap, "what it covers")
 
     assert status == 1
     assert lines[0] == f"checks-watch: failed on {NEW}"
     assert len(asked) == 1
     assert "  Its log was not read: the time for failed jobs' logs had run out." in lines
     assert reading.seconds_left() >= 60 / 2
+
+
+def own_run(
+    name: str = "CI", outcome: str | None = "success", *, event: str = "push", branch: str = "main", suite: int = 0
+) -> dict[str, object]:
+    return {
+        "id": name,
+        "name": name,
+        "event": event,
+        "head_branch": branch,
+        "status": "completed" if outcome else "in_progress",
+        "conclusion": outcome,
+        "check_suite_id": suite,
+        "html_url": f"https://example.invalid/runs/{name}",
+    }
+
+
+def landed(*own: dict[str, object], checks: list[dict[str, object]] | None = None, **extra: object) -> dict[str, object]:
+    return {"shown": NEW, "runs": {NEW: checks or []}, "workflows": [{"workflow_runs": list(own)}], **extra}
+
+
+def merge_watched(folder: Path, *states: dict[str, object], selector: str = NEW, **extra: object) -> tuple[int, str]:
+    status, out, _ = watched(folder, phases(*states, **extra), selector, "--merged", "-i", "30", "--timeout", "10m")
+    return status, out
+
+
+def result_block(out: str) -> list[str]:
+    lines = out.splitlines()
+    return lines[next(index for index, line in enumerate(lines) if line.startswith("checks-watch: ")) :]
+
+
+def test_a_merge_is_followed_to_its_end_and_a_pass_names_the_commit_and_the_branch(tmp_path: Path) -> None:
+    status, out = merge_watched(tmp_path, landed(), landed(own_run(outcome=None), checks=RUNNING), landed(own_run(), checks=GREEN))
+
+    assert (status, result_block(out)[0]) == (0, f"checks-watch: passed on {NEW}, main")
+    assert f"No run of main's own has started on {NEW} yet." in out
+    assert f"Still running on {NEW}: CI, slow." in out
+
+
+def test_a_red_run_after_a_merge_is_a_failure_with_the_line_that_shows_why(tmp_path: Path) -> None:
+    status, out = merge_watched(tmp_path, landed(own_run(outcome="failure"), checks=RED))
+
+    assert (status, result_block(out)[0]) == (1, f"checks-watch: failed on {NEW}, main")
+    assert f"  TESTER-MARKER {NEW}" in out
+
+
+def test_a_merged_pull_request_leads_to_the_commit_its_merge_made_not_to_its_head(tmp_path: Path) -> None:
+    merged = PULL | {"state": "MERGED", "mergeCommit": {"oid": NEW}, "baseRefName": "main"}
+
+    status, out = merge_watched(tmp_path, landed(own_run(), checks=GREEN), selector="5", pull=merged)
+
+    assert (status, result_block(out)[0]) == (0, f"checks-watch: passed on {NEW}, main")
+
+
+def test_a_pull_request_that_is_not_merged_is_unknown_at_once(tmp_path: Path) -> None:
+    still_open = PULL | {"state": "OPEN", "mergeCommit": None, "baseRefName": "main"}
+
+    status, out = merge_watched(tmp_path, landed(), selector="5", pull=still_open)
+
+    assert status == UNKNOWN_EXIT
+    assert "is open, not merged" in last_line(out)
+    assert seconds_passed(tmp_path) == 0
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param(own_run(event="pull_request", branch="work/fix"), id="pull-request"),
+        pytest.param(own_run(event="pull_request", branch="main"), id="fork-branch-of-the-same-name"),
+        pytest.param(own_run(branch="work/fix"), id="push-to-another-branch"),
+        pytest.param(own_run(event="schedule"), id="schedule"),
+    ],
+)
+def test_a_commit_with_no_run_of_the_branchs_own_push_is_not_a_pass_and_is_not_waited_for_to_the_timeout(
+    tmp_path: Path, other: dict[str, object]
+) -> None:
+    status, out = merge_watched(tmp_path, landed(other, checks=GREEN))
+
+    assert status == UNKNOWN_EXIT
+    assert "no run of main's own started on this commit in 5 minutes, which is not a pass" in last_line(out)
+    assert seconds_passed(tmp_path) == RUN_STARTS_WITHIN
+
+
+@pytest.mark.parametrize("branch", ["work/fix", "main"])
+def test_a_failed_pull_request_run_does_not_make_the_branch_red_even_from_a_branch_of_its_name(tmp_path: Path, branch: str) -> None:
+    elsewhere = own_run("PR CI", "failure", event="pull_request", branch=branch, suite=7)
+    checks = [run("fast"), in_suite(run("slow", outcome="failure", job=12), 7)]
+
+    status, out = merge_watched(tmp_path, landed(own_run(), elsewhere, checks=checks))
+
+    assert (status, "slow" in out) == (0, False)
+
+
+def test_a_run_cancelled_before_it_showed_a_check_is_unknown_though_every_check_shown_passed(tmp_path: Path) -> None:
+    cancelled = own_run("CI", "cancelled", suite=8)
+
+    status, out = merge_watched(tmp_path, landed(own_run("CodeQL"), cancelled, checks=GREEN, compared="behind", tip=NEWER))
+
+    assert status == UNKNOWN_EXIT
+    assert last_line(out).startswith(f"checks-watch: UNKNOWN on {NEW}, main: its run was cancelled before it could answer: CI.")
+    assert f"main has moved on to {NEWER}" in last_line(out)
+    assert last_line(out).endswith(f"watch.py {NEWER} -R github.com/owner/tester --merged")
+
+
+def test_a_run_cancelled_by_hand_is_not_blamed_on_a_newer_merge(tmp_path: Path) -> None:
+    stopped = [run("fast"), run("slow", outcome="cancelled", job=12), run("gate", outcome="failure", job=13)]
+
+    status, out = merge_watched(tmp_path, landed(own_run(outcome="cancelled"), checks=stopped))
+
+    assert (status, "No newer commit is on main" in last_line(out)) == (UNKNOWN_EXIT, True)
+
+
+def test_a_failure_beside_a_cancelled_run_is_still_a_failure(tmp_path: Path) -> None:
+    status, out = merge_watched(tmp_path, landed(own_run(outcome="failure"), own_run("Deploy", "cancelled", suite=8), checks=RED))
+
+    assert status == 1
+    assert "workflow run Deploy: cancelled https://example.invalid/runs/Deploy" in out
+
+
+def test_a_run_that_failed_without_a_check_is_a_failure(tmp_path: Path) -> None:
+    broken = own_run("Broken workflow", "startup_failure", suite=8)
+
+    status, out = merge_watched(tmp_path, landed(own_run(), broken, checks=GREEN))
+
+    assert (status, "workflow run Broken workflow: startup_failure" in out) == (1, True)
+
+
+def test_a_newer_merge_during_the_reading_does_not_start_it_again_and_is_named(tmp_path: Path) -> None:
+    ran = landed(own_run(), checks=GREEN)
+
+    status, out, calls = watched(tmp_path, phases(ran, ran | {"compared": "behind", "tip": NEWER}), NEW, "--merged")
+
+    assert (status, sum("/compare/" in call[-1] for call in calls)) == (0, READS_BEFORE_AN_ANSWER)
+    assert f"main has moved on to {NEWER}" in last_line(out)
+
+
+def test_a_pass_says_so_when_the_branch_has_moved_on(tmp_path: Path) -> None:
+    status, out = merge_watched(tmp_path, landed(own_run(), checks=GREEN, compared="behind", tip=NEWER))
+
+    assert (status, f"main has moved on to {NEWER}" in last_line(out)) == (0, True)
+
+
+@pytest.mark.parametrize("compared", ["ahead", "diverged"])
+def test_a_commit_that_is_not_on_the_branch_is_unknown_at_once_though_its_checks_passed(tmp_path: Path, compared: str) -> None:
+    status, out = merge_watched(tmp_path, landed(own_run(), checks=GREEN, compared=compared, tip=OLD))
+
+    assert status == UNKNOWN_EXIT
+    assert last_line(out) == f"checks-watch: UNKNOWN on {NEW}, main: this commit is not on main, which is at {OLD}"
+
+
+def test_a_run_that_turns_red_while_the_answer_is_checked_is_not_reported_as_a_pass(tmp_path: Path) -> None:
+    status, _ = merge_watched(tmp_path, landed(own_run(), checks=GREEN), landed(own_run(outcome="failure"), checks=RED))
+
+    assert status == 1
+
+
+def test_a_failed_jobs_log_ends_at_its_error_and_leaves_out_the_inspectors_advice(tmp_path: Path) -> None:
+    printed = [
+        "app.py:1:1: Unused import [F401]",
+        "1 finding",
+        "advisory: 90 grammar or style notes, never blocking:",
+        *(f"docs.md:{line}:1: Long sentence [GrazieStyle]" for line in range(90)),
+        "##[error]Process completed with exit code 1.",
+        *(f"[command]git config --unset {line}" for line in range(40)),
+    ]
+    log = "".join(f"slow\tUNKNOWN STEP\t2026-12-29T04:18:38.1Z {line}\n" for line in printed)
+
+    _, out, _ = watched(tmp_path, phases({"shown": NEW, "runs": {NEW: RED}}, log=log), "-i", "0")
+
+    shown = [line.strip() for line in out.splitlines() if line.startswith("  ")]
+    assert shown == ["End of its failed step's log:", *printed[:2], "##[error]Process completed with exit code 1."]
