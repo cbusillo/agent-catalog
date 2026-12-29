@@ -409,6 +409,65 @@ def test_blocker_allows_task_work_in_a_linked_worktree(clone: Path, command: str
     assert refusal_reason(f"cd {tree} && {command}", cwd=str(clone), root=str(clone.parent / "worktrees")) is None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd {tree}; f(){{ (cd {clone}; git status); }}; f; git add -A && git commit -m x",
+        "cd {tree}; (cd {clone} && git log -1); git commit -m x",
+        "cd {tree} && (cd {clone}; (cd sub; ls); git status) && git commit -m x",
+        "cd {tree}; head=$(cd {clone} && git rev-parse HEAD); git commit -m x",
+        'cd {tree}; echo "at $(cd {clone} && git rev-parse HEAD)"; git commit -m x',
+        "cd {tree}; diff <(cd {clone} && git status) notes; git commit -m x",
+        "W={tree}; cd $W; l(){{ (cd {clone}; git status); }}; l; git add -A && git commit -m x",
+    ],
+)
+def test_blocker_allows_a_commit_in_a_linked_worktree_after_a_cd_that_did_not_move_it(clone: Path, command: str) -> None:
+    given = command.format(tree=linked_tree(clone), clone=clone)
+
+    assert refusal_reason(given, cwd=str(clone)) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd {tree}; (cd {clone}; git commit -m x)",
+        "cd {tree}; out=$(cd {clone} && git commit -m x)",
+        "cd {tree}; f(){{ (cd {clone}; git commit -m x); }}; f",
+        "cd {tree}; f(){{ cd {clone}; }}; f; git commit -m x",
+        "cd {clone}; f(){{ git commit -m x; }}; trap f EXIT",
+        "report() {{ cd {tree} && git status; }}; cd {clone}; report | tee log; git commit -m x",
+        "f(){{ cd {clone}; }}; cd {tree}; (cd {clone}; ls); f; git commit -m x",
+        "(cd {clone}; ls); f(){{ git commit -m x; }}; cd {clone}; f",
+        "cd {clone}; {{ cd {tree}; ls; }} | cat; (cd {clone}; ls); git commit -m x",
+        "cd {clone}; if false; then cd {tree}; fi; (cd {clone}; ls); git commit -m x",
+        "cd {tree}; (cd {clone}; ls); pushd {clone}; git commit -m x",
+        "cd {tree}; (cd {clone}; ls); builtin cd {clone}; git commit -m x",
+        "cd $(echo {clone}); (cd {clone}; ls); git commit -m x",
+        "W={clone}; cd $W; (cd {clone}; ls); git commit -m x",
+        "W={clone}; f(){{ W={tree}; }}; cd $W; (cd {clone}; ls); git commit -m x",
+        "W={tree}; for W in {clone}; do ls; done; cd $W; (cd {clone}; ls); git commit -m x",
+        'cd {tree}; cd "$(cd {clone} && pwd)" && git commit -m x',
+    ],
+)
+def test_blocker_still_refuses_a_commit_in_the_primary_checkout_when_a_cd_is_scoped_or_cannot_be_followed(
+    clone: Path, command: str
+) -> None:
+    tree = linked_tree(clone)
+
+    reason = refusal_reason(command.format(tree=tree, clone=clone), cwd=str(tree))
+
+    assert reason is not None
+    assert f"in {clone.resolve()}, a primary checkout" in reason
+
+
+def test_blocker_judges_a_removal_in_a_function_where_a_trap_would_run_it(tmp_path: Path) -> None:
+    folder = tmp_path / "worktrees" / "tester"
+    (folder / "job").mkdir(parents=True)
+    command = "cleanup() { rm -rf job; }; trap cleanup EXIT; (cd /tmp && cleanup)"
+
+    assert refusal_reason(command, cwd=str(folder), root=str(tmp_path / "worktrees")) is not None
+
+
 def test_blocker_records_a_refused_commit_in_a_primary_checkout(clone: Path) -> None:
     record = clone.parent / "worktree-runs.jsonl"
 

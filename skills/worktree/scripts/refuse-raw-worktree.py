@@ -21,7 +21,19 @@ RECORD = "WORKTREE_RECORD"
 ROOT = "AGENT_WORKTREE_ROOT"
 BASH = Language(tree_sitter_bash.language())
 PARSER = Parser(BASH)
-COMMANDS = Query(BASH, "(command) @command")
+OWN_SHELL = frozenset({"subshell", "command_substitution", "process_substitution"})
+RUN_ELSEWHERE_OR_NOT_AT_ALL = frozenset(
+    {"function_definition", "compound_statement", "pipeline", "if_statement", "case_statement", "while_statement"}
+    | {"for_statement", "c_style_for_statement"}
+)
+STATEMENTS = Query(
+    BASH, "[" + " ".join(f"({kind})" for kind in ("command", *OWN_SHELL, *RUN_ELSEWHERE_OR_NOT_AT_ALL)) + "] @statement"
+)
+ASSIGNMENTS = Query(BASH, "(variable_assignment name: (variable_name) @name value: (_) @value)")
+SET_NAMES = Query(BASH, "[(variable_assignment name: (variable_name) @name) (for_statement variable: (variable_name) @name)]")
+VARIABLE = re.compile(r"\$(?:\{(\w+)}|(\w+))")
+NESTED_VARIABLES = 5
+CHANGE_FOLDER_UNREAD = frozenset({"pushd", "popd", "eval", "source", "."})
 GLOB_CHARACTER = re.compile(r"[*?\[]")
 ESCAPED_CHARACTER = re.compile(r"\\.")
 SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
@@ -103,9 +115,9 @@ def assignments_of(command: Node) -> dict[str, str]:
     return repository_assignments(assigned)
 
 
-def commands_in(source: str) -> list[tuple[dict[str, str], list[str]]]:
-    found = QueryCursor(COMMANDS).captures(PARSER.parse(source.encode()).root_node).get("command", [])
-    return [(assignments_of(command), words_of(command)) for command in found]
+def statements_in(node: Node) -> list[Node]:
+    found = QueryCursor(STATEMENTS).captures(node).get("statement", [])
+    return sorted(found, key=lambda statement: (statement.start_byte, -statement.end_byte))
 
 
 class Action(NamedTuple):
@@ -493,18 +505,84 @@ def leaves_files_as_they_are(words: list[str]) -> bool:
     return name in LEAVE_FILES_AS_THEY_ARE
 
 
+def variables_set_once(node: Node) -> dict[str, str]:
+    found = [(text_of(match["name"][0]), text_of(match["value"][0])) for _, match in QueryCursor(ASSIGNMENTS).matches(node)]
+    names = [text_of(name) for name in QueryCursor(SET_NAMES).captures(node).get("name", [])]
+    return {name: value.strip("\"'") for name, value in found if names.count(name) == 1}
+
+
+def with_variables(text: str, variables: dict[str, str]) -> str:
+    for _ in range(NESTED_VARIABLES):
+        text = VARIABLE.sub(lambda named: variables.get(named[1] or named[2], named[0]), text)
+    return text
+
+
+class Enclosing(NamedTuple):
+    kind: str
+    end: int
+    folder: Path | None
+
+
+class Whereabouts:
+    def __init__(self, folder: Path, variables: dict[str, str]) -> None:
+        self.folder: Path | None = folder
+        self.variables = variables
+        self.enclosing: list[Enclosing] = []
+
+    def reach(self, statement: Node) -> None:
+        while self.enclosing and self.enclosing[-1].end <= statement.start_byte:
+            left = self.enclosing.pop()
+            if left.kind in OWN_SHELL:
+                self.folder = left.folder
+
+    def enter(self, statement: Node) -> None:
+        self.enclosing.append(Enclosing(statement.type, statement.end_byte, self.folder))
+
+    def follow(self, words: list[str]) -> None:
+        if words[:1] != ["cd"]:
+            if CHANGE_FOLDER_UNREAD & set(words[:1]) or "cd" in words[1:]:
+                self.folder = None
+            return
+        destination = cd_destination(words[1:])
+        if destination is None or self.in_this_shell():
+            self.folder = None
+        elif self.folder is not None:
+            self.folder = (self.folder / expanded(with_variables(destination, self.variables))).resolve()
+
+    def in_this_shell(self) -> list[str]:
+        kinds = [enclosing.kind for enclosing in self.enclosing]
+        shells = [index for index, kind in enumerate(kinds) if kind in OWN_SHELL]
+        return kinds[shells[-1] + 1 :] if shells else kinds
+
+    def certain_folder(self) -> Path | None:
+        in_a_function = any(enclosing.kind == "function_definition" for enclosing in self.enclosing)
+        if self.folder is None or in_a_function or not self.folder.is_dir():
+            return None
+        return self.folder
+
+
 def raw_worktree_actions(source: str, target: Target) -> list[Action]:
-    actions: list[Action] = []
-    for assigned, words in commands_in(source):
+    root = PARSER.parse(source.encode()).root_node
+    whereabouts = Whereabouts(target.cwd, variables_set_once(root))
+    for statement in statements_in(root):
+        whereabouts.reach(statement)
+        if statement.type != "command":
+            whereabouts.enter(statement)
+            continue
+        assigned, words = assignments_of(statement), words_of(statement)
         destination = cd_destination(words[1:]) if words[:1] == ["cd"] else None
         if destination is not None:
             target = target.moved_to(destination)
-        actions += command_actions(words, target.setting(assigned))
+        whereabouts.follow(words)
+        actions = command_actions(words, target.setting(assigned))
+        certain = whereabouts.certain_folder() or target.cwd
+        if actions and certain != target.cwd:
+            actions = command_actions(words, target._replace(cwd=certain).setting(assigned))
         if actions:
             return actions
         if not leaves_files_as_they_are(words):
             target = target._replace(files_as_seen=False)
-    return actions
+    return []
 
 
 def worktree_script() -> str:
