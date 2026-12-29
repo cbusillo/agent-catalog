@@ -192,6 +192,10 @@ class Seat:
             time.sleep(0.05)
         return path.read_text()
 
+    def has_a_bot(self) -> None:
+        self.bot_settings.parent.mkdir(parents=True)
+        self.bot_settings.write_text(json.dumps({"env": BOT}))
+
     def has_a_claude_and_a_codex_account(self) -> None:
         self.use_next(CLAUDE_ACCOUNT, CODEX_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"], CODEX_ACCOUNT["id"]))
         self.seat_file(entry(CLAUDE_ACCOUNT, self.profile("claude-work")), entry(CODEX_ACCOUNT, self.profile("codex-main")))
@@ -237,11 +241,10 @@ def seat(tmp_path: Path) -> Generator[Seat]:
     made.stand_in("claude", AGENT)
     made.stand_in("context-panel", CONTEXT_PANEL)
     made.stand_in("gh", GH)
-    made.bot_settings.parent.mkdir(parents=True)
-    made.bot_settings.write_text(json.dumps({"env": BOT}))
     for repository, text in (("cbusillo/direction", OVERALL), ("example/project", OWN)):
         (tmp_path / "merged" / repository).mkdir(parents=True)
         (tmp_path / "merged" / repository / "HEAD:DIRECTION.md").write_text(text)
+    made.has_a_bot()
     made.has_a_claude_and_a_codex_account()
     (tmp_path / "brief.md").write_text("Reply with the result code.\n")
     yield made
@@ -633,7 +636,6 @@ def test_a_claude_builder_has_every_skill_the_reminder_in_all_three_places_every
     assert settings["env"] == BOT
     assert "has this catalog's skills, skill reminder and blockers and the bot's git and gh." in starting.stdout
     assert "MISSING this catalog" not in starting.stdout
-    assert "MISSING the bot" not in starting.stdout
 
 
 @needs_tmux
@@ -694,7 +696,7 @@ def test_a_copy_that_runs_alone_still_starts_a_builder_and_says_it_lacks_the_res
 
 @needs_tmux
 @pytest.mark.parametrize("settings", [None, "not json", "{}", '{"env": {}}', '{"env": {"GH_TOKEN": 1}}'])
-def test_a_builder_without_a_readable_bot_still_starts_and_the_start_says_whose_git_and_gh_it_has(
+def test_a_builder_without_a_readable_bot_is_refused_instead_of_acting_as_whoever_started_it(
     seat: Seat, settings: str | None
 ) -> None:
     seat.bot_settings.unlink()
@@ -702,11 +704,11 @@ def test_a_builder_without_a_readable_bot_still_starts_and_the_start_says_whose_
         seat.bot_settings.write_text(settings)
     starting = seat.launch("start", "demo", "--brief", "brief.md")
 
-    assert starting.returncode == 0, starting.stdout
-    assert "MISSING the bot's git and gh" in starting.stdout
-    assert "has the git and gh of the session that started it" in starting.stdout
-    assert "has this catalog's skills, skill reminder and blockers." in starting.stdout
-    assert "env" not in claude_worker_settings(seat)
+    assert starting.returncode == REFUSED
+    assert f"the bot's settings {seat.bot_settings.resolve()} could not be read" in starting.stdout
+    assert "Start a seat once, as the catalog's docs/seat.md shows, to set the bot up" in starting.stdout
+    assert not list(seat.root.iterdir())
+    assert not (seat.folder / "agent-saw").exists()
 
 
 @needs_tmux

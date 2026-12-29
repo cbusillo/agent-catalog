@@ -139,6 +139,10 @@ class UnknownError(Exception):
     pass
 
 
+class NothingStartedError(UnknownError):
+    pass
+
+
 class UnavailableError(Exception):
     pass
 
@@ -810,6 +814,19 @@ class Equipment:
     hears: bool = False
 
 
+def bot_of_a_builder() -> dict[str, str]:
+    settings = seat_root() / BOT_SETTINGS
+    try:
+        return environment_in(settings)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        message = (
+            f"the bot's settings {settings} could not be read ({error.__class__.__name__}), so the session would act as "
+            f"whoever started it. Start a seat once, as the catalog's docs/seat.md shows, to set the bot up, "
+            f"or name its folder in {SEAT_ROOT}"
+        )
+        raise RefusedError(message) from error
+
+
 def equipment() -> Equipment:
     missing: list[str] = []
     has_the_catalog = USING_SKILLS.is_file()
@@ -818,18 +835,9 @@ def equipment() -> Equipment:
             "this catalog's skills, skill reminder and blockers: this launcher is a copy that runs alone, without the rest "
             "of the catalog beside it. Start from a checkout of the catalog to give them"
         )
-    settings = seat_root() / BOT_SETTINGS
-    bot: dict[str, str] = {}
-    try:
-        bot = environment_in(settings)
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        missing.append(
-            f"the bot's git and gh: its settings {settings} could not be read ({error.__class__.__name__}), so it has the git "
-            "and gh of the session that started it. Start a seat once, as docs/seat.md shows, to set the bot up"
-        )
     if not HEAR.is_file():
         missing.append(f"a way to be told anything while it runs: {HEAR.name} is not beside this launcher")
-    return Equipment(has_the_catalog, bot, tuple(missing), HEAR.is_file())
+    return Equipment(has_the_catalog, bot_of_a_builder(), tuple(missing), HEAR.is_file())
 
 
 def told_to_a_builder(given: list[Direction], equipped: Equipment) -> str:
@@ -857,9 +865,8 @@ def hooks_of(folder: Path, equipped: Equipment) -> dict[str, Any]:
 
 
 def equipped_claude_settings(settings: str, folder: Path, equipped: Equipment) -> str:
-    bot = {"env": equipped.bot} if equipped.bot else {}
     hooks = hooks_of(folder, equipped) | (skill_reminders() if equipped.has_the_catalog else {})
-    added = bot | ({"hooks": hooks} if hooks else {})
+    added = {"env": equipped.bot} | ({"hooks": hooks} if hooks else {})
     return json.dumps(json.loads(settings) | added, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -884,7 +891,7 @@ def codex_hook_group(event: str, group: dict[str, Any]) -> str:
 def codex_equipment(home: Path, equipped: Equipment) -> str:
     hooks = "".join(codex_hook_group(event, group) for event, groups in hooks_of(home, equipped).items() for group in groups)
     values = "".join(toml_text(json.dumps(name), value) for name, value in equipped.bot.items())
-    return hooks + (f"\n[shell_environment_policy.set]\n{values}" if equipped.bot else "")
+    return f"{hooks}\n[shell_environment_policy.set]\n{values}"
 
 
 def codex_skill_words(home: Path, equipped: Equipment) -> tuple[str, ...]:
@@ -899,11 +906,11 @@ def told_of_the_equipment(choice: Choice, equipped: Equipment) -> str:
         return ""
     has = [
         *(["this catalog's skills, skill reminder and blockers"] if equipped.has_the_catalog else []),
-        *(["the bot's git and gh"] if equipped.bot else []),
+        "the bot's git and gh",
     ]
     return "".join(
         (
-            *([f"\nIts worker has {' and '.join(has)}."] if has else []),
+            f"\nIts worker has {' and '.join(has)}.",
             *(f"\nIts worker is MISSING {problem}." for problem in equipped.missing),
             *(["\nIts worker takes what launch.py tell gives it."] if equipped.hears else []),
         )
@@ -1027,7 +1034,15 @@ def seat_that_starts() -> str | None:
 def started_ids(path: Path, name: str, command: list[str], cwd: Path, environment: tuple[str, ...]) -> dict[str, Any]:
     chained = ["start-server", ";", "set-option", "-g", "remain-on-exit", "on", ";"]
     session = ["new-session", "-d", "-s", name, "-c", str(cwd), *environment, "-P", "-F", STARTED_FORMAT]
-    done = tmux(path, *chained, *session, *command)
+    try:
+        done = tmux(path, *chained, *session, *command)
+    except UnknownError as error:
+        if isinstance(error.__cause__, OSError):
+            raise NothingStartedError(str(error)) from error
+        raise
+    if done.stderr.startswith((f"error creating {path} (", f"error connecting to {path} (")):
+        message = f"tmux started nothing: {done.stderr.strip()}"
+        raise NothingStartedError(message)
     fields = done.stdout.strip().split("\t")
     if done.returncode != 0 or len(fields) != len(STARTED_FORMAT.split("\t")):
         message = f"tmux gave no clear answer to the start ({' '.join(done.stderr.split()) or done.stdout.strip() or 'nothing'})"
@@ -1272,8 +1287,12 @@ def transcripts_of(record: dict[str, Any]) -> list[Path]:
     return sorted(profile_of(record).glob(f"projects/*/{record['conversation']}.jsonl"))
 
 
+def opening_of(message: str) -> str:
+    return f"{FROM_THE_SEAT} ({message}):"
+
+
 def is_in_its_transcript(record: dict[str, Any], message: str) -> bool:
-    return any(message.encode() in transcript.read_bytes() for transcript in transcripts_of(record))
+    return any(opening_of(message).encode() in transcript.read_bytes() for transcript in transcripts_of(record))
 
 
 def message_name(text: str) -> str:
@@ -1326,7 +1345,7 @@ def left_for_it(folder: Path, message: str, text: str) -> None:
     for kept in (TOLD, HEARD):
         (folder / kept).mkdir(mode=0o700, exist_ok=True)
     partial = folder / f".{message}.partial"
-    partial.write_text(f"{FROM_THE_SEAT} ({message}):\n\n{text}\n")
+    partial.write_text(f"{opening_of(message)}\n\n{text}\n")
     partial.replace(folder / TOLD / f"{message}.md")
 
 
@@ -1447,11 +1466,12 @@ def continued_with(root: Path, record: dict[str, Any], message: Path, *, choice:
             if same_server
             else started_ids(path, name, command, Path(record["cwd"]), environment)
         )
-    except FailedError:
+    except (FailedError, NothingStartedError) as error:
         point_to(link, before)
         prompt.replace(message)
         written(root, name, record)
-        raise
+        problem = f"{name} was not continued, and its message still waits. {error}"
+        raise FailedError(problem) from error
     if record["harness"] == "claude":
         ids["continues"] = words
     written(root, name, record | ids | {"started_at": began.isoformat()})

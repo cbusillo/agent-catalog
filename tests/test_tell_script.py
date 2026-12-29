@@ -170,6 +170,7 @@ def desk(tmp_path: Path) -> Generator[Desk]:
     for program, script in (("claude", BUILDER), ("codex", BUILDER), ("context-panel", CONTEXT_PANEL), ("uv", UV)):
         made.stand_in(program, script)
     made.stand_in("gh", "#!/bin/sh\nexit 1\n")
+    made.has_a_bot()
     made.has_a_claude_and_a_codex_account()
     (tmp_path / "brief.md").write_text("Work through the steps.\n")
     yield made
@@ -817,6 +818,47 @@ exec {shutil.which("tmux")} "$@"
     (desk.tools / "tmux").unlink()
     assert desk.tell("One more.", "--use-next").returncode == 0
     assert desk.transcript().count("One more.") == 1
+
+
+@needs_tmux
+def test_a_server_that_surely_did_not_start_leaves_the_builder_ended_on_its_login_with_the_message_waiting(desk: Desk) -> None:
+    desk.start("codex")
+    desk.ended()
+    desk.lose_server()
+    desk.change_pick("codex")
+    link = desk.files() / "auth.json"
+    before, record = link.readlink(), desk.record()
+    sockets = Path(record["socket"]).parent
+    sockets.chmod(0o500)
+    try:
+        failed = desk.tell("One more.", "--use-next")
+    finally:
+        sockets.chmod(0o700)
+
+    assert failed.returncode == FAILED
+    assert failed.stdout.startswith(
+        "failed: demo was not continued, and its message still waits. tmux started nothing: error creating"
+    )
+    assert (desk.record(), link.readlink()) == (record, before)
+    assert desk.launch("status", "demo").stdout.startswith("demo: ended")
+    assert desk.tell("One more.", "--use-next").returncode == 0
+    assert desk.transcript().count("One more.") == 1
+
+
+@needs_tmux
+def test_a_builder_that_only_lists_its_messages_has_not_been_given_one(desk: Desk) -> None:
+    (desk.folder / "mid-step").touch()
+    desk.start("codex")
+    desk.tell("Use GREEN from now on.", "--within", "0")
+    [waiting] = (desk.files() / "told").glob("*.md")
+    [transcript] = (desk.files() / "sessions").rglob("*.jsonl")
+    with transcript.open("a") as lines:
+        lines.write(json.dumps({"text": f"told/{waiting.name}"}) + "\n")
+
+    told = desk.tell("Use GREEN from now on.", "--within", "0")
+
+    assert told.returncode == NOT_YET
+    assert "not delivered yet" in told.stdout
 
 
 @needs_tmux

@@ -35,6 +35,7 @@ def seat(tmp_path: Path) -> Generator[Seat]:
     made.stand_in("claude", AGENT)
     made.stand_in("context-panel", CONTEXT_PANEL)
     made.stand_in("gh", GH)
+    made.has_a_bot()
     made.seat_file(entry(CLAUDE_ACCOUNT, made.profile("claude-work")))
     made.use_next(CLAUDE_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"],))
     (tmp_path / "brief.md").write_text("Reply with the result code.\n")

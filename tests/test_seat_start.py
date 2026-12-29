@@ -167,6 +167,10 @@ answers = {{
     "skills/list": {{"data": [{{"skills": [BUILT_IN, *skills]}}]}},
     "mcpServerStatus/list": {{"data": [] if config.get("features.apps") is False else [{{"name": "codex_apps"}}]}},
     "thread/start": {{"instructionSources": []}},
+    "thread/loaded/list": {{"data": ["1234"]}},
+    "thread/read": {{
+        "thread": {{"id": "1234", "ephemeral": False, "parentThreadId": None, "threadSource": "user", "preview": "Said."}}
+    }},
 }}
 exec(os.environ.get("CODEX_ALSO", ""))
 for line in sys.stdin:
@@ -837,8 +841,18 @@ def test_a_codex_resume_uses_the_same_home_with_todays_direction(desk: Desk, res
     assert (again["home"], again["config"]) == (first["home"], first["config"])
     assert again["words"][-len(words) :] == words
     assert "The project's newer direction." in again["developer_instructions"]
-    assert f"To come back, run here: codex-catalog --account main {' '.join(resuming)}\n" in done.stdout
+    assert "To come back, run here: codex-catalog --account main --resume 1234\n" in done.stdout
     assert "/compact" not in done.stdout
+
+
+def test_the_way_back_to_codex_after_a_clear_names_no_id_instead_of_the_conversation_the_person_left(desk: Desk) -> None:
+    desk.first_codex_start()
+
+    done = desk.start_codex(
+        "--account", "main", "--resume", "1234", CODEX_ALSO='answers["thread/loaded/list"] = {"data": ["1234", "5678"]}'
+    )
+
+    assert "To come back, run here: codex-catalog --account main --resume\n" in done.stdout
 
 
 def test_each_codex_login_keeps_a_home_of_its_own(desk: Desk) -> None:
@@ -1299,6 +1313,30 @@ def test_a_fresh_conversation_gets_the_wake_until_the_person_types_in_the_old_on
     watcher["needs_attention"] = Mock(side_effect=[{}, {"trim": "asks"}])
     watcher["watch"](polling_terminal(1), server, watcher["warning"])
     assert server.sent[1]["threadId"] == older
+
+
+@pytest.mark.parametrize("arrived", [True, False])
+def test_a_wake_whose_conversation_is_gone_neither_stops_later_wakes_nor_goes_out_again(
+    watcher: dict[str, Any], *, arrived: bool
+) -> None:
+    server = AppServer()
+    states = [{}, {"paint": "asks"}, {"paint": "asks"}, {"paint": "asks"}, {"paint": "asks", "trim": "ended"}]
+    watcher["needs_attention"] = Mock(side_effect=states)
+
+    def unloaded(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "thread/turns/list" and not arrived:
+            raise watcher["UnavailableError"]
+        result = server(method, params)
+        if method == "thread/queue/add":
+            server.loaded = ["new"]
+        return result
+
+    watcher["watch"](polling_terminal(4), unloaded, watcher["warning"])
+
+    [first, second] = server.sent
+    assert (first["threadId"], second["threadId"]) == ("loaded", "new")
+    assert "trim" in second["input"][0]["text"]
+    assert "paint" not in second["input"][0]["text"]
 
 
 def test_interrupting_a_wake_then_switching_threads_neither_warns_nor_repeats_it(watcher: dict[str, Any]) -> None:

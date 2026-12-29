@@ -80,7 +80,7 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     skill_reminders,
     told_to_the_worker,
 )
-from wake import LOOK, watch  # noqa: E402 wake uses the same launch script
+from wake import LOOK, Request, loaded_conversations, watch  # noqa: E402 wake uses the same launch script
 
 TOLD_IT_IS_THE_SEAT: Final = (
     "You are the seat: the session Chris talks to, and the Supervisor of the work he asks for.\n"
@@ -396,18 +396,18 @@ def leave_ctrl_c_to_the_session(_signal: int, _frame: object) -> None:
     pass
 
 
+def server_of(command: list[str]) -> Request:
+    socket = Path(command[2].removeprefix("unix://"))
+    return lambda method, params: answers_from_codex(command[0], {method: params}, socket)[method]
+
+
 def ended_by_the_person(command: list[str], pick: Account | None = None) -> int:
     before = signal.signal(signal.SIGINT, leave_ctrl_c_to_the_session)
     remote = "--remote" in command
     with subprocess.Popen(guarded(command) if remote else command) as session:  # noqa: S603 the agent from the caller's PATH
         unsent = receipt_problem(pick, datetime.now(UTC)) if pick else None
         if remote:
-            socket = Path(command[2].removeprefix("unix://"))
-            watch(
-                session,
-                lambda method, params: answers_from_codex(command[0], {method: params}, socket)[method],
-                Path(os.environ[WARNING]),
-            )
+            watch(session, server_of(command), Path(os.environ[WARNING]))
     signal.signal(signal.SIGINT, before)
     if unsent:
         say(f"Context Panel was not told of this start: {unsent}. Use next counts it once it next reads that account.")
@@ -656,13 +656,21 @@ def session_that_ended(report: Path) -> str | None:
     return ended["session_id"] if Path(ended["transcript_path"]).is_file() else None
 
 
+def only_conversation_left(command: list[str]) -> str | None:
+    try:
+        conversations = loaded_conversations(server_of(command))
+    except UnavailableError, OSError, KeyError:
+        return None
+    return conversations[0]["id"] if len(conversations) == 1 and conversations[0]["preview"] else None
+
+
 def run_to_its_end(command: list[str], login: Login, options: argparse.Namespace) -> int:
     harness = HARNESSES[options.command]
     with tempfile.TemporaryDirectory() as folder:
         report = Path(folder) / "ended.json"
         os.environ[ENDED] = str(report)
         exit_code = ended_by_the_person([*command, *resumed(options)], login.pick)
-        session = session_that_ended(report) or options.resume
+        session = only_conversation_left(command) if "--remote" in command else session_that_ended(report) or options.resume
     again = shlex.join([options.command, "--account", login.name, "--resume", *filter(None, [session])])
     plain = f"{harness.agent} {harness.resume}"
     say(f"To come back, run here: {again}\nA plain {plain} is your own setup, without the bot or this catalog.")
