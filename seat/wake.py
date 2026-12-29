@@ -1,3 +1,4 @@
+# ruff: noqa: INP001 (start.py loads this module from its own folder, which is not a package)
 import contextlib
 import os
 import shlex
