@@ -22,6 +22,7 @@ import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Any, Final, TypeGuard
 
@@ -94,6 +95,7 @@ OPTIONAL_TEXT_FIELDS: Final = (
     "pid",
     "server_pid",
     "server_started",
+    "boot",
     "closed_at",
     "issue",
     "seat",
@@ -258,7 +260,31 @@ def answer(record: dict[str, Any], *arguments: str) -> str | None:
     return done.stdout if done.returncode == 0 else None
 
 
+@cache
+def boot_id() -> str | None:
+    try:
+        if sys.platform == "darwin":
+            value = said_by("the boot identifier", ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], TMUX_SECONDS)
+        else:
+            value = Path("/proc/sys/kernel/random/boot_id").read_text()
+        return str(uuid.UUID(value.strip()))
+    except OSError, UnavailableError, ValueError:
+        return None
+
+
+def has_restarted(record: dict[str, Any]) -> bool:
+    if not record.get("boot"):
+        return False
+    try:
+        then = str(uuid.UUID(record["boot"]))
+    except ValueError:
+        return False
+    return bool((now := boot_id()) and now != then)
+
+
 def is_recorded_server(record: dict[str, Any]) -> bool:
+    if has_restarted(record):
+        return False
     said = answer(record, "display-message", "-p", SERVER)
     return said is not None and said.split() == [record["server_pid"], record["server_started"]]
 
@@ -914,6 +940,7 @@ def prepared_worker(folder: Path | None, choice: Choice, settings: str, given: l
     file = folder / SETTINGS_FILES[harness]
     told = told_to_a_builder(given, equipped)
     if harness == "claude":
+        (folder / "projects").symlink_to(account.profile / "projects")
         file.write_text(equipped_claude_settings(settings, folder, equipped))
         prompt = folder / "DIRECTION.md"
         prompt.write_text(told)
@@ -1006,7 +1033,26 @@ def started_ids(path: Path, name: str, command: list[str], cwd: Path, environmen
         message = f"tmux gave no clear answer to the start ({' '.join(done.stderr.split()) or done.stdout.strip() or 'nothing'})"
         raise UnknownError(message)
     session_id, pane_id, pid, server_pid, server_started = fields
-    return {"session_id": session_id, "pane_id": pane_id, "pid": pid, "server_pid": server_pid, "server_started": server_started}
+    return {
+        "boot": boot_id(),
+        "session_id": session_id,
+        "pane_id": pane_id,
+        "pid": pid,
+        "server_pid": server_pid,
+        "server_started": server_started,
+    }
+
+
+def require_tmux() -> None:
+    if shutil.which("tmux") is None:
+        message = "tmux is not on this session's PATH, so there is nothing to run the session in"
+        raise RefusedError(message)
+
+
+def require_working_folder(record: dict[str, Any]) -> None:
+    if not Path(record["cwd"]).is_dir():
+        problem = f"{record['name']} cannot continue in {record['cwd']}. Restore its working folder first"
+        raise RefusedError(problem)
 
 
 def start(options: argparse.Namespace) -> Outcome:
@@ -1018,9 +1064,7 @@ def start(options: argparse.Namespace) -> Outcome:
     if not brief.is_file():
         message = f"there is no brief at {brief}; write the task for the session into a file and name it with --brief"
         raise RefusedError(message)
-    if shutil.which("tmux") is None:
-        message = "tmux is not on this session's PATH, so there is nothing to run the session in"
-        raise RefusedError(message)
+    require_tmux()
     cwd = Path(options.cwd or Path.cwd()).resolve()
     choice = chosen(options)
     harness, account = choice.harness, choice.account
@@ -1107,6 +1151,8 @@ def state_of(record: dict[str, Any]) -> str:
 
 
 def not_gone(record: dict[str, Any]) -> str | None:
+    if has_restarted(record):
+        return None
     left = [pid for pid in (record["pid"], record["server_pid"]) if may_run(pid)]
     if not left:
         return None
@@ -1123,9 +1169,46 @@ def question_of(record: dict[str, Any]) -> str:
         return ""
 
 
+def limit_report(line: bytes) -> bool | None:
+    match json.loads(line):
+        case {"type": "event_msg", "payload": {"type": "task_complete", "error": error}}:
+            return is_json_object(error) and error.get("codex_error_info") == "usage_limit_exceeded"
+        case {"type": "event_msg", "payload": {"type": "task_complete" | "task_started" | "turn_aborted"}}:
+            return False
+        case {"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "quotaLimits": {"status": "rejected"}}:
+            return True
+        case {"type": "assistant" | "user"}:
+            return False
+        case _:
+            return None
+
+
+def ran_out(record: dict[str, Any]) -> bool:
+    if not record.get("files"):
+        return False
+    for path in transcripts_of(record):
+        limited = False
+        try:
+            with path.open("rb") as transcript:
+                for line in transcript:
+                    if not limited and b"usage_limit_exceeded" not in line and b"quotaLimits" not in line:
+                        continue
+                    if (report := limit_report(line)) is not None:
+                        limited = report
+        except OSError, ValueError:
+            return False
+        if limited:
+            return True
+    return False
+
+
 def need_of(record: dict[str, Any]) -> str:
     state = state_of(record)
-    return "asks" if state == "ended" and question_of(record) else state
+    if state != "ended":
+        return state
+    if ran_out(record):
+        return "limited"
+    return "asks" if question_of(record) else state
 
 
 def moment_left(message: Path) -> float:
@@ -1149,6 +1232,8 @@ def state_said(record: dict[str, Any]) -> tuple[str, str]:
         message += f"\n{waiting} of the messages it was told are not taken yet: it takes them after its step, or when told again"
     if state == "ended" and is_recorded_server(record):
         message += f"\nIts last lines:\n{last_lines(output_of(record))}"
+    if state == "limited":
+        message += f"\nLogin limit. Run launch.py tell {name} FILE for Use next or add --same-account after a reset"
     if state == "asks":
         message += f"\nIts last answer:\n{last_lines(question_of(record))}\nAnswer it with: launch.py tell {name} FILE"
     if state == "ended":
@@ -1169,6 +1254,10 @@ def status(options: argparse.Namespace) -> Outcome:
 
 
 def profile_of(record: dict[str, Any]) -> Path:
+    if record.get("files") and (link := Path(record["files"]) / "projects").is_symlink():
+        return link.readlink().parent
+    if not is_recorded_server(record):
+        return Path.home() / ".claude"
     variable = PROFILE_VARIABLES["claude"]
     for scope in (("-t", record["session_id"]), ("-g",)):
         said = answer(record, "show-environment", *scope, variable)
@@ -1251,23 +1340,127 @@ def continuing_words(record: dict[str, Any]) -> list[str]:
     return [*record["continues"], conversations[0]]
 
 
-def continued_with(root: Path, record: dict[str, Any], message: Path) -> None:
-    if not is_recorded_server(record):
-        problem = f"{record['name']} ended and its tmux server is gone, so it cannot be continued; start a new builder for the rest"
+def continuation_account(record: dict[str, Any], *, choice: str | None) -> Account:
+    harness = record["harness"]
+    if choice == "next" or (choice is None and ran_out(record)):
+        if not os.environ.get(ACCOUNTS):
+            problem = f"set {ACCOUNTS} to the seat's account file before continuing on Use next"
+            raise RefusedError(problem)
+        return chosen_by_use_next(account_snapshot(), seat_entries(), harness)
+    if harness == "codex":
+        return Account()
+    if not (Path(record["files"]) / "projects").is_symlink() and not is_recorded_server(record):
+        problem = f"{record['name']} lost its server and has no profile link. Use tell with --use-next"
         raise RefusedError(problem)
+    return Account(profile_of(record))
+
+
+def continuation_environment(record: dict[str, Any], account: Account, link: Path) -> tuple[str, ...]:
+    folder = Path(record["files"])
+    harness = record["harness"]
+    profile = account.profile
+    if harness == "claude":
+        if profile is None or not any((profile / "projects").glob(f"*/{record['conversation']}.jsonl")):
+            problem = f"{record['name']} has no transcript on that profile. Check its shared projects folder or use --use-next"
+            raise RefusedError(problem)
+        target = profile / "projects"
+        home = profile
+    else:
+        home = folder
+        target = profile / CODEX_LOGIN if profile else link
+        if not target.is_file():
+            problem = "the Codex login is missing. Check the profile or use --use-next"
+            raise RefusedError(problem)
+    if link.exists() and not link.is_symlink():
+        problem = f"the profile link of {record['name']} is a file or folder. Check the builder's folder before continuing"
+        raise RefusedError(problem)
+    if link != target:
+        point_to(link, target)
+    return "-e", f"{PROFILE_VARIABLES[harness]}={home}"
+
+
+def point_to(link: Path, target: Path | None) -> None:
+    if target is None:
+        link.unlink(missing_ok=True)
+    elif not link.is_symlink() or link.readlink() != target:
+        partial = link.with_name(f".{link.name}.partial")
+        if partial.is_symlink():
+            partial.unlink()
+        partial.symlink_to(target)
+        partial.replace(link)
+
+
+def respawned_ids(record: dict[str, Any], command: list[str], environment: tuple[str, ...]) -> dict[str, Any]:
+    pane = record["pane_id"]
+    done = tmux(Path(record["socket"]), "respawn-pane", "-t", pane, "-c", record["cwd"], *environment, *command)
+    if done.returncode and done.stderr.startswith(("respawn pane failed:", "can't find pane:")):
+        problem = f"tmux refused to continue {record['name']}. Check its pane and run tell again"
+        raise FailedError(problem)
+    if done.returncode == 0 and is_recorded_server(record):
+        pid = (answer(record, "display-message", "-p", "-t", pane, "#{pane_pid}") or "").strip()
+        if pid.isdigit():
+            return {"pid": pid, "boot": boot_id()}
+    problem = f"tmux did not confirm the new process for {record['name']}. Check it with {attach_command(record)}"
+    raise UnknownError(problem)
+
+
+def can_reuse_server(root: Path, record: dict[str, Any]) -> bool:
+    if is_recorded_server(record):
+        return True
+    if still := not_gone(record):
+        raise UnknownError(still)
+    path = Path(record["socket"])
+    if socket_for(root, record["name"]) != path:
+        problem = f"the socket for {record['name']} has moved. Check {ROOT} before continuing"
+        raise RefusedError(problem)
+    require_unused(path)
+    return False
+
+
+def continued_with(root: Path, record: dict[str, Any], message: Path, *, choice: str | None) -> None:
+    name = record["name"]
+    folder = Path(record["files"])
+    path = Path(record["socket"])
+    same_server = can_reuse_server(root, record)
     words = continuing_words(record)
-    prompt = Path(record["files"]) / HEARD / message.name
-    message.replace(prompt)
+    require_working_folder(record)
+    link = folder / ("projects" if record["harness"] == "claude" else CODEX_LOGIN)
+    before = link.readlink() if link.is_symlink() else None
+    try:
+        account = continuation_account(record, choice=choice)
+        environment = continuation_environment(record, account, link)
+    except RefusedError as error:
+        if choice == "same":
+            raise
+        problem = f"{error}. To keep its login after the limit resets, tell it with --same-account"
+        raise RefusedError(problem) from error
+    prompt = folder / HEARD / message.name
+    if account.account_id and record["harness"] == "claude" and "--allow-account-switch" not in words:
+        words = [*words, "--allow-account-switch"]
     command = reading(prompt, words, CREDENTIAL_OVERRIDES[record["harness"]])
-    done = tmux(Path(record["socket"]), "respawn-pane", "-t", record["pane_id"], "-c", record["cwd"], *command)
-    if done.returncode != 0:
+    message.replace(prompt)
+    written(root, name, record | {"pid": None})
+    began = datetime.now(UTC)
+    try:
+        ids = (
+            respawned_ids(record, command, environment)
+            if same_server
+            else started_ids(path, name, command, Path(record["cwd"]), environment)
+        )
+    except FailedError:
+        point_to(link, before)
         prompt.replace(message)
-        problem = f"tmux did not continue {record['name']} ({' '.join(done.stderr.split()) or 'it gave no reason'}); tell it again"
-        raise UnknownError(problem)
-    (Path(record["files"]) / QUESTION).unlink(missing_ok=True)
-    pid = (answer(record, "display-message", "-p", "-t", record["pane_id"], "#{pane_pid}") or "").strip()
-    if pid:
-        written(root, record["name"], record | {"pid": pid})
+        written(root, name, record)
+        raise
+    if record["harness"] == "claude":
+        ids["continues"] = words
+    written(root, name, record | ids | {"started_at": began.isoformat()})
+    (folder / QUESTION).unlink(missing_ok=True)
+    if account.account_id:
+        say(f"Continued {name} on {where_it_runs(account)}.")
+        if unsent := receipt_problem(account, began):
+            problem = f"{name} continued, but its launch receipt was not sent: {unsent}. Check status before telling it again"
+            raise UnknownError(problem)
 
 
 def given_back(folder: Path, message: str) -> None:
@@ -1275,36 +1468,50 @@ def given_back(folder: Path, message: str) -> None:
         (folder / HEARD / f"{message}.md").replace(folder / TOLD / f"{message}.md")
 
 
-def moved_along(root: Path, name: str, message: str, *, may_continue: bool, may_give_back: bool) -> bool:
+def moved_along(root: Path, name: str, message: str, *, may_give_back: bool, choice: str | None) -> bool:
     with held(root, name):
         record = tellable(root, name)
         state = state_of(record)
         if state.startswith("unknown"):
             problem = f"whether {name} runs is unknown ({state.removeprefix('unknown: ')}), so nothing shows it has {message}"
             raise UnknownError(problem)
-        if state != "ended" or not may_continue or is_in_its_transcript(record, message):
+        if state != "ended" or is_in_its_transcript(record, message):
             return False
         if may_give_back:
             given_back(Path(record["files"]), message)
         waiting = untaken(record)
         if not waiting:
             return False
-        continued_with(root, record, waiting[0])
+        try:
+            continued_with(root, record, waiting[0], choice=choice)
+        except RefusedError:
+            if not may_give_back:
+                (Path(record["files"]) / TOLD / f"{message}.md").unlink(missing_ok=True)
+            raise
         return True
 
 
-def left_once(root: Path, name: str, message: str, text: str) -> str:
+def left_once(root: Path, name: str, text: str, *, choice: str | None) -> tuple[str, str]:
     with held(root, name):
         record = tellable(root, name)
+        require_tmux()
         state = state_of(record)
         if state.startswith("unknown"):
             problem = f"{name} was told nothing, because whether it runs is unknown ({state.removeprefix('unknown: ')})"
             raise UnknownError(problem)
+        if choice == "next" and state == "running":
+            problem = f"{name} is running. Let it end before changing accounts, or tell it without --use-next"
+            raise RefusedError(problem)
+        message = message_name(text)
+        if state == "ended":
+            require_working_folder(record)
+            if is_in_its_transcript(record, message) and (choice == "next" or question_of(record) or ran_out(record)):
+                message = message_name(record["started_at"] + "\0" + text)
         before = when_told_before(Path(record["files"]), message)
         if before is None:
             left_for_it(Path(record["files"]), message, text)
-            return ""
-        return f"{name} was already told this text at {before}, so it was not told again. "
+            return message, ""
+        return message, f"{name} was already told this text at {before}, so it was not told again. "
 
 
 def undelivered(record: dict[str, Any], message: str, within: int) -> Outcome:
@@ -1329,8 +1536,7 @@ def tell(options: argparse.Namespace) -> Outcome:
     root = session_root()
     require_name(options.name)
     text = message_from(Path(options.file))
-    message = message_name(text)
-    again = left_once(root, options.name, message, text)
+    message, again = left_once(root, options.name, text, choice=options.choice)
     deadline = time.monotonic() + options.within
     was_continued = False
     while True:
@@ -1339,11 +1545,9 @@ def tell(options: argparse.Namespace) -> Outcome:
             how = "; it had ended, and continues with it" if was_continued else ""
             said = f"{again}delivered {message} to {options.name}: its own transcript shows the message{how}"
             return Outcome("tell", "delivered", options.name, said)
-        was_continued = (
-            moved_along(root, options.name, message, may_continue=not was_continued, may_give_back=bool(again)) or was_continued
-        )
+        was_continued = was_continued or moved_along(root, options.name, message, may_give_back=bool(again), choice=options.choice)
         if time.monotonic() >= deadline:
-            late = undelivered(record, message, options.within)
+            late = undelivered(tellable(root, options.name), message, options.within)
             return replace(late, message=again + late.message)
         time.sleep(1)
 
@@ -1384,7 +1588,7 @@ def what_it_needs(record: dict[str, Any]) -> str | None:
         decision, said = "unknown", f"{record['name']}: unknown: {error}"
     if decision == "running":
         return None
-    why = {"asks": "it asks", "ended": "it ended"}.get(decision, "it cannot be read")
+    why = {"asks": "it asks", "ended": "it ended", "limited": "its login ran out"}.get(decision, "it cannot be read")
     return f"{record['name']} needs you: {why}.\n{said}"
 
 
@@ -1540,6 +1744,11 @@ def parsed(arguments: list[str]) -> argparse.Namespace:
     telling = actions.add_parser("tell", help="give a builder a message in its conversation, and say whether it has it")
     telling.add_argument("name")
     telling.add_argument("file", help="the file holding the message")
+    accounts = telling.add_mutually_exclusive_group()
+    accounts.add_argument("--use-next", dest="choice", action="store_const", const="next", help="use the account Use next picks now")
+    accounts.add_argument(
+        "--same-account", dest="choice", action="store_const", const="same", help="retry on its own login after a limit"
+    )
     telling.add_argument("--within", type=int, default=TOLD_WITHIN_SECONDS, help="seconds to wait for its transcript to show it")
     waiting = actions.add_parser("wait", help="return when a builder of this seat ended, asks or cannot be read")
     waiting.add_argument("names", nargs="*", help="wait for these builders only (default: every open one of this seat)")

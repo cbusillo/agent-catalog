@@ -21,6 +21,7 @@ from launch import (
     UnknownError,
     answer,
     is_json_object,
+    is_recorded_server,
     is_this_seats,
     need_of,
     objects_in,
@@ -41,7 +42,7 @@ GIT_SECONDS: Final = 10
 AT_ONCE: Final = 8
 PULL_REQUESTS_READ: Final = 30
 ISSUES_READ: Final = 50
-NEED: Final = {"asks": 0, "ended": 1, "unknown": 2, "quiet": 3, "working": 4}
+NEED: Final = {"asks": 0, "limited": 0, "ended": 1, "unknown": 2, "quiet": 3, "working": 4}
 CHECKS: Final = {"FAILURE": "failed", "ERROR": "failed", "PENDING": "waiting", "EXPECTED": "waiting", "SUCCESS": "passed"}
 INSIDERS: Final = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 PULL_REQUEST_NEED: Final = {"failed": 0, "conflict": 1, "ready": 2, "draft": 3, "waiting": 4}
@@ -173,7 +174,7 @@ def what_a_running_builder_does(record: dict[str, Any], now: datetime) -> tuple[
 
 
 def what_an_ended_builder_did(record: dict[str, Any], now: datetime) -> str:
-    ended = moment_tmux_gives(record, "#{pane_dead_time}")
+    ended = moment_tmux_gives(record, "#{pane_dead_time}") if is_recorded_server(record) else None
     if ended is None:
         return f"started {span(since(record['started_at'], now))} ago, not closed"
     return f"ran {span(ended - datetime.fromisoformat(record['started_at']))}, ended {span(now - ended)} ago, not closed"
@@ -186,6 +187,8 @@ def builder_line(record: dict[str, Any], now: datetime) -> tuple[int, str]:
             state, said = what_a_running_builder_does(record, now)
         elif state == "ended":
             said = what_an_ended_builder_did(record, now)
+        elif state == "limited":
+            said = f"ended at the login's limit, continue on Use next: launch.py tell {record['name']} FILE"
         elif state == "asks":
             said = f"{what_an_ended_builder_did(record, now)}, waits for an answer: launch.py tell {record['name']} FILE"
         else:
