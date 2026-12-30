@@ -25,6 +25,17 @@ What the [worktree](../skills/worktree/SKILL.md) script and its blocker do not g
 - **Replacements during `add`.** `add` checks out the start commit as recorded. In a clone whose own `refs/replace` swaps that commit's tree, the session's later Git commands see the replacement and so see differences nobody made. A clone gets such replacements only when someone adds them by hand, because a fetch does not bring them.
 - **Another writer of the repository's settings.** If another process holds the settings lock as retire deletes the branch, the branch's settings stay behind. If the branch is made again in that instant, its new settings can go. Both need a second writer at that moment.
 
+## Old evidence
+
+`add` clears `AGENT_EVIDENCE_ROOT` in two steps, so that a mistake can be undone with one `mv`. A `REPOSITORY/TASK` folder, or a loose file at that depth, in which nothing changed for 21 days moves to `old-evidence/DAY`, a folder beside the evidence root, where a person finds it. Once that day is 7 days past and nothing in it changed for 7 days, it is deleted. There are no exceptions for what looks important, because each would keep something nobody needs. What must last goes in `AGENT_KEEP_ROOT`, outside the evidence root.
+
+- **What counts as a change.** The newest change time (`ctime`) of the folder and everything in it. The system sets it on every write, rename and change of permissions, and no program can set it back. So a file unpacked today with an old date is new, and moving something back starts its 21 days again. A copy of the whole root to another disk also starts them again.
+- **What it never touches.** The launcher's live records in `AGENT_SESSION_ROOT`; without that variable it clears nothing. Links, and what they lead to. A folder with another disk mounted inside. Anything in `old-evidence` that is not in a folder named for a day.
+- **A clock that is wrong.** One that is behind clears nothing. One that jumps ahead moves everything aside, which can be undone, but also deletes what was already waiting there, before its 7 days are over. Nothing on the machine can tell that from days that passed.
+- **Time.** It stops after 10 seconds and goes on at the next `add`, in a new random order, so that one large folder cannot always block the same others. A folder in which 10 seconds are not enough to look at every file stays, and each run that meets it says it stopped. Folders with a recent change are passed over at the first one found.
+- **`old-evidence/deleting`.** What is being deleted is first renamed into it, so that two runs, or a person moving it back, never share half a folder. What is in it is finished by the next run without another look.
+- **A program that keeps writing.** One that has a file open goes on writing in the moved folder. That keeps the folder until 7 days after its last write. One that opens its file by name makes a new folder in the old place.
+
 ## The blocker
 
 - **Deliberate evasion.** A Git alias, a command whose name comes from a variable, `env -S`, another interpreter or a script file gets past it.

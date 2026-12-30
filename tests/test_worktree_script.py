@@ -1229,3 +1229,78 @@ def test_add_never_loses_a_file_in_the_folder_of_a_submodule_that_is_not_initial
 
     assert (holding / "vendored" / "results.txt").is_file()
     assert not empty_tree.exists()
+
+
+ADDS_WHEN_THE_EVIDENCE_IS_DAYS_OLDER = """
+import runpy, sys, time, types
+scripts, days = sys.argv[1], float(sys.argv[2])
+sys.path.insert(0, scripts)
+import evidence
+evidence.time = types.SimpleNamespace(time=lambda: time.time() + days * 86400, monotonic=time.monotonic)
+sys.argv = [f"{scripts}/worktree.py", "add", sys.argv[3]]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def with_evidence(seat: Seat, **changed: str) -> Seat:
+    root = seat.clone.parent / "evidence"
+    (root / "tester" / "earlier").mkdir(parents=True)
+    (root / "tester" / "earlier" / "log.txt").write_text("measured\n")
+    (root / "sessions").mkdir()
+    named = {"AGENT_EVIDENCE_ROOT": str(root), "AGENT_SESSION_ROOT": str(root / "sessions"), "AGENT_KEEP_ROOT": "/example/keep"}
+    return replace(seat, env=seat.env | named | changed)
+
+
+def add_days_later(seat: Seat, days: int, task: str) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, "-c", ADDS_WHEN_THE_EVIDENCE_IS_DAYS_OLDER, str(SCRIPT.parent), str(days), task]
+    return subprocess.run(command, cwd=seat.clone, env=seat.env, capture_output=True, text=True, check=False)  # noqa: S603 the catalog's own script, days later
+
+
+def test_add_names_what_it_moved_and_deleted_in_one_line_and_is_silent_when_it_did_neither(seat: Seat) -> None:
+    seat = with_evidence(seat)
+    old = Path(seat.env["AGENT_EVIDENCE_ROOT"]).parent / "old-evidence"
+
+    fresh, moving, deleting = (add_days_later(seat, days, f"task-{days}") for days in (0, 22, 30))
+
+    assert [done.returncode for done in (fresh, moving, deleting)] == [0, 0, 0]
+    assert [done.stderr for done in (fresh, moving, deleting)] == ["", "", ""]
+    assert "Old evidence" not in fresh.stdout
+    assert moving.stdout.count("Old evidence: moved tester/earlier to ") == 1
+    assert f"Old evidence: deleted tester/earlier from {old} for good.\n" in deleting.stdout
+    assert Path(deleting.stdout.splitlines()[-1]).is_dir()
+
+
+def test_add_names_the_new_tasks_evidence_and_keep_folders(seat: Seat) -> None:
+    seat = with_evidence(seat)
+
+    done = worktree(seat, "add", "notes-line")
+
+    place = Path(seat.env["AGENT_EVIDENCE_ROOT"]) / "tester" / "notes-line"
+    assert f"Put this task's evidence in {place}, and what must outlast it in /example/keep/tester/notes-line.\n" in done.stdout
+    assert not place.exists()
+
+
+@pytest.mark.parametrize("root", ["/example/disk-that-is-not-mounted", "relative/evidence"])
+def test_add_makes_the_worktree_when_the_evidence_cannot_be_cleared_and_says_so_in_one_line(seat: Seat, root: str) -> None:
+    done = worktree(with_evidence(seat, AGENT_EVIDENCE_ROOT=root), "add", "notes-line")
+
+    assert done.returncode == 0
+    assert done.stderr.startswith("worktree: old evidence was not cleared: ")
+    assert done.stderr.count("\n") == 1
+    assert Path(done.stdout.splitlines()[-1]).is_dir()
+
+
+def test_add_says_nothing_of_evidence_where_no_root_is_set(seat: Seat) -> None:
+    done = worktree(seat, "add", "notes-line")
+
+    assert "evidence" not in (done.stdout + done.stderr).lower()
+
+
+def test_a_name_with_a_line_break_does_not_break_the_one_line(seat: Seat) -> None:
+    seat = with_evidence(seat)
+    (Path(seat.env["AGENT_EVIDENCE_ROOT"]) / "tester" / "two\nlines").mkdir()
+
+    done = add_days_later(seat, 22, "notes-line")
+
+    assert "tester/two?lines" in done.stdout
+    assert done.returncode == 0

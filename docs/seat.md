@@ -32,7 +32,7 @@ The session acts as the bot through the [bot identity](bot-identity.md). It is t
 }
 ```
 
-`worktrees` holds the worktrees and `sessions` the builders' records. `evidence` holds task evidence, in `REPOSITORY/TASK`, which may be cleared after 30 quiet days. `keep`, outside `evidence`, holds the few things that must outlast a task: what an open issue or a document relies on, or the only copy of something, each with a note saying why and until when. The start checks none of that; a seat and its builders are told it.
+`worktrees` holds the worktrees and `sessions` the builders' records. `evidence` holds task evidence, in `REPOSITORY/TASK`, which `worktree.py add` [clears after 21 quiet days](worktree.md#old-evidence). `keep`, outside `evidence`, holds the few things that must outlast a task: what an open issue or a document relies on, or the only copy of something, each with a note saying why and until when. The start checks none of that; a seat and its builders are told it.
 
 The file holds these four folders and nothing else: no key, no token, no rule for agents, and nothing a tool can look up. It is the only place a person sets them. Each start and resume reads it before anything is made or asked, and gives the session `AGENT_WORKTREE_ROOT`, `AGENT_SESSION_ROOT`, `AGENT_EVIDENCE_ROOT` and `AGENT_KEEP_ROOT`, which its builders inherit. The catalog's scripts read those variables and never the file. When the terminal already holds another value for one, the file wins and the start names both. It does not refuse, because a seat may be started from another seat's shell, which holds the values of that seat's start. A person's `.zshenv` cannot change them in the session's commands either.
 
