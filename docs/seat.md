@@ -37,7 +37,7 @@ Codex adds the printed text as developer context. The hook passes the whole answ
 
 ## What a seat does
 
-The [supervise](../skills/supervise/SKILL.md) skill is a seat's whole routine, from Chris's request to finished work, in at most 6,000 characters so that it is read whole after every summary. It gives no rule of its own where a DIRECTION file, the repository's `AGENTS.md` or another skill has one. The seat's first line tells it to load the skill, and the table of steps says so again after a summary; a builder gets the table too, where the row says it is never for a builder.
+The [supervise](../skills/supervise/SKILL.md) skill is a seat's whole routine, from Chris's request to finished work, in at most 8,000 characters, so that it does not grow unnoticed. Over that, remove a whole rule that no longer earns its place, or raise the limit and say why; never trim a working rule to fit. Length is not what decides whether it is read whole after a summary: on December 29, 2026 the 11,215 characters of the launch skill came through whole in both harnesses. It gives no rule of its own where a DIRECTION file, the repository's `AGENTS.md` or another skill has one. The seat's first line tells it to load the skill, and the table of steps says so again after a summary; a builder gets the table too, where the row says it is never for a builder.
 
 **The half-hour check** uses the prompt in the skill. Claude Code schedules it in the session. In Codex the seat launcher keeps time while the terminal runs. The check appears as a prompt in the conversation. When nothing needs attention, it costs one short turn every half hour, 16 turns in eight idle hours. Closing the terminal ends the checks.
 

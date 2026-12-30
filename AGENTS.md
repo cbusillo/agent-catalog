@@ -9,6 +9,7 @@ Rules have names, not numbers. Refer to a rule by its name.
 - **Guard.** Guard only what cannot be undone. Everything else may fail, says why, and is safe to run again.
 - **Look.** Look, don't remember. Read what is true from the machine. Never store it.
 - **Real use.** Every piece points to a real use in a real repository, or to a named protection. If it points to neither, do not build it.
+- **Rules.** A rule for agents stays out until it went wrong without it, once where the harm would last and twice otherwise, or until Chris decided it and his words can be shown. Then give fresh agents the same trap with and without it, and leave the wording out if it makes no difference. The trial judges the wording, never Chris's decision, and where real sessions disagree with it, they win. Where a tool can hold the rule, build that instead. A rule leaves the same way, a protection only on Chris's word.
 - **Twice.** Each step a tool takes is safe to run twice. A second run of a finished step changes nothing.
 
 ## Limits
