@@ -274,6 +274,7 @@ def test_ending_processes_by_name_on_another_host_is_refused_by_what_it_would_ru
         "ssh box 'tmux kill-server'",
         "ssh -N -L 8080:localhost:80 box",
         "docker exec web ps ax",
+        "ssh box 'sudo --user pkill systemctl restart worker'",
     ],
 )
 def test_ordinary_remote_work_is_allowed(command: str, tmp_path: Path) -> None:
@@ -296,10 +297,14 @@ def test_killall_that_ends_nothing_where_it_runs_is_allowed(command: str, tmp_pa
         "sudo -iu app pkill worker",
         "ssh box 'sudo -iu app pkill worker'",
         "sudo -uubuntu pkill worker",
+        "sudo --user app pkill -f worker",
+        "sudo --user=app pkill -f worker",
+        "sudo --group staff --user app pkill -f worker",
+        "ssh box 'sudo --user app pkill -f worker'",
         "docker exec -itu app web pkill worker",
     ],
 )
-def test_a_value_after_joined_options_does_not_hide_the_program(command: str, tmp_path: Path) -> None:
+def test_an_options_value_does_not_hide_the_program(command: str, tmp_path: Path) -> None:
     assert decision(command, tmux=None, record=tmp_path / "record.jsonl") is not None
 
 

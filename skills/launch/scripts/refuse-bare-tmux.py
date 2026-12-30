@@ -25,7 +25,7 @@ WRAPPER_VALUES: Final = {
     "env": {"-u", "--unset", "-C"},
     "timeout": {"-k", "-s"},
     "nice": {"-n"},
-    "sudo": {"-u", "-g"},
+    "sudo": {"-u", "--user", "-g", "--group"},
     "exec": {"-a"},
     "docker": {"-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--detach-keys"},
 }

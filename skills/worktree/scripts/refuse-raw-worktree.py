@@ -574,11 +574,8 @@ def raw_worktree_actions(source: str, target: Target) -> list[Action]:
         if destination is not None:
             target = target.moved_to(destination)
         whereabouts.follow(words)
-        actions = command_actions(words, target.setting(assigned))
-        certain = whereabouts.certain_folder() or target.cwd
-        if actions and certain != target.cwd:
-            actions = command_actions(words, target._replace(cwd=certain).setting(assigned))
-        if actions:
+        here = target._replace(cwd=whereabouts.certain_folder() or target.cwd)
+        if actions := command_actions(words, here.setting(assigned)):
             return actions
         if not leaves_files_as_they_are(words):
             target = target._replace(files_as_seen=False)
