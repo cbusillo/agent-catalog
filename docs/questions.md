@@ -1,6 +1,6 @@
 # Questions: how they are asked and read
 
-The [supervise](../skills/supervise/SKILL.md) skill's `questions.py` files a seat's questions to Chris in Launchplane and reads what he answered, with the seat's [own login](people.md#the-login). Launchplane's coming chat will replace it, so it stays thin: what a question must hold is Launchplane's to say, through its field descriptions and its refusals. The script adds only what `step` is, while Launchplane does not describe it.
+The [supervise](../skills/supervise/SKILL.md) skill's `questions.py` files a seat's questions to Chris in Launchplane and reads what he answered, with the seat's [own login](people.md#the-login). Launchplane's coming chat will replace it, so it stays thin: what a question must hold is Launchplane's to say, through its field descriptions and its refusals.
 
 | Call | What it does |
 | --- | --- |

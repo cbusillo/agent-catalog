@@ -34,9 +34,6 @@ WITHOUT_A_LOGIN: Final = (
     "issue, typos too, with the question, its context and the date. Nothing goes on a public issue that a public place must not "
     "show, in the question or in his answer: say that part only in the terminal."
 )
-HELP_LAUNCHPLANE_DOES_NOT_GIVE: Final = {
-    "step": "The work this is about, in a few words of your own. Needed when you send no product_id, and never with one."
-}
 
 
 class RefusedError(Exception):
@@ -224,8 +221,7 @@ def looked_for[T](look: Callable[[], T | None], lost: NoAnswerError) -> T:
 def form() -> str:
     fields = called(dict[str, FormField], "question", "fields_get")
     return "\n".join(
-        f"  {name} ({field.type}{', required' if field.required else ''}): "
-        f"{field.help or HELP_LAUNCHPLANE_DOES_NOT_GIVE.get(name, field.string)}"
+        f"  {name} ({field.type}{', required' if field.required else ''}): {field.help or field.string}"
         for name, field in fields.items()
         if not field.readonly and not field.type.endswith("2many")
     )

@@ -367,10 +367,3 @@ def test_the_form_is_what_launchplane_says_and_leaves_out_what_a_seat_does_not_s
         *("subject", "why", "choices", "senior", "you_do", "due", "checked", "product_id", "step", "replaces_id", "replaces_why")
     ]
     assert "subject (char, required): The decision in one plain sentence." in said
-
-
-def test_the_form_says_what_a_step_is_only_while_launchplane_does_not(desk: Desk, launchplane: Launchplane) -> None:
-    assert "a few words of your own" in desk.run("ask")[1]
-
-    launchplane.refuses_with = (200, {"step": {"type": "char", "string": "Step", "help": "Launchplane's own words."}})
-    assert desk.run("ask")[1].endswith("\n  step (char): Launchplane's own words.\n")
