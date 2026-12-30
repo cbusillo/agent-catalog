@@ -12,59 +12,61 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Final, NamedTuple
 
 import tree_sitter_bash
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-RECORD = "WORKTREE_RECORD"
-ROOT = "AGENT_WORKTREE_ROOT"
-BASH = Language(tree_sitter_bash.language())
-PARSER = Parser(BASH)
-OWN_SHELL = frozenset({"subshell", "command_substitution", "process_substitution"})
-RUN_ELSEWHERE_OR_NOT_AT_ALL = frozenset(
+RECORD: Final = "WORKTREE_RECORD"
+ROOT: Final = "AGENT_WORKTREE_ROOT"
+BASH: Final = Language(tree_sitter_bash.language())
+PARSER: Final = Parser(BASH)
+OWN_SHELL: Final = frozenset({"subshell", "command_substitution", "process_substitution"})
+RUN_ELSEWHERE_OR_NOT_AT_ALL: Final = frozenset(
     {"function_definition", "compound_statement", "pipeline", "if_statement", "case_statement", "while_statement"}
     | {"for_statement", "c_style_for_statement"}
 )
-STATEMENTS = Query(
+STATEMENTS: Final = Query(
     BASH, "[" + " ".join(f"({kind})" for kind in ("command", *OWN_SHELL, *RUN_ELSEWHERE_OR_NOT_AT_ALL)) + "] @statement"
 )
-ASSIGNMENTS = Query(BASH, "(variable_assignment name: (variable_name) @name value: (_) @value)")
-SET_NAMES = Query(BASH, "[(variable_assignment name: (variable_name) @name) (for_statement variable: (variable_name) @name)]")
-VARIABLE = re.compile(r"\$(?:\{(\w+)}|(\w+))")
-NESTED_VARIABLES = 5
-CHANGE_FOLDER_UNREAD = frozenset({"pushd", "popd", "eval", "source", "."})
-GLOB_CHARACTER = re.compile(r"[*?\[]")
-ESCAPED_CHARACTER = re.compile(r"\\.")
-SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
-WRAPPERS = frozenset({"timeout", "env", "nohup", "nice", "time", "command", "exec", "xargs", "stdbuf", "sudo"})
-PROGRAMS = WRAPPERS | SHELLS | {"git", "gh", "eval"}
-GIT_OPTIONS_WITH_A_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"})
-GUARDED = frozenset({"add", "remove", "move", "prune"})
-HELP = frozenset({"--help", "-h", "help"})
-HELP_OPTIONS = frozenset({"--help", "-h"})
-CHECKOUT_PATH_MODE = frozenset({"-p", "--patch", "--pathspec-from-file"})
-CHECKOUT_BRANCHING = frozenset({"-b", "-B", "-d", "--orphan", "--detach"})
-MERGE_BASE = "..."
-CD_OPTION_LETTERS = frozenset("LPe@")
-ENV_CHDIR = frozenset({"-C", "--chdir"})
-HOOK_SECONDS = 20
-DEADLINE = time.monotonic() + HOOK_SECONDS
-PROBE_ENVIRONMENT = {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
-NOT_A_REPOSITORY = ((128, "not a git repository"),)
-NOT_A_COMMIT = ((1, ""), (128, "Not a valid object name"))
-NOT_A_BRANCH_NAME = ((128, "is not a valid branch name"),)
-COMMIT_DRY_RUN_FORMATS = frozenset({"--short", "--porcelain", "--long", "-z", "--null"})
-PROBE_SETTINGS = ("-c", "credential.helper=")
-REPOSITORY_OPTIONS = {"--git-dir": "GIT_DIR", "--work-tree": "GIT_WORK_TREE"}
-REPOSITORY_VARIABLES = frozenset(REPOSITORY_OPTIONS.values())
-REMOVERS = frozenset({"rm", "rmdir", "trash"})
-LEAVE_FILES_AS_THEY_ARE = frozenset({"ls", "cat", "echo", "printf", "pwd", "true", "test", "[", "grep", "head", "tail", "wc"})
-GIT_READS = frozenset({"status", "log", "diff", "show"})
-LOOKUPS = frozenset({"-v", "-V"})
-WORKTREE_DEPTH = 2
-FORCE_FLAGS = re.compile(r"-f+")
-WHY = {
+ASSIGNMENTS: Final = Query(BASH, "(variable_assignment name: (variable_name) @name value: (_) @value)")
+SET_NAMES: Final = Query(BASH, "[(variable_assignment name: (variable_name) @name) (for_statement variable: (variable_name) @name)]")
+VARIABLE: Final = re.compile(r"\$(?:\{(\w+)}|(\w+))")
+NESTED_VARIABLES: Final = 5
+CHANGE_FOLDER_UNREAD: Final = frozenset({"pushd", "popd", "eval", "source", "."})
+GLOB_CHARACTER: Final = re.compile(r"[*?\[]")
+ESCAPED_CHARACTER: Final = re.compile(r"\\.")
+SHELLS: Final = frozenset({"bash", "sh", "zsh", "dash"})
+WRAPPERS: Final = frozenset({"timeout", "env", "nohup", "nice", "time", "command", "exec", "xargs", "stdbuf", "sudo"})
+PROGRAMS: Final = WRAPPERS | SHELLS | {"git", "gh", "eval"}
+GIT_OPTIONS_WITH_A_VALUE: Final = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}
+)
+GUARDED: Final = frozenset({"add", "remove", "move", "prune"})
+HELP: Final = frozenset({"--help", "-h", "help"})
+HELP_OPTIONS: Final = frozenset({"--help", "-h"})
+CHECKOUT_PATH_MODE: Final = frozenset({"-p", "--patch", "--pathspec-from-file"})
+CHECKOUT_BRANCHING: Final = frozenset({"-b", "-B", "-d", "--orphan", "--detach"})
+MERGE_BASE: Final = "..."
+CD_OPTION_LETTERS: Final = frozenset("LPe@")
+ENV_CHDIR: Final = frozenset({"-C", "--chdir"})
+HOOK_SECONDS: Final = 20
+DEADLINE: Final = time.monotonic() + HOOK_SECONDS
+PROBE_ENVIRONMENT: Final = {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+NOT_A_REPOSITORY: Final = ((128, "not a git repository"),)
+NOT_A_COMMIT: Final = ((1, ""), (128, "Not a valid object name"))
+NOT_A_BRANCH_NAME: Final = ((128, "is not a valid branch name"),)
+COMMIT_DRY_RUN_FORMATS: Final = frozenset({"--short", "--porcelain", "--long", "-z", "--null"})
+PROBE_SETTINGS: Final = ("-c", "credential.helper=")
+REPOSITORY_OPTIONS: Final = {"--git-dir": "GIT_DIR", "--work-tree": "GIT_WORK_TREE"}
+REPOSITORY_VARIABLES: Final = frozenset(REPOSITORY_OPTIONS.values())
+REMOVERS: Final = frozenset({"rm", "rmdir", "trash"})
+LEAVE_FILES_AS_THEY_ARE: Final = frozenset({"ls", "cat", "echo", "printf", "pwd", "true", "test", "[", "grep", "head", "tail", "wc"})
+GIT_READS: Final = frozenset({"status", "log", "diff", "show"})
+LOOKUPS: Final = frozenset({"-v", "-V"})
+WORKTREE_DEPTH: Final = 2
+FORCE_FLAGS: Final = re.compile(r"-f+")
+WHY: Final = {
     "rm": "deleting a worktree, or a folder that holds one, skips every check for unsaved work",
     "remove": "git worktree remove deletes ignored files, such as a .env, and --force deletes uncommitted work, "
     "with no look at unpushed commits",
@@ -136,13 +138,13 @@ class Options(NamedTuple):
     attached_only: frozenset[str] = frozenset()
 
 
-COMMIT_MESSAGE = frozenset({"-m", "--message", "-F", "--file", "-c", "--reedit-message", "-C", "--reuse-message"})
-COMMIT_DETAILS = frozenset({"-t", "--template", "--author", "--date", "--cleanup", "--fixup", "--squash", "--trailer"})
-COMMIT = Options(COMMIT_MESSAGE | COMMIT_DETAILS | {"--pathspec-from-file"}, frozenset({"-u", "-S"}))
-SWITCH = Options(frozenset({"-c", "--create", "-C", "--force-create", "--orphan", "--conflict"}), frozenset({"-t"}))
-CHECKOUT = Options(frozenset({"-b", "-B", "--orphan", "--conflict", "--pathspec-from-file"}), frozenset({"-t"}))
-GH = Options(frozenset({"-R", "--repo", "-b", "--branch"}))
-TASK_WORK = {"commit": COMMIT, "switch": SWITCH, "checkout": CHECKOUT}
+COMMIT_MESSAGE: Final = frozenset({"-m", "--message", "-F", "--file", "-c", "--reedit-message", "-C", "--reuse-message"})
+COMMIT_DETAILS: Final = frozenset({"-t", "--template", "--author", "--date", "--cleanup", "--fixup", "--squash", "--trailer"})
+COMMIT: Final = Options(COMMIT_MESSAGE | COMMIT_DETAILS | {"--pathspec-from-file"}, frozenset({"-u", "-S"}))
+SWITCH: Final = Options(frozenset({"-c", "--create", "-C", "--force-create", "--orphan", "--conflict"}), frozenset({"-t"}))
+CHECKOUT: Final = Options(frozenset({"-b", "-B", "--orphan", "--conflict", "--pathspec-from-file"}), frozenset({"-t"}))
+GH: Final = Options(frozenset({"-R", "--repo", "-b", "--branch"}))
+TASK_WORK: Final = {"commit": COMMIT, "switch": SWITCH, "checkout": CHECKOUT}
 
 
 class Reading(NamedTuple):
