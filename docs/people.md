@@ -1,6 +1,6 @@
 # People: the login and known limits
 
-The [people](../skills/people/SKILL.md) skill's `who.py` sends one name to Launchplane's `POST /people`, which only the Launchplane Seat role may use, and has no other way to look someone up.
+The [people](../skills/people/SKILL.md) skill's `who.py` sends one name to Launchplane's `POST /people`, which only the Launchplane Seat role may use, and has no other way to look someone up. [Questions to Chris](questions.md) use the same login.
 
 ## The login
 

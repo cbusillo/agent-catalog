@@ -6,6 +6,7 @@
       <sourceFolder url="file://$MODULE_DIR$/skills/harness-test/scripts" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/skills/checks-watch/scripts" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/skills/people/scripts" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/skills/supervise/scripts" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/skills/launch/scripts" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/skills/worktree/scripts" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/.venv" />

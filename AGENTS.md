@@ -43,7 +43,7 @@ The seat starts each at its first half-hour check after the time, as a builder w
 
 - **Step issue.** Each step has one issue in this repository: what is wanted, why, and how we will know it is done. It states what is true now. It is never a history.
 - **Status line.** The issue ends with one line: what happens next. It is where the next session picks up. The seat edits it in place.
-- **Comments.** A comment is permanent and every later reader pays for it. Post one only for a question, a decision, or the result when a step closes.
+- **Comments.** A comment is permanent and every later reader pays for it. Post one only for the result when a step closes.
 - **Look it up.** Nothing a program can look up goes on an issue: who is working, whether checks passed, what merged.
 - **Facts.** A fact about how a tool behaves goes in this repository's documentation. A fact about the work goes in the issue. Keep no plan or notes file.
 

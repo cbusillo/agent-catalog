@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+import launchplane as launchplane_login
 import pytest
 import who
 
@@ -182,7 +183,7 @@ def test_an_answer_the_script_does_not_know_is_not_taken_for_nobody(desk: Desk, 
 
 
 def test_a_slow_answer_ends_the_wait(desk: Desk, launchplane: Launchplane, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(who, "ANSWER_SECONDS", 0.2)
+    monkeypatch.setattr(launchplane_login, "ANSWER_SECONDS", 0.2)
     launchplane.says({"status": "not_found"})
     launchplane.may_answer.clear()
 
@@ -334,4 +335,4 @@ def test_the_key_never_goes_to_another_machine_in_plain_text(desk: Desk, host: s
 def test_https_and_this_machine_itself_are_accepted(desk: Desk, address: str) -> None:
     give(desk.logins / "address", address)
 
-    assert who.launchplane_address() == address
+    assert launchplane_login.launchplane_address() == address

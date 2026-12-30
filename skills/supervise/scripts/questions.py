@@ -1,0 +1,364 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.15"
+# dependencies = [
+#     "httpx2==2.18.1",
+#     "pydantic==2.14.4",
+# ]
+# ///
+import argparse
+import json
+import sys
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from http import HTTPStatus
+from pathlib import Path
+from typing import Annotated, Any, Final
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, BeforeValidator, TypeAdapter, ValidationError
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "people" / "scripts"))
+from launchplane import REFUSALS, NoAnswerError, NoLoginError, response_to
+
+DONE: Final = 0
+REFUSED: Final = 3
+NO_ANSWER: Final = 6
+SECONDS_BEFORE_EACH_LOOK_FOR_A_LOST_ONE: Final = (1, 5)
+CHRIS_READS_TIMES_IN: Final = ZoneInfo("America/New_York")
+SAID_IN_THE_TERMINAL: Final = "Chris said in the terminal, word for word:\n"
+NOT_ALLOWED: Final = "this seat may not do that, or it named a product, a decision or a field that is not open to it"
+WITHOUT_A_LOGIN: Final = (
+    "Without one, write the question on its issue's next line first, then ask Chris in the terminal. Keep his exact words on the "
+    "issue, typos too, with the question, its context and the date. Nothing goes on a public issue that a public place must not "
+    "show, in the question or in his answer: say that part only in the terminal."
+)
+HELP_LAUNCHPLANE_DOES_NOT_GIVE: Final = {
+    "step": "The work this is about, in a few words of your own. Needed when you send no product_id, and never with one."
+}
+
+
+class RefusedError(Exception):
+    pass
+
+
+def number_of(link: object) -> object:
+    return TypeAdapter(tuple[int, str | bool]).validate_python(link)[0] if isinstance(link, list) else link or None
+
+
+type Link = Annotated[int | None, BeforeValidator(number_of)]
+
+
+class Decision(BaseModel):
+    question_id: Link
+    reading: str
+    message_id: Link
+    turn_id: Link
+
+
+class Turn(BaseModel):
+    question_id: Link
+    entry: int
+    text: str
+
+
+class Choice(BaseModel):
+    label: str
+    outcome: str
+
+
+class Question(BaseModel):
+    id: int
+    subject: str
+    choices: list[Choice]
+    waiting_on: str
+    since: datetime
+    answer: Annotated[str | None, BeforeValidator(lambda text: text or None)]
+    current_id: Link
+    message_ids: list[int]
+    answers: dict[int, str] = {}
+    words: dict[int, str] = {}
+    seats_last: int = 0
+
+    @property
+    def waits_for_the_seat(self) -> bool:
+        has_an_answer_without_a_reply = max(self.answers, default=1) > self.seats_last
+        return self.waiting_on == "seat" or (self.waiting_on == "answered" and has_an_answer_without_a_reply)
+
+    @property
+    def waits_for_chris(self) -> bool:
+        return self.waiting_on == "you"
+
+
+class FormField(BaseModel):
+    type: str
+    string: str
+    required: bool = False
+    readonly: bool = False
+    help: str | None = None
+
+
+def say(text: str) -> None:
+    sys.stdout.write(f"{text}\n")
+
+
+def on_one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+def indented(text: str) -> str:
+    return "\n".join(f"    {line}" for line in text.splitlines())
+
+
+def since(message: int, texts: dict[int, str]) -> list[str]:
+    return [text for number, text in sorted(texts.items()) if number > message]
+
+
+def called[T](kind: type[T], model: str, method: str, **arguments: object) -> T:
+    response = response_to("POST", f"/json/2/launchplane.{model}/{method}", arguments)
+    try:
+        if response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY:
+            raise RefusedError(TypeAdapter(dict[str, str]).validate_json(response.content)["message"])
+        if response.status_code != HTTPStatus.OK:
+            reason = (REFUSALS | {HTTPStatus.FORBIDDEN: NOT_ALLOWED}).get(response.status_code, "it could not do that")
+            message = f"{reason} (HTTP {response.status_code})"
+            raise NoAnswerError(message)
+        return TypeAdapter(kind).validate_json(response.content)
+    except (ValidationError, KeyError) as error:
+        message = "its answer was not one this script knows"
+        raise NoAnswerError(message) from error
+
+
+def found[T: BaseModel](kind: type[T], model: str, *domain: tuple[str, str, object]) -> list[T]:
+    fields = [name for name, field in kind.model_fields.items() if field.is_required()]
+    # noinspection PyTypeHints
+    return called(list[kind], model, "search_read", domain=domain, fields=fields, order="id")
+
+
+def line_of(answer: Decision, message_ids: list[int]) -> int:
+    message = answer.message_id or 0
+    is_a_confirmed_reading = answer.turn_id is not None
+    return min((later for later in message_ids if later > message), default=message) if is_a_confirmed_reading else message
+
+
+def questions() -> list[Question]:
+    mine = found(Question, "question", ("waiting_on", "!=", "withdrawn"))
+    numbers = [question.id for question in mine]
+    decided = found(Decision, "decision", ("question_id", "in", numbers), ("state", "=", "decided")) if mine else []
+    turns = found(Turn, "turn", ("question_id", "in", numbers)) if mine else []
+    for question in mine:
+        question.answers = {line_of(row, question.message_ids): row.reading for row in decided if row.question_id == question.id}
+        question.words = {turn.entry: turn.text for turn in turns if turn.question_id == question.id}
+        from_the_seat = set(question.message_ids) - question.answers.keys() - question.words.keys()
+        question.seats_last = max(from_the_seat, default=0)
+    return mine
+
+
+def unfinished_with_subject(subject: str, mine: list[Question]) -> Question | None:
+    unfinished = [question for question in mine if question.waits_for_chris or question.waits_for_the_seat]
+    return next((question for question in unfinished if on_one_line(question.subject) == on_one_line(subject)), None)
+
+
+def described(question: Question) -> str:
+    when = f"{question.since.replace(tzinfo=UTC).astimezone(CHRIS_READS_TIMES_IN):%b %-d, %-I:%M %p ET}"
+    state = {"you": "waits for Chris", "seat": "Chris wrote back, which is no answer"}.get(question.waiting_on, "ANSWERED")
+    outcome = [f"  Which means: {choice.outcome}" for choice in question.choices if choice.label == question.answer]
+    answer = [indented(question.answer), *outcome] if question.answer else []
+    wrote = [indented(text) for text in since(question.seats_last, question.words)]
+    also = ["  He also wrote:"] if answer and wrote else []
+    return "\n".join([f"Q{question.id} {state}, {when}: {question.subject}", *answer, *also, *wrote])
+
+
+def read() -> int:
+    mine = questions()
+    parts = {
+        "FOR YOU, until you reply on it with what you did or your answer:": [q for q in mine if q.waits_for_the_seat],
+        "FOR CHRIS:": [q for q in mine if q.waits_for_chris],
+    }
+    for title, listed in parts.items():
+        if listed:
+            say("\n".join([title, *map(described, listed)]))
+    if not any(parts.values()):
+        say("No question of this seat waits for anyone.")
+    return DONE
+
+
+def read_for_look() -> int:
+    try:
+        mine = questions()
+        lines = [on_one_line(described(question)) for question in mine if question.waits_for_the_seat]
+        say(json.dumps({"lines": lines, "for_chris": sum(question.waits_for_chris for question in mine)}))
+    except NoLoginError:
+        say(json.dumps({"no_login": True}))
+    except NoAnswerError as error:
+        say(json.dumps({"unknown": f"Launchplane was asked for this seat's questions, but {error}"}))
+    return DONE
+
+
+def text_in(file: str) -> str:
+    try:
+        return (sys.stdin.read() if file == "-" else Path(file).read_text()).rstrip("\n")
+    except (OSError, UnicodeDecodeError) as error:
+        message = (
+            f"{file!r} could not be read as a file ({type(error).__name__}), and nothing was sent. Write the text to a file and "
+            "give the file's path, or give - and the text on standard input."
+        )
+        raise RefusedError(message) from error
+
+
+def looked_for[T](look: Callable[[], T | None], lost: NoAnswerError) -> T:
+    for seconds in SECONDS_BEFORE_EACH_LOOK_FOR_A_LOST_ONE:
+        time.sleep(seconds)
+        try:
+            if seen := look():
+                return seen
+        except NoAnswerError:
+            continue
+    message = (
+        f"{lost}. Nothing shows that it arrived. Run the same command again in a minute: it looks first and sends nothing twice"
+    )
+    raise NoAnswerError(message) from lost
+
+
+def form() -> str:
+    fields = called(dict[str, FormField], "question", "fields_get")
+    return "\n".join(
+        f"  {name} ({field.type}{', required' if field.required else ''}): "
+        f"{field.help or HELP_LAUNCHPLANE_DOES_NOT_GIVE.get(name, field.string)}"
+        for name, field in fields.items()
+        if not field.readonly and not field.type.endswith("2many")
+    )
+
+
+def refuse_a_second_question(mine: list[Question], together_with: int | None) -> None:
+    waiting = {question.id: question for question in mine if question.waits_for_chris}
+    if waiting and together_with not in waiting:
+        first = next(iter(waiting.values()))
+        message = (
+            f"nothing was filed. Chris takes one question at a time, and Q{first.id} still waits for him: {first.subject}\n"
+            "Ask this one once he has answered, and not in the terminal before that. Only if the two belong together, add "
+            f"--with Q{first.id}."
+        )
+        raise RefusedError(message)
+
+
+def filed(question: dict[str, Any], subject: str) -> int:
+    try:
+        return called(list[int], "question", "create", vals_list=[question])[0]
+    except RefusedError as error:
+        message = f"{error}\nThe fields, as Launchplane describes them:\n{form()}"
+        raise RefusedError(message) from error
+    except NoAnswerError as lost:
+        return looked_for(lambda: unfinished_with_subject(subject, questions()), lost).id
+
+
+def ask(file: str | None, together_with: int | None) -> int:
+    if file is None:
+        say(f"Give a file with one question, a JSON object with these fields:\n{form()}")
+        return DONE
+    try:
+        question = TypeAdapter(dict[str, Any]).validate_json(text_in(file))
+    except ValidationError as error:
+        message = f"{file} does not hold one question as a JSON object. Run ask without a file to see its fields."
+        raise RefusedError(message) from error
+    subject, mine = str(question.get("subject") or ""), questions()
+    if already := unfinished_with_subject(subject, mine):
+        say(f"Q{already.id}\nIt was already asked, so nothing was filed now. To add something, reply on it.\n{described(already)}")
+        return DONE
+    refuse_a_second_question(mine, together_with)
+    number = filed(question, subject)
+    advice = next(
+        f"I recommend “{choice['label']}”: {choice['reason']}" for choice in question["choices"] if choice.get("recommended")
+    )
+    say(
+        f"Q{number}\nFiled. Tell Chris this in the terminal, and no more about it:\n{on_one_line(f'{subject} {advice}')} (Q{number})"
+    )
+    return DONE
+
+
+def what_the_reply_may_have_missed(before: Question, now: Question) -> str:
+    answers, words = since(before.seats_last, now.answers), since(before.seats_last, now.words)
+    stands = ["His answer as it stands:", indented(now.answer)] if now.answer else []
+    changed = [
+        "He changed it since your last message. Before that it was:",
+        *[indented(answer) for answer in answers[-2:-1]],
+        f"If you acted on that one, act on his answer as it stands and reply again: reply Q{now.id} FILE --again",
+    ]
+    wrote = ["He also wrote since your last message:", *[indented(text) for text in words]]
+    return "\n".join([*stands, *(changed if len(answers) > 1 else []), *(wrote if words else [])])
+
+
+def reply(number: int, file: str, *, said: bool, again: bool) -> int:
+    words = f"{SAID_IN_THE_TERMINAL if said else ''}{text_in(file)}"
+
+    def now() -> Question:
+        for question in questions():
+            if question.id == number:
+                return question
+        message = f"Q{number} is not a question this seat has asked, or it was withdrawn."
+        raise RefusedError(message)
+
+    before = now()
+    if before.message_ids and not before.waits_for_the_seat and not again:
+        say(f"Nothing was sent: Q{number}'s last message is already yours. Only if this is something new, add --again.")
+        return DONE
+    try:
+        called(object, "question", "message_post", ids=[number], body=words, message_type="comment")
+    except NoAnswerError as lost:
+        looked_for(lambda: (after := now()).waiting_on != "seat" and len(after.message_ids) > len(before.message_ids), lost)
+    left = " His words are no decision: it stays open until he presses his answer there." if said else ""
+    say(f"It is on Q{number}.{left}")
+    try:
+        missed = what_the_reply_may_have_missed(before, now())
+    except NoAnswerError as error:
+        missed = f"What he put there meanwhile could not be read: {error}. Run read before you go on."
+    if missed:
+        say(missed)
+    return DONE
+
+
+def question_number(given: str) -> int:
+    digits = given.upper().removeprefix("Q")
+    if not digits.isdigit():
+        message = f"{given!r} is not a question's number, such as Q14"
+        raise argparse.ArgumentTypeError(message)
+    return int(digits)
+
+
+def arguments_given(arguments: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="questions.py", description="Ask Chris in Launchplane, and read what he answered.")
+    calls = parser.add_subparsers(dest="call", required=True)
+    asking = calls.add_parser("ask", help="file one question and get its number; without a file, say what a question holds")
+    asking.add_argument("file", nargs="?", help="one question as a JSON object, or - for standard input")
+    asking.add_argument("--with", dest="together_with", type=question_number, help="the waiting question this one belongs with")
+    reading = calls.add_parser("read", help="this seat's questions that wait for the seat or for Chris")
+    reading.add_argument("--for-look", action="store_true", help="short, as JSON, for look.py")
+    replying = calls.add_parser("reply", help="say on a question what you did, answer him, or keep what he said")
+    replying.add_argument("number", type=question_number, help="the question's number, such as Q14")
+    replying.add_argument("file", help="a file with the text, or - for standard input")
+    replying.add_argument("--said", action="store_true", help="the text is what Chris said in the terminal, word for word")
+    replying.add_argument("--again", action="store_true", help="send it although the last message is already yours")
+    return parser.parse_args(arguments)
+
+
+def main(arguments: list[str] | None = None) -> int:
+    given = arguments_given(arguments)
+    try:
+        if given.call == "ask":
+            return ask(given.file, given.together_with)
+        if given.call == "reply":
+            return reply(given.number, given.file, said=given.said, again=given.again)
+        return read_for_look() if given.for_look else read()
+    except RefusedError as error:
+        say(f"REFUSED: {error}")
+        return REFUSED
+    except NoLoginError as error:
+        say(f"NO LOGIN: {error}.\n{WITHOUT_A_LOGIN}")
+    except NoAnswerError as error:
+        say(f"NO ANSWER from Launchplane: {error}.")
+    return NO_ANSWER
+
+
+if __name__ == "__main__":
+    sys.exit(main())

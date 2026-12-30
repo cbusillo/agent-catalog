@@ -56,7 +56,8 @@ At least 30 of 190 builders in two weeks of real seats needed a real correction 
 - **GitHub, once.** One GraphQL request for the repository `gh` finds for the current folder: the 30 open pull requests and 50 open issues changed last, each with its last word, the head commit's checks and whether it merges, and the checks on the default branch's newest commit. It cost 1 point of the hourly allowance on this repository on December 28, 2026, and each run prints what it cost and what is left. More open items than it read are counted in its output, also when nothing it read needs an answer. The title of an issue or pull request opened by a person who is not the owner, a member or a collaborator is not shown, because a seat gets this at every start and anyone can write a title in a public repository.
 - **Pull requests.** `failed` when the head's checks failed, `conflict` when GitHub says it cannot merge, `ready` when checks passed and it merges, `draft` for a draft in that state, otherwise `waiting`. `ready` says nothing about review: GitHub does not know of an outside review.
 - **Unanswered.** An open issue or pull request whose last comment or review, or whose description when it has none, is not by the account `gh` answers as, which in a seat is the bot. Longest waiting first.
-- **Its size.** At most 46 lines of 240 characters: eight lines for each of the four parts, then how many it left out. When there is nothing to list, it is one line.
+- **Questions to Chris.** What [questions.py](questions.md) finds in Launchplane: each answer the seat has not replied to and each message he wrote back come first in `look`, and what waits for him is only a count. A seat without a login sees nothing about it.
+- **Its size.** At most 57 lines of 240 characters: eight lines for each of the five parts, then how many it left out. When there is nothing to list, it is one line.
 
 ## The provider
 
