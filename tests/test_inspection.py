@@ -41,7 +41,7 @@ from python_inspection.inspection import (
     Finding,
     Inspection,
     InspectionUnknownError,
-    LateStartupRefreshError,
+    MistimedStartError,
     Run,
     RunFolder,
     read_findings,
@@ -59,6 +59,8 @@ FIXTURE_INTERPRETER = "/inspection-home/project/.venv"
 REFRESH_DURING_ANALYSIS = FIXTURES / "sdk-refresh-during-analysis.log"
 # CI's launch at 958e0ee whose wait ended before PyCharm's startup interpreter update began, cut to the records the checks read.
 LATE_STARTUP_REFRESH = FIXTURES / "startup-refresh-after-analysis-started.log"
+# Two CI launches whose packages another reader loaded first, so no refresh followed, cut to the records the checks read.
+PACKAGES_READ_WITHOUT_A_REFRESH = [FIXTURES / f"packages-read-without-a-refresh-{number}.log" for number in (1, 2)]
 # The shared pool workers and process reapers of a real stalled launch, each cut to its first 31 lines.
 DECLARED_PACKAGES_STALL_THREADS = FIXTURES / "declared-packages-stall-threads.txt"
 IDLE_SHARED_POOL_WORKER = """"JobScheduler FJ pool 3/16" #74 [41475] daemon prio=5 waiting on condition
@@ -2534,7 +2536,7 @@ def test_a_launch_whose_only_refreshes_finish_after_analysis_cannot_show_the_pac
     started, _ = inspection.analysis_lines(late)
     assert "refreshPaths" in "".join(refreshes)
     with pytest.raises(InspectionUnknownError, match="no installed-package list"):
-        inspection.require_packages_read_before(inspection.sdk_refreshes(late), started, FIXTURE_INTERPRETER)
+        inspection.require_packages_read_before(late, inspection.sdk_refreshes(late), started, FIXTURE_INTERPRETER)
 
 
 def test_the_saved_launch_whose_package_read_failed_is_unknown_although_its_refreshes_finished_first() -> None:
@@ -2546,7 +2548,9 @@ def test_a_package_list_read_for_another_interpreter_does_not_admit_the_launch()
     records = inspection.log_records(SETUP_FINISHED.read_text())
     started, _ = inspection.analysis_lines(records)
     with pytest.raises(InspectionUnknownError, match="no installed-package list"):
-        inspection.require_packages_read_before(inspection.sdk_refreshes(records), started, "/inspection-home/elsewhere/.venv")
+        inspection.require_packages_read_before(
+            records, inspection.sdk_refreshes(records), started, "/inspection-home/elsewhere/.venv"
+        )
 
 
 def test_the_saved_launch_that_rebuilt_a_module_is_unknown_although_every_refresh_finished_first() -> None:
@@ -2569,14 +2573,41 @@ def test_the_inspection_reads_its_own_launch_log_and_answers_unknown_on_overlap(
 
 
 def test_the_recorded_startup_refresh_that_began_after_the_wait_ended_is_a_late_start() -> None:
-    with pytest.raises(LateStartupRefreshError, match="starting at line 27, after the analysis started at line 26"):
+    with pytest.raises(MistimedStartError, match="starting at line 27, after the analysis started at line 26"):
         require_setup_in(LATE_STARTUP_REFRESH.read_text())
+
+
+@pytest.mark.parametrize("log", PACKAGES_READ_WITHOUT_A_REFRESH)
+def test_the_recorded_launches_whose_package_read_no_refresh_followed_are_mistimed_starts(log: Path) -> None:
+    with pytest.raises(MistimedStartError, match="another reader loads the packages first"):
+        require_setup_in(log.read_text())
+
+
+def test_a_failed_uv_package_read_is_not_a_mistimed_start() -> None:
+    failed_read = (
+        "2026-12-30 11:54:10,310 [   9178]   WARN - #c.i.p.c.e.i.ExecServiceImplKt - "
+        "Process /bin/uv pip list --format json Exited with 2\n"
+    )
+    launch = PACKAGES_READ_WITHOUT_A_REFRESH[0].read_text()
+    with pytest.raises(InspectionUnknownError, match="no installed-package list") as raised:
+        require_setup_in(after_record(launch, "Performing background scan of packages", failed_read))
+    assert not isinstance(raised.value, MistimedStartError)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "changed"),
+    [(FIXTURE_INTERPRETER, "/inspection-home/elsewhere/.venv"), ("triggered by STARTUP_ACTIVITY", "triggered by Unknown trigger:")],
+)
+def test_a_launch_without_a_startup_refresh_of_its_own_interpreter_is_not_a_mistimed_start(recorded: str, changed: str) -> None:
+    with pytest.raises(InspectionUnknownError, match="no installed-package list") as raised:
+        require_setup_in(PACKAGES_READ_WITHOUT_A_REFRESH[0].read_text().replace(recorded, changed))
+    assert not isinstance(raised.value, MistimedStartError)
 
 
 def test_a_startup_refresh_that_began_before_the_analysis_and_overlapped_it_is_not_a_late_start() -> None:
     with pytest.raises(InspectionUnknownError, match="while the analysis ran") as raised:
         require_setup_in(REFRESH_DURING_ANALYSIS.read_text())
-    assert not isinstance(raised.value, LateStartupRefreshError)
+    assert not isinstance(raised.value, MistimedStartError)
 
 
 def test_a_late_refresh_after_an_earlier_one_is_not_a_late_start() -> None:
@@ -2586,21 +2617,21 @@ def test_a_late_refresh_after_an_earlier_one_is_not_a_late_start() -> None:
     )
     with pytest.raises(InspectionUnknownError) as raised:
         require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Scanning scope", late_refresh))
-    assert not isinstance(raised.value, LateStartupRefreshError)
+    assert not isinstance(raised.value, MistimedStartError)
 
 
 def test_a_first_refresh_after_scanning_for_another_interpreter_is_not_a_late_start() -> None:
     elsewhere = LATE_STARTUP_REFRESH.read_text().replace(FIXTURE_INTERPRETER, "/inspection-home/elsewhere/.venv")
     with pytest.raises(InspectionUnknownError) as raised:
         require_setup_in(elsewhere)
-    assert not isinstance(raised.value, LateStartupRefreshError)
+    assert not isinstance(raised.value, MistimedStartError)
 
 
 def test_a_first_refresh_after_scanning_with_another_trigger_is_not_a_late_start() -> None:
     other_trigger = LATE_STARTUP_REFRESH.read_text().replace("triggered by STARTUP_ACTIVITY", "triggered by Unknown trigger:")
     with pytest.raises(InspectionUnknownError) as raised:
         require_setup_in(other_trigger)
-    assert not isinstance(raised.value, LateStartupRefreshError)
+    assert not isinstance(raised.value, MistimedStartError)
 
 
 def queue_launch_logs(home: Path, *logs: Path) -> None:
@@ -2613,11 +2644,12 @@ def launched_projects(calls: Path) -> list[tuple[Path, str]]:
     return [(Path(project), reuse) for project, reuse in (line.rsplit(" ", 1) for line in lines)]
 
 
-def test_a_late_startup_refresh_relaunches_once_in_a_new_copy_and_answers_from_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("mistimed", [LATE_STARTUP_REFRESH, *PACKAGES_READ_WITHOUT_A_REFRESH])
+def test_a_mistimed_start_relaunches_once_in_a_new_copy_and_answers_from_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mistimed: Path
 ) -> None:
     calls = install_fake_pycharm(tmp_path, monkeypatch)
-    queue_launch_logs(tmp_path, LATE_STARTUP_REFRESH, SETUP_FINISHED)
+    queue_launch_logs(tmp_path, mistimed, SETUP_FINISHED)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
 
     assert inspection.inspect_repository(repository).findings == []
@@ -2675,7 +2707,7 @@ def test_a_relaunch_unknown_from_missing_coverage_names_both_logs(tmp_path: Path
         assert str(kept_log(project)) in str(raised.value)
 
 
-@pytest.mark.parametrize("relaunch_log", [LATE_STARTUP_REFRESH, REFRESH_DURING_ANALYSIS])
+@pytest.mark.parametrize("relaunch_log", [LATE_STARTUP_REFRESH, REFRESH_DURING_ANALYSIS, PACKAGES_READ_WITHOUT_A_REFRESH[0]])
 def test_a_relaunch_that_is_unknown_answers_unknown_naming_both_logs_and_never_launches_a_third_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relaunch_log: Path
 ) -> None:
@@ -2686,7 +2718,7 @@ def test_a_relaunch_that_is_unknown_answers_unknown_naming_both_logs_and_never_l
     with pytest.raises(InspectionUnknownError) as raised:
         inspection.inspect_repository(repository)
 
-    assert not isinstance(raised.value, LateStartupRefreshError)
+    assert not isinstance(raised.value, MistimedStartError)
     [(first, _), (relaunched, _)] = launched_projects(calls)
     for project in (first, relaunched):
         assert str(project.parent / "inspection-log" / "idea.log") in str(raised.value)
@@ -2732,14 +2764,17 @@ def test_a_relaunch_whose_setup_fails_names_the_run_folder_it_kept(tmp_path: Pat
     assert str(first.parent / "inspection-log" / "idea.log") in str(raised.value)
 
 
-def test_an_overlap_that_is_not_a_late_start_answers_unknown_without_a_relaunch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("log", "answer"), [(REFRESH_DURING_ANALYSIS, "while the analysis ran"), (PACKAGE_READ_FAILED, "no installed-package list")]
+)
+def test_an_overlap_or_a_failed_package_read_answers_unknown_without_a_relaunch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log: Path, answer: str
 ) -> None:
     calls = install_fake_pycharm(tmp_path, monkeypatch)
-    queue_launch_logs(tmp_path, REFRESH_DURING_ANALYSIS, SETUP_FINISHED)
+    queue_launch_logs(tmp_path, log, SETUP_FINISHED)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
 
-    with pytest.raises(InspectionUnknownError, match="while the analysis ran"):
+    with pytest.raises(InspectionUnknownError, match=answer):
         inspection.inspect_repository(repository)
 
     assert len(launched_projects(calls)) == 1

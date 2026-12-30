@@ -1,0 +1,23 @@
+2026-12-30 16:37:01,318 [     42]   INFO - #c.i.p.i.b.AppStarter - ------------------------------------------------------ IDE STARTED ------------------------------------------------------
+2026-12-30 16:37:01,471 [    195]   INFO - #c.i.p.i.b.AppStarter - args: inspect /inspection-home/project /inspection-home/profile.xml /results -v2 -format json -scope !file:.venv//*
+2026-12-30 16:37:03,273 [   1997]   INFO - #c.i.d.l.LogLevelConfigurationManager - Level DEBUG is set for the following category: #com.jetbrains.python.sdk.PythonSdkUpdater$Trigger
+2026-12-30 16:37:03,273 [   1997]   INFO - #c.i.d.l.LogLevelConfigurationManager - Level DEBUG is set for the following category: com.jetbrains.python.sdk.PythonSdkUpdater$Trigger
+2026-12-30 16:37:06,339 [   5063]   INFO - #c.i.w.i.i.j.s.JpsProjectModelSynchronizer - Attempt 1: Changes were successfully applied
+2026-12-30 16:37:10,276 [   9000]   INFO - STDOUT - 'scanning' is in progress...
+2026-12-30 16:37:17,627 [  16351]   INFO - STDOUT - 'scanning' is completed.
+2026-12-30 16:37:17,635 [  16359]   INFO - STDOUT - 'external-system (startup)' is in progress...
+2026-12-30 16:37:18,637 [  17361]   INFO - STDOUT - 'external-system (startup)' is completed.
+2026-12-30 16:37:18,637 [  17361]   INFO - STDOUT - 'external-system (startup)' is in progress...
+2026-12-30 16:37:19,646 [  18370]   INFO - STDOUT - 'external-system (startup)' is completed.
+2026-12-30 16:37:19,646 [  18370]   INFO - STDOUT - 'dumb-mode' is in progress...
+2026-12-30 16:37:21,733 [  20457]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Starting SDK refresh for '/inspection-home/project/.venv' triggered by STARTUP_ACTIVITY
+2026-12-30 16:37:34,401 [  33125]   INFO - #c.j.p.s.PythonSdkUpdater - Performing background scan of packages for SDK /inspection-home/project/.venv (/inspection-home/project/.venv/bin/python)
+2026-12-30 16:37:34,464 [  33188]   INFO - #c.j.p.s.PythonSdkUpdater - Bundled .pyi stub roots for SDK /inspection-home/project/.venv Version:Python 3.15.3 Path:(/inspection-home/project/.venv/bin/python):[file:///ides/PyCharm.app/Contents/plugins/python-ce/helpers/typeshed/stubs/docker, file:///ides/PyCharm.app/Contents/plugins/python-ce/helpers/typeshed/stubs/requests]
+2026-12-30 16:37:34,493 [  33217]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Finishing SDK refresh for '/inspection-home/project/.venv' originally scheduled at 2026-12-30T16:37:21.716776Z by STARTUP_ACTIVITY
+2026-12-30 16:37:53,326 [  52050]   INFO - STDOUT - 'dumb-mode' is completed.
+2026-12-30 16:37:53,329 [  52053]   INFO - STDOUT - 'Python' is in progress...
+2026-12-30 16:37:53,357 [  52081]   INFO - STDOUT - 'Python' is completed.
+2026-12-30 16:37:53,391 [  52115]   INFO - STDOUT - Scanning scope…
+2026-12-30 16:37:56,376 [  55100]   INFO - STDOUT - Analyzing code in …/src/clean_project/__init__.py
+2026-12-30 16:38:02,233 [  60957]   INFO - STDOUT - Done.
+2026-12-30 16:38:04,717 [  63441]   INFO - #c.i.p.i.b.AppStarter - ------------------------------------------------------ IDE SHUTDOWN ------------------------------------------------------
