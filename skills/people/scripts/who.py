@@ -30,6 +30,8 @@ NO_ANSWER: Final = 6
 REFUSALS: Final[dict[int, str]] = {
     HTTPStatus.UNAUTHORIZED: "it does not accept this seat's key. Tell Chris",
     HTTPStatus.FORBIDDEN: "this seat's login may not look people up. Tell Chris",
+    HTTPStatus.TOO_MANY_REQUESTS: "it was asked too often. Ask again in a minute",
+    HTTPStatus.SERVICE_UNAVAILABLE: "it is being updated and is back soon. Ask again in a minute",
 }
 
 

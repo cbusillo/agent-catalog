@@ -155,7 +155,14 @@ def says_nothing_about_the_person(answer: tuple[int, str]) -> bool:
 
 @pytest.mark.parametrize(
     ("status", "reason"),
-    [(401, "does not accept this seat's key"), (403, "may not look people up"), (404, "HTTP 404"), (503, "HTTP 503"), (599, "599")],
+    [
+        (401, "does not accept this seat's key"),
+        (403, "may not look people up"),
+        (404, "HTTP 404"),
+        (429, "Ask again in a minute"),
+        (503, "being updated"),
+        (599, "599"),
+    ],
 )
 def test_a_refusal_is_not_taken_for_nobody_and_shows_no_key(desk: Desk, launchplane: Launchplane, status: int, reason: str) -> None:
     launchplane.status = status
