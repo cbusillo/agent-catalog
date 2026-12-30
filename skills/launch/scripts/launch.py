@@ -768,7 +768,7 @@ def told_what_to_keep() -> str:
     if not root:
         return ""
     return (
-        "Evidence may be cleared after 30 quiet days. What an open issue or a document relies on, or the only copy of something, "
+        "Evidence may be cleared after 21 quiet days. What an open issue or a document relies on, or the only copy of something, "
         f"goes in `${KEEP}/REPOSITORY/TASK` instead, and nothing else does, each with a note saying why and until when. "
         f"{KEEP} is `{root}`.\n"
     )

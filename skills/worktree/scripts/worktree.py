@@ -12,13 +12,15 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple, NoReturn
+from typing import Final, NamedTuple, NoReturn
 from urllib.parse import unquote, urlsplit
 
-RECORD = "WORKTREE_RECORD"
-ROOT = "AGENT_WORKTREE_ROOT"
-TASK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-OPERATIONS = {
+from evidence import EVIDENCE, KEEP, WAITING_DAYS, clear_old_evidence
+
+RECORD: Final = "WORKTREE_RECORD"
+ROOT: Final = "AGENT_WORKTREE_ROOT"
+TASK_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+OPERATIONS: Final = {
     "MERGE_HEAD": "a merge",
     "CHERRY_PICK_HEAD": "a cherry-pick",
     "REVERT_HEAD": "a revert",
@@ -27,22 +29,24 @@ OPERATIONS = {
     "BISECT_LOG": "a bisect",
     "sequencer": "a cherry-pick or revert sequence",
 }
-REBUILDABLE = frozenset({".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "build", "dist"})
-ALSO_NAMES_OF_WORK = frozenset({"build", "dist"})
-ENVIRONMENT_FILES = (":(glob)**/.env", ":(glob)**/.env.*")
-SAVED_REFS = ("refs/heads/", "refs/tags/")
-PROJECT_IGNORE_FILES = ":(glob)**/.gitignore"
-HISTORY_AS_RECORDED = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
-STATUS_KINDS = {"??": "untracked", "!!": "ignored"}
-SUBMODULE_MODE = "160000 "
-HIDDEN_FROM_STATUS = re.compile(r"[a-zS] ")
-SHOWN = 10
-NOT_ONE_LINE_OF_TEXT = re.compile(r"[\r\n\ud800-\udfff]")
-IDLE_SECONDS = 2 * 24 * 60 * 60
-FINDER_FILE = ".DS_Store"
-FINDER_FILE_START = b"\0\0\0\1Bud1"
-REMOVAL_PASSES = 5
-SECONDS_BETWEEN_PASSES = 0.5
+REBUILDABLE: Final = frozenset(
+    {".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "build", "dist"}
+)
+ALSO_NAMES_OF_WORK: Final = frozenset({"build", "dist"})
+ENVIRONMENT_FILES: Final = (":(glob)**/.env", ":(glob)**/.env.*")
+SAVED_REFS: Final = ("refs/heads/", "refs/tags/")
+PROJECT_IGNORE_FILES: Final = ":(glob)**/.gitignore"
+HISTORY_AS_RECORDED: Final = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
+STATUS_KINDS: Final = {"??": "untracked", "!!": "ignored"}
+SUBMODULE_MODE: Final = "160000 "
+HIDDEN_FROM_STATUS: Final = re.compile(r"[a-zS] ")
+SHOWN: Final = 10
+NOT_ONE_LINE_OF_TEXT: Final = re.compile(r"[\r\n\ud800-\udfff]")
+IDLE_SECONDS: Final = 2 * 24 * 60 * 60
+FINDER_FILE: Final = ".DS_Store"
+FINDER_FILE_START: Final = b"\0\0\0\1Bud1"
+REMOVAL_PASSES: Final = 5
+SECONDS_BETWEEN_PASSES: Final = 0.5
 
 
 class RefusedError(Exception):
@@ -188,6 +192,37 @@ def start_branch(primary: Path, destination: Path, branch: str) -> str:
     return start
 
 
+def on_one_line(text: str) -> str:
+    return "".join(character if character.isprintable() else "?" for character in text)
+
+
+def say_what_old_evidence_was_cleared() -> None:
+    try:
+        clearing = clear_old_evidence()
+    except OSError as error:
+        sys.stderr.write(f"worktree: old evidence was not cleared: {on_one_line(str(error))}\n")
+        return
+    if clearing is None:
+        return
+    moved = (
+        f"moved {shown(clearing.moved)} to {clearing.moved_to}, to be deleted after {WAITING_DAYS} days" if clearing.moved else ""
+    )
+    deleted = f"deleted {shown(clearing.deleted)} from {clearing.old} for good" if clearing.deleted else ""
+    if done := "; ".join(filter(None, (moved, deleted))):
+        sys.stdout.write(on_one_line(f"Old evidence: {done}.") + "\n")
+    if clearing.left:
+        more = f", and {len(clearing.left) - 1} more" if len(clearing.left) > 1 else ""
+        sys.stderr.write(on_one_line(f"worktree: some old evidence is left for the next add: {clearing.left[0]}{more}") + "\n")
+
+
+def where_evidence_goes(task: str) -> str:
+    evidence, keep = os.environ.get(EVIDENCE), os.environ.get(KEEP)
+    if not evidence:
+        return ""
+    lasting = f", and what must outlast it in {Path(keep) / task}" if keep else ""
+    return f"Put this task's evidence in {Path(evidence) / task}{lasting}.\n"
+
+
 def add(task: str, branch: str | None) -> Outcome:
     primary = primary_checkout(Path.cwd())
     destination = destination_for(primary, task)
@@ -196,6 +231,8 @@ def add(task: str, branch: str | None) -> Outcome:
     start = continue_branch(primary, destination, chosen) if branch else start_branch(primary, destination, chosen)
     tip = git(destination, "rev-parse", "HEAD")
     retire_finished(primary)
+    say_what_old_evidence_was_cleared()
+    sys.stdout.write(where_evidence_goes(f"{repository_name(primary)}/{task}"))
     sys.stdout.write(f"Made a worktree on branch {chosen} from {start} at {tip[:7]}. Work there, and retire it when done:\n")
     sys.stdout.write(f"{destination}\n")
     return Outcome("add", "made", destination, chosen, tip)
