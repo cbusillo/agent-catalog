@@ -143,7 +143,7 @@ def line_of(answer: Decision, message_ids: list[int]) -> int:
 
 
 def questions() -> list[Question]:
-    mine = found(Question, "question", ("waiting_on", "!=", "withdrawn"))
+    mine = found(Question, "question", ("mine", "=", True), ("waiting_on", "!=", "withdrawn"))
     numbers = [question.id for question in mine]
     decided = found(Decision, "decision", ("question_id", "in", numbers), ("state", "=", "decided")) if mine else []
     turns = found(Turn, "turn", ("question_id", "in", numbers)) if mine else []

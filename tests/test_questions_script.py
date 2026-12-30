@@ -115,6 +115,15 @@ def test_a_question_chris_answered_before_the_seat_ran_the_ask_again_is_not_file
     assert len(launchplane.rows) == 1
 
 
+def test_what_chris_answered_another_seat_is_not_taken_for_an_answer_to_this_one(desk: Desk, launchplane: Launchplane) -> None:
+    desk.ask()
+    launchplane.chris_presses(14, "Drop")
+    launchplane.rows[14]["mine"] = False
+
+    assert "Q14" not in desk.run("read")[1]
+    assert desk.ask()[1].splitlines()[0] == "Q15"
+
+
 def test_a_second_question_waits_its_turn_unless_it_belongs_with_the_first(desk: Desk, launchplane: Launchplane) -> None:
     desk.ask()
     other = desk.file(QUESTION | {"subject": "Which color?"})

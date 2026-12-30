@@ -84,6 +84,7 @@ class Launchplane:
         for question in questions:
             number = len(self.rows) + 14
             state: dict[str, Any] = {
+                "mine": True,
                 "waiting_on": "you",
                 "since": "2026-12-30 17:05:00",
                 "answer": False,
