@@ -45,6 +45,7 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     CODEX_LOGIN,
     CODEX_WORK_SETTINGS,
     CREDENTIAL_OVERRIDES,
+    EVIDENCE,
     OVERALL_DIRECTION,
     PLUGIN,
     PROFILE_VARIABLES,
@@ -88,7 +89,7 @@ TOLD_IT_IS_THE_SEAT: Final = (
     "Load the `supervise` skill before your first step, when you are resumed, and again after your conversation is summarized."
 )
 USUAL_ACCOUNTS: Final = ".config/agent-catalog/accounts.json"
-SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": "sessions"}
+SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": "sessions", EVIDENCE: "evidence"}
 FULL_PROMPT_ON_RESUME: Final = ("--system-prompt-snapshot", "off")
 THE_PERSONS_LOOK: Final = ("statusLine", "theme", "tui", "editorMode", "timeFormat")
 THE_PERSONS_WAY_OF_WORKING: Final = ("switchModelsOnFlag", "crossSessionInbound", "voice", "voiceEnabled")
