@@ -1,0 +1,13 @@
+#!/bin/sh
+# Runs a command as the bot where no seat is running: as-bot git push origin COMMIT:BRANCH. See docs/bot-identity.md.
+
+# sh's own PATH, when it was given none, can end in the current folder.
+PATH=$(/usr/bin/printenv PATH || echo /usr/bin:/bin:/usr/sbin:/sbin)
+export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+
+seat=$(dirname "$(realpath "$0")")
+if ! python=$(uv python find --no-config --no-project --system 3.15); then
+  echo "as-bot: $1 was not run, because uv found no Python 3.15 on $PATH." >&2
+  exit 125
+fi
+exec "$python" -I "$seat/bot.py" "$@"

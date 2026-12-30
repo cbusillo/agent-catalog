@@ -572,7 +572,7 @@ def test_a_repository_without_a_direction_starts_and_says_so(desk: Desk) -> None
 def test_the_first_start_asks_only_for_the_apps_file_and_later_ones_for_nothing(desk: Desk) -> None:
     asked = desk.start()
     assert desk.is_refused(asked)
-    assert "Run this once with --app-env FILE" in asked.stdout
+    assert "Run claude-catalog or codex-catalog once with --app-env FILE" in asked.stdout
 
     desk.first_start()
     later = desk.start()
