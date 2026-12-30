@@ -44,11 +44,11 @@ line-length = 133
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.15"
-extraPaths = ["src", "skills/harness-test/scripts", "skills/checks-watch/scripts", "skills/launch/scripts", "seat/gh-as-bot/src"]
+extraPaths = ["src", "skills/harness-test/scripts", "skills/checks-watch/scripts", "skills/launch/scripts", "skills/people/scripts", "seat/gh-as-bot/src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["skills/harness-test/scripts", "skills/checks-watch/scripts", "seat/gh-as-bot/src"]
+pythonpath = ["skills/harness-test/scripts", "skills/checks-watch/scripts", "skills/people/scripts", "seat/gh-as-bot/src"]
 
 [tool.uv.workspace]
 members = ["seat/gh-as-bot"]

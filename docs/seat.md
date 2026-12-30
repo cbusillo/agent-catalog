@@ -38,6 +38,8 @@ The file holds these four folders and nothing else: no key, no token, no rule fo
 
 The start stops, and shows a file to paste, when the file is missing or not JSON, when a key is missing or unknown, when a path is not absolute (`~` is not), and when a folder is not there. It makes none of the four, so a disk that is not mounted never gets a folder in its place. Make each once by hand.
 
+**Its Launchplane login** is optional and separate: [a key file of its own](people.md). A seat starts without one.
+
 **Resume** with `--resume`, which shows the tool's own list, or `--resume ID`. In Claude Code any account can resume when the logins share one `projects` folder, as they do here, so Use next picks. Codex keeps the sessions of each login apart, so without `--account` the command lists the names and asks. A resume is checked like a start and gets the same settings and today's DIRECTION.md files immediately.
 
 **The way back.** When a session ends, the command prints the line that resumes it: the command, the account and, when it is known, the session's ID. Claude Code reports the ID of the session that ended, also after a `/clear`, and keeps nothing of a session in which nothing was said. For Codex the seat asks its server as the terminal closes, and names the conversation only when it is the only one loaded. After a `/clear` or `/resume` several are, and Codex 0.180.0 does not say which was on screen, so the line has no ID and opens the list. The line above it is the tool's own, which is the old way: in Claude Code it brings back the person's own setup, without the bot or the directions, and in Codex it does not find the session.
