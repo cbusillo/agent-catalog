@@ -43,7 +43,7 @@ class Machine:
         self.days_ahead += days
 
     def old(self, name: str) -> Path:
-        return self.root / "old-evidence" / str(today()) / name
+        return self.root.parent / "old-evidence" / str(today()) / name
 
 
 @pytest.fixture
@@ -89,7 +89,7 @@ def test_a_clock_that_jumps_back_neither_moves_nor_deletes(machine: Machine) -> 
 
 
 def test_what_someone_puts_in_a_day_folder_long_past_still_gets_its_seven_days(machine: Machine) -> None:
-    placed = machine.makes("old-evidence/2020-01-01/shop/fix")
+    placed = machine.makes("../old-evidence/2020-01-01/shop/fix")
 
     early = clears().deleted
     kept = placed.is_dir()
@@ -102,7 +102,7 @@ def test_what_someone_puts_in_a_day_folder_long_past_still_gets_its_seven_days(m
 
 @pytest.mark.parametrize("name", ["notes", "20200101", "2020-W01-1", "2020-01-32"])
 def test_a_folder_in_old_evidence_that_is_not_named_for_a_day_is_never_deleted(machine: Machine, name: str) -> None:
-    placed = machine.makes(f"old-evidence/{name}/shop/fix")
+    placed = machine.makes(f"../old-evidence/{name}/shop/fix")
     machine.waits(3650)
 
     assert clears().deleted == []
@@ -160,7 +160,7 @@ def test_a_disk_mounted_inside_a_folder_is_neither_moved_nor_deleted_with_it(
     machine: Machine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     item = machine.makes("shop/fix")
-    waiting = machine.makes("old-evidence/2020-01-01/shop/older")
+    waiting = machine.makes("../old-evidence/2020-01-01/shop/older")
     for folder in (item, waiting):
         (folder / "disk").mkdir()
     real = os.lstat
@@ -212,10 +212,10 @@ def test_links_stay_and_what_they_lead_to_is_untouched_by_a_move_and_a_deletion(
     (item / "link").symlink_to(outside, target_is_directory=True)
     (machine.root / "shop" / "linked-task").symlink_to(outside / "task", target_is_directory=True)
     (machine.root / "linked-repository").symlink_to(outside, target_is_directory=True)
-    waiting = machine.root / "old-evidence" / "2020-01-01"
+    waiting = machine.root.parent / "old-evidence" / "2020-01-01"
     waiting.mkdir(parents=True)
     (waiting / "linked").symlink_to(outside, target_is_directory=True)
-    (machine.root / "old-evidence" / "2020-01-02").symlink_to(outside, target_is_directory=True)
+    (machine.root.parent / "old-evidence" / "2020-01-02").symlink_to(outside, target_is_directory=True)
 
     machine.waits(30)
     moved = clears().moved
@@ -233,7 +233,7 @@ def test_a_link_in_place_of_a_folder_it_moves_to_takes_nothing_out_of_the_eviden
     outside.mkdir()
     item = machine.makes("shop/fix")
     machine.waits(30)
-    link = machine.root / planted.replace("DAY", str(today()))
+    link = machine.root.parent / planted.replace("DAY", str(today()))
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(outside, target_is_directory=True)
 
@@ -282,7 +282,7 @@ def test_quiet_folders_and_loose_files_move_after_21_days_and_are_deleted_7_days
     machine.waits(1.1)
     assert sorted(clears().deleted) == ["shop/fix", "shop/notes.txt"]
     assert not aside.exists()
-    assert everything_under(machine.root / "old-evidence") == {"deleting"}
+    assert everything_under(machine.root.parent / "old-evidence") == {"deleting"}
     assert (machine.root / "top.txt").is_file()
 
 
@@ -307,7 +307,7 @@ def test_one_mv_puts_a_task_or_a_repository_back_and_starts_its_days_again(machi
 def test_what_time_ran_out_on_is_finished_by_the_next_run_without_waiting_again(
     machine: Machine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    item = machine.makes("old-evidence/2020-01-01/shop/fix")
+    item = machine.makes("../old-evidence/2020-01-01/shop/fix")
     for number in range(WRITTEN):
         (item / f"{number}.txt").write_text("x")
     machine.waits(30)
@@ -317,7 +317,7 @@ def test_what_time_ran_out_on_is_finished_by_the_next_run_without_waiting_again(
     machine.sessions.joinpath("builder.json").unlink()
 
     first = clears()
-    half = len(everything_under(machine.root / "old-evidence" / "deleting"))
+    half = len(everything_under(machine.root.parent / "old-evidence" / "deleting"))
     monkeypatch.setattr(evidence, "CLEARING_SECONDS", 900)
     second = clears()
 
@@ -325,7 +325,7 @@ def test_what_time_ran_out_on_is_finished_by_the_next_run_without_waiting_again(
     assert first.left == ["it stopped after 35 seconds"]
     assert 0 < half < WRITTEN
     assert second.left == []
-    assert everything_under(machine.root / "old-evidence" / "deleting") == set()
+    assert everything_under(machine.root.parent / "old-evidence" / "deleting") == set()
 
 
 def test_a_folder_made_read_only_is_deleted_and_one_that_cannot_be_moved_does_not_stop_the_others(
@@ -352,7 +352,7 @@ def test_a_folder_made_read_only_is_deleted_and_one_that_cannot_be_moved_does_no
     assert (moved.moved, deleted.deleted) == (["shop/sealed"], ["shop/sealed"])
     assert len(moved.left) == 1
     assert "stuck" in moved.left[0]
-    assert everything_under(machine.root / "old-evidence" / "deleting") == set()
+    assert everything_under(machine.root.parent / "old-evidence" / "deleting") == set()
 
 
 CLEARS_IN_THE_FUTURE = """
@@ -382,14 +382,14 @@ def test_two_runs_at_once_move_and_delete_each_folder_once_and_report_no_failure
         machine.makes(f"shop/task-{number}", str(number))
 
     moved = both_at_once(30)
-    aside = [path for path in (machine.root / "old-evidence").glob("*/shop/*") if (path / "log.txt").is_file()]
+    aside = [path for path in (machine.root.parent / "old-evidence").glob("*/shop/*") if (path / "log.txt").is_file()]
     deleted = both_at_once(40)
 
     assert sum(int(run[0]) for run in moved) == FOLDERS
     assert len(aside) == FOLDERS
     assert sum(int(run[1]) for run in deleted) == FOLDERS
     assert [run[2] for run in (*moved, *deleted)] == ["[]"] * 4
-    assert list((machine.root / "old-evidence" / "deleting").iterdir()) == []
+    assert list((machine.root.parent / "old-evidence" / "deleting").iterdir()) == []
 
 
 def test_without_an_evidence_root_nothing_happens(machine: Machine, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -408,7 +408,7 @@ EVERY_STEP: list[Callable[[evidence.Clearing, Path], None]] = [evidence.move_if_
 def test_a_folder_put_back_while_a_run_looks_at_it_is_left_whole(
     machine: Machine, monkeypatch: pytest.MonkeyPatch, step: Callable[[evidence.Clearing, Path], None]
 ) -> None:
-    item = machine.makes("old-evidence/2020-01-01/shop/fix")
+    item = machine.makes("../old-evidence/2020-01-01/shop/fix")
     back = machine.root / "back"
     machine.waits(30)
 
@@ -439,3 +439,25 @@ def test_a_folder_another_run_moved_first_is_no_failure(machine: Machine, monkey
 
     assert (done.moved, done.left) == ([], [])
     assert (machine.old("shop/fix") / "log.txt").is_file()
+
+
+def test_a_day_that_a_person_looked_at_in_finder_goes_once_it_is_empty(machine: Machine) -> None:
+    waiting = machine.makes("../old-evidence/2020-01-01/shop/fix").resolve()
+    day = waiting.parents[1]
+    (day / ".DS_Store").write_bytes(b"finder")
+    (day / "shop" / ".DS_Store").write_bytes(b"finder")
+    machine.waits(30)
+
+    clears()
+
+    assert not day.exists()
+
+
+def test_old_evidence_lies_beside_the_evidence_folder_where_a_person_looks_for_it(machine: Machine) -> None:
+    machine.makes("shop/fix")
+    machine.waits(30)
+
+    clears()
+
+    assert {"evidence", "old-evidence"} <= {path.name for path in machine.root.parent.iterdir()}
+    assert not (machine.root / "old-evidence").exists()

@@ -1258,7 +1258,7 @@ def add_days_later(seat: Seat, days: int, task: str) -> subprocess.CompletedProc
 
 def test_add_names_what_it_moved_and_deleted_in_one_line_and_is_silent_when_it_did_neither(seat: Seat) -> None:
     seat = with_evidence(seat)
-    old = Path(seat.env["AGENT_EVIDENCE_ROOT"]) / "old-evidence"
+    old = Path(seat.env["AGENT_EVIDENCE_ROOT"]).parent / "old-evidence"
 
     fresh, moving, deleting = (add_days_later(seat, days, f"task-{days}") for days in (0, 22, 30))
 

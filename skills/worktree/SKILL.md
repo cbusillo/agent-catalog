@@ -18,7 +18,7 @@ python3 SKILL_FOLDER/scripts/worktree.py add TASK --branch BRANCH
 
 Each `add` also retires this repository's finished worktrees in that folder, with the same checks as `retire` below. Finished means its commit is in origin's default branch, no earlier commit of it, such as one an amend replaced, is missing from the remote branches this checkout knows, it holds no files outside the rebuildable folders named below, it has had no commit, checkout or new top-level file for two days, it is not locked, and no running program is working in it. It names each one it retires; every other worktree stays.
 
-When the seat sets `AGENT_EVIDENCE_ROOT`, `add` names the task's evidence folder and clears old evidence: whatever `REPOSITORY/TASK` had no change for 21 days moves to `old-evidence/DAY/REPOSITORY/TASK` in the evidence root, and is deleted 7 days later. When evidence you need is not in its place, look there and `mv` it back, which starts its 21 days again.
+When the seat sets `AGENT_EVIDENCE_ROOT`, `add` names the task's evidence folder and clears old evidence: whatever `REPOSITORY/TASK` had no change for 21 days moves to `old-evidence/DAY/REPOSITORY/TASK` beside the evidence root, and is deleted 7 days later. When evidence you need is not in its place, look there and `mv` it back, which starts its 21 days again.
 
 **Resume.** Run `git worktree list` in the checkout, and continue in the worktree for your task.
 
