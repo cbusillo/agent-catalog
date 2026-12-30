@@ -30,7 +30,7 @@ printf '%s %s %s %s %s' "${ANTHROPIC_API_KEY-unset}" "${ANTHROPIC_AUTH_TOKEN-uns
 printf '%s %s' "${CLAUDE_CONFIG_DIR-unset}" "${CODEX_HOME-unset}" > "$AGENT_SAW.profile"
 printf '%s' "${DISCORD_BLUE_SESSION_KIND-unset}" > "$AGENT_SAW.kind"
 printf '%s\n' "$@" > "$AGENT_SAW.arguments"
-printf '%s' "${AGENT_EVIDENCE_ROOT-unset}" > "$AGENT_SAW.evidence"
+printf '%s %s' "${AGENT_EVIDENCE_ROOT-unset}" "${AGENT_KEEP_ROOT-unset}" > "$AGENT_SAW.evidence"
 cat > "$AGENT_SAW.brief"
 while [ ! -e "$AGENT_MAY_END" ]; do sleep 0.05; done
 echo "Done. Result: RESULT-1234"
@@ -669,20 +669,26 @@ def test_a_codex_builder_has_every_skill_the_reminder_the_bot_and_blockers_it_ru
 
 @needs_tmux
 @pytest.mark.parametrize("harness", ["claude", "codex"])
-def test_a_builder_has_its_seats_evidence_folder_and_is_told_it_in_what_outlives_a_summary(seat: Seat, harness: str) -> None:
-    seat.start_in(str(seat.folder), harness, AGENT_EVIDENCE_ROOT="/example/evidence")
+def test_a_builder_has_its_seats_evidence_and_keep_folders_and_is_told_them_in_what_outlives_a_summary(
+    seat: Seat, harness: str
+) -> None:
+    seat.start_in(str(seat.folder), harness, AGENT_EVIDENCE_ROOT="/example/evidence", AGENT_KEEP_ROOT="/example/keep")
 
     told = seat.instructions_given_to(harness)
-    assert seat.saw(".evidence") == "/example/evidence"
+    assert seat.saw(".evidence") == "/example/evidence /example/keep"
     assert "in `$AGENT_EVIDENCE_ROOT/REPOSITORY/TASK`, never in a checkout" in told
     assert "AGENT_EVIDENCE_ROOT is `/example/evidence`" in told
+    assert "goes in `$AGENT_KEEP_ROOT/REPOSITORY/TASK` instead" in told
+    assert "AGENT_KEEP_ROOT is `/example/keep`" in told
 
 
 @needs_tmux
-def test_a_builder_whose_seat_names_no_evidence_folder_is_not_sent_to_an_empty_one(seat: Seat) -> None:
+def test_a_builder_whose_seat_names_no_evidence_or_keep_folder_is_not_sent_to_an_empty_one(seat: Seat) -> None:
     seat.start_in(str(seat.folder), "claude")
 
-    assert "AGENT_EVIDENCE_ROOT" not in seat.instructions_given_to("claude")
+    told = seat.instructions_given_to("claude")
+    assert "AGENT_EVIDENCE_ROOT" not in told
+    assert "AGENT_KEEP_ROOT" not in told
 
 
 def a_copy_that_runs_alone(seat: Seat) -> Path:
