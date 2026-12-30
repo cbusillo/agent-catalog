@@ -140,6 +140,7 @@ def test_a_search_or_broadcast_can_end_another_sessions_processes_even_outside_t
     reason = decision(command, tmux=None, record=tmp_path / "record.jsonl")
     assert reason is not None
     assert "processes you started" in reason
+    assert "by its PID" in reason
     assert "launcher's record" in reason
     assert "PID you kept" in reason
 
@@ -229,3 +230,83 @@ END""",
 )
 def test_explicit_pids_probes_and_text_are_safe_to_pass(command: str, tmp_path: Path) -> None:
     assert decision(command, tmux=None, record=tmp_path / "record.jsonl") is None
+
+
+@pytest.mark.parametrize(
+    ("command", "named"),
+    [
+        ("ssh box pkill -f worker", "pkill -f worker"),
+        ("ssh -o BatchMode=yes -p 2222 root@box 'uptime; killall worker'", "killall worker"),
+        ("ssh -T box -n -- pkill worker", "pkill worker"),
+        ("ssh box 'sudo -n pkill worker'", "sudo -n pkill worker"),
+        ("ssh box 'kill $(pgrep worker)'", "kill $(pgrep worker)"),
+        (r'ssh box "for p in \$(pgrep worker); do kill \$p; done"', "kill $p"),
+        ("ssh box 'pct exec 7 -- pkill worker'", "pct exec 7 -- pkill worker"),
+        ("""ssh box 'pct exec 7 -- sh -c "pkill worker"'""", "pkill worker"),
+        ("""ssh box 'pct exec 7 -- docker exec -i -u app web bash -c "killall worker"'""", "killall worker"),
+        ("docker exec -e MODE=test web pkill worker", "docker exec -e MODE=test web pkill worker"),
+        ("ssh box 'pct exec 7 -- bash -s' <<'END'\nuptime\npkill worker\nEND", "pkill worker"),
+        ("ssh box <<'END'\npkill worker\nEND", "pkill worker"),
+        ("echo 'pkill worker' | ssh box sh", "pkill worker"),
+        ("ssh box ssh inner pkill worker", "pkill worker"),
+    ],
+)
+def test_ending_processes_by_name_on_another_host_is_refused_by_what_it_would_run(command: str, named: str, tmp_path: Path) -> None:
+    reason = decision(command, tmux=None, record=tmp_path / "record.jsonl")
+    assert reason is not None
+    assert f"`{named}`" in reason
+    assert "end one process by its PID" in reason
+    assert "systemctl stop NAME" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ssh box 'journalctl -u worker | tail -5'",
+        "ssh box 'systemctl stop worker && systemctl kill worker'",
+        "ssh box 'pct exec 7 -- systemctl restart worker'",
+        "ssh box 'kill 123; pgrep -a worker'",
+        "ssh box 'docker kill web'",
+        "ssh box 'pct exec 7 -- grep pkill /var/log/worker.log'",
+        "ssh box \"grep -r 'killall worker' /etc\"",
+        "ssh box 'cat > /tmp/notes' <<'END'\npkill worker\nEND",
+        "ssh box 'cat > /tmp/notes; sh /opt/build.sh' <<'END'\npkill worker\nEND",
+        "ssh box 'tmux kill-server'",
+        "ssh -N -L 8080:localhost:80 box",
+        "docker exec web ps ax",
+    ],
+)
+def test_ordinary_remote_work_is_allowed(command: str, tmp_path: Path) -> None:
+    assert decision(command, tmux=INHERITED, record=tmp_path / "record.jsonl") is None
+
+
+@pytest.mark.parametrize("remote", ["killall -s TERM worker", 'sudo sh -c "killall -s TERM worker"', "eval killall -s TERM worker"])
+def test_killall_s_names_a_signal_on_a_remote_linux_host(remote: str, tmp_path: Path) -> None:
+    assert decision(f"ssh box '{remote}'", tmux=None, record=tmp_path / "record.jsonl") is not None
+
+
+@pytest.mark.parametrize("command", ["killall -s worker", "ssh box 'killall -s 0 worker'", "ssh box 'killall -l'"])
+def test_killall_that_ends_nothing_where_it_runs_is_allowed(command: str, tmp_path: Path) -> None:
+    assert decision(command, tmux=None, record=tmp_path / "record.jsonl") is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sudo -iu app pkill worker",
+        "ssh box 'sudo -iu app pkill worker'",
+        "sudo -uubuntu pkill worker",
+        "docker exec -itu app web pkill worker",
+    ],
+)
+def test_a_value_after_joined_options_does_not_hide_the_program(command: str, tmp_path: Path) -> None:
+    assert decision(command, tmux=None, record=tmp_path / "record.jsonl") is not None
+
+
+def test_the_macs_dns_cache_reloads_by_name(tmp_path: Path) -> None:
+    assert decision("sudo killall -HUP mDNSResponder", tmux=None, record=tmp_path / "record.jsonl") is None
+
+
+@pytest.mark.parametrize("command", ["killall -HUP worker", "killall mDNSResponder", "killall -HUP mDNSResponder worker"])
+def test_the_dns_cache_exception_covers_no_other_name_or_signal(command: str, tmp_path: Path) -> None:
+    assert decision(command, tmux=None, record=tmp_path / "record.jsonl") is not None
