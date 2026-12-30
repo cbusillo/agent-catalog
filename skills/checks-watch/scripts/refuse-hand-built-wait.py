@@ -49,9 +49,12 @@ SHELL_SCRIPT_FLAG: Final = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 PIN: Final = "--match-head-commit"
 REPO: Final = "--repo"
 HELP_FLAG: Final = "--help"
+EXIT_STATUS: Final = "--exit-status"
 DISABLE_AUTO: Final = "--disable-auto"
 MERGE: Final = ("pr", "merge")
 RUN_WATCH: Final = ("run", "watch")
+PASSES_ON_ITS_LAST_STATUS: Final = frozenset({"program", "subshell", "compound_statement", "pipeline", "list"})
+CHANGES_NO_STATUS: Final = frozenset({";", "\n", ")", "}", "comment"})
 GH_SHORT_FLAGS: Final = {"-R": REPO, "-h": HELP_FLAG, "-t": "--subject", "-b": "--body", "-F": "--body-file", "-A": "--author-email"}
 GH_VALUED_FLAGS: Final = frozenset({REPO, PIN, "--subject", "--body", "--body-file", "--author-email"})
 ON_WORDS: Final = frozenset({"1", "t", "T", "true", "TRUE", "True"})
@@ -74,7 +77,8 @@ class Effect:
     hand_built_wait: bool = False
     unpinned_merge: str = ""
     rereads_pull_request: bool = False
-    watches_a_run: bool = False
+    hides_a_run_result: bool = False
+    ends_with_a_run_result: bool = False
 
 
 def nodes(root: Node) -> Iterator[Node]:
@@ -196,7 +200,8 @@ def gh_effect(arguments: list[str], replaced: frozenset[str]) -> Effect:
     if is_a_merge(command):
         return Effect(unpinned_merge=pin_problem(command, replaced))
     if command.words[:2] == RUN_WATCH:
-        return Effect(watches_a_run=True)
+        gives_the_result = is_on(command, EXIT_STATUS)
+        return Effect(hides_a_run_result=not gives_the_result, ends_with_a_run_result=gives_the_result)
     group, action = [*command.words, "", ""][:2]
     if group == "pr" and action in PULL_REQUEST_READS:
         return Effect(reads_pull_request=True, watches_checks=action == "checks" and is_on(command, "--watch"))
@@ -250,8 +255,30 @@ def wrapped_effect(name: str, arguments: list[str], replaced: frozenset[str]) ->
     wrapped, replaced_here = wrapped_command(name, arguments)
     if name != "watch":
         return command_effect(wrapped, replaced | replaced_here)
-    inner = effect_of(" ".join(wrapped), replaced)
+    inner = without_a_run_result(effect_of(" ".join(wrapped), replaced))
     return replace(inner, waits=True, rereads_pull_request=inner.reads_pull_request)
+
+
+def without_a_run_result(effect: Effect) -> Effect:
+    hides = effect.hides_a_run_result or effect.ends_with_a_run_result
+    return replace(effect, hides_a_run_result=hides, ends_with_a_run_result=False)
+
+
+def only_sends_output_to_files(redirected: Node) -> bool:
+    return all(node.type == "file_redirect" for node in redirected.children_by_field_name("redirect"))
+
+
+def failure_reaches_the_end(node: Node) -> bool:
+    parent = node.parent
+    if parent is None:
+        return True
+    if parent.type == "redirected_statement":
+        return only_sends_output_to_files(parent) and failure_reaches_the_end(parent)
+    after = [sibling.type for sibling in parent.children[parent.children.index(node) + 1 :]]
+    runs_after = [kind for kind in after if kind not in CHANGES_NO_STATUS]
+    only_after_success = parent.type == "list" and runs_after[:1] == ["&&"]
+    passes_on = parent.type in PASSES_ON_ITS_LAST_STATUS and (not runs_after or only_after_success)
+    return passes_on and failure_reaches_the_end(parent)
 
 
 def program_effect(name: str, arguments: list[str], replaced: frozenset[str]) -> Effect:
@@ -301,7 +328,8 @@ def without_line_continuations(source: str) -> bytes:
 
 def effect_of(source: str, replaced: frozenset[str]) -> Effect:
     tree = list(nodes(PARSER.parse(without_line_continuations(source)).root_node))
-    effects = [(node, command_effect(words_of(node), replaced)) for node in tree if node.type == "command"]
+    found = [(node, command_effect(words_of(node), replaced)) for node in tree if node.type == "command"]
+    effects = [(node, effect if failure_reaches_the_end(node) else without_a_run_result(effect)) for node, effect in found]
     loops = [node for node in tree if node.type in LOOPS]
     wait_loops = [loop for loop in loops if is_a_wait_loop(loop)]
     reads = [node for node, effect in effects if effect.reads_pull_request]
@@ -315,9 +343,10 @@ def effect_of(source: str, replaced: frozenset[str]) -> Effect:
     )
     waits = any(effect.waits for _, effect in effects) or bool(wait_loops)
     watches = any(effect.watches_checks for _, effect in effects)
-    watches_a_run = any(effect.watches_a_run for _, effect in effects)
+    hides_a_run = any(effect.hides_a_run_result for _, effect in effects)
+    ends_with_a_run = any(effect.ends_with_a_run_result for _, effect in effects)
     unpinned = next((effect.unpinned_merge for _, effect in effects if effect.unpinned_merge), "")
-    return Effect(bool(reads), watches, waits, hand_built, unpinned, rereads_pull_request=rereads, watches_a_run=watches_a_run)
+    return Effect(bool(reads), watches, waits, hand_built, unpinned, rereads, hides_a_run, ends_with_a_run)
 
 
 def watch_command() -> str:
@@ -346,19 +375,20 @@ def merge_refusal(problem: str) -> str:
 
 def run_watch_refusal() -> str:
     return (
-        "Refused: gh run watch ends well when the run failed, unless --exit-status is given and nothing after it hides that. "
+        "Refused: this gh run watch can end well when the run failed: it lacks --exit-status, or something around it hides that. "
         f"After a merge, follow the base branch's own run with the catalog's checks watch: {merged_command()}, "
         "or with a commit's SHA in place of URL. It says passed, failed with the line that shows why, or UNKNOWN. "
         f"For a pull request's checks: {watch_command()}. "
         "To read a run once, use gh run view. For a run neither follows, such as one started by hand, "
-        "loop on gh run view until its status is completed, and print its conclusion."
+        "end the command with gh run watch RUN_ID --exit-status, with no pipe, ; or || after it: "
+        "its exit status is then the run's own result."
     )
 
 
 def refusal(found: Effect) -> str | None:
     if found.unpinned_merge:
         return merge_refusal(found.unpinned_merge)
-    if found.watches_a_run:
+    if found.hides_a_run_result:
         return run_watch_refusal()
     fix = (
         f"Wait with the catalog's checks watch instead, run once and left to end by itself: {watch_command()}. "

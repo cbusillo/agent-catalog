@@ -460,6 +460,39 @@ def test_blocker_still_refuses_a_commit_in_the_primary_checkout_when_a_cd_is_sco
     assert f"in {clone.resolve()}, a primary checkout" in reason
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "(cd /tmp && pwd) && rm -rf job",
+        "(cd /tmp; ls); rm -rf job",
+        "at=$(cd /tmp && pwd); rm -rf job",
+        "diff <(cd /tmp && ls) notes; rm -rf job",
+        "cd /tmp; (cd {folder} && rm -rf job)",
+        "bash -c '(cd /tmp; ls); rm -rf job'",
+    ],
+)
+def test_blocker_refuses_a_removal_of_a_worktree_after_a_cd_that_did_not_move_it(tmp_path: Path, command: str) -> None:
+    folder = tmp_path / "worktrees" / "tester"
+    (folder / "job").mkdir(parents=True)
+
+    assert refusal_reason(command.format(folder=folder), cwd=str(folder), root=str(tmp_path / "worktrees")) is not None
+
+
+@pytest.mark.parametrize("command", ["cd /tmp && rm -rf job", "(cd /tmp && rm -rf job)", "(cd {folder}; ls); rm -rf job"])
+def test_blocker_allows_a_removal_that_runs_away_from_the_worktrees(tmp_path: Path, command: str) -> None:
+    folder = tmp_path / "worktrees" / "tester"
+    (folder / "job").mkdir(parents=True)
+    cwd = tmp_path if command.startswith("(cd {folder}") else folder
+
+    assert refusal_reason(command.format(folder=folder), cwd=str(cwd), root=str(tmp_path / "worktrees")) is None
+
+
+def test_blocker_refuses_a_commit_in_a_primary_checkout_after_a_subshell_visits_a_worktree(clone: Path) -> None:
+    command = f"cd {clone}; (cd {linked_tree(clone)}; git status); git commit -m x"
+
+    assert refusal_reason(command, cwd=str(clone)) is not None
+
+
 def test_blocker_judges_a_removal_in_a_function_where_a_trap_would_run_it(tmp_path: Path) -> None:
     folder = tmp_path / "worktrees" / "tester"
     (folder / "job").mkdir(parents=True)
