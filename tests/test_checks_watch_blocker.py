@@ -142,6 +142,35 @@ RUN_WATCHES = [
     "gh run watch -R o/r 123 --interval 60",
     "for r in 1 2; do gh run watch $r; done",
     "timeout 600 gh run watch 123",
+    "gh run watch 123 --exit-status=false",
+    "gh run watch 123 --exit-status; echo done",
+    "gh run watch 123 --exit-status\necho done",
+    "gh run watch 123 --exit-status | tail -5",
+    "gh run watch 123 --exit-status || true",
+    "gh run watch 123 --exit-status && echo passed || echo failed",
+    "gh run watch 123 --exit-status &",
+    "! gh run watch 123 --exit-status",
+    "(gh run watch 123 --exit-status); echo done",
+    "{ gh run watch 123 --exit-status; echo done; } && ls",
+    "if gh run watch 123 --exit-status; then echo passed; fi",
+    "for r in 1 2; do gh run watch $r --exit-status; done",
+    "until gh run watch 123 --exit-status; do sleep 5; done",
+    'echo "$(gh run watch 123 --exit-status)"',
+    "bash -c 'gh run watch 123 --exit-status; echo done'",
+    "bash -c 'gh run watch 123 --exit-status' | tail -5",
+    "watch gh run watch 123 --exit-status",
+    "gh run watch 123 --exit-status <<END | tail\nEND",
+    "gh run watch 1 --exit-status; gh run watch 2 --exit-status",
+]
+RUN_WATCHES_WHOSE_RESULT_IS_THE_COMMANDS = [
+    "gh run watch 123 --exit-status",
+    "gh -R o/r run watch 123 --interval 60 --exit-status >/dev/null 2>&1",
+    "gh run watch 123 --exit-status;  # started by hand",
+    "cd /tmp && sleep 5; gh run watch 123 --exit-status",
+    "gh run watch 123 --exit-status && echo passed",
+    "timeout 600 gh run watch 123 --exit-status",
+    "bash -lc 'cd /tmp && gh run watch 123 --exit-status'",
+    "(cd /tmp && gh run watch 123 --exit-status)",
 ]
 LEGITIMATE = [
     "gh pr checks",
@@ -224,6 +253,11 @@ def test_blocker_refuses_gh_run_watch_whose_result_a_later_command_hides_and_nam
 
     assert reason is not None
     assert f"{SCRIPTS / 'watch.py'} URL --merged" in reason
+
+
+@pytest.mark.parametrize("command", RUN_WATCHES_WHOSE_RESULT_IS_THE_COMMANDS)
+def test_blocker_allows_gh_run_watch_whose_exit_status_the_command_ends_with(command: str) -> None:
+    assert refusal_reason(command) is None
 
 
 @pytest.mark.parametrize("command", LEGITIMATE)
