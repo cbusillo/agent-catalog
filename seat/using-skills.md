@@ -13,6 +13,7 @@ At the start of each turn, name the steps it will take and the skill that owns e
 | Start, check or close another agent session | `launch` |
 | Wait for a pull request's checks, hand it off as ready, or merge it | `checks-watch` |
 | Read a pull request's or issue's thread | `thread-read` |
+| Write to, assign, credit or ask about a named person, or find out who one is | `people` |
 | Get an outside review of a change or of evidence | `outside-review` |
 | Test how a session behaves with a skill, an instruction or a setting | `harness-test` |
 
