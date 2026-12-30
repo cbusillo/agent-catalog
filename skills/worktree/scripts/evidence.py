@@ -17,6 +17,7 @@ KEEP: Final = "AGENT_KEEP_ROOT"
 SESSIONS: Final = "AGENT_SESSION_ROOT"
 OLD: Final = "old-evidence"
 DELETING: Final = "deleting"
+FINDER_FILE: Final = ".DS_Store"
 QUIET_DAYS: Final = 21
 WAITING_DAYS: Final = 7
 SECONDS_A_DAY: Final = 24 * 60 * 60
@@ -43,7 +44,7 @@ class Clearing:
 
     @property
     def old(self) -> Path:
-        return self.root / OLD
+        return self.root.parent / OLD
 
     @property
     def moved_to(self) -> Path:
@@ -163,6 +164,8 @@ def is_day_that_waited(clearing: Clearing, folder: Path) -> bool:
 def remove_empty(folders: list[Path]) -> None:
     for folder in folders:
         with contextlib.suppress(OSError):
+            if [entry.name for entry in folder.iterdir()] == [FINDER_FILE]:
+                (folder / FINDER_FILE).unlink()
             folder.rmdir()
 
 
@@ -174,16 +177,14 @@ def so_that_a_large_one_never_blocks_the_same_others(steps: list[Step]) -> list[
 
 
 def clear(clearing: Clearing, sessions: Path) -> None:
-    top = folders_in(clearing.root)
-    in_old = folders_in(clearing.old) if clearing.old in top else []
+    in_old = folders_in(clearing.old) if clearing.old.is_dir() and not clearing.old.is_symlink() else []
     days = [folder for folder in in_old if is_day_that_waited(clearing, folder)]
     waited = [repository for day in days for repository in folders_in(day)]
     half_deleted = entries_but_links(clearing, [folder for folder in in_old if folder.name == DELETING])
-    repositories = [folder for folder in top if folder != clearing.old]
     steps: list[Step] = [
         *((delete, item) for item in half_deleted),
         *((delete_if_quiet, item) for item in entries_but_links(clearing, waited)),
-        *((move_if_quiet, item) for item in without_live_records(clearing, repositories, sessions)),
+        *((move_if_quiet, item) for item in without_live_records(clearing, folders_in(clearing.root), sessions)),
     ]
     for step, item in so_that_a_large_one_never_blocks_the_same_others(steps):
         try:

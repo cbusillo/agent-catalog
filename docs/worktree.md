@@ -27,7 +27,7 @@ What the [worktree](../skills/worktree/SKILL.md) script and its blocker do not g
 
 ## Old evidence
 
-`add` clears `AGENT_EVIDENCE_ROOT` in two steps, so that a mistake can be undone with one `mv`. A `REPOSITORY/TASK` folder, or a loose file at that depth, in which nothing changed for 21 days moves to `old-evidence/DAY`. Once that day is 7 days past and nothing in it changed for 7 days, it is deleted. There are no exceptions for what looks important, because each would keep something nobody needs. What must last goes in `AGENT_KEEP_ROOT`, outside the evidence root.
+`add` clears `AGENT_EVIDENCE_ROOT` in two steps, so that a mistake can be undone with one `mv`. A `REPOSITORY/TASK` folder, or a loose file at that depth, in which nothing changed for 21 days moves to `old-evidence/DAY`, a folder beside the evidence root, where a person finds it. Once that day is 7 days past and nothing in it changed for 7 days, it is deleted. There are no exceptions for what looks important, because each would keep something nobody needs. What must last goes in `AGENT_KEEP_ROOT`, outside the evidence root.
 
 - **What counts as a change.** The newest change time (`ctime`) of the folder and everything in it. The system sets it on every write, rename and change of permissions, and no program can set it back. So a file unpacked today with an old date is new, and moving something back starts its 21 days again. A copy of the whole root to another disk also starts them again.
 - **What it never touches.** The launcher's live records in `AGENT_SESSION_ROOT`; without that variable it clears nothing. Links, and what they lead to. A folder with another disk mounted inside. Anything in `old-evidence` that is not in a folder named for a day.
