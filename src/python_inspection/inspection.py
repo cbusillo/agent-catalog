@@ -148,6 +148,7 @@ LAUNCH_RECORDS: Final = (
     "IDE SHUTDOWN",
 )
 PACKAGE_READ_REFRESH: Final = "PythonSdkUpdateProjectActivityKt$refreshPaths$"
+COMMAND_FAILED: Final = "#c.i.p.c.e.i.ExecServiceImplKt - "
 STARTUP_REFRESH: Final = "triggered by STARTUP_ACTIVITY"
 MODULE_SETTINGS_APPLIED: Final = re.compile(r"JpsProjectModelSynchronizer - Attempt \d+: Changes were successfully applied")
 MODULES_REBUILT: Final = re.compile(r"EntitiesOrphanageImpl - Update orphanage\. (\d+) modules added")
@@ -179,7 +180,7 @@ class InspectionUnknownError(Exception):
     pass
 
 
-class LateStartupRefreshError(InspectionUnknownError):
+class MistimedStartError(InspectionUnknownError):
     pass
 
 
@@ -398,6 +399,9 @@ class SdkRefresh:
     follows_package_read: bool
     at_startup: bool
 
+    def finished_before(self, line: int) -> bool:
+        return self.finished is not None and self.finished < line
+
     def overlaps(self, analysis_started: int, analysis_finished: int) -> bool:
         return self.started < analysis_finished and (self.finished is None or self.finished > analysis_started)
 
@@ -489,7 +493,7 @@ def require_setup_finished_before_analysis(log: str, interpreter: str) -> None:
     refreshes = sdk_refreshes(records)
     require_startup_refresh_before_analysis(refreshes, started, interpreter)
     require_analysis_apart_from_sdk_refreshes(refreshes, started, finished)
-    require_packages_read_before(refreshes, started, interpreter)
+    require_packages_read_before(records, refreshes, started, interpreter)
     require_module_settings_applied_before(records, started)
 
 
@@ -501,7 +505,7 @@ def require_startup_refresh_before_analysis(refreshes: list[SdkRefresh], started
             f"{first.started}, after the analysis started at line {started}, with no refresh before it: the wait for setup "
             "ended before PyCharm began its startup interpreter refresh, so checks may have run before the interpreter was ready."
         )
-        raise LateStartupRefreshError(message)
+        raise MistimedStartError(message)
 
 
 def require_analysis_apart_from_sdk_refreshes(refreshes: list[SdkRefresh], started: int, finished: int) -> None:
@@ -520,18 +524,25 @@ def require_analysis_apart_from_sdk_refreshes(refreshes: list[SdkRefresh], start
             raise unreadable_order(message)
 
 
-def require_packages_read_before(refreshes: list[SdkRefresh], started: int, interpreter: str) -> None:
-    if not any(
-        refresh.sdk == interpreter and refresh.follows_package_read and refresh.finished is not None and refresh.finished < started
-        for refresh in refreshes
-    ):
+def require_packages_read_before(records: list[LogRecord], refreshes: list[SdkRefresh], started: int, interpreter: str) -> None:
+    finished_first = [refresh for refresh in refreshes if refresh.sdk == interpreter and refresh.finished_before(started)]
+    if any(refresh.follows_package_read for refresh in finished_first):
+        return
+    command_failed = any(COMMAND_FAILED in record.message for record in records if record.line < started)
+    if any(refresh.at_startup for refresh in finished_first) and not command_failed:
         message = (
-            f"PyCharm's inspection log shows no installed-package list of {interpreter} read successfully before the analysis "
-            f"started at line {started}. Build {PYCHARM_BUILD} refreshes the interpreter again after each new package list "
-            "it reads, and no such refresh finished first, so checks may have run with no packages installed. "
-            "Its package error, if any, is in the log. Run again."
+            f"PyCharm's inspection log shows its startup refresh of the interpreter {interpreter} finished before the analysis "
+            f"started at line {started}, with no failed command and no later refresh for a new package list. PyCharm skips "
+            "that refresh when another reader loads the packages first, so the log cannot show that they were read."
         )
-        raise InspectionUnknownError(message)
+        raise MistimedStartError(message)
+    message = (
+        f"PyCharm's inspection log shows no installed-package list of {interpreter} read successfully before the analysis "
+        f"started at line {started}. Build {PYCHARM_BUILD} refreshes the interpreter again after each new package list "
+        "it reads, and no such refresh finished first, so checks may have run with no packages installed. "
+        "Its package error, if any, is in the log. Run again."
+    )
+    raise InspectionUnknownError(message)
 
 
 def require_module_settings_applied_before(records: list[LogRecord], started: int) -> None:
@@ -3110,7 +3121,7 @@ def inspect_repository(
 
     try:
         findings = findings_in_a_new_run()
-    except LateStartupRefreshError as late:
+    except MistimedStartError as late:
         say(f"relaunching PyCharm once, in a new run folder with a new copy of the project, because {late}")
         try:
             findings = findings_in_a_new_run(relaunch=True)
@@ -3130,7 +3141,7 @@ def inspect_repository(
     )
 
 
-def unknown_after_relaunch(again: InspectionUnknownError, late: LateStartupRefreshError, made: list[Path]) -> str:
+def unknown_after_relaunch(again: InspectionUnknownError, late: MistimedStartError, made: list[Path]) -> str:
     first, *relaunched = (folder / "inspection-log" / "idea.log" for folder in made)
     relaunch = relaunch_log_named(relaunched)
     return f"{again} {relaunch}, and the first launch's is {first}. The first launch was not used because {late}"
