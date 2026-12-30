@@ -38,6 +38,7 @@ from pydantic import RootModel
 SEAT: Final = Path(__file__).resolve().parent
 sys.path.append(str(SEAT.parent / "skills" / "launch" / "scripts"))
 
+from bot import act_as_the_bot_from_here_on, bot_environment, make_private  # noqa: E402 bot uses the same launch script
 from launch import (  # noqa: E402 the launch skill's own script, found through the line above
     ACCOUNTS,
     CLAUDE_REPOSITORY_FILES_ONLY,
@@ -64,7 +65,6 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     claude_worker_settings,
     codex_worker_settings,
     directions,
-    environment_in,
     existing_folder,
     installed_agent,
     instructions_with_the_skill_reminder,
@@ -106,7 +106,6 @@ NO_SHARED_BACKGROUND_SERVER: Final = "--no-daemon"
 SO_CODEX_SAVES_NO_TRUST_IN_THE_FOLDER: Final = "read-only"
 CHANGES_NOTHING: Final = ("--sandbox", "read-only", "--ask-for-approval", "never")
 DIRECTIONS_SETTING: Final = "developer_instructions"
-SET_UP_SECONDS: Final = 300
 CHECK_SECONDS: Final = 60
 LOOK_SECONDS: Final = 30
 WARNING: Final = "AGENT_SEAT_WARNING"
@@ -211,47 +210,9 @@ def use_only_this_login(agent: str, profile: Path) -> None:
     os.environ[PROFILE_VARIABLES[agent]] = str(profile)
 
 
-def is_current(settings: Path) -> bool:
-    written = settings.stat().st_mtime
-    sources = [path for path in SEAT.rglob("*") if path.is_file() and path.suffix != ".pyc" and path.name != Path(__file__).name]
-    return f"{SEAT}/" in settings.read_text() and all(source.stat().st_mtime <= written for source in sources)
-
-
-def make_private(folder: Path) -> None:
-    for missing in reversed([place for place in (folder, *folder.parents) if not place.exists()]):
-        missing.mkdir(mode=0o700, exist_ok=True)
-
-
-def set_up(folder: Path, app_env: str) -> None:
-    say(f"Setting up the bot's gh and git in {folder}.")
-    make_private(folder.parent)
-    options = ["--folder", str(folder), "--app-env", app_env, "--person-gh-config-dir", os.environ.get("GH_CONFIG_DIR", "")]
-    said_by("seat/set-up.py", [sys.executable, str(SEAT / "set-up.py"), *options], SET_UP_SECONDS)
-
-
-def bot_environment(folder: Path, app_env: str | None) -> dict[str, str]:
-    settings = folder / "claude.json"
-    if app_env is None and not settings.is_file():
-        message = (
-            f"there is no bot in {folder} yet. Run this once with --app-env FILE, the file that sets GITHUB_APP_ID, "
-            "GITHUB_APP_INSTALLATION_ID and GITHUB_APP_PRIVATE_KEY_PATH"
-        )
-        raise RefusedError(message)
-    if app_env is not None:
-        set_up(folder, app_env)
-    elif not is_current(settings):
-        set_up(folder, environment_in(settings)["AGENT_GITHUB_APP_ENV"])
-    return environment_in(settings)
-
-
 def seat_environment(root: Path, app_env: str | None) -> dict[str, str]:
     places = {name: os.environ.get(name) or str(root / place) for name, place in SKILL_ROOTS.items()}
     return bot_environment(root / "bot", app_env) | places
-
-
-def act_as_the_bot_from_here_on(environment: dict[str, str]) -> None:
-    os.environ.update(environment)
-    os.environ["PATH"] = f"{environment['AGENT_GH_FOLDER']}{os.pathsep}{os.environ['PATH']}"
 
 
 def require_the_bot(login: str) -> None:

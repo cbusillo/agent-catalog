@@ -5,6 +5,7 @@ An agent types `git` and `gh` as usual, and what it does on GitHub is the GitHub
 - `seat/bot-identity.json` is the session's environment. It names the bot as author, and names our program as the only one Git asks for a login.
 - `seat/gh-as-bot` is that program, named `gh`. It checks the text of a post, gets a new token for the command and becomes the real `gh`.
 - `seat/set-up.py` installs the program into a folder and writes the settings for both harnesses. [`seat/start.py`](seat.md) runs it for a session a person talks to.
+- `seat/as-bot` runs one command as the bot [where no session is running](#a-command-outside-a-session).
 
 ## Setting up a session
 
@@ -20,6 +21,21 @@ seat/set-up.py --folder FOLDER --app-env APP_ENV
 The settings alone put the program first on `PATH`. Claude Code reads `CLAUDE_ENV_FILE` before each command. `zsh`, which Codex starts as a login shell, reads its start files from `ZDOTDIR`: its copy of `seat/shell` runs the person's own `.zshenv` and `.zprofile`, then puts every setting of the session back as it was and the program in front. A `bash` login shell is not covered. It may find the real `gh` first, which then has only the login GitHub refuses, unless the person's `bash` start files export a `GH_CONFIG_DIR` or a token.
 
 The tester cannot use the program, because its sessions may not read the App key. It installs the same environment with a token of its own and the real `gh`, and proves that with the `bot-identity` case in [harness-test](../skills/harness-test/SKILL.md) and the AI credit hook with the `ai-trailer` case. `tests/test_gh_as_bot.py`, `tests/test_bot_identity.py` and `tests/test_ai_credit.py` prove each path below with fake credentials. The Supervisor seat uses it via `claude-catalog`.
+
+## A command outside a session
+
+```sh
+seat/as-bot git push origin COMMIT:BRANCH
+seat/as-bot gh run list
+```
+
+A script that launchd, tmux or a plain shell starts has no session to give it the bot. `as-bot` gives the command it is named the settings in the folder a [seat's start](seat.md) keeps, `~/.agent-seat/bot` or the one in `AGENT_SEAT_ROOT`, and becomes that command. So everything on this page holds for it, and its input, output, exit code and signals are its own. It adds nothing else of a seat: no skills, no directions, no `AGENT_SEAT`. What the caller already has in its environment stays. First needed by `launchplane-next`'s nightly suite.
+
+- **PATH.** launchd gives a short one, and no start file has run. `as-bot` adds `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin` after the caller's own, so what the caller finds first stays first. It needs `uv` and Python 3.15 there, and the command may need the real `gh`. macOS refuses a launchd job files on an external disk, so there it runs from a checkout on the internal one.
+- **The folder.** `as-bot` and a seat's start use the same code, `seat/bot.py`. When the folder is out of date or belongs to another checkout, it is set up again, one at a time, with the App file and the person's `GH_CONFIG_DIR` it already names. That is said on standard error. So from a worktree, name another folder in `AGENT_SEAT_ROOT`, or the seats' folder points into that worktree until the next start. When there is no folder, `as-bot` stops and says how to make one.
+- **Its own exit codes** are those of `env`: 125 when it stopped before the command, 126 when the command could not be run and 127 when it was not found. It never runs the command without the bot's settings.
+
+Checked on December 29, 2026, with the real App, from a login shell, from `env -i` with only `HOME`, and from a launchd job: a read of this repository, a `git push --dry-run`, who Git records as author and a refused broken post. The launchd job also set up a folder that belonged to another checkout.
 
 ## The `gh` program
 
