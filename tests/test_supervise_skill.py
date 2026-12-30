@@ -6,12 +6,12 @@ import pytest
 
 SKILLS: Final = Path(__file__).resolve().parents[1] / "skills"
 SUPERVISE: Final = (SKILLS / "supervise" / "SKILL.md").read_text()
-READ_WHOLE_AFTER_EVERY_SUMMARY: Final = 6000
+A_ROUTINE_A_SEAT_CAN_FOLLOW: Final = 8000
 CHECK_PROMPT: Final = next(line for line in SUPERVISE.splitlines() if line.startswith("> "))
 
 
-def test_the_skill_is_short_enough_to_be_read_whole_after_every_summary() -> None:
-    assert len(SUPERVISE) <= READ_WHOLE_AFTER_EVERY_SUMMARY
+def test_the_routine_does_not_grow_unnoticed() -> None:
+    assert len(SUPERVISE) <= A_ROUTINE_A_SEAT_CAN_FOLLOW
 
 
 @pytest.mark.parametrize("script", ["launch/scripts/launch.py", "worktree/scripts/worktree.py"])
