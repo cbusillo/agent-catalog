@@ -50,7 +50,7 @@ gh skill install "$catalog" "$skill" --from-local --scope project --agent claude
 
 `gh skill install` copies a skill's files without their executable bit, so a skill says how to run its scripts, for example with `bash`.
 
-A seat that installs `worktree` sets `AGENT_WORKTREE_ROOT` in its environment, and one that installs `launch` sets `AGENT_SESSION_ROOT`, the way it sets the [bot identity](docs/bot-identity.md), to a folder outside every checkout. A seat that installs `launch` turns on automatic account choice by setting `AGENT_ACCOUNTS` to [its account file](docs/launch.md#the-account), outside every checkout too.
+A seat that installs `worktree` sets `AGENT_WORKTREE_ROOT` in its environment, and one that installs `launch` sets `AGENT_SESSION_ROOT` and `AGENT_EVIDENCE_ROOT`, the way it sets the [bot identity](docs/bot-identity.md), to a folder outside every checkout. A seat that installs `launch` turns on automatic account choice by setting `AGENT_ACCOUNTS` to [its account file](docs/launch.md#the-account), outside every checkout too.
 
 A blocker runs as a `PreToolUse` hook on `Bash`, with `uv run --script --quiet` and the installed script's path, because `uv` brings the shell parser it uses. For Claude Code, put the hook in the checkout's `.claude/settings.json` and name the script as `"$CLAUDE_PROJECT_DIR"/.claude/skills/checks-watch/scripts/refuse-hand-built-wait.py`. For Codex, put it in the profile's `hooks.json` with the script's absolute path under the profile's `skills`, then trust it in `/hooks`. Codex runs a hook only after its exact definition is trusted.
 

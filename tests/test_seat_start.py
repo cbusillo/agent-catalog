@@ -137,6 +137,7 @@ if not bridge and "app-server" not in words:
         sys.exit()
     seen = {{"words": words, "config": config, "home": str(home), "gh": shutil.which("gh"), "author": os.environ["GIT_AUTHOR_NAME"]}}
     seen |= {{"credentials": [name for name in {CREDENTIALS} if name in os.environ]}}
+    seen |= {{"evidence": os.environ["AGENT_EVIDENCE_ROOT"]}}
     assert words[:2] == ["--remote", "unix://" + (state / "checked").read_text()]
     directions = Path(os.environ["AGENT_SEAT_DIRECTIONS"])
     seen |= {{"developer_instructions": directions.read_text(), "readable_by": oct(directions.stat().st_mode)[-3:]}}
@@ -420,6 +421,23 @@ def test_a_seat_in_either_harness_is_told_to_load_supervise_at_its_start_and_aft
     for told in (claude, codex):
         assert LOADS_SUPERVISE in told.split("\n", 2)[1]
         assert "| As the seat, never as a builder: start or resume a session, or go on after a summary | `supervise` |" in told
+
+
+@pytest.mark.parametrize("persons_own", [None, "/example/evidence"])
+def test_a_seat_in_either_harness_has_the_evidence_folder_and_is_told_it_with_the_persons_own_value_first(
+    desk: Desk, persons_own: str | None
+) -> None:
+    root = persons_own or str(desk.folder.resolve() / "home/.agent-seat/evidence")
+    chosen = {"AGENT_EVIDENCE_ROOT": persons_own} if persons_own else {}
+    desk.first_start(**chosen)
+    claude = desk.session()
+    desk.first_codex_start(**chosen)
+    codex = desk.session()
+
+    assert (claude["settings"]["env"]["AGENT_EVIDENCE_ROOT"], codex["evidence"]) == (root, root)
+    for told in (claude["prompt"], codex["developer_instructions"]):
+        assert "in `$AGENT_EVIDENCE_ROOT/REPOSITORY/TASK`, never in a checkout" in told
+        assert f"AGENT_EVIDENCE_ROOT is `{root}`" in told
 
 
 def test_a_claude_seat_looks_at_every_start_resume_and_summary_without_being_asked_and_cannot_be_held_up_for_long(
@@ -1125,7 +1143,7 @@ def test_a_second_repository_cannot_replace_the_first_servers_builder_owner(desk
 
     assert (desk.state / "seat").read_text() == str(desk.checkout)
     shared = desk.session()["config"]["shell_environment_policy.set"]
-    assert not {"AGENT_SEAT", "AGENT_WORKTREE_ROOT", "AGENT_SESSION_ROOT"}.intersection(shared)
+    assert not {"AGENT_SEAT", "AGENT_WORKTREE_ROOT", "AGENT_SESSION_ROOT", "AGENT_EVIDENCE_ROOT"}.intersection(shared)
 
 
 def test_stopping_the_server_also_stops_a_command_in_a_different_process_group() -> None:

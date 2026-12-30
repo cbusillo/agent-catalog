@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Final, TypeGuard
 
 ROOT: Final = "AGENT_SESSION_ROOT"
+EVIDENCE: Final = "AGENT_EVIDENCE_ROOT"
 RECORD: Final = "LAUNCH_RECORD"
 NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 ISSUE: Final = re.compile(r"(?P<repository>[\w.-]+/[\w.-]+)?#?(?P<number>[1-9]\d*)")
@@ -751,8 +752,18 @@ def told_to_the_worker(direction: Direction) -> str:
     )
 
 
+def told_where_evidence_goes() -> str:
+    root = os.environ.get(EVIDENCE)
+    if not root:
+        return ""
+    return (
+        f"Put evidence, such as logs, measurements and screenshots, in `${EVIDENCE}/REPOSITORY/TASK`, never in a checkout. "
+        f"{EVIDENCE} is `{root}`.\n"
+    )
+
+
 def instructions(role: str, given: list[Direction]) -> str:
-    return "\n".join((f"{role}\n{ACTS_AS_THE_BOT}\n", *map(told_to_the_worker, given)))
+    return "\n".join((f"{role}\n{ACTS_AS_THE_BOT}\n{told_where_evidence_goes()}", *map(told_to_the_worker, given)))
 
 
 def instructions_with_the_skill_reminder(role: str, given: list[Direction]) -> str:

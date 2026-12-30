@@ -30,6 +30,7 @@ printf '%s %s %s %s %s' "${ANTHROPIC_API_KEY-unset}" "${ANTHROPIC_AUTH_TOKEN-uns
 printf '%s %s' "${CLAUDE_CONFIG_DIR-unset}" "${CODEX_HOME-unset}" > "$AGENT_SAW.profile"
 printf '%s' "${DISCORD_BLUE_SESSION_KIND-unset}" > "$AGENT_SAW.kind"
 printf '%s\n' "$@" > "$AGENT_SAW.arguments"
+printf '%s' "${AGENT_EVIDENCE_ROOT-unset}" > "$AGENT_SAW.evidence"
 cat > "$AGENT_SAW.brief"
 while [ ! -e "$AGENT_MAY_END" ]; do sleep 0.05; done
 echo "Done. Result: RESULT-1234"
@@ -664,6 +665,24 @@ def test_a_codex_builder_has_every_skill_the_reminder_the_bot_and_blockers_it_ru
     assert USING_SKILLS in config["developer_instructions"]
     assert "has this catalog's skills, skill reminder and blockers and the bot's git and gh." in starting.stdout
     assert "accepts messages" not in starting.stdout
+
+
+@needs_tmux
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_builder_has_its_seats_evidence_folder_and_is_told_it_in_what_outlives_a_summary(seat: Seat, harness: str) -> None:
+    seat.start_in(str(seat.folder), harness, AGENT_EVIDENCE_ROOT="/example/evidence")
+
+    told = seat.instructions_given_to(harness)
+    assert seat.saw(".evidence") == "/example/evidence"
+    assert "in `$AGENT_EVIDENCE_ROOT/REPOSITORY/TASK`, never in a checkout" in told
+    assert "AGENT_EVIDENCE_ROOT is `/example/evidence`" in told
+
+
+@needs_tmux
+def test_a_builder_whose_seat_names_no_evidence_folder_is_not_sent_to_an_empty_one(seat: Seat) -> None:
+    seat.start_in(str(seat.folder), "claude")
+
+    assert "AGENT_EVIDENCE_ROOT" not in seat.instructions_given_to("claude")
 
 
 def a_copy_that_runs_alone(seat: Seat) -> Path:
