@@ -28,6 +28,7 @@ from typing import Any, Final, TypeGuard
 
 ROOT: Final = "AGENT_SESSION_ROOT"
 EVIDENCE: Final = "AGENT_EVIDENCE_ROOT"
+KEEP: Final = "AGENT_KEEP_ROOT"
 RECORD: Final = "LAUNCH_RECORD"
 NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 ISSUE: Final = re.compile(r"(?P<repository>[\w.-]+/[\w.-]+)?#?(?P<number>[1-9]\d*)")
@@ -762,8 +763,21 @@ def told_where_evidence_goes() -> str:
     )
 
 
+def told_what_to_keep() -> str:
+    root = os.environ.get(KEEP)
+    if not root:
+        return ""
+    return (
+        "Evidence may be cleared after 30 quiet days. What an open issue or a document relies on, or the only copy of something, "
+        f"goes in `${KEEP}/REPOSITORY/TASK` instead, and nothing else does, each with a note saying why and until when. "
+        f"{KEEP} is `{root}`.\n"
+    )
+
+
 def instructions(role: str, given: list[Direction]) -> str:
-    return "\n".join((f"{role}\n{ACTS_AS_THE_BOT}\n{told_where_evidence_goes()}", *map(told_to_the_worker, given)))
+    return "\n".join(
+        (f"{role}\n{ACTS_AS_THE_BOT}\n{told_where_evidence_goes()}{told_what_to_keep()}", *map(told_to_the_worker, given))
+    )
 
 
 def instructions_with_the_skill_reminder(role: str, given: list[Direction]) -> str:

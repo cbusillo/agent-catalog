@@ -537,6 +537,15 @@ def test_a_persons_zsh_start_files_are_read_and_leave_the_program_first_and_ever
     assert {name: left.get(name) for name in settings} == {name: seat.environment[name] for name in settings}
 
 
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh reads the start files")
+def test_a_folder_the_persons_zshenv_exports_does_not_replace_the_one_the_seat_was_given(seat: Seat) -> None:
+    (seat.folder / "home" / ".zshenv").write_text("export AGENT_KEEP_ROOT=/example/left\n")
+
+    done = seat.run("env", "AGENT_KEEP_ROOT=/example/keep", "zsh", "-c", 'printf %s "$AGENT_KEEP_ROOT"')
+
+    assert done.stdout.decode() == "/example/keep"
+
+
 def test_input_that_cannot_be_kept_for_the_real_gh_stops_the_command_rather_than_sending_an_empty_text(
     seat: Seat, github: GitHub
 ) -> None:

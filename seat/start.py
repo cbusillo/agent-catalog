@@ -46,6 +46,7 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     CODEX_WORK_SETTINGS,
     CREDENTIAL_OVERRIDES,
     EVIDENCE,
+    KEEP,
     OVERALL_DIRECTION,
     PLUGIN,
     PROFILE_VARIABLES,
@@ -89,7 +90,9 @@ TOLD_IT_IS_THE_SEAT: Final = (
     "Load the `supervise` skill before your first step, when you are resumed, and again after your conversation is summarized."
 )
 USUAL_ACCOUNTS: Final = ".config/agent-catalog/accounts.json"
-SKILL_ROOTS: Final = {"AGENT_WORKTREE_ROOT": "worktrees", "AGENT_SESSION_ROOT": "sessions", EVIDENCE: "evidence"}
+SETTINGS: Final = ".config/agent-catalog/settings.json"
+SKILL_ROOTS: Final = {"worktrees": "AGENT_WORKTREE_ROOT", "sessions": "AGENT_SESSION_ROOT", "evidence": EVIDENCE, "keep": KEEP}
+EXAMPLE_SETTINGS: Final = json.dumps({key: f"/Users/example/agents/{key}" for key in SKILL_ROOTS}, indent=2)
 FULL_PROMPT_ON_RESUME: Final = ("--system-prompt-snapshot", "off")
 THE_PERSONS_LOOK: Final = ("statusLine", "theme", "tui", "editorMode", "timeFormat")
 THE_PERSONS_WAY_OF_WORKING: Final = ("switchModelsOnFlag", "crossSessionInbound", "voice", "voiceEnabled")
@@ -211,9 +214,45 @@ def use_only_this_login(agent: str, profile: Path) -> None:
     os.environ[PROFILE_VARIABLES[agent]] = str(profile)
 
 
-def seat_environment(root: Path, app_env: str | None) -> dict[str, str]:
-    places = {name: os.environ.get(name) or str(root / place) for name, place in SKILL_ROOTS.items()}
-    return bot_environment(root / "bot", app_env) | places
+def refused_settings(file: Path, problem: str) -> RefusedError:
+    return RefusedError(
+        f"the settings file {file} {problem}. Write it like this, with your own folders:\n{EXAMPLE_SETTINGS}\n"
+        "Each is the absolute path of a folder that is already there"
+    )
+
+
+def what_is_wrong_with_the_folder(key: str, folder: object) -> str | None:
+    if not isinstance(folder, str) or not Path(folder).is_absolute():
+        return f'has "{key}": {json.dumps(folder)}, which is not an absolute path'
+    if not Path(folder).is_dir():
+        return f'has "{key}": {json.dumps(folder)}, which is not there: mount its disk, or make the folder yourself'
+    return None
+
+
+def folders_the_person_set() -> dict[str, str]:
+    file = Path.home() / SETTINGS
+    try:
+        found = json.loads(file.read_text())
+    except FileNotFoundError as error:
+        raise refused_settings(file, "is missing") from error
+    except (OSError, ValueError) as error:
+        raise refused_settings(file, f"could not be read as JSON ({error})") from error
+    if not is_json_object(found):
+        raise refused_settings(file, "does not hold a JSON object")
+    problems = [
+        *(f'has no "{key}"' for key in SKILL_ROOTS if key not in found),
+        *(f'has "{key}", which is not a setting' for key in found if key not in SKILL_ROOTS),
+        *filter(None, (what_is_wrong_with_the_folder(key, found[key]) for key in SKILL_ROOTS if key in found)),
+    ]
+    if problems:
+        raise refused_settings(file, ", and ".join(problems))
+    return {variable: found[key] for key, variable in SKILL_ROOTS.items()}
+
+
+def say_which_values_of_this_terminal_are_not_used(folders: dict[str, str]) -> None:
+    for variable, folder in folders.items():
+        if (os.environ.get(variable) or folder) != folder:
+            say(f"{variable} is {os.environ[variable]} in this terminal. The session uses {folder}, from ~/{SETTINGS}.")
 
 
 def require_the_bot(login: str) -> None:
@@ -387,7 +426,7 @@ def codex_home(root: Path, login: Path) -> Path:
 
 
 def shared_environment(environment: dict[str, str]) -> dict[str, str]:
-    return {name: value for name, value in environment.items() if name not in (*SKILL_ROOTS, STARTED_BY)}
+    return {name: value for name, value in environment.items() if name not in (*SKILL_ROOTS.values(), STARTED_BY)}
 
 
 def codex_home_settings(login: dict[str, Any], environment: dict[str, str]) -> dict[str, Any]:
@@ -645,11 +684,13 @@ def started(options: argparse.Namespace) -> int:
     harness = HARNESSES[options.command]
     checkout = checkout_with_an_origin()
     program = installed_agent(harness.agent)
+    folders = folders_the_person_set()
+    say_which_values_of_this_terminal_are_not_used(folders)
     login = chosen_login(options, harness)
     say(f"Account: {login.name}. {login.why.removesuffix('.')}.")
     use_only_this_login(harness.agent, login.profile)
     root = seat_root()
-    environment = seat_environment(root, options.app_env) | {STARTED_BY: str(checkout)}
+    environment = bot_environment(root / "bot", options.app_env) | folders | {STARTED_BY: str(checkout)}
     act_as_the_bot_from_here_on(environment)
     say(f"Checking the bot, the directions and what {harness.name} loads.")
     require_the_bot(environment["GIT_AUTHOR_NAME"])

@@ -21,7 +21,22 @@ The session acts as the bot through the [bot identity](bot-identity.md). It is t
 
 **The first time with Codex**, it also asks for trust, because Codex runs a hook only after a person trusts its exact definition. The command says so and opens Codex for that alone, in a sandbox where commands can write nothing. Choose "Trust all and continue", then type `/quit`. The command checks again and starts the session. Without that trust it starts none. Codex keeps the answer for each login. At the next start or resume each login shows “Hooks need review” once. It lists three new commands, two for `SessionStart` (directions and `look.py`) and one for `UserPromptSubmit` (wake warnings). A fresh login also lists the three blockers. That one review covers every repository on that login. It asks again for a new or changed hook definition, including a changed command path when the catalog moves. Changing just the script contents, resuming and summarizing need no new hook trust. Codex also asks once for each repository whether to trust its folder.
 
-**Its folders.** Worktrees, builders' sessions and task evidence go where `AGENT_WORKTREE_ROOT`, `AGENT_SESSION_ROOT` and `AGENT_EVIDENCE_ROOT` say, or into `worktrees`, `sessions` and `evidence` in the seat's folder. A seat and its builders are told to put evidence in `$AGENT_EVIDENCE_ROOT/REPOSITORY/TASK`. Nothing checks or cleans it.
+**Its folders** are in one file, `~/.config/agent-catalog/settings.json`, beside the account file:
+
+```json
+{
+  "worktrees": "/Users/example/agents/worktrees",
+  "sessions": "/Users/example/agents/sessions",
+  "evidence": "/Users/example/agents/evidence",
+  "keep": "/Volumes/ExampleDisk/keep"
+}
+```
+
+`worktrees` holds the worktrees and `sessions` the builders' records. `evidence` holds task evidence, in `REPOSITORY/TASK`, which may be cleared after 30 quiet days. `keep`, outside `evidence`, holds the few things that must outlast a task: what an open issue or a document relies on, or the only copy of something, each with a note saying why and until when. The start checks none of that; a seat and its builders are told it.
+
+The file holds these four folders and nothing else: no key, no token, no rule for agents, and nothing a tool can look up. It is the only place a person sets them. Each start and resume reads it before anything is made or asked, and gives the session `AGENT_WORKTREE_ROOT`, `AGENT_SESSION_ROOT`, `AGENT_EVIDENCE_ROOT` and `AGENT_KEEP_ROOT`, which its builders inherit. The catalog's scripts read those variables and never the file. When the terminal already holds another value for one, the file wins and the start names both. It does not refuse, because a seat may be started from another seat's shell, which holds the values of that seat's start. A person's `.zshenv` cannot change them in the session's commands either.
+
+The start stops, and shows a file to paste, when the file is missing or not JSON, when a key is missing or unknown, when a path is not absolute (`~` is not), and when a folder is not there. It makes none of the four, so a disk that is not mounted never gets a folder in its place. Make each once by hand.
 
 **Resume** with `--resume`, which shows the tool's own list, or `--resume ID`. In Claude Code any account can resume when the logins share one `projects` folder, as they do here, so Use next picks. Codex keeps the sessions of each login apart, so without `--account` the command lists the names and asks. A resume is checked like a start and gets the same settings and today's DIRECTION.md files immediately.
 

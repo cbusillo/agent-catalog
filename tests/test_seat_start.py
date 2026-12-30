@@ -137,7 +137,7 @@ if not bridge and "app-server" not in words:
         sys.exit()
     seen = {{"words": words, "config": config, "home": str(home), "gh": shutil.which("gh"), "author": os.environ["GIT_AUTHOR_NAME"]}}
     seen |= {{"credentials": [name for name in {CREDENTIALS} if name in os.environ]}}
-    seen |= {{"evidence": os.environ["AGENT_EVIDENCE_ROOT"]}}
+    seen |= {{"environment": dict(os.environ)}}
     assert words[:2] == ["--remote", "unix://" + (state / "checked").read_text()]
     directions = Path(os.environ["AGENT_SEAT_DIRECTIONS"])
     seen |= {{"developer_instructions": directions.read_text(), "readable_by": oct(directions.stat().st_mode)[-3:]}}
@@ -212,6 +212,12 @@ ACCOUNTS: Final = {
     "codex-main": ("openai", "codex-logins/main@example.invalid"),
     "codex-spare": ("openai", "codex-logins/spare"),
 }
+FOLDERS: Final = {
+    "worktrees": "AGENT_WORKTREE_ROOT",
+    "sessions": "AGENT_SESSION_ROOT",
+    "evidence": "AGENT_EVIDENCE_ROOT",
+    "keep": "AGENT_KEEP_ROOT",
+}
 WHY: Final = "it has 91% of its weekly quota left."
 
 
@@ -246,6 +252,13 @@ class Desk:
     @property
     def account_file(self) -> Path:
         return self.folder / "home/.config/agent-catalog/accounts.json"
+
+    @property
+    def settings_file(self) -> Path:
+        return self.folder / "home/.config/agent-catalog/settings.json"
+
+    def folders(self) -> dict[str, str]:
+        return {key: str(self.folder / "disk" / key) for key in FOLDERS}
 
     def environment(self) -> dict[str, str]:
         return {
@@ -342,6 +355,9 @@ def desk(tmp_path: Path) -> Desk:
     (desk.state / "overall").write_text(OVERALL)
     (desk.state / "own").write_text(OWN)
     desk.write_accounts(ACCOUNTS)
+    desk.settings_file.write_text(json.dumps(desk.folders()))
+    for folder in desk.folders().values():
+        Path(folder).mkdir(parents=True)
     rows = [
         {"id": f"id-{account}", "provider": provider, "configurationID": account, "label": account}
         for account, (provider, _) in ACCOUNTS.items()
@@ -423,21 +439,93 @@ def test_a_seat_in_either_harness_is_told_to_load_supervise_at_its_start_and_aft
         assert "| As the seat, never as a builder: start or resume a session, or go on after a summary | `supervise` |" in told
 
 
-@pytest.mark.parametrize("persons_own", [None, "/example/evidence"])
-def test_a_seat_in_either_harness_has_the_evidence_folder_and_is_told_it_with_the_persons_own_value_first(
-    desk: Desk, persons_own: str | None
-) -> None:
-    root = persons_own or str(desk.folder.resolve() / "home/.agent-seat/evidence")
-    chosen = {"AGENT_EVIDENCE_ROOT": persons_own} if persons_own else {}
-    desk.first_start(**chosen)
-    claude = desk.session()
-    desk.first_codex_start(**chosen)
-    codex = desk.session()
+def start_or_resume(desk: Desk, harness: str, *resuming: str, **changed: str) -> subprocess.CompletedProcess[str]:
+    if not resuming:
+        return desk.first_start(**changed) if harness == "claude" else desk.first_codex_start(**changed)
+    return desk.run(f"{harness}-catalog", "--account", "work" if harness == "claude" else "main", *resuming, **changed)
 
-    assert (claude["settings"]["env"]["AGENT_EVIDENCE_ROOT"], codex["evidence"]) == (root, root)
-    for told in (claude["prompt"], codex["developer_instructions"]):
-        assert "in `$AGENT_EVIDENCE_ROOT/REPOSITORY/TASK`, never in a checkout" in told
-        assert f"AGENT_EVIDENCE_ROOT is `{root}`" in told
+
+def folders_given_to_the_seat(desk: Desk, harness: str) -> tuple[dict[str, str], str]:
+    session = desk.session()
+    environment = session["settings"]["env"] if harness == "claude" else session["environment"]
+    told = session["prompt" if harness == "claude" else "developer_instructions"]
+    return {key: environment[variable] for key, variable in FOLDERS.items()}, told
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_start_and_a_resume_each_give_the_folders_the_settings_file_names_then(desk: Desk, harness: str) -> None:
+    start_or_resume(desk, harness)
+    first, told = folders_given_to_the_seat(desk, harness)
+    moved = desk.folders() | {"keep": str(desk.folder / "disk")}
+    desk.settings_file.write_text(json.dumps(moved))
+    start_or_resume(desk, harness, "--resume", "1234")
+    resumed, told_again = folders_given_to_the_seat(desk, harness)
+
+    assert (first, resumed) == (desk.folders(), moved)
+    assert f"AGENT_EVIDENCE_ROOT is `{first['evidence']}`" in told
+    assert f"AGENT_KEEP_ROOT is `{first['keep']}`" in told
+    assert f"AGENT_KEEP_ROOT is `{moved['keep']}`" in told_again
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_value_left_in_the_terminal_loses_to_the_settings_file_and_the_start_says_so(desk: Desk, harness: str) -> None:
+    done = start_or_resume(desk, harness, AGENT_KEEP_ROOT="/example/left", AGENT_WORKTREE_ROOT=desk.folders()["worktrees"])
+
+    keep = desk.folders()["keep"]
+    said = f"AGENT_KEEP_ROOT is /example/left in this terminal. The session uses {keep}, from ~/.config/agent-catalog/settings.json."
+    assert folders_given_to_the_seat(desk, harness)[0] == desk.folders()
+    assert said in done.stdout
+    assert "AGENT_WORKTREE_ROOT" not in done.stdout
+
+
+LEFT_OUT: Final = "left out"
+
+
+def written_to_the_settings_file(desk: Desk, changed: dict[str, str | None]) -> str:
+    return json.dumps({key: folder for key, folder in (desk.folders() | changed).items() if folder != LEFT_OUT})
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize(
+    ("written", "said"),
+    [
+        (None, "is missing"),
+        ("{", "could not be read as JSON"),
+        ("[]", "does not hold a JSON object"),
+        ({"keep": LEFT_OUT}, 'has no "keep"'),
+        ({"kept": "/example"}, 'has "kept", which is not a setting'),
+        ({"keep": "~/keep"}, 'has "keep": "~/keep", which is not an absolute path'),
+        ({"keep": None}, 'has "keep": null, which is not an absolute path'),
+    ],
+)
+def test_a_wrong_settings_file_stops_the_start_before_anything_is_made_and_shows_one_to_paste(
+    desk: Desk, harness: str, written: str | dict[str, str | None] | None, said: str
+) -> None:
+    desk.settings_file.unlink()
+    if written is not None:
+        text = written if isinstance(written, str) else written_to_the_settings_file(desk, written)
+        desk.settings_file.write_text(text)
+    before = files_under(desk.folder)
+
+    done = start_or_resume(desk, harness, AGENT_KEEP_ROOT="/example/left")
+
+    example = done.stdout[done.stdout.index("folders:\n{") + len("folders:\n") : done.stdout.index("\n}") + 2]
+    assert desk.is_refused(done, harness)
+    assert f"the settings file {desk.settings_file} {said}" in done.stdout
+    assert list(json.loads(example)) == list(FOLDERS)
+    assert files_under(desk.folder) == before
+    assert not (desk.folder / "home/.agent-seat").exists()
+
+
+def test_a_folder_on_a_disk_that_is_not_mounted_stops_the_start_and_its_mount_point_is_not_made(desk: Desk) -> None:
+    disk = desk.folder / "unmounted"
+    desk.settings_file.write_text(written_to_the_settings_file(desk, {"keep": str(disk / "keep")}))
+
+    done = desk.first_start()
+
+    assert desk.is_refused(done)
+    assert f'has "keep": "{disk / "keep"}", which is not there: mount its disk' in done.stdout
+    assert not disk.exists()
 
 
 def test_a_claude_seat_looks_at_every_start_resume_and_summary_without_being_asked_and_cannot_be_held_up_for_long(
@@ -1143,7 +1231,7 @@ def test_a_second_repository_cannot_replace_the_first_servers_builder_owner(desk
 
     assert (desk.state / "seat").read_text() == str(desk.checkout)
     shared = desk.session()["config"]["shell_environment_policy.set"]
-    assert not {"AGENT_SEAT", "AGENT_WORKTREE_ROOT", "AGENT_SESSION_ROOT", "AGENT_EVIDENCE_ROOT"}.intersection(shared)
+    assert not {"AGENT_SEAT", *FOLDERS.values()}.intersection(shared)
 
 
 def test_stopping_the_server_also_stops_a_command_in_a_different_process_group() -> None:
