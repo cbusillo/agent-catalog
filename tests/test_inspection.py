@@ -3,7 +3,6 @@ import fcntl
 import hashlib
 import json
 import os
-import plistlib
 import re
 import shlex
 import shutil
@@ -18,7 +17,6 @@ import tomllib
 import venv
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, suppress
-from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -1159,59 +1157,25 @@ def test_pycharm_finds_the_pinned_shellcheck_before_any_the_caller_has(tmp_path:
     assert Path(found).resolve() == inspection.SHELLCHECK.resolve()
 
 
-def test_a_missing_pinned_shellcheck_answers_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(inspection, "SHELLCHECK", tmp_path / "shellcheck")
-
-    with pytest.raises(InspectionUnknownError, match="ShellCheck"):
-        inspection.write_run_settings("3.15", run_in(tmp_path / "run"), [], [])
-
-
-@pytest.mark.parametrize(("mode", "version"), [(0o644, "pinned"), (0o755, "9.9.9")], ids=["not executable", "another version"])
-def test_an_unusable_pinned_shellcheck_answers_unknown_though_the_caller_has_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, version: str
+@pytest.mark.parametrize("pinned", ["missing", "not executable"])
+@pytest.mark.parametrize("callers", ["the caller's", "none"])
+def test_a_run_where_pycharm_would_use_another_shellcheck_or_none_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned: str, callers: str
 ) -> None:
-    callers, pinned = tmp_path / "callers-tools" / "shellcheck", tmp_path / "pinned" / "shellcheck"
-    for place in (callers, pinned):
+    ours, theirs = tmp_path / "pinned" / "shellcheck", tmp_path / "callers-tools" / "shellcheck"
+    for place in (ours, theirs):
         place.parent.mkdir()
-        shutil.copy(inspection.SHELLCHECK, place)
-    if version != "pinned":
-        pinned.write_text(f"#!/bin/sh\necho 'version: {version}'\n")
-    pinned.chmod(mode)
-    monkeypatch.setenv("PATH", f"{callers.parent}:{os.environ['PATH']}")
-    monkeypatch.setattr(inspection, "SHELLCHECK", pinned)
+    if pinned == "not executable":
+        ours.write_text("#!/bin/sh\n")
+        ours.chmod(0o644)
+    if callers == "the caller's":
+        theirs.write_text("#!/bin/sh\n")
+        theirs.chmod(0o755)
+    monkeypatch.setenv("PATH", str(theirs.parent))
+    monkeypatch.setattr(inspection, "SHELLCHECK", ours)
+    used = theirs if callers == "the caller's" else "no ShellCheck"
 
-    with pytest.raises(InspectionUnknownError, match="ShellCheck"):
-        inspection.write_run_settings("3.15", run_in(tmp_path / "run"), [], [])
-
-
-def test_a_shellcheck_package_other_than_the_catalogs_pin_answers_unknown_though_its_own_tool_matches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    other = tmp_path / "other" / "shellcheck"
-    other.parent.mkdir()
-    other.write_text("#!/bin/sh\necho 'version: 9.9.9'\n")
-    other.chmod(0o755)
-    monkeypatch.setattr(inspection, "SHELLCHECK", other)
-
-    def another_release(_name: str) -> str:
-        return "9.9.9.1"
-
-    monkeypatch.setattr(inspection, "installed_version", another_release)
-
-    with pytest.raises(InspectionUnknownError, match="pins shellcheck-py"):
-        inspection.write_run_settings("3.15", run_in(tmp_path / "run"), [], [])
-
-
-@pytest.mark.parametrize("missing", ["requires", "installed_version"])
-def test_missing_package_metadata_answers_unknown_naming_the_shellcheck_pin(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
-) -> None:
-    def not_installed(name: str) -> None:
-        raise PackageNotFoundError(name)
-
-    monkeypatch.setattr(inspection, missing, not_installed)
-
-    with pytest.raises(InspectionUnknownError, match="ShellCheck this package pins"):
+    with pytest.raises(InspectionUnknownError, match=re.escape(f"PyCharm would run {used}, not the ShellCheck this package pins")):
         inspection.write_run_settings("3.15", run_in(tmp_path / "run"), [], [])
 
 
@@ -5078,43 +5042,29 @@ case $url in
 esac
 """
 FAKE_DISK_IMAGES = """#!/bin/bash
-# Stands in for hdiutil. Attaching copies the prepared app into the mount point, lists the image as attached at its real path
-# and answers that /dev/disk99 holds it; info lists the images in attached.plist; detach records the device it was given,
-# and fails while busy exists. With unlisted, an attach is not listed; with info-fails, info lists and then exits 1.
+# Stands in for hdiutil. Attaching copies the prepared app into the mount point; detach records the path it was given and puts
+# a plain folder there, unless busy exists, when it fails, or hangs exists, when it never answers.
 case $1 in
-    attach)
-        ditto {app} "${{@: -3:1}}/PyCharm.app" && cat {tools}/attach.plist
-        [[ -e {tools}/unlisted ]] && exit 0
-        image="<key>image-path</key><string>$(pwd -P)/${{@: -1}}</string>"
-        entity='<key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk99</string></dict></array>'
-        printf '<plist version="1.0"><dict><key>images</key><array><dict>%s%s</dict></array></dict></plist>' "$image" "$entity" \
-            >{tools}/attached.plist ;;
-    info) cat {tools}/attached.plist && [[ ! -e {tools}/info-fails ]] ;;
+    attach) /usr/bin/ditto {app} "${{@: -2:1}}/PyCharm.app" ;;
     detach)
-        echo "$2" >>{tools}/detached
-        [[ ! -e {tools}/busy ]] || {{ echo "hdiutil: couldn't unmount: Resource busy" >&2; exit 16; }} ;;
+        echo "$2" >>{tools}/ejected
+        [[ ! -e {tools}/hangs ]] || exec sleep 600
+        [[ ! -e {tools}/busy ]] || {{ echo "hdiutil: couldn't unmount: Resource busy" >&2; exit 16; }}
+        mv "$2" {tools}/unmounted && mkdir "$2" ;;
 esac
 """
 
 
 def fake_disk_images(tools: Path, app: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     tools.mkdir(exist_ok=True)
-    entities = [{"dev-entry": "/dev/disk99"}, {"dev-entry": "/dev/disk99s2", "mount-point": "mount"}]
-    (tools / "attach.plist").write_bytes(plistlib.dumps({"system-entities": entities}))
-    say_attached(tools, {})
     (tools / "hdiutil").write_text(FAKE_DISK_IMAGES.format(app=shlex.quote(str(app)), tools=shlex.quote(str(tools))))
     (tools / "hdiutil").chmod(0o755)
     monkeypatch.setattr(inspection, "HDIUTIL", str(tools / "hdiutil"))
     return tools
 
 
-def say_attached(tools: Path, images: dict[str, str]) -> None:
-    attached = [{"image-path": image, "system-entities": [{"dev-entry": device}]} for image, device in images.items()]
-    (tools / "attached.plist").write_bytes(plistlib.dumps({"images": attached}))
-
-
-def detached(tools: Path) -> list[str]:
-    return (tools / "detached").read_text().splitlines() if (tools / "detached").exists() else []
+def ejected(tools: Path) -> list[Path]:
+    return [Path(line) for line in (tools / "ejected").read_text().splitlines()] if (tools / "ejected").exists() else []
 
 
 def downloadable_pycharm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -5146,7 +5096,7 @@ def downloadable_pycharm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
-def test_a_normal_install_detaches_its_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_install_ejects_its_disk_image_once_and_leaves_no_staging_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = downloadable_pycharm(tmp_path, monkeypatch)
 
     with inspection.exclusive_setup() as install_lock:
@@ -5154,33 +5104,22 @@ def test_a_normal_install_detaches_its_image(tmp_path: Path, monkeypatch: pytest
 
     assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
     assert list((home / "runs").iterdir()) == []
-    assert detached(tmp_path / "tools") == ["/dev/disk99"]
+    assert [path.name for path in ejected(tmp_path / "tools")] == ["mount"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
-def test_the_installer_detaches_only_a_disk_image_hdiutil_lists_as_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("ending", ["exit 1", "kill -TERM $PPID"], ids=["a failed copy", "a stop signal"])
+def test_an_installer_that_ends_early_while_its_image_is_mounted_ejects_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
     downloadable_pycharm(tmp_path, monkeypatch)
-    (tmp_path / "tools" / "unlisted").touch()
+    (tmp_path / "tools" / "ditto").write_text(f"#!/bin/bash\n{ending}\n")
+    (tmp_path / "tools" / "ditto").chmod(0o755)
+    staging = tmp_path / "staging"
+    staging.mkdir()
 
-    with inspection.exclusive_setup() as install_lock:
-        inspection.install_pinned_inspector(install_lock)
-
-    assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
-    assert detached(tmp_path / "tools") == []
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
-def test_an_install_asks_hdiutil_nothing_beyond_the_time_a_sweep_allows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    home = downloadable_pycharm(tmp_path, monkeypatch)
-    monkeypatch.setattr(inspection, "HOUSEKEEPING_SECONDS", 0)
-
-    with inspection.exclusive_setup() as install_lock:
-        inspection.install_pinned_inspector(install_lock)
-
-    (staging,) = (home / "runs").iterdir()
-    assert inspection.is_pycharm_build(inspection.PYCHARM, inspection.PYCHARM_BUILD)
-    assert detached(tmp_path / "tools") == []
-    assert (staging / inspection.ATTACHED_IMAGE).read_text() == "/dev/disk99\n"
+    assert inspection.run_installer(staging, ()).returncode != 0
+    assert ejected(tmp_path / "tools") == [staging / "mount"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
@@ -5205,171 +5144,104 @@ def test_an_app_at_the_pinned_path_that_is_not_the_pinned_build_answers_unknown(
         inspection.install_pinned_inspector(install_lock)
 
 
-def abandoned_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str = "/dev/disk99") -> tuple[Path, Path]:
+def abandoned_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     install_fake_pycharm(tmp_path, monkeypatch)
     tools = fake_disk_images(tmp_path / "tools", inspection.PYCHARM, monkeypatch)
     staging = made_run_folder(inspection.INSPECTOR_HOME / "runs", "install.abandoned")
     (staging / "PyCharm.dmg").write_bytes(b"disk image")
     (staging / "mount").mkdir()
-    (staging / inspection.ATTACHED_IMAGE).write_text(f"{device}\n")
     return staging, tools
 
 
-def test_a_sweep_detaches_the_disk_image_an_abandoned_install_recorded_before_removing_its_folder(
+def test_a_sweep_ejects_what_a_killed_install_left_mounted_and_removes_its_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     staging, tools = abandoned_install(tmp_path, monkeypatch)
-    say_attached(tools, {str(staging / "PyCharm.dmg"): "/dev/disk99"})
+    mount_another_device_at(staging / "mount", monkeypatch)
 
     inspection.sweep_before_a_run()
 
-    assert detached(tools) == ["/dev/disk99"]
+    assert ejected(tools) == [staging / "mount"]
     assert not staging.exists()
 
 
-def test_a_failed_hdiutil_info_never_reads_as_no_image_attached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_sweep_ejects_nothing_where_nothing_is_mounted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     staging, tools = abandoned_install(tmp_path, monkeypatch)
-    (tools / "info-fails").touch()
 
     inspection.sweep_before_a_run()
 
-    assert detached(tools) == []
-    assert (staging / inspection.ATTACHED_IMAGE).is_file()
+    assert ejected(tools) == []
+    assert not staging.exists()
 
 
-def test_an_empty_disk_image_record_is_never_acted_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    staging, tools = abandoned_install(tmp_path, monkeypatch, device="")
-    say_attached(tools, {str(staging / "PyCharm.dmg"): ""})
+def test_a_sweep_ejects_nothing_a_link_in_the_folder_leads_to(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    staging, tools = abandoned_install(tmp_path, monkeypatch)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (staging / "mount").rmdir()
+    (staging / "mount").symlink_to(elsewhere, target_is_directory=True)
+    mount_another_device_at(elsewhere, monkeypatch)
 
     inspection.sweep_before_a_run()
 
-    assert detached(tools) == []
-    assert (staging / inspection.ATTACHED_IMAGE).is_file()
+    assert ejected(tools) == []
+    assert elsewhere.is_dir()
+    assert not staging.exists()
 
 
-def test_a_folder_that_lost_the_inspectors_mark_after_the_listing_detaches_no_image_it_records(
+def test_a_sweep_ejects_nothing_in_a_folder_that_lost_the_inspectors_mark_after_the_listing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     staging, tools = abandoned_install(tmp_path, monkeypatch)
-    say_attached(tools, {str(staging / "PyCharm.dmg"): "/dev/disk99"})
+    mount_another_device_at(staging / "mount", monkeypatch)
     read_marker = inspection.marker_time
 
     def mark_lost_once_opened(folder: int, marker: str) -> float | None:
-        if marker == inspection.KEPT_MARKER and (staging / inspection.MADE_MARKER).exists():
-            (staging / inspection.MADE_MARKER).unlink()
+        if marker == inspection.KEPT_MARKER:
+            (staging / inspection.MADE_MARKER).unlink(missing_ok=True)
         return read_marker(folder, marker)
 
     monkeypatch.setattr(inspection, "marker_time", mark_lost_once_opened)
     inspection.sweep_before_a_run()
 
-    assert detached(tools) == []
-    assert staging.is_dir()
+    assert ejected(tools) == []
+    assert (staging / "PyCharm.dmg").is_file()
 
 
-def test_a_disk_image_reached_through_a_link_in_the_folder_is_not_detached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    staging, tools = abandoned_install(tmp_path, monkeypatch)
-    elsewhere = tmp_path / "elsewhere.dmg"
-    elsewhere.write_bytes(b"another disk image")
-    (staging / "PyCharm.dmg").unlink()
-    (staging / "PyCharm.dmg").symlink_to(elsewhere)
-    say_attached(tools, {str(elsewhere.resolve()): "/dev/disk99"})
-
-    inspection.sweep_before_a_run()
-
-    assert detached(tools) == []
-
-
-def test_a_recorded_disk_image_that_will_not_detach_keeps_its_folder_and_is_named_by_every_sweep(
+def test_a_mount_that_will_not_eject_keeps_its_folder_and_is_named_by_every_sweep(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     staging, tools = abandoned_install(tmp_path, monkeypatch)
-    say_attached(tools, {str(staging / "PyCharm.dmg"): "/dev/disk99"})
+    mount_another_device_at(staging / "mount", monkeypatch)
     (tools / "busy").touch()
 
-    inspection.sweep_before_a_run()
-    first = capsys.readouterr().err
-    inspection.sweep_before_a_run()
-    second = capsys.readouterr().err
+    for _ in range(2):
+        inspection.sweep_before_a_run()
+        assert f"{staging / 'mount'}: what is mounted there did not eject: hdiutil: couldn't unmount" in capsys.readouterr().err
 
-    named = "the disk image /dev/disk99 attached there did not detach: hdiutil: couldn't unmount"
-    assert detached(tools) == ["/dev/disk99", "/dev/disk99"]
+    assert ejected(tools) == [staging / "mount"] * 2
     assert (staging / inspection.MADE_MARKER).is_file()
-    assert named in first
-    assert named in second
 
 
-@pytest.mark.parametrize(
-    ("device", "attached_from"),
-    [("/dev/disk99", "elsewhere/PyCharm.dmg"), ("/dev/disk7", "install.abandoned/PyCharm.dmg")],
-    ids=["another image on the recorded device", "this image on another device"],
-)
-def test_a_sweep_never_detaches_what_the_install_folder_did_not_record_as_its_own(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str, attached_from: str
-) -> None:
-    staging, tools = abandoned_install(tmp_path, monkeypatch, device="/dev/disk99")
-    say_attached(tools, {str(staging.parent / attached_from): device})
-
-    inspection.sweep_before_a_run()
-
-    assert detached(tools) == []
-
-
-def cut_short(tools: Path) -> None:
-    (tools / "attached.plist").write_bytes(b"<?xml version")
-
-
-def unlisted(tools: Path) -> None:
-    (tools / "attached.plist").unlink()
-
-
-@pytest.mark.parametrize("list_attached", [cut_short, unlisted], ids=["an unreadable list", "a failed hdiutil info"])
-def test_a_sweep_that_cannot_tell_whether_a_recorded_image_is_attached_keeps_the_record_and_the_image(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], list_attached: Callable[[Path], None]
-) -> None:
-    staging, tools = abandoned_install(tmp_path, monkeypatch)
-    list_attached(tools)
-
-    inspection.sweep_before_a_run()
-
-    assert (staging / inspection.ATTACHED_IMAGE).read_text() == "/dev/disk99\n"
-    assert (staging / "PyCharm.dmg").read_bytes() == b"disk image"
-    assert detached(tools) == []
-    assert "could not tell whether the disk image /dev/disk99 recorded there is still attached" in capsys.readouterr().err
-
-
-def test_a_sweep_spends_one_time_limit_on_disk_images_and_keeps_the_folders_it_did_not_reach(
+def test_an_eject_that_never_answers_ends_at_the_one_time_limit_all_folders_share(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    staging, tools = abandoned_install(tmp_path, monkeypatch)
-    second = made_run_folder(staging.parent, "install.second")
-    (second / inspection.ATTACHED_IMAGE).write_text("/dev/disk98\n")
-    say_attached(tools, {str(staging / "PyCharm.dmg"): "/dev/disk99", str(second / "PyCharm.dmg"): "/dev/disk98"})
-    monkeypatch.setattr(inspection, "HOUSEKEEPING_SECONDS", 0)
+    first, tools = abandoned_install(tmp_path, monkeypatch)
+    second = made_run_folder(first.parent, "install.second")
+    (second / "mount").mkdir()
+    for staging in (first, second):
+        mount_another_device_at(staging / "mount", monkeypatch)
+    (tools / "hangs").touch()
+    monkeypatch.setattr(inspection, "HOUSEKEEPING_SECONDS", 3)
 
     inspection.sweep_before_a_run()
+    said = capsys.readouterr().err
 
-    assert detached(tools) == []
-    assert staging.is_dir()
+    assert len(ejected(tools)) == 1
+    assert "timed out" in said
+    assert "this sweep had no time left to eject what is mounted there" in said
+    assert first.is_dir()
     assert second.is_dir()
-    unanswered = capsys.readouterr().err.count("gave no answer within the 0 seconds a sweep has for disk images")
-    assert unanswered == len([staging, second])
-
-
-def test_a_sweep_never_waits_on_a_pipe_at_the_disk_image_records_name_and_keeps_its_folder(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    staging, tools = abandoned_install(tmp_path, monkeypatch)
-    (staging / inspection.ATTACHED_IMAGE).unlink()
-    os.mkfifo(staging / inspection.ATTACHED_IMAGE)
-    sweep = threading.Thread(target=inspection.sweep_before_a_run, daemon=True)
-
-    sweep.start()
-    sweep.join(timeout=60)
-
-    assert not sweep.is_alive()
-    assert stat.S_ISFIFO((staging / inspection.ATTACHED_IMAGE).lstat().st_mode)
-    assert detached(tools) == []
-    assert "could not read the disk image recorded there: it is not a regular file" in capsys.readouterr().err
 
 
 def build_numbers(build: str) -> tuple[int, ...]:

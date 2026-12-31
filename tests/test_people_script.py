@@ -3,6 +3,7 @@ import json
 import re
 import threading
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -39,12 +40,13 @@ def launchplane() -> Iterator[Launchplane]:
         body = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
         stand_in.asked.append((request.path, request.headers["Authorization"], body))
         stand_in.may_answer.wait(timeout=3)
-        request.send_response(stand_in.status)
-        for name, value in stand_in.headers.items():
-            request.send_header(name, value)
-        request.send_header("Content-Length", str(len(stand_in.body)))
-        request.end_headers()
-        request.wfile.write(stand_in.body)
+        with suppress(ConnectionError):
+            request.send_response(stand_in.status)
+            for name, value in stand_in.headers.items():
+                request.send_header(name, value)
+            request.send_header("Content-Length", str(len(stand_in.body)))
+            request.end_headers()
+            request.wfile.write(stand_in.body)
 
     def say_nothing(*_: object) -> None:
         pass
