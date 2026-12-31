@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from stand_in_launchplane import running
 from test_launch_script import AGENT, CONTEXT_PANEL, REFUSED, Seat, end_every_server, entry, needs_tmux
 
 CATALOG = Path(__file__).resolve().parents[1]
@@ -19,7 +20,12 @@ echo called >> "$GH_CALLS"
 [ -z "$GH_PROBLEM" ] || { echo "$GH_PROBLEM" >&2; exit 1; }
 cat "$GH_ANSWER"
 """
-MOST_LINES = 46
+UV = f"""#!/bin/sh
+[ -z "$UV_STALLS" ] || exec sleep "$UV_STALLS"
+exec '{sys.executable}' "$4" "$5" "$6"
+"""
+SEATS_KEY = "made-up-key-of-the-example-seat"
+MOST_LINES = 57
 WIDTH = 240
 LONG_AGO = "2026-01-01T00:00:00Z"
 NEVER_A_PROCESS = "99999999"
@@ -35,6 +41,7 @@ def seat(tmp_path: Path) -> Generator[Seat]:
     made.stand_in("claude", AGENT)
     made.stand_in("context-panel", CONTEXT_PANEL)
     made.stand_in("gh", GH)
+    made.stand_in("uv", UV)
     made.has_a_bot()
     made.seat_file(entry(CLAUDE_ACCOUNT, made.profile("claude-work")))
     made.use_next(CLAUDE_ACCOUNT, picks=(CLAUDE_ACCOUNT["id"],))
@@ -365,7 +372,7 @@ def test_outside_a_checkout_each_part_that_needs_one_is_unknown_and_nothing_fail
 
 
 @needs_tmux
-def test_look_never_prints_more_than_46_lines_of_240_characters_and_says_how_many_it_left_out(seat: Seat, checkout: Path) -> None:
+def test_look_never_prints_more_than_57_lines_of_240_characters_and_says_how_many_it_left_out(seat: Seat, checkout: Path) -> None:
     for number in range(30):
         record_by_hand(seat, f"builder-{number}", seat=seat_of(checkout), issue=f"#{number + 1}")
         git(checkout, "worktree", "add", "-q", "-b", f"work/{number}", str(seat.folder / f"tree-{number}"))
@@ -485,3 +492,81 @@ def test_a_stalled_search_for_the_seat_uses_up_no_other_reads_time_and_the_rest_
     assert "#7 Change 7  checks passed, no conflict" in done.stdout
     assert f"Builders: UNKNOWN: did not answer within {ANSWER_WITHIN_SECONDS} seconds" in done.stdout
     assert f"Unsaved work: UNKNOWN: did not answer within {ANSWER_WITHIN_SECONDS} seconds" in done.stdout
+
+
+def give_a_login(seat: Seat, checkout: Path, address: str) -> None:
+    logins = seat.folder / ".config/agent-catalog/launchplane"
+    logins.mkdir(parents=True)
+    (logins / "address").write_text(address)
+    key = logins / f"{checkout.name}.key"
+    key.write_text(SEATS_KEY)
+    key.chmod(0o600)
+
+
+def test_an_answer_and_what_chris_wrote_come_first_and_what_waits_for_him_is_only_counted(seat: Seat, checkout: Path) -> None:
+    seat.root.mkdir()
+    github_says(seat, [pull_request(7)], [])
+    with running(SEATS_KEY) as launchplane:
+        give_a_login(seat, checkout, launchplane.address)
+        for subject in ("Which color?", "Which size?", "Which shape?"):
+            launchplane.asks(subject)
+        launchplane.chris_presses(14, "Keep")
+        launchplane.chris_writes(15, "What for?")
+
+        lines = look(seat, checkout, AGENT_SEAT=str(checkout)).stdout.splitlines()
+
+    assert lines[1:5] == [
+        "Questions to Chris:",
+        "  Q14 ANSWERED, Dec 30, 12:05 PM ET: Which color? Keep Which means: Nothing changes.",
+        "  Q15 Chris wrote back, which is no answer, Dec 30, 12:05 PM ET: Which size? What for?",
+        "  (1 question waits for Chris, Q16 first)",
+    ]
+    assert "Which shape?" not in "\n".join(lines)
+
+
+def test_a_question_that_only_waits_for_chris_leaves_a_quiet_result_on_one_line(seat: Seat, checkout: Path) -> None:
+    seat.root.mkdir()
+    with running(SEATS_KEY) as launchplane:
+        give_a_login(seat, checkout, launchplane.address)
+        launchplane.asks("Which color?")
+
+        said = look(seat, checkout, AGENT_SEAT=str(checkout)).stdout
+
+    assert said.count("\n") == 1
+    assert "nothing to list: 1 question waits for Chris, Q14 first; " in said
+
+
+def test_a_seat_without_a_login_sees_nothing_about_questions(seat: Seat, checkout: Path) -> None:
+    seat.root.mkdir()
+
+    said = look(seat, checkout, AGENT_SEAT=str(checkout)).stdout
+
+    assert "uestion" not in said
+    assert "Launchplane" not in said
+
+
+def test_when_launchplane_is_down_its_part_is_unknown_and_the_rest_is_printed(seat: Seat, checkout: Path) -> None:
+    github_says(seat, [pull_request(7)], [])
+    give_a_login(seat, checkout, "http://127.0.0.1:1")
+
+    said = look(seat, checkout, AGENT_SEAT=str(checkout)).stdout
+
+    assert "Questions to Chris: UNKNOWN: Launchplane was asked for this seat's questions, but it could not be reached" in said
+    assert "#7 Change 7  checks passed, no conflict" in said
+
+
+def test_a_stalled_launchplane_does_not_hold_up_the_rest(seat: Seat, checkout: Path) -> None:
+    github_says(seat, [pull_request(7)], [])
+    program = (
+        f"import sys\nsys.path.insert(0, {str(LOOK.parent)!r})\nimport look\nlook.ANSWER_WITHIN_SECONDS = {ANSWER_WITHIN_SECONDS}\n"
+        "look.leave_without_waiting_for_a_stalled_read(look.main())"
+    )
+    places = {"GH_CALLS": str(seat.folder / "gh-calls"), "GH_ANSWER": str(seat.folder / "gh-answer.json")}
+    env = seat.env(**places, UV_STALLS=str(A_STALLED_READ_SECONDS))
+    started = time.monotonic()
+
+    done = subprocess.run([sys.executable, "-c", program], cwd=checkout, env=env, capture_output=True, text=True, check=True)  # noqa: S603 the catalog's own script
+
+    assert time.monotonic() - started < A_STALLED_READ_SECONDS
+    assert f"Questions to Chris: UNKNOWN: did not answer within {ANSWER_WITHIN_SECONDS} seconds" in done.stdout
+    assert "#7 Change 7  checks passed, no conflict" in done.stdout

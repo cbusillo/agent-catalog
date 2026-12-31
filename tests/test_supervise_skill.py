@@ -14,7 +14,7 @@ def test_the_routine_does_not_grow_unnoticed() -> None:
     assert len(SUPERVISE) <= A_ROUTINE_A_SEAT_CAN_FOLLOW
 
 
-@pytest.mark.parametrize("script", ["launch/scripts/launch.py", "worktree/scripts/worktree.py"])
+@pytest.mark.parametrize("script", ["launch/scripts/launch.py", "worktree/scripts/worktree.py", "supervise/scripts/questions.py"])
 def test_no_step_names_a_command_its_script_does_not_have(script: str) -> None:
     named = set(re.findall(rf"`{Path(script).name} ([a-z]+)", SUPERVISE))
     has = set(re.findall(r'add_parser\("([a-z]+)"', (SKILLS / script).read_text()))
@@ -28,7 +28,7 @@ def test_no_step_points_to_a_skill_or_script_the_catalog_does_not_have() -> None
     scripts = {path.name for path in SKILLS.glob("*/scripts/*.py")}
     pointed_to = set(re.findall(r"`([a-z]+(?:-[a-z]+)*(?:\.py)?)[ `]", SUPERVISE))
 
-    assert {"thread-read", "outside-review", "checks-watch", "look.py"} <= pointed_to
+    assert {"thread-read", "outside-review", "checks-watch", "look.py", "questions.py"} <= pointed_to
     assert {name for name in pointed_to if "-" in name or name.endswith(".py")} <= skills | scripts
 
 

@@ -16,6 +16,7 @@ from typing import Any, Final
 
 from launch import (
     ROOT,
+    SKILLS,
     FailedError,
     UnavailableError,
     UnknownError,
@@ -39,6 +40,8 @@ WIDTH: Final = 240
 ANSWER_WITHIN_SECONDS: Final = 20
 GITHUB_SECONDS: Final = 15
 GIT_SECONDS: Final = 10
+QUESTIONS_SECONDS: Final = 15
+QUESTIONS: Final = SKILLS / "supervise" / "scripts" / "questions.py"
 AT_ONCE: Final = 8
 PULL_REQUESTS_READ: Final = 30
 ISSUES_READ: Final = 50
@@ -403,6 +406,27 @@ def github_parts(now: datetime) -> tuple[list[Part], str]:
         return [Part("Pull requests and comments", unknown=problem)], "GitHub: 1 request, unanswered"
 
 
+def questions_part() -> Part | None:
+    title = "Questions to Chris"
+    try:
+        said = said_by("questions.py", ["uv", "run", "--script", "--quiet", str(QUESTIONS), "read", "--for-look"], QUESTIONS_SECONDS)
+        found = json.loads(said)
+        if found.get("no_login"):
+            return None
+        if found.get("unknown"):
+            return Part(title, unknown=str(found["unknown"]))
+        waiting = list(map(int, found["for_chris"]))
+        count = f"{counted(len(waiting), 'question waits', 'questions wait')} for Chris{f', Q{waiting[0]} first' if waiting else ''}"
+        return Part(title, tuple(map(str, found["lines"])), (count,) if waiting else (), count if waiting else "no question is open")
+    except UNREADABLE as error:
+        return Part(title, unknown=f"{error.__class__.__name__}: {error}")
+
+
+def questions_parts() -> list[Part]:
+    part = questions_part()
+    return [part] if part else []
+
+
 def together[T](asked: dict[str, Callable[[], T]], late: Callable[[str], T]) -> dict[str, T]:
     answers: dict[str, T] = {}
 
@@ -456,6 +480,7 @@ def looked(here: Path, now: datetime) -> str:
     threading.Thread(target=find_the_seat_and_its_builders, daemon=True).start()
     late = f"did not answer within {ANSWER_WITHIN_SECONDS} seconds"
     asked: dict[str, Callable[[], tuple[list[Part], str]]] = {
+        "Questions to Chris": lambda: (questions_parts(), ""),
         "Builders": lambda: ([builders_part(found.result()[1], now)], ""),
         "Unsaved work": lambda: ([unsaved_part(here, found.result()[1])], ""),
         "Pull requests and comments": lambda: github_parts(now),
