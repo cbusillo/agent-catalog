@@ -99,13 +99,17 @@ def launchplane_address() -> str:
     return address
 
 
-def response_to(method: str, path: str, body: object = None) -> httpx2.Response:
+def response_to(
+    method: str, path: str, body: object = None, *, headers: dict[str, str] | None = None, seconds: int | None = None
+) -> httpx2.Response:
     key, address = seat_key(), launchplane_address()
+    within = seconds or ANSWER_SECONDS
+    sent = {**(headers or {}), "Authorization": f"Bearer {key}"}
     try:
-        with httpx2.Client(timeout=ANSWER_SECONDS, trust_env=False) as client:
-            return client.request(method, f"{address.rstrip('/')}{path}", json=body, headers={"Authorization": f"Bearer {key}"})
+        with httpx2.Client(timeout=within, trust_env=False) as client:
+            return client.request(method, f"{address.rstrip('/')}{path}", json=body, headers=sent)
     except httpx2.TimeoutException as error:
-        message = f"it did not answer within {ANSWER_SECONDS} seconds"
+        message = f"it did not answer within {within} seconds"
         raise NoAnswerError(message) from error
     except httpx2.HTTPError as error:
         message = f"it could not be reached ({type(error).__name__})"
