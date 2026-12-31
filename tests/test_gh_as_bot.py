@@ -9,7 +9,6 @@ import stat
 import subprocess
 import sys
 import threading
-import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -593,7 +592,7 @@ def test_a_bot_github_does_not_name_leaves_no_settings_for_a_session_to_start_on
     assert not (tmp_path / "bot" / "claude.json").exists()
 
 
-def test_setting_up_twice_leaves_the_same_read_only_login_and_settings_both_harnesses_can_read(tmp_path: Path) -> None:
+def test_setting_up_twice_leaves_the_same_read_only_login_and_settings_claude_code_can_read(tmp_path: Path) -> None:
     folder = tmp_path / "bot"
 
     def everything() -> dict[str, tuple[int, bytes]]:
@@ -602,10 +601,8 @@ def test_setting_up_twice_leaves_the_same_read_only_login_and_settings_both_harn
 
     first, second = everything(), everything()
     claude = json.loads((folder / "claude.json").read_text())["env"]
-    codex = tomllib.loads((folder / "codex.config.toml").read_text())["shell_environment_policy"]["set"]
 
     assert first == second
-    assert claude == codex
     assert (claude["GIT_AUTHOR_NAME"], claude["GIT_AUTHOR_EMAIL"]) == ("a[bot]", "7+a[bot]@users.noreply.github.com")
     assert (Path(claude["ZDOTDIR"]), Path(claude["CLAUDE_ENV_FILE"]).parent) == (folder / "shell", folder / "shell")
     assert "${" not in json.dumps({name: value for name, value in claude.items() if name != "GIT_SSH_COMMAND"})

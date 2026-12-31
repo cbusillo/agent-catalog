@@ -3,7 +3,6 @@ set -euo pipefail
 
 build=${1:?Expected a PyCharm build number}
 work=${2:?Expected the staging folder the inspector made for this install}
-record=${3:?Expected the file name to record the attached disk image in}
 if [[ ! $build =~ ^[0-9]+(\.[0-9]+)+$ || $work != /* ]]; then
     echo "Expected a numeric build number and an absolute staging folder." >&2
     exit 1
@@ -30,6 +29,6 @@ read -r checksum _ <vendor.sha256
 printf '%s  PyCharm.dmg\n' "$checksum" | shasum -a 256 -c - >&2
 
 mkdir mount
-hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" -plist PyCharm.dmg |
-    plutil -convert json -o - - | jq -er '[."system-entities"[]."dev-entry"] | min_by(length)' >"$record"
+trap 'hdiutil detach "$work/mount" >/dev/null || true' EXIT
+hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" PyCharm.dmg >/dev/null
 ditto mount/PyCharm.app PyCharm.app

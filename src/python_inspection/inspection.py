@@ -1,12 +1,10 @@
 import argparse
 import ctypes
-import errno
 import fcntl
 import hashlib
 import io
 import json
 import os
-import plistlib
 import re
 import shutil
 import signal
@@ -23,8 +21,6 @@ from collections import Counter
 from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
-from importlib.metadata import PackageNotFoundError, requires
-from importlib.metadata import version as installed_version
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, TypeIs
 from urllib.parse import urlencode
@@ -72,9 +68,6 @@ RUFF_RULES: Final = PACKAGE / "ruff.toml"
 RUFF: Final = (sys.executable, "-m", "ruff")
 # The ShellCheck the package pins, which PyCharm runs from its PATH, so every run answers by one version's checks.
 SHELLCHECK: Final = Path(sysconfig.get_path("scripts")) / "shellcheck"
-CATALOG_DISTRIBUTION: Final = "agent-catalog"
-SHELLCHECK_DISTRIBUTION: Final = "shellcheck-py"
-EXACT_SHELLCHECK_PIN: Final = re.compile(rf"^{SHELLCHECK_DISTRIBUTION}==(?P<version>[0-9][0-9.]*)$")
 RUFF_SUFFIXES: Final = frozenset({".py", ".pyi", ".ipynb"})
 RUFF_SETTINGS_FILE: Final = "pyproject.toml"
 UV_LOCK: Final = "uv.lock"
@@ -114,14 +107,13 @@ SYSTEM_LIBRARY: Final = "/usr/lib/libSystem.B.dylib"
 KEPT_RUNS: Final = 3
 # A sweep removes only folders holding the first; the second keeps one within KEPT_RUNS.
 MADE_MARKER: Final = ".inspect-python-made"
-PATH_BUFFER: Final = 1024
 KEPT_MARKER: Final = ".inspect-python-kept"
 # Removed last, the made marker last of all, so a folder holding anything else is still swept.
 MARKERS: Final = (KEPT_MARKER, MADE_MARKER)
-# The installer records here the disk image device it attached in its staging folder, so a sweep detaches only that.
-ATTACHED_IMAGE: Final = ".inspect-python-attached-image"
+# Where install-pycharm.sh mounts the disk image in its staging folder.
+INSTALLER_MOUNT: Final = "mount"
 HDIUTIL: Final = "/usr/bin/hdiutil"
-# Detaching leftover disk images is housekeeping: it never holds up an inspection for long.
+# Ejecting leftover disk images is housekeeping: it never holds up an inspection for long.
 HOUSEKEEPING_SECONDS: Final = 30
 BUILD_NUMBER: Final = re.compile(r"[0-9]+(\.[0-9]+)+")
 OPEN_FOLDER: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -1040,9 +1032,9 @@ def require_home_apart_from(repository: Path) -> None:
 
 
 def run_installer(staging: Path, locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
-    # The installer stops a stalled download itself; the sweep after it detaches the disk image it recorded.
+    # The installer stops a stalled download itself; the sweep after it ejects a disk image it could not.
     return subprocess.run(  # noqa: S603 the packaged installer downloads into the staging folder made for it
-        ["/bin/bash", PACKAGE / "install-pycharm.sh", PYCHARM_BUILD, staging, ATTACHED_IMAGE],
+        ["/bin/bash", PACKAGE / "install-pycharm.sh", PYCHARM_BUILD, staging],
         pass_fds=locks,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -1351,15 +1343,6 @@ def remove_each_unless_in_use(runs: int, folders: list[RunFolder]) -> list[str]:
     return [folder.name for folder in folders if not remove_unless_in_use(runs, folder, images_until)]
 
 
-def housekeeping(command: list[str], folder: Path, until: float) -> subprocess.CompletedProcess[str]:
-    left = until - time.monotonic()
-    if left <= 0:
-        raise subprocess.TimeoutExpired(command, 0)
-    return subprocess.run(  # noqa: S603 the system's own hdiutil
-        command, cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=left, check=False
-    )
-
-
 def remove_unless_in_use(runs: int, listed: RunFolder, images_until: float) -> bool:
     folder = INSPECTOR_HOME / "runs" / listed.name
     try:
@@ -1379,7 +1362,7 @@ def remove_unless_in_use(runs: int, listed: RunFolder, images_until: float) -> b
             return True
         left = (
             unmarked_or_elsewhere(descriptor, os.fstat(runs).st_dev, folder)
-            or detached_recorded_image(descriptor, folder, images_until)
+            or ejected_leftover_mount(descriptor, os.fstat(runs).st_dev, folder, images_until)
             or removed_run_folder(runs, descriptor, folder)
         )
     finally:
@@ -1389,75 +1372,29 @@ def remove_unless_in_use(runs: int, listed: RunFolder, images_until: float) -> b
     return True
 
 
-def detached_recorded_image(descriptor: int, folder: Path, until: float) -> list[str]:
-    try:
-        device = recorded_device(descriptor)
-    except FileNotFoundError:
+def ejected_leftover_mount(descriptor: int, device: int, folder: Path, until: float) -> list[str]:
+    if not has_leftover_mount(descriptor, device):
         return []
-    except OSError as error:
-        return [f"{folder / ATTACHED_IMAGE}: could not read the disk image recorded there: {error.strerror}"]
-    if not device:
-        return [f"{folder / ATTACHED_IMAGE}: it names no disk image device, so an image may still be mounted in {folder / 'mount'}"]
-    return detached_if_attached(descriptor, folder, device, until)
-
-
-def opened_path(folder: int) -> str:
-    if sys.platform == "darwin":
-        return os.fsdecode(fcntl.fcntl(folder, fcntl.F_GETPATH, bytes(PATH_BUFFER)).split(b"\0", 1)[0])
-    return str(Path(f"/proc/self/fd/{folder}").readlink())
-
-
-def image_in(folder: int) -> str:
-    return f"{opened_path(folder)}/PyCharm.dmg"
-
-
-def detached_if_attached(descriptor: int, folder: Path, device: str, until: float) -> list[str]:
+    mount = folder / INSTALLER_MOUNT
+    left = until - time.monotonic()
+    if left <= 0:
+        return [f"{mount}: this sweep had no time left to eject what is mounted there"]
     try:
-        if not is_attached_from(image_in(descriptor), device, until, folder):
-            return []
-        done = housekeeping([HDIUTIL, "detach", device], folder, until)
-    except AttachmentsUnreadError as error:
-        return [f"{folder}: could not tell whether the disk image {device} recorded there is still attached: {error}"]
+        said = subprocess.run(  # noqa: S603 the system's own hdiutil
+            [HDIUTIL, "detach", mount], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=left, check=False
+        ).stderr
     except (subprocess.TimeoutExpired, OSError) as error:
-        return [f"{folder}: the disk image {device} attached there did not detach: {error}"]
-    if done.returncode:
-        return [f"{folder}: the disk image {device} attached there did not detach: {' '.join(done.stderr.split())}"]
-    return []
+        said = str(error)
+    return (
+        [f"{mount}: what is mounted there did not eject: {' '.join(said.split())}"] if has_leftover_mount(descriptor, device) else []
+    )
 
 
-def recorded_device(folder: int) -> str:
-    record = os.open(ATTACHED_IMAGE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
-    with os.fdopen(record) as opened:
-        if not stat.S_ISREG(os.fstat(record).st_mode):
-            raise OSError(errno.EINVAL, "it is not a regular file")
-        return opened.read().strip()
-
-
-class AttachmentsUnreadError(Exception):
-    pass
-
-
-def is_attached_from(image: str, device: str, until: float, folder: Path) -> bool:
+def has_leftover_mount(folder: int, device: int) -> bool:
     try:
-        listed = housekeeping([HDIUTIL, "info", "-plist"], folder, until)
-    except subprocess.TimeoutExpired as error:
-        message = f"hdiutil info gave no answer within the {HOUSEKEEPING_SECONDS} seconds a sweep has for disk images"
-        raise AttachmentsUnreadError(message) from error
-    except OSError as error:
-        message = f"hdiutil info could not run: {error.strerror}"
-        raise AttachmentsUnreadError(message) from error
-    if listed.returncode:
-        message = f"hdiutil info exited {listed.returncode}: {' '.join(listed.stderr.split()) or 'it said nothing'}"
-        raise AttachmentsUnreadError(message)
-    try:
-        attached = plistlib.loads(listed.stdout.encode())["images"]
-        return any(
-            entry["image-path"] == image and any(part.get("dev-entry") == device for part in entry["system-entities"])
-            for entry in attached
-        )
-    except ValueError, expat.ExpatError, KeyError, TypeError, AttributeError:
-        message = f"hdiutil info exited {listed.returncode} without a readable list of attached images"
-        raise AttachmentsUnreadError(message) from None
+        return os.lstat(INSTALLER_MOUNT, dir_fd=folder).st_dev != device
+    except OSError:
+        return False
 
 
 def removed_run_folder(runs: int, descriptor: int, folder: Path) -> list[str]:
@@ -2209,7 +2146,7 @@ def write_run_settings(
     )
     environment = isolated_environment(run.home)
     path = f"{folder_of_pinned_shellcheck(run)}{os.pathsep}{environment.get('PATH', os.defpath)}"
-    require_pinned_shellcheck_found(path, run)
+    require_pinned_shellcheck_found(path)
     return profile, environment | {
         "PATH": path,
         "PYCHARM_PROPERTIES": str(properties),
@@ -2224,38 +2161,10 @@ def folder_of_pinned_shellcheck(run: Run) -> Path:
     return folder
 
 
-def declared_shellcheck_package() -> str:
-    try:
-        declared = requires(CATALOG_DISTRIBUTION) or []
-        installed = installed_version(SHELLCHECK_DISTRIBUTION)
-    except PackageNotFoundError as error:
-        message = (
-            f"The installed metadata of {error.name} is missing, so the ShellCheck this package pins cannot be checked; "
-            "reinstall the catalog with uv sync"
-        )
-        raise InspectionUnknownError(message) from error
-    matches = (EXACT_SHELLCHECK_PIN.match(requirement) for requirement in declared)
-    pins = [found["version"] for found in matches if found is not None]
-    if pins != [installed]:
-        message = (
-            f"The catalog pins {SHELLCHECK_DISTRIBUTION} {' and '.join(pins) or 'at no exact version'}, "
-            f"but {installed} is installed, so PyCharm would not run the pinned ShellCheck; reinstall the catalog with uv sync"
-        )
-        raise InspectionUnknownError(message)
-    return installed
-
-
-def require_pinned_shellcheck_found(path: str, run: Run) -> None:
-    pinned = declared_shellcheck_package().rpartition(".")[0]
+def require_pinned_shellcheck_found(path: str) -> None:
     found = shutil.which(SHELLCHECK.name, path=path)
     if found is None or Path(found).resolve() != SHELLCHECK.resolve():
-        message = f"PyCharm would run {found or 'no ShellCheck'}, not the ShellCheck {pinned} this package pins at {SHELLCHECK}."
-        raise InspectionUnknownError(message)
-    said = run_quietly([found, "--version"], run.folder).stdout
-    if f"version: {pinned}" not in said.splitlines():
-        message = (
-            f"The ShellCheck at {SHELLCHECK} is not the {pinned} this package pins: {' '.join(said.split()) or 'it said nothing'}"
-        )
+        message = f"PyCharm would run {found or 'no ShellCheck'}, not the ShellCheck this package pins at {SHELLCHECK}."
         raise InspectionUnknownError(message)
 
 
