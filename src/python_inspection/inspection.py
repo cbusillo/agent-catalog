@@ -484,7 +484,7 @@ def require_setup_finished_before_analysis(log: str, interpreter: str) -> None:
     started, finished = analysis_lines(records)
     refreshes = sdk_refreshes(records)
     require_startup_refresh_before_analysis(refreshes, started, interpreter)
-    require_analysis_apart_from_sdk_refreshes(refreshes, started, finished)
+    require_analysis_apart_from_sdk_refreshes(refreshes, started, finished, interpreter)
     require_packages_read_before(records, refreshes, started, interpreter)
     require_module_settings_applied_before(records, started)
 
@@ -500,15 +500,18 @@ def require_startup_refresh_before_analysis(refreshes: list[SdkRefresh], started
         raise MistimedStartError(message)
 
 
-def require_analysis_apart_from_sdk_refreshes(refreshes: list[SdkRefresh], started: int, finished: int) -> None:
+def require_analysis_apart_from_sdk_refreshes(refreshes: list[SdkRefresh], started: int, finished: int, interpreter: str) -> None:
     for refresh in refreshes:
         if refresh.overlaps(started, finished):
             ending = f"to line {refresh.finished}" if refresh.finished is not None else "and never finishes"
             message = (
                 f"PyCharm's inspection log shows a refresh of the interpreter {refresh.sdk} "
                 f"from line {refresh.started} {ending}, while the analysis ran from line {started} to line {finished}. "
-                "Checks that ran during the refresh may have reported nothing. Run again."
+                "Checks that ran during the refresh may have reported nothing."
             )
+            if refresh.at_startup and refresh.sdk == interpreter:
+                raise MistimedStartError(message)
+            message = f"{message} Run again."
             raise InspectionUnknownError(message)
     for refresh in refreshes:
         if refresh.finished is None:

@@ -57,6 +57,8 @@ FIXTURE_INTERPRETER = "/inspection-home/project/.venv"
 REFRESH_DURING_ANALYSIS = FIXTURES / "sdk-refresh-during-analysis.log"
 # CI's launch at 958e0ee whose wait ended before PyCharm's startup interpreter update began, cut to the records the checks read.
 LATE_STARTUP_REFRESH = FIXTURES / "startup-refresh-after-analysis-started.log"
+# CI's launch whose startup interpreter refresh began 13 ms before the analysis and ran into it, cut to the records the checks read.
+OVERLAPPING_STARTUP_REFRESH = FIXTURES / "startup-refresh-overlapping-analysis.log"
 # Two CI launches whose packages another reader loaded first, so no refresh followed, cut to the records the checks read.
 PACKAGES_READ_WITHOUT_A_REFRESH = [FIXTURES / f"packages-read-without-a-refresh-{number}.log" for number in (1, 2)]
 # The shared pool workers and process reapers of a real stalled launch, each cut to its first 31 lines.
@@ -2568,16 +2570,26 @@ def test_a_launch_without_a_startup_refresh_of_its_own_interpreter_is_not_a_mist
     assert not isinstance(raised.value, MistimedStartError)
 
 
-def test_a_startup_refresh_that_began_before_the_analysis_and_overlapped_it_is_not_a_late_start() -> None:
+@pytest.mark.parametrize("log", [OVERLAPPING_STARTUP_REFRESH, REFRESH_DURING_ANALYSIS])
+def test_the_recorded_startup_refreshes_that_ran_into_the_analysis_with_another_after_them_are_mistimed_starts(log: Path) -> None:
+    with pytest.raises(MistimedStartError, match="while the analysis ran"):
+        require_setup_in(log.read_text())
+
+
+@pytest.mark.parametrize(
+    ("recorded", "changed"),
+    [(FIXTURE_INTERPRETER, "/inspection-home/elsewhere/.venv"), ("triggered by STARTUP_ACTIVITY", "triggered by Unknown trigger:")],
+)
+def test_an_overlap_by_another_interpreter_or_trigger_is_not_a_mistimed_start(recorded: str, changed: str) -> None:
     with pytest.raises(InspectionUnknownError, match="while the analysis ran") as raised:
-        require_setup_in(REFRESH_DURING_ANALYSIS.read_text())
+        require_setup_in(OVERLAPPING_STARTUP_REFRESH.read_text().replace(recorded, changed))
     assert not isinstance(raised.value, MistimedStartError)
 
 
 def test_a_late_refresh_after_an_earlier_one_is_not_a_late_start() -> None:
     late_refresh = (
         "2026-12-01 14:04:20,000 [  15090]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - "
-        "Starting SDK refresh for '/inspection-home/project/.venv' triggered by STARTUP_ACTIVITY\n"
+        "Starting SDK refresh for '/inspection-home/project/.venv' triggered by Unknown trigger:\n"
     )
     with pytest.raises(InspectionUnknownError) as raised:
         require_setup_in(after_record(SETUP_FINISHED.read_text(), "STDOUT - Scanning scope", late_refresh))
@@ -2608,7 +2620,7 @@ def launched_projects(calls: Path) -> list[tuple[Path, str]]:
     return [(Path(project), reuse) for project, reuse in (line.rsplit(" ", 1) for line in lines)]
 
 
-@pytest.mark.parametrize("mistimed", [LATE_STARTUP_REFRESH, *PACKAGES_READ_WITHOUT_A_REFRESH])
+@pytest.mark.parametrize("mistimed", [LATE_STARTUP_REFRESH, OVERLAPPING_STARTUP_REFRESH, *PACKAGES_READ_WITHOUT_A_REFRESH])
 def test_a_mistimed_start_relaunches_once_in_a_new_copy_and_answers_from_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mistimed: Path
 ) -> None:
@@ -2729,13 +2741,15 @@ def test_a_relaunch_whose_setup_fails_names_the_run_folder_it_kept(tmp_path: Pat
 
 
 @pytest.mark.parametrize(
-    ("log", "answer"), [(REFRESH_DURING_ANALYSIS, "while the analysis ran"), (PACKAGE_READ_FAILED, "no installed-package list")]
+    ("log", "answer"), [(OVERLAPPING_STARTUP_REFRESH, "while the analysis ran"), (PACKAGE_READ_FAILED, "no installed-package list")]
 )
-def test_an_overlap_or_a_failed_package_read_answers_unknown_without_a_relaunch(
+def test_another_overlap_or_a_failed_package_read_answers_unknown_without_a_relaunch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log: Path, answer: str
 ) -> None:
     calls = install_fake_pycharm(tmp_path, monkeypatch)
-    queue_launch_logs(tmp_path, log, SETUP_FINISHED)
+    without_startup = tmp_path / "without-startup-refresh.log"
+    without_startup.write_text(log.read_text().replace("triggered by STARTUP_ACTIVITY", "triggered by Unknown trigger:"))
+    queue_launch_logs(tmp_path, without_startup, SETUP_FINISHED)
     repository = make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})
 
     with pytest.raises(InspectionUnknownError, match=answer):
