@@ -177,6 +177,13 @@ def say(message: str) -> None:
     sys.stdout.flush()
 
 
+def leave_the_environment_uv_made_for_this_script() -> None:
+    made = os.environ.pop("VIRTUAL_ENV", None)
+    if made:
+        kept = [folder for folder in os.environ["PATH"].split(os.pathsep) if folder != f"{made}/bin"]
+        os.environ["PATH"] = os.pathsep.join(kept)
+
+
 def session_root() -> Path:
     value = os.environ.get(ROOT, "")
     if not value or not Path(value).is_absolute():
@@ -1829,6 +1836,7 @@ def parsed(arguments: list[str]) -> argparse.Namespace:
 
 def main() -> int:
     options = parsed(sys.argv[1:])
+    leave_the_environment_uv_made_for_this_script()
     actions = {"start": start, "status": status, "close": close, "tell": tell, "wait": wait}
     name = getattr(options, "name", None) or ""
     try:
