@@ -31,6 +31,7 @@ printf '%s %s' "${CLAUDE_CONFIG_DIR-unset}" "${CODEX_HOME-unset}" > "$AGENT_SAW.
 printf '%s' "${DISCORD_BLUE_SESSION_KIND-unset}" > "$AGENT_SAW.kind"
 printf '%s\n' "$@" > "$AGENT_SAW.arguments"
 printf '%s %s' "${AGENT_EVIDENCE_ROOT-unset}" "${AGENT_KEEP_ROOT-unset}" > "$AGENT_SAW.evidence"
+printf '%s %s' "${VIRTUAL_ENV-unset}" "$PATH" > "$AGENT_SAW.path"
 cat > "$AGENT_SAW.brief"
 while [ ! -e "$AGENT_MAY_END" ]; do sleep 0.05; done
 echo "Done. Result: RESULT-1234"
@@ -285,6 +286,23 @@ def test_a_launched_agent_sees_no_tmux_variable_pointing_at_any_server(seat: Sea
         time.sleep(0.05)
 
     assert (seat.folder / "agent-saw").read_text() == "unset"
+
+
+@needs_tmux
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_builder_outlives_the_python_of_its_launcher_because_it_gets_nothing_of_the_environment_uv_made_for_it(
+    seat: Seat, harness: str
+) -> None:
+    seat.stand_in(harness, AGENT)
+    made = seat.folder / "uv-cache" / "launch-1234"
+    persons = f"/a/persons/venv/bin:{seat.env()['PATH']}"
+    seat.launch(
+        *("start", "demo", "--brief", "brief.md", "--harness", harness, "--because", "a test"),
+        VIRTUAL_ENV=str(made),
+        PATH=f"{made}/bin:{persons}",
+    )
+
+    assert seat.saw(".path") == f"unset {persons}"
 
 
 @needs_tmux

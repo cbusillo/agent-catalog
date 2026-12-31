@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -71,6 +72,7 @@ from launch import (  # noqa: E402 the launch skill's own script, found through 
     installed_agent,
     instructions_with_the_skill_reminder,
     is_json_object,
+    leave_the_environment_uv_made_for_this_script,
     link_codex_login,
     link_skills,
     login_settings,
@@ -112,6 +114,7 @@ CHANGES_NOTHING: Final = ("--sandbox", "read-only", "--ask-for-approval", "never
 DIRECTIONS_SETTING: Final = "developer_instructions"
 CHECK_SECONDS: Final = 60
 LOOK_SECONDS: Final = 30
+WEBSOCAT_OF_THIS_SCRIPT: Final = shutil.which("websocat") or "websocat"
 WARNING: Final = "AGENT_SEAT_WARNING"
 REPORT_WARNING: Final = 'if test -s "$AGENT_SEAT_WARNING"; then cat "$AGENT_SEAT_WARNING"; fi'
 DIRECTIONS: Final = "AGENT_SEAT_DIRECTIONS"
@@ -450,7 +453,7 @@ def codex_home_settings(login: dict[str, Any], environment: dict[str, str]) -> d
 
 
 def answers_from_codex(codex: str, asked: dict[str, dict[str, Any]], socket: Path | None = None) -> dict[str, Any]:
-    transport = ("websocat", "-E", "-t", "-B", "16777216", "-", f"ws-c:unix:{socket.resolve()}") if socket else None
+    transport = (WEBSOCAT_OF_THIS_SCRIPT, "-E", "-t", "-B", "16777216", "-", f"ws-c:unix:{socket.resolve()}") if socket else None
     with CodexClient(CodexConfig(codex_bin=codex, client_name=PLUGIN, launch_args_override=transport)) as server:
         deadline = threading.Timer(CHECK_SECONDS, server.close)
         deadline.start()
@@ -730,6 +733,7 @@ def parsed_arguments() -> argparse.Namespace:
 def main() -> int:
     options = parsed_arguments()
     harness = HARNESSES[options.command]
+    leave_the_environment_uv_made_for_this_script()
     try:
         if options.account_names:
             say("\n".join(names_of_one_account(accounts_by_name(harness))))

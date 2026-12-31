@@ -76,7 +76,7 @@ A folder that is not in a checkout, or whose repository has no `origin`, is name
 
 - `gh` answers as anyone but the bot, or not at all;
 - either DIRECTION.md cannot be read as the bot. A repository without one is not a failure, and the start says so. The bot's App needs read access to `cbusillo/direction`;
-- a blocker does not run on a harmless command, since a hook that cannot start blocks nothing;
+- a blocker does not run on a harmless command, since a hook uv cannot start refuses every command, and one whose program is missing blocks nothing;
 - the harness would load an MCP server, a skill or an instruction file from outside this catalog and the checkout, a hook of the person's in Codex, or the person's own settings in Claude Code, which is where their hooks and plugins are;
 - the harness did not load one of the catalog's skills, or dropped the blockers. Without a terminal Claude Code ignores a settings value it cannot read and says nothing;
 - the bot environment or either startup hook is missing, the directions are incomplete, or a hook is still not trusted or is turned off in `/hooks`.

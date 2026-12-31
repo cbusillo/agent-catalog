@@ -75,7 +75,7 @@ if "-p" not in words:
     seen = {{
         "words": words, "settings": settings, "gh": shutil.which("gh"), "author": os.environ["GIT_AUTHOR_NAME"],
         "prompt": Path(given["--append-system-prompt-file"]).read_text(), "login": os.environ["CLAUDE_CONFIG_DIR"],
-        "credentials": [name for name in {CREDENTIALS} if name in os.environ],
+        "credentials": [name for name in {CREDENTIALS} if name in os.environ], "environment": dict(os.environ),
     }}
     (state / "session.json").write_text(json.dumps(seen))
     for ended in json.loads(os.environ.get("ENDED_SESSIONS", "[]")):
@@ -120,6 +120,7 @@ if "--listen" in words and words[-1].startswith("unix://"):
     server = socket.socket(socket.AF_UNIX)
     server.bind(address.name)
     (state / "seat").write_text(os.environ["AGENT_SEAT"])
+    (state / "server-environment").write_text(json.dumps(dict(os.environ)))
     time.sleep(60)
     sys.exit()
 bridge = Path(sys.argv[0]).name == "websocat"
@@ -1257,6 +1258,34 @@ def test_an_open_codex_terminal_can_see_that_its_seats_watch_runs(desk: Desk) ->
 
     assert desk.session()["locked"]
     assert not Path(desk.session()["watch"]).exists()
+
+
+def as_uv_runs_the_start(desk: Desk) -> dict[str, str]:
+    made = desk.folder / "uv-cache" / "start-1234"
+    (made / "bin").mkdir(parents=True)
+    (desk.folder / "bin" / "websocat").rename(made / "bin" / "websocat")
+    return {"VIRTUAL_ENV": str(made), "PATH": f"{made / 'bin'}:/a/persons/venv/bin:{desk.environment()['PATH']}"}
+
+
+def test_a_claude_session_outlives_the_python_of_its_start_because_it_gets_nothing_of_the_environment_uv_made_for_it(
+    desk: Desk,
+) -> None:
+    desk.first_start(**as_uv_runs_the_start(desk))
+
+    environment = desk.session()["environment"]
+    assert "VIRTUAL_ENV" not in environment
+    assert environment["PATH"].endswith(f"/bot/bin:/a/persons/venv/bin:{desk.environment()['PATH']}")
+
+
+def test_a_codex_session_and_its_server_outlive_the_python_of_their_start_and_the_start_still_reaches_the_server(
+    desk: Desk,
+) -> None:
+    desk.first_codex_start(**as_uv_runs_the_start(desk))
+
+    server = json.loads((desk.state / "server-environment").read_text())
+    for environment in (desk.session()["environment"], server):
+        assert "VIRTUAL_ENV" not in environment
+        assert environment["PATH"].endswith(f"/bot/bin:/a/persons/venv/bin:{desk.environment()['PATH']}")
 
 
 @pytest.fixture
