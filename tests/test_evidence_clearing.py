@@ -54,6 +54,7 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Machine:
     (made.sessions / "builder.json").write_text("{}")
     monkeypatch.setenv("AGENT_EVIDENCE_ROOT", str(root))
     monkeypatch.setenv("AGENT_SESSION_ROOT", str(made.sessions))
+    monkeypatch.delenv("AGENT_KEEP_ROOT", raising=False)
     real = time.time
     monkeypatch.setattr(time, "time", lambda: real() + made.days_ahead * DAY)
     return made
@@ -195,6 +196,23 @@ def test_the_launchers_live_records_never_move_wherever_their_folder_is(
     assert (sessions / "run-1" / "log.txt").is_file()
 
 
+@pytest.mark.parametrize(
+    "place",
+    ["shop/keep", "shop/keep/deep", "keep", ".", "../old-evidence/2020-01-01/shop/keep", "../old-evidence/deleting/keep"],
+)
+def test_clearing_leaves_the_keep_folder_and_its_files_in_place(
+    machine: Machine, monkeypatch: pytest.MonkeyPatch, place: str
+) -> None:
+    keep = (machine.root / place).resolve()
+    machine.makes(f"{place}/saved")
+    monkeypatch.setenv("AGENT_KEEP_ROOT", str(keep))
+    machine.waits(30)
+
+    clears()
+
+    assert (keep / "saved" / "log.txt").read_text() == "measured\n"
+
+
 def test_nothing_moves_when_nobody_says_where_the_live_records_are(machine: Machine, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_SESSION_ROOT")
     machine.waits(30)
@@ -286,22 +304,28 @@ def test_quiet_folders_and_loose_files_move_after_21_days_and_are_deleted_7_days
     assert (machine.root / "top.txt").is_file()
 
 
-@pytest.mark.parametrize("put_back", ["shop/fix", "shop"])
-def test_one_mv_puts_a_task_or_a_repository_back_and_starts_its_days_again(machine: Machine, put_back: str) -> None:
-    item = machine.makes("shop/fix")
-    looks_years_old(item)
-    machine.waits(30)
-    clears()
-    aside = machine.old(put_back)
-    machine.waits(-30)
-    if put_back == "shop":
-        (machine.root / "shop").rmdir()
+def test_moving_a_task_back_gives_it_21_days_even_when_its_files_are_old(machine: Machine, monkeypatch: pytest.MonkeyPatch) -> None:
+    aside = machine.makes("../old-evidence/2020-01-01/shop/fix").resolve()
+    looks_years_old(aside)
+    item = machine.root / "shop" / "fix"
+    item.parent.mkdir()
+    subprocess.run(["mv", str(aside), str(item)], check=True)  # noqa: S603, S607 mv as a person types it
+    old = time.time() - 30 * DAY
+    real = os.lstat
 
-    subprocess.run(["mv", str(aside), str(machine.root / put_back)], check=True)  # noqa: S603, S607 mv as a person types it
-    machine.waits(20)
+    def old_file(path: str) -> os.stat_result:
+        status = real(path)
+        if Path(path) == item / "log.txt":
+            return os.stat_result(status, {"st_ctime": old})
+        return status
+
+    monkeypatch.setattr(os, "lstat", old_file)
+    machine.waits(20.9)
 
     assert clears().moved == []
     assert (item / "log.txt").is_file()
+    machine.waits(0.2)
+    assert clears().moved == ["shop/fix"]
 
 
 def test_what_time_ran_out_on_is_finished_by_the_next_run_without_waiting_again(

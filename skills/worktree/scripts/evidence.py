@@ -9,6 +9,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Final
 
@@ -89,13 +90,18 @@ def identity(path: Path) -> Identity | None:
     return status.st_dev, status.st_ino
 
 
-def without_live_records(clearing: Clearing, repositories: list[Path], sessions: Path) -> list[Path]:
-    holding_them = {identity(part) for part in (sessions, *sessions.parents)}
-    records = identity(sessions)
-    outside = [
-        folder for folder in repositories if records is None or records not in {identity(part) for part in (folder, *folder.parents)}
-    ]
-    return [entry for entry in entries_but_links(clearing, outside) if identity(entry) not in holding_them]
+def protect(folders: list[Path]) -> Callable[[Path], bool]:
+    roots = {identity(folder) for folder in folders} - {None}
+    holding_them = roots | {identity(parent) for folder in folders for parent in folder.parents}
+
+    @cache
+    def is_outside(folder: Path) -> bool:
+        return all(identity(part) not in roots for part in (folder, *folder.parents))
+
+    def can_clear(item: Path) -> bool:
+        return is_outside(item.parent) and identity(item) not in holding_them
+
+    return can_clear
 
 
 def is_quiet_for(clearing: Clearing, days: int, item: Path) -> bool:
@@ -176,7 +182,8 @@ def so_that_a_large_one_never_blocks_the_same_others(steps: list[Step]) -> list[
     return random.sample(steps, len(steps))
 
 
-def clear(clearing: Clearing, sessions: Path) -> None:
+def clear(clearing: Clearing, protected: list[Path]) -> None:
+    can_clear = protect(protected)
     in_old = folders_in(clearing.old) if clearing.old.is_dir() and not clearing.old.is_symlink() else []
     days = [folder for folder in in_old if is_day_that_waited(clearing, folder)]
     waited = [repository for day in days for repository in folders_in(day)]
@@ -184,28 +191,33 @@ def clear(clearing: Clearing, sessions: Path) -> None:
     steps: list[Step] = [
         *((delete, item) for item in half_deleted),
         *((delete_if_quiet, item) for item in entries_but_links(clearing, waited)),
-        *((move_if_quiet, item) for item in without_live_records(clearing, folders_in(clearing.root), sessions)),
+        *((move_if_quiet, item) for item in entries_but_links(clearing, folders_in(clearing.root))),
     ]
     for step, item in so_that_a_large_one_never_blocks_the_same_others(steps):
+        if not can_clear(item):
+            continue
         try:
             step(clearing, item)
         except FileNotFoundError:
             continue
         except OSError as error:
             clearing.left.append(str(error))
-    remove_empty([*waited, *days])
+    remove_empty(list(filter(can_clear, [*waited, *days])))
 
 
 def clear_old_evidence() -> Clearing | None:
     if not os.environ.get(EVIDENCE):
         return None
     root, sessions = absolute_folder(EVIDENCE), absolute_folder(SESSIONS)
+    protected = [sessions]
+    if os.environ.get(KEEP):
+        protected.append(absolute_folder(KEEP))
     now = time.time()
     clearing = Clearing(
         root, datetime.fromtimestamp(now, UTC).astimezone().date(), now, root.stat().st_dev, time.monotonic() + CLEARING_SECONDS
     )
     try:
-        clear(clearing, sessions)
+        clear(clearing, protected)
     except OutOfTimeError:
         clearing.left.append(f"it stopped after {CLEARING_SECONDS} seconds")
     return clearing
