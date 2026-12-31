@@ -21,6 +21,12 @@ QUESTION: Final[dict[str, Any]] = {
     "senior": "Bookmarks to the old page break.",
     "step": "checkout",
 }
+WHOLE_QUESTION: Final = f"""Q14: {SUBJECT}
+Two pages take orders.
+- Keep: Both stay.
+- Drop (recommended): Only the new page is left. Nobody uses the old one.
+The catch: Bookmarks to the old page break.
+"""
 
 
 @pytest.fixture
@@ -73,7 +79,7 @@ def test_a_filed_question_gives_its_number_first_and_arrives_as_the_seat_wrote_i
     code, said = desk.ask()
 
     assert (code, said.splitlines()[0]) == (questions.DONE, "Q14")
-    assert said.endswith(f"\n{SUBJECT} I recommend “Drop”: Nobody uses the old one. (Q14)\n")
+    assert said.endswith(f"\n{WHOLE_QUESTION}")
     assert launchplane.calls[-1] == ("/json/2/launchplane.question/create", {"vals_list": [QUESTION]})
 
 
@@ -124,24 +130,45 @@ def test_what_chris_answered_another_seat_is_not_taken_for_an_answer_to_this_one
     assert desk.ask()[1].splitlines()[0] == "Q15"
 
 
-def test_a_second_question_waits_its_turn_unless_it_belongs_with_the_first(desk: Desk, launchplane: Launchplane) -> None:
+def test_a_second_question_is_filed_and_the_seat_is_told_to_keep_it_from_chris_for_now(desk: Desk, launchplane: Launchplane) -> None:
     desk.ask()
-    other = desk.file(QUESTION | {"subject": "Which color?"})
 
-    code, said = desk.run("ask", other)
-    assert code == questions.REFUSED
-    assert "Q14 still waits for him" in said
-    assert desk.run("ask", other, "--with", "Q99")[0] == questions.REFUSED
-    assert len(launchplane.rows) == 1
+    code, said = desk.ask(subject="Which color?")
 
-    assert desk.run("ask", other, "--with", "Q14")[1].startswith("Q15\n")
+    assert (code, said.splitlines()[0]) == (questions.DONE, "Q15")
+    assert launchplane.rows[15]["subject"] == "Which color?"
+    assert "waits its turn behind Q14" in said
+    assert SUBJECT not in said
+    assert "color" not in said
 
 
-def test_a_question_chris_wrote_back_on_does_not_hold_up_another(desk: Desk, launchplane: Launchplane) -> None:
+def test_read_gives_the_next_question_to_bring_whole_once_the_one_before_it_is_answered(
+    desk: Desk, launchplane: Launchplane
+) -> None:
+    launchplane.asks("Which color?")
+    desk.ask()
+    next_one = WHOLE_QUESTION.replace("Q14", "Q15")
+    assert next_one not in desk.run("read")[1]
+
+    launchplane.chris_presses(14, "Keep")
+    assert next_one in desk.run("read")[1]
+
+
+def test_what_waits_for_chris_is_listed_oldest_first(desk: Desk, launchplane: Launchplane) -> None:
+    for subject in ("One?", "Two?"):
+        launchplane.asks(subject)
+
+    said = desk.run("read")[1]
+
+    assert said.index("One?") < said.index("Two?")
+    assert desk.glance()["for_chris"] == [14, 15]
+
+
+def test_a_question_chris_wrote_back_on_does_not_make_another_wait_its_turn(desk: Desk, launchplane: Launchplane) -> None:
     desk.ask()
     launchplane.chris_writes(14, "Later")
 
-    assert desk.ask(subject="Which color?")[1].startswith("Q15\n")
+    assert desk.ask(subject="Which color?")[1].endswith(WHOLE_QUESTION.replace(f"Q14: {SUBJECT}", "Q15: Which color?"))
 
 
 def test_a_settled_question_can_be_asked_anew(desk: Desk, launchplane: Launchplane) -> None:
@@ -308,11 +335,13 @@ def test_look_gets_what_waits_for_the_seat_as_lines_and_what_waits_for_chris_as_
 
     assert desk.glance() == {
         "lines": ["Q15 Chris wrote back, which is no answer, Dec 30, 12:05 PM ET: Two? Say more"],
-        "for_chris": 2,
+        "for_chris": [14, 16],
     }
 
 
-def test_what_chris_said_in_the_terminal_is_kept_whole_and_decides_nothing(desk: Desk, launchplane: Launchplane) -> None:
+def test_what_chris_said_in_the_terminal_is_kept_whole_and_not_called_decided_in_launchplane(
+    desk: Desk, launchplane: Launchplane
+) -> None:
     launchplane.asks("Which one?")
 
     code, said = desk.run("reply", "14", desk.file("ya drop it, i gues\n"), "--said")
@@ -321,7 +350,65 @@ def test_what_chris_said_in_the_terminal_is_kept_whole_and_decides_nothing(desk:
     assert launchplane.posts == [(14, "Chris said in the terminal, word for word:\nya drop it, i gues")]
     assert launchplane.rows[14]["waiting_on"] == "you"
     assert not any(path.endswith("decision/create") for path, _ in launchplane.calls)
-    assert "until he presses" in said
+    assert "His words count at once" in said
+    assert "Launchplane shows it open until he presses it there" in said
+
+
+def test_a_question_he_answered_here_gives_the_next_one_its_turn(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which color?")
+    launchplane.asks("Which size?")
+    for text, flags in (("keep it", ["--said"]), ("Kept it.", [])):
+        assert "\nQ15: Which size?\nIt matters.\n" in desk.run("reply", "14", desk.file(text), *flags)[1]
+
+    said = desk.run("read")[1]
+
+    assert "FOR CHRIS, the one to bring him now unless he already has it:\nQ15: Which size?" in said
+    assert "\nQ14 answered in the terminal, still open in Launchplane, " in said
+    assert desk.glance() == {"lines": [], "for_chris": [15]}
+    desk.run("reply", "15", desk.file("the big one"), "--said")
+    assert desk.ask()[1].endswith(WHOLE_QUESTION.replace("Q14", "Q16"))
+
+
+def test_a_question_he_answered_here_and_then_wrote_on_waits_for_the_seat_and_then_for_him_again(
+    desk: Desk, launchplane: Launchplane
+) -> None:
+    launchplane.asks("Which color?")
+    desk.run("reply", "14", desk.file("keep it"), "--said")
+    launchplane.chris_writes(14, "No, which colors are there?")
+
+    assert desk.glance()["for_chris"] == []
+    assert "Chris wrote back, which is no answer" in desk.glance()["lines"][0]
+    desk.run("reply", "14", desk.file("Blue and red."))
+    assert desk.glance() == {"lines": [], "for_chris": [14]}
+
+
+def test_the_seats_report_after_his_words_is_sent_once_and_never_as_his(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which color?")
+    desk.run("reply", "14", desk.file("keep it"), "--said")
+
+    assert "leave out --said" in desk.run("reply", "14", desk.file("I kept it."), "--said")[1]
+    for _ in range(2):
+        desk.run("reply", "14", desk.file("I kept it."))
+
+    assert [body for _, body in launchplane.posts] == ["Chris said in the terminal, word for word:\nkeep it", "I kept it."]
+
+
+def test_an_ordinary_reply_of_the_seat_is_not_taken_for_his_answer(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which color?")
+    launchplane.chris_writes(14, "Which are there?")
+    desk.run("reply", "14", desk.file("Blue and red."))
+
+    assert desk.glance()["for_chris"] == [14]
+
+
+def test_a_question_he_answered_here_is_not_filed_again_while_launchplane_shows_it_open(
+    desk: Desk, launchplane: Launchplane
+) -> None:
+    desk.ask()
+    desk.run("reply", "14", desk.file("drop it"), "--said")
+
+    assert "already asked" in desk.ask()[1]
+    assert len(launchplane.rows) == 1
 
 
 def test_the_same_words_sent_twice_are_on_the_question_once_and_new_ones_go_with_again(desk: Desk, launchplane: Launchplane) -> None:

@@ -415,8 +415,8 @@ def questions_part() -> Part | None:
             return None
         if found.get("unknown"):
             return Part(title, unknown=str(found["unknown"]))
-        waiting = int(found["for_chris"])
-        count = f"{counted(waiting, 'question waits', 'questions wait')} for Chris"
+        waiting = list(map(int, found["for_chris"]))
+        count = f"{counted(len(waiting), 'question waits', 'questions wait')} for Chris{f', Q{waiting[0]} first' if waiting else ''}"
         return Part(title, tuple(map(str, found["lines"])), (count,) if waiting else (), count if waiting else "no question is open")
     except UNREADABLE as error:
         return Part(title, unknown=f"{error.__class__.__name__}: {error}")

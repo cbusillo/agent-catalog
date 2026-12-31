@@ -519,7 +519,7 @@ def test_an_answer_and_what_chris_wrote_come_first_and_what_waits_for_him_is_onl
         "Questions to Chris:",
         "  Q14 ANSWERED, Dec 30, 12:05 PM ET: Which color? Keep Which means: Nothing changes.",
         "  Q15 Chris wrote back, which is no answer, Dec 30, 12:05 PM ET: Which size? What for?",
-        "  (1 question waits for Chris)",
+        "  (1 question waits for Chris, Q16 first)",
     ]
     assert "Which shape?" not in "\n".join(lines)
 
@@ -533,7 +533,7 @@ def test_a_question_that_only_waits_for_chris_leaves_a_quiet_result_on_one_line(
         said = look(seat, checkout, AGENT_SEAT=str(checkout)).stdout
 
     assert said.count("\n") == 1
-    assert "nothing to list: 1 question waits for Chris; " in said
+    assert "nothing to list: 1 question waits for Chris, Q14 first; " in said
 
 
 def test_a_seat_without_a_login_sees_nothing_about_questions(seat: Seat, checkout: Path) -> None:

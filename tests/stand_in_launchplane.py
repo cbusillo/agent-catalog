@@ -31,7 +31,13 @@ FIELDS: Final[dict[str, Any]] = {
     "due": {"type": "date", "string": "By when", "readonly": False, "help": "Only when there is a real date."},
     "checked": {"type": "char", "string": "What I checked", "readonly": False, "help": "One line on what the seat checked."},
     "product_id": {"type": "many2one", "string": "Product", "readonly": False, "help": "A seat can send the product's name."},
-    "step": {"type": "char", "string": "Step", "readonly": False},
+    "step": {
+        "type": "char",
+        "string": "Step",
+        "readonly": False,
+        "help": "Only when no product fits: a short name for the piece of work this belongs to. "
+        "Send a product or a step, never both.",
+    },
     "replaces_id": {"type": "many2one", "string": "Replaces", "readonly": False, "help": "Its id from GET /decisions."},
     "replaces_why": {"type": "text", "string": "What changed", "readonly": False, "help": "With replaces_id: what changed."},
     "message_ids": {"type": "one2many", "string": "Messages", "readonly": False},
@@ -65,6 +71,7 @@ class Launchplane:
     posts: list[tuple[int, str]] = field(default_factory=list[tuple[int, str]])
     calls: list[tuple[str, Any]] = field(default_factory=list[tuple[str, Any]])
     newest_message: int = 100
+    bodies: dict[int, str] = field(default_factory=dict[int, str])
     record: Path | None = None
 
     def next_message(self, number: int) -> int:
@@ -112,6 +119,7 @@ class Launchplane:
 
     def post(self, number: int, body: str) -> int:
         message = self.next_message(number)
+        self.bodies[message] = f"<p>{body.replace('\n', '<br>')}</p>"
         self.posts.append((number, body))
         self.rows[number]["waiting_on"] = "answered" if self.rows[number]["current_id"] else "you"
         return message
@@ -129,14 +137,25 @@ class Launchplane:
             case "message_post":
                 return 200, self.post(body["ids"][0], body["body"])
             case "search_read":
-                rows = [row for row in tables[model] if all(fits(row, *clause) for clause in body["domain"])]
+                rows = [row for row in tables[model] if all(self.fits(row, *clause) for clause in body["domain"])]
+                rows.sort(key=lambda row: int(row["id"]), reverse=body.get("order") != "id")
                 return 200, [{name: row[name] for name in ("id", *body["fields"])} for row in rows]
             case _:
                 return 404, {"error": "Seats cannot do that here."}
 
+    def fits(self, row: dict[str, Any], name: str, sign: str, wanted: list[tuple[str, str, object]]) -> bool:
+        if sign != "any":
+            return holds(row, name, sign, wanted)
+        messages = [{"id": message, "body": self.bodies.get(message, "")} for message in row[name]]
+        return any(all(holds(message, *clause) for clause in wanted) for message in messages)
 
-def fits(row: dict[str, Any], name: str, sign: str, wanted: object) -> bool:
+
+def holds(row: dict[str, Any], name: str, sign: str, wanted: object) -> bool:
     value = row[name][0] if isinstance(row[name], list) else row[name]
+    if sign == "ilike":
+        return isinstance(wanted, str) and wanted.lower() in str(value).lower()
+    if sign == ">":
+        return isinstance(wanted, int) and int(value) > wanted
     # noinspection PyUnnecessaryCast
     return {"=": value == wanted, "!=": value != wanted, "in": isinstance(wanted, list) and value in cast(list[object], wanted)}[
         sign
