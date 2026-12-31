@@ -11,7 +11,7 @@ Both parts are in `~/.config/agent-catalog/launchplane`, beside the seat's [sett
 
 Chris decides which seat gets a login. The person puts the key there and runs `chmod 600` on it. The script refuses a key file that others on the machine may read.
 
-- **Found, not listed.** The key's place follows from the seat, so no setting names it, and a seat never reaches another's by mistake. The seat's `settings.json` stays at its four folders, and a start reads neither part: a seat without a login starts as before, and a new key works in a session that is already open.
+- **Found, not listed.** The key's place follows from the seat, so no setting names it, and a seat never reaches another's by mistake. The seat's `settings.json` stays at its four folders, and a new key works in a session that is already open. A start reads both parts only for [the chat](seat.md#the-chat): a seat without a login starts as before.
 - **A builder uses its seat's key.** The launcher passes `AGENT_SEAT` on, so Launchplane sees the seat that answers for the builder. In three weeks of the old catalog's sessions, builders looked people up themselves, mostly for a GitHub name in the middle of their work, where asking the seat would have ended their turn.
 - **No seat, no login.** A session without `AGENT_SEAT`, such as a plain `claude`, gets no answer. The script does not take the current folder for a seat, because that could be another seat's key.
 

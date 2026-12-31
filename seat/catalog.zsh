@@ -15,7 +15,9 @@ _agent_catalog_accounts() {
 }
 
 _agent_catalog() {
-  _arguments \
+  local -a trial
+  [[ $service = claude-catalog ]] && trial=("--trial[a session an agent starts to try: never counts as Chris's]")
+  _arguments "${trial[@]}" \
     '--account[run on this account instead of the one Use next picks]:account:_agent_catalog_accounts' \
     '--resume[resume a session, by its ID or from the list]::session ID: ' \
     "--app-env[the bot's App settings file, needed only the first time]:file:_files" \

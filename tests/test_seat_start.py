@@ -1,4 +1,5 @@
 import hashlib
+import http.server
 import json
 import os
 import pty
@@ -8,10 +9,11 @@ import select
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -71,11 +73,14 @@ from pathlib import Path
 words, state = sys.argv[1:], Path(os.environ["STATE"])
 given = {{word: words[at + 1] for at, word in enumerate(words[:-1]) if word.startswith("--")}}
 settings = json.loads(Path(given["--settings"]).read_text())
+asked_for = json.loads(Path(given["--mcp-config"]).read_text())["mcpServers"] if "--mcp-config" in given else {{}}
+chat_settings = [Path(server["args"][1]) for server in asked_for.values()]
 if "-p" not in words:
     seen = {{
         "words": words, "settings": settings, "gh": shutil.which("gh"), "author": os.environ["GIT_AUTHOR_NAME"],
         "prompt": Path(given["--append-system-prompt-file"]).read_text(), "login": os.environ["CLAUDE_CONFIG_DIR"],
         "credentials": [name for name in {CREDENTIALS} if name in os.environ], "environment": dict(os.environ),
+        "servers": asked_for, "chat": [file.read_text() for file in chat_settings],
     }}
     (state / "session.json").write_text(json.dumps(seen))
     for ended in json.loads(os.environ.get("ENDED_SESSIONS", "[]")):
@@ -91,7 +96,10 @@ skills = [
 ]
 BUILT_IN = {{"name": "simplify", "source": "built-in"}}
 persons = [] if given.get("--setting-sources") == "project" else [{{"source": "userSettings", "settings": {{}}}}]
-servers = [] if "--strict-mcp-config" in words else [{{"name": "claude.ai GitHub"}}]
+servers = [] if "--strict-mcp-config" in words else [{{"name": "claude.ai GitHub", "config": {{}}}}]
+servers += [{{"name": name, "config": {{key: server[key] for key in ("command", "args")}}}} for name, server in asked_for.items()]
+if any(file.exists() for file in chat_settings):
+    (state / "could-connect-during-the-check").touch()
 answers = {{
     "get_context_usage": {{"memoryFiles": [], "skills": {{"skillFrontmatter": [BUILT_IN, *skills]}}}},
     "mcp_status": {{"mcpServers": servers}},
@@ -233,10 +241,11 @@ command = "old"
 @dataclass(frozen=True)
 class Desk:
     folder: Path
+    place: str = "checkout"
 
     @property
     def checkout(self) -> Path:
-        return self.folder / "checkout"
+        return self.folder / self.place
 
     @property
     def login(self) -> Path:
@@ -1526,3 +1535,216 @@ def test_interrupting_a_wake_then_switching_threads_neither_warns_nor_repeats_it
     assert len(server.sent) == 1
     watcher["say"].assert_not_called()
     assert not watcher["warning"].exists()
+
+
+CHATS_KEY: Final = "a-made-up-key"
+CLIENTS_EVENTS: Final = (
+    *("SessionStart", "SessionEnd", "UserPromptSubmit", "Notification", "Stop", "StopFailure"),
+    *("PreToolUse", "PostToolUse", "PermissionRequest"),
+)
+
+
+def shipped_hooks(kind: str = "mcp_tool") -> str:
+    hook = {"type": kind, "server": "plugin:dui:dui", "tool": "dui_hook_event", "timeout": 86400}
+    return json.dumps({"hooks": {event: [{"hooks": [hook | {"input": {"event": event}}]}] for event in CLIENTS_EVENTS}})
+
+
+@contextmanager
+def launchplanes_chat(status_for_its_key: int = 101) -> Generator[str]:
+    def answer(request: http.server.BaseHTTPRequestHandler) -> None:
+        is_the_key = request.headers["Authorization"] == f"Bearer {CHATS_KEY}"
+        found = request.path == "/agent-session/connect" and request.headers["Upgrade"] == "websocket"
+        request.send_response((status_for_its_key if is_the_key else 401) if found else 404)
+        request.end_headers()
+        request.close_connection = True
+
+    def say_nothing(*_: object) -> None:
+        pass
+
+    handler = type("Handler", (http.server.BaseHTTPRequestHandler,), {"do_GET": answer, "log_message": say_nothing})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture
+def chatty(desk: Desk) -> Desk:
+    desk.checkout.rename(desk.folder / "home/shop")
+    client = desk.folder / "client/venv/bin/discord-blue-claude-channel"
+    hooks = desk.folder / "client/source/claude-plugin/dui/hooks/hooks.json"
+    for file, text in ((client, "#!/bin/sh\necho 1\n"), (hooks, shipped_hooks())):
+        file.parent.mkdir(parents=True)
+        file.write_text(text)
+    client.chmod(0o700)
+    (desk.folder / "bin" / client.name).symlink_to(client)
+    return replace(desk, place="home/shop")
+
+
+def give_a_login(desk: Desk, address: str, key: str = CHATS_KEY) -> Path:
+    logins = desk.folder / "home/.config/agent-catalog/launchplane"
+    logins.mkdir()
+    (logins / "address").write_text(f"{address}\n")
+    file = logins / "shop.key"
+    file.write_text(f"{key}\n")
+    file.chmod(0o600)
+    return file
+
+
+def works_without_the_chat(desk: Desk, done: subprocess.CompletedProcess[str]) -> bool:
+    session = desk.session()
+    asks_for_channels = "--dangerously-load-development-channels" in session["words"]
+    return done.returncode == SESSIONS_OWN_EXIT and not asks_for_channels and not session["servers"] and "dui" not in str(session)
+
+
+def test_a_trial_brings_the_client_with_the_seats_own_address_and_key_file_and_never_says_chris_started_it(chatty: Desk) -> None:
+    with launchplanes_chat() as address:
+        key_file = give_a_login(chatty, address)
+        chatty.first_start("--trial")
+
+    session = chatty.session()
+    [(name, server)] = session["servers"].items()
+    at = session["words"].index("--dangerously-load-development-channels")
+    assert session["words"][at + 1 : at + 3] == ["server:dui", "plugin:dui@inline"]
+    assert (name, Path(server["command"]).name) == ("dui", "discord-blue-claude-channel")
+    assert server["env"] == {"DISCORD_BLUE_SESSION_KIND": "spawned"}
+    assert session["chat"] == [f'server_url = "{address.replace("http", "ws")}/agent-session/connect"\ntoken_file = "{key_file}"\n']
+    assert CHATS_KEY not in json.dumps(session)
+
+
+def test_no_hook_of_the_client_runs_with_a_command_or_a_dialog_and_none_can_hold_a_prompt_for_long(chatty: Desk) -> None:
+    with launchplanes_chat() as address:
+        give_a_login(chatty, address)
+        chatty.first_start("--trial")
+
+    hooks = chatty.session()["settings"]["hooks"]
+    clients = {event: hook for event, groups in hooks.items() for group in groups for hook in group["hooks"] if "server" in hook}
+    assert clients.keys() == {"SessionStart", "SessionEnd", "UserPromptSubmit", "Notification", "Stop", "StopFailure"}
+    assert {(hook["server"], hook["timeout"]) for hook in clients.values()} == {("dui", 3)}
+
+
+def test_the_client_the_check_starts_has_no_settings_so_it_opens_no_conversation(chatty: Desk) -> None:
+    with launchplanes_chat() as address:
+        give_a_login(chatty, address)
+        chatty.first_start("--trial")
+
+    assert chatty.session()["chat"]
+    assert not (chatty.state / "could-connect-during-the-check").exists()
+
+
+def test_a_seat_an_agent_starts_gets_no_client_that_would_pass_its_words_off_as_chriss(chatty: Desk) -> None:
+    with launchplanes_chat() as address:
+        give_a_login(chatty, address)
+        done = chatty.first_start(CLAUDECODE="1")
+
+    assert works_without_the_chat(chatty, done)
+    assert "chat is not connected: only a seat Chris starts in his own terminal window gets it, and CLAUDECODE is set" in done.stdout
+
+
+def test_a_seat_without_a_launchplane_login_starts_as_before_and_hears_nothing_of_a_chat(chatty: Desk) -> None:
+    done = chatty.first_start("--trial")
+
+    assert works_without_the_chat(chatty, done)
+    assert "chat" not in done.stdout
+
+
+@pytest.mark.parametrize(
+    ("status", "why"), [(401, "it does not accept this seat's key. Tell Chris"), (403, "it has no chat for this seat")]
+)
+def test_a_key_launchplane_refuses_starts_the_seat_without_the_client(chatty: Desk, status: int, why: str) -> None:
+    with launchplanes_chat(status) as address:
+        give_a_login(chatty, address)
+        done = chatty.first_start("--trial")
+
+    assert works_without_the_chat(chatty, done)
+    assert f"Launchplane's chat is not connected: {why}" in done.stdout
+
+
+@pytest.mark.parametrize(
+    ("client", "hooks", "why"),
+    [
+        (None, shipped_hooks(), "is not installed"),
+        ("#!/bin/sh\necho no module >&2; exit 1\n", shipped_hooks(), "its client exited 1 (no module)"),
+        ("#!/bin/sh\n", shipped_hooks("command"), "its client's hooks now do more than call"),
+        ("#!/bin/sh\n", '{"hooks": {}}', "its client's hooks could not be read"),
+    ],
+)
+def test_a_client_that_is_missing_broken_or_changed_starts_the_seat_without_it(
+    chatty: Desk, client: str | None, hooks: str, why: str
+) -> None:
+    installed = chatty.folder / "client/venv/bin/discord-blue-claude-channel"
+    installed.write_text(client or "")
+    (chatty.folder / "client/source/claude-plugin/dui/hooks/hooks.json").write_text(hooks)
+    if client is None:
+        (chatty.folder / "bin" / installed.name).unlink()
+    with launchplanes_chat() as address:
+        give_a_login(chatty, address)
+        done = chatty.first_start("--trial")
+
+    assert works_without_the_chat(chatty, done)
+    assert why in done.stdout
+
+
+def test_a_seat_started_while_launchplane_is_down_keeps_the_client_that_connects_once_it_is_back(chatty: Desk) -> None:
+    with launchplanes_chat() as address:
+        give_a_login(chatty, address)
+    done = chatty.first_start("--trial")
+
+    assert list(chatty.session()["servers"]) == ["dui"]
+    assert "chat is not connected yet: it could not be reached" in done.stdout
+
+
+@pytest.mark.parametrize(
+    "server", ['{"name": "other", "config": {"command": "other"}}', '{"name": "dui", "config": {"command": "other", "args": []}}']
+)
+def test_any_other_mcp_server_beside_the_client_stops_the_start_even_under_its_name(chatty: Desk, server: str) -> None:
+    with launchplanes_chat() as address:
+        give_a_login(chatty, address)
+        done = chatty.first_start("--trial", CLAUDE_ALSO=f"servers.append({server})")
+
+    assert chatty.is_refused(done)
+    assert "Claude Code would also load the MCP server" in done.stdout
+
+
+def test_a_claude_code_that_dropped_the_channel_option_starts_the_seat_without_the_chat(chatty: Desk) -> None:
+    dropped = 'if "--dangerously-load-development-channels" in words: sys.exit("error: unknown option")'
+    with launchplanes_chat() as address:
+        give_a_login(chatty, address)
+        done = chatty.first_start("--trial", CLAUDE_ALSO=dropped)
+
+    assert works_without_the_chat(chatty, done)
+    assert "unknown option" in done.stdout
+
+
+@pytest.fixture
+def chat(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    for name in ("CLAUDECODE", "CODEX_THREAD_ID", "AI_AGENT", "AGENT_SEAT", "DISCORD_BLUE_SESSION_KIND"):
+        monkeypatch.delenv(name, raising=False)
+    return runpy.run_path(str(CATALOG / "seat" / "chat.py"))
+
+
+def test_a_seat_typed_in_a_persons_terminal_window_is_chriss(chat: dict[str, Any]) -> None:
+    sign = chat["sign_in"](["uv", "zsh", "login", "iTermServer", "launchd"])
+
+    assert chat["kind_of"](sign, is_trial=False) == "director"
+
+
+@pytest.mark.parametrize(
+    "parents",
+    [
+        ["uv", "zsh", "claude", "zsh", "login", "launchd"],
+        ["uv", "zsh", "an-agent-nobody-knows-yet", "zsh", "login", "launchd"],
+        ["uv", "zsh", "tmux", "launchd"],
+        [],
+    ],
+)
+def test_anything_but_a_shell_between_the_window_and_the_start_is_an_agent_for_all_the_start_knows(
+    chat: dict[str, Any], parents: list[str]
+) -> None:
+    sign = chat["sign_in"](parents)
+
+    with pytest.raises(chat["NoChatError"], match="only a seat Chris starts"):
+        chat["kind_of"](sign, is_trial=False)
