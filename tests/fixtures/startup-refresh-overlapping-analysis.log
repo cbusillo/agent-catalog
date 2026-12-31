@@ -1,0 +1,19 @@
+2026-12-31 22:00:57,712 [     17]   INFO - #c.i.p.i.b.AppStarter - ------------------------------------------------------ IDE STARTED ------------------------------------------------------
+2026-12-31 22:00:57,762 [     67]   INFO - #c.i.p.i.b.AppStarter - args: inspect /inspection-home/project /inspection-home/profile.xml /results -v2 -format json -scope projectPath:backlog.py||projectPath:touched.py||projectPath:inspect-python-planted-mistakes//*
+2026-12-31 22:00:58,613 [    918]   INFO - #c.i.d.l.LogLevelConfigurationManager - Level DEBUG is set for the following category: #com.jetbrains.python.sdk.PythonSdkUpdater$Trigger
+2026-12-31 22:00:58,613 [    918]   INFO - #c.i.d.l.LogLevelConfigurationManager - Level DEBUG is set for the following category: com.jetbrains.python.sdk.PythonSdkUpdater$Trigger
+2026-12-31 22:01:00,068 [   2373]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-31 22:01:00,182 [   2487]   INFO - #c.i.w.i.i.j.s.JpsProjectModelSynchronizer - Attempt 1: Changes were successfully applied
+2026-12-31 22:01:00,336 [   2641]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-31 22:01:01,411 [   3716]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-31 22:01:01,531 [   3836]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-31 22:01:08,695 [  11000]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Starting SDK refresh for '/inspection-home/project/.venv' triggered by STARTUP_ACTIVITY
+2026-12-31 22:01:08,708 [  11013]   INFO - STDOUT - Scanning scope…
+2026-12-31 22:01:08,742 [  11047]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-31 22:01:08,755 [  11060]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-31 22:01:09,338 [  11643]   INFO - #c.i.w.i.i.EntitiesOrphanageImpl - Update orphanage. 0 modules added
+2026-12-31 22:01:12,783 [  15088]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Finishing SDK refresh for '/inspection-home/project/.venv' originally scheduled at 2026-12-31T22:01:08.692006Z by STARTUP_ACTIVITY
+2026-12-31 22:01:12,926 [  15231]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Starting SDK refresh for '/inspection-home/project/.venv' triggered by Unknown trigger:
+2026-12-31 22:01:13,549 [  15854]   FINE - #c.j.p.s.PythonSdkUpdater$Trigger - Finishing SDK refresh for '/inspection-home/project/.venv' originally scheduled at 2026-12-31T22:01:12.758552Z by Unknown trigger:
+2026-12-31 22:01:34,021 [  36326]   INFO - STDOUT - Done.
+2026-12-31 22:01:35,974 [  38279]   INFO - #c.i.p.i.b.AppStarter - ------------------------------------------------------ IDE SHUTDOWN ------------------------------------------------------
