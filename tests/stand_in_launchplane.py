@@ -1,5 +1,7 @@
+import html
 import http.server
 import json
+import re
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -71,11 +73,12 @@ class Launchplane:
     posts: list[tuple[int, str]] = field(default_factory=list[tuple[int, str]])
     calls: list[tuple[str, Any]] = field(default_factory=list[tuple[str, Any]])
     newest_message: int = 100
-    bodies: dict[int, str] = field(default_factory=dict[int, str])
+    shown: dict[int, str] = field(default_factory=dict[int, str])
     record: Path | None = None
 
-    def next_message(self, number: int) -> int:
+    def next_message(self, number: int, shown: str) -> int:
         self.newest_message += 1
+        self.shown[self.newest_message] = shown
         self.rows[number]["message_ids"].insert(0, self.newest_message)
         return self.newest_message
 
@@ -103,23 +106,22 @@ class Launchplane:
         return made
 
     def chris_presses(self, number: int, answer: str, *, through_a_reading: bool = False) -> None:
-        reading = self.next_message(number)
+        reading = self.next_message(number, log_line(f"I took that as: {answer}" if through_a_reading else f"Answered: {answer}"))
         message = reading
         if through_a_reading:
-            self.next_message(number)
+            self.next_message(number, log_line(f"Answered: {answer}"))
         turn: object = [5, "a turn"] if through_a_reading else False
         about = {"question_id": [number, "a question"], "state": "decided", "reading": answer}
         self.decided.append({"id": len(self.decided) + 1, "message_id": [message, False], "turn_id": turn} | about)
         self.rows[number] |= {"waiting_on": "answered", "answer": answer, "current_id": [len(self.decided), answer]}
 
     def chris_writes(self, number: int, text: str) -> None:
-        entry = str(self.next_message(number))
+        entry = str(self.next_message(number, comment(text)))
         self.turns.append({"id": len(self.turns) + 1, "entry": entry, "text": text, "question_id": [number, "a question"]})
         self.rows[number]["waiting_on"] = "seat"
 
     def post(self, number: int, body: str) -> int:
-        message = self.next_message(number)
-        self.bodies[message] = f"<p>{body.replace('\n', '<br>')}</p>"
+        message = self.next_message(number, comment(body))
         self.posts.append((number, body))
         self.rows[number]["waiting_on"] = "answered" if self.rows[number]["current_id"] else "you"
         return message
@@ -137,25 +139,31 @@ class Launchplane:
             case "message_post":
                 return 200, self.post(body["ids"][0], body["body"])
             case "search_read":
-                rows = [row for row in tables[model] if all(self.fits(row, *clause) for clause in body["domain"])]
+                rows = [
+                    self.with_its_conversation(row) for row in tables[model] if all(holds(row, *clause) for clause in body["domain"])
+                ]
                 rows.sort(key=lambda row: int(row["id"]), reverse=body.get("order") != "id")
                 return 200, [{name: row[name] for name in ("id", *body["fields"])} for row in rows]
             case _:
                 return 404, {"error": "Seats cannot do that here."}
 
-    def fits(self, row: dict[str, Any], name: str, sign: str, wanted: list[tuple[str, str, object]]) -> bool:
-        if sign != "any":
-            return holds(row, name, sign, wanted)
-        messages = [{"id": message, "body": self.bodies.get(message, "")} for message in row[name]]
-        return any(all(holds(message, *clause) for clause in wanted) for message in messages)
+    def with_its_conversation(self, row: dict[str, Any]) -> dict[str, Any]:
+        lines = [self.shown[message] for message in sorted(row.get("message_ids", []))]
+        return row | {"conversation": "".join(lines) or False}
+
+
+def log_line(text: str) -> str:
+    return f'<div class="text-center">{html.escape(text)}\nSam, Dec 30</div>'
+
+
+def comment(text: str) -> str:
+    as_odoo_gives_it_back = re.sub(r"[ \t]+", " ", re.sub(r"\n{3,}", "\n\n", text)).strip()
+    said = html.escape(as_odoo_gives_it_back)
+    return f'<div class="d-flex"><div class="rounded">{said}</div><div class="small">Sam, Dec 30</div></div>'
 
 
 def holds(row: dict[str, Any], name: str, sign: str, wanted: object) -> bool:
     value = row[name][0] if isinstance(row[name], list) else row[name]
-    if sign == "ilike":
-        return isinstance(wanted, str) and wanted.lower() in str(value).lower()
-    if sign == ">":
-        return isinstance(wanted, int) and int(value) > wanted
     # noinspection PyUnnecessaryCast
     return {"=": value == wanted, "!=": value != wanted, "in": isinstance(wanted, list) and value in cast(list[object], wanted)}[
         sign

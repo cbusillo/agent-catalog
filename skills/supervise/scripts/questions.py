@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated, Any, Final
+from xml.etree.ElementTree import ParseError, fromstring
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, BeforeValidator, TypeAdapter, ValidationError
@@ -81,15 +82,23 @@ class Question(Brief):
     answer: Annotated[str | None, BeforeValidator(lambda text: text or None)]
     current_id: Link
     message_ids: list[int]
+    conversation: Annotated[str, BeforeValidator(lambda html: html or "")]
     answers: dict[int, str] = {}
     words: dict[int, str] = {}
-    seats_last: int = 0
-    is_answered_in_the_terminal: bool = False
+    said: dict[int, str] = {}
+    reports: dict[int, str] = {}
+
+    @property
+    def last_from_chris(self) -> int:
+        return max(self.answers | self.words | self.said, default=0)
 
     @property
     def waits_for_the_seat(self) -> bool:
-        has_an_answer_without_a_reply = max(self.answers, default=1) > self.seats_last
-        return self.waiting_on == "seat" or (self.waiting_on == "answered" and has_an_answer_without_a_reply)
+        return self.last_from_chris > max(self.reports, default=0)
+
+    @property
+    def is_answered_in_the_terminal(self) -> bool:
+        return self.waiting_on == "you" and max(self.said, default=0) > max(self.words, default=0)
 
     @property
     def waits_for_chris(self) -> bool:
@@ -147,9 +156,14 @@ def line_of(answer: Decision, message_ids: list[int]) -> int:
     return min((later for later in message_ids if later > message), default=message) if is_a_confirmed_reading else message
 
 
-def has_his_terminal_words(question: Question, *, after: int) -> bool:
-    kept = [("body", "ilike", SAID_IN_THE_TERMINAL), ("id", ">", after)]
-    return bool(found(Question, "question", ("id", "=", question.id), ("message_ids", "any", kept)))
+def texts_by_message(question: Question) -> dict[int, str]:
+    try:
+        lines = fromstring(f"<div>{question.conversation}</div>")  # noqa: S314 nothing can be declared inside an element
+        texts = ["".join((line[0] if len(line) else line).itertext()) for line in lines]
+        return dict(zip(sorted(question.message_ids), texts, strict=True))
+    except (ParseError, ValueError) as error:
+        message = f"the conversation on Q{question.id} was not one this script knows"
+        raise NoAnswerError(message) from error
 
 
 def questions() -> list[Question]:
@@ -160,10 +174,11 @@ def questions() -> list[Question]:
     for question in mine:
         question.answers = {line_of(row, question.message_ids): row.reading for row in decided if row.question_id == question.id}
         question.words = {turn.entry: turn.text for turn in turns if turn.question_id == question.id}
-        from_the_seat = set(question.message_ids) - question.answers.keys() - question.words.keys()
-        question.seats_last = max(from_the_seat, default=0)
-        if question.waiting_on == "you" and question.seats_last:
-            question.is_answered_in_the_terminal = has_his_terminal_words(question, after=max(question.words, default=0))
+        for number, text in texts_by_message(question).items():
+            if text.startswith(SAID_IN_THE_TERMINAL):
+                question.said[number] = text.removeprefix(SAID_IN_THE_TERMINAL).strip()
+            elif number not in question.answers and number not in question.words:
+                question.reports[number] = text
     return mine
 
 
@@ -176,10 +191,10 @@ def described(question: Question) -> str:
     when = f"{question.since.replace(tzinfo=UTC).astimezone(CHRIS_READS_TIMES_IN):%b %-d, %-I:%M %p ET}"
     state = {"you": "waits for Chris", "seat": "Chris wrote back, which is no answer"}.get(question.waiting_on, "ANSWERED")
     if question.is_answered_in_the_terminal:
-        state = "answered in the terminal, still open in Launchplane"
+        state = "ANSWERED in the terminal, still open in Launchplane"
     outcome = [f"  Which means: {choice.outcome}" for choice in question.choices if choice.label == question.answer]
     answer = [indented(question.answer), *outcome] if question.answer else []
-    wrote = [indented(text) for text in since(question.seats_last, question.words)]
+    wrote = [indented(text) for text in since(max(question.reports, default=0), question.words | question.said)]
     also = ["  He also wrote:"] if answer and wrote else []
     return "\n".join([f"Q{question.id} {state}, {when}: {question.subject}", *answer, *also, *wrote])
 
@@ -197,7 +212,9 @@ def read() -> int:
     mine = questions()
     for_the_seat = [described(question) for question in mine if question.waits_for_the_seat]
     for_chris = [question for question in mine if question.waits_for_chris]
-    answered_here = [described(question) for question in mine if question.is_answered_in_the_terminal]
+    answered_here = [
+        described(question) for question in mine if question.is_answered_in_the_terminal and not question.waits_for_the_seat
+    ]
     if for_the_seat:
         say("\n".join(["FOR YOU, until you reply on it with what you did or your answer:", *for_the_seat]))
     if for_chris:
@@ -205,7 +222,7 @@ def read() -> int:
         say(f"FOR CHRIS, the one to bring him now unless he already has it:\n{put_to_chris(first.id, first)}")
         say("\n".join(["WAITING THEIR TURN:", *map(described, later)]) if later else "No other question waits for him.")
     if answered_here:
-        say("\n".join(["ANSWERED HERE, nothing to bring him:", *answered_here]))
+        say("\n".join(["DONE, and still open in Launchplane:", *answered_here]))
     if not for_the_seat and not for_chris:
         say("No question of this seat waits for anyone.")
     return DONE
@@ -295,12 +312,13 @@ def ask(file: str | None) -> int:
 
 
 def what_the_reply_may_have_missed(before: Question, now: Question) -> str:
-    answers, words = since(before.seats_last, now.answers), since(before.seats_last, now.words)
+    last_report = max(before.reports, default=0)
+    answers, words = since(last_report, now.answers), since(last_report, now.words)
     stands = ["His answer as it stands:", indented(now.answer)] if now.answer else []
     changed = [
         "He changed it since your last message. Before that it was:",
         *[indented(answer) for answer in answers[-2:-1]],
-        f"If you acted on that one, act on his answer as it stands and reply again: reply Q{now.id} FILE --again",
+        f"If you acted on that one, act on his answer as it stands and reply again: reply Q{now.id} FILE",
     ]
     wrote = ["He also wrote since your last message:", *[indented(text) for text in words]]
     return "\n".join([*stands, *(changed if len(answers) > 1 else []), *(wrote if words else [])])
@@ -321,35 +339,31 @@ def next_to_bring(mine: list[Question], *, after: int) -> str:
     return f"The next question, for your message to Chris now unless he already has it, whole:\n{put_to_chris(first.id, first)}"
 
 
-def reply(number: int, file: str, *, said: bool, again: bool) -> int:
-    words = f"{SAID_IN_THE_TERMINAL}\n{text_in(file)}" if said else text_in(file)
+def reply(number: int, file: str, *, said: bool) -> int:
+    words = text_in(file)
+
+    def stands_on(question: Question, since_message: int) -> bool:
+        texts = since(since_message - 1, question.said if said else question.reports)
+        return any(sent.split() == words.split() for sent in texts)
+
     before = numbered(number, questions())
-    has_the_last_word = bool(before.message_ids) and not before.waits_for_the_seat
-    is_a_report_on_his_words = not said and has_the_last_word and has_his_terminal_words(before, after=before.seats_last - 1)
-    if has_the_last_word and not is_a_report_on_his_words and not again:
-        own = " If this is your own report and not his words, leave out --said." if said else ""
-        say(f"Nothing was sent: Q{number}'s last message is already yours.{own} Only if this is something new, add --again.")
-        return DONE
-
-    def arrived() -> bool:
-        after = numbered(number, questions())
-        return after.waiting_on != "seat" and len(after.message_ids) > len(before.message_ids)
-
-    try:
-        called(object, "question", "message_post", ids=[number], body=words, message_type="comment")
-    except NoAnswerError as lost:
-        looked_for(arrived, lost)
+    next_message = max(before.message_ids, default=0) + 1
+    if not stands_on(before, before.last_from_chris):
+        body = f"{SAID_IN_THE_TERMINAL}\n{words}" if said else words
+        try:
+            called(object, "question", "message_post", ids=[number], body=body, message_type="comment")
+        except NoAnswerError as lost:
+            looked_for(lambda: stands_on(numbered(number, questions()), next_message), lost)
     say(f"It is on Q{number}.")
     if said:
         shows = "the answer he pressed until he changes it" if before.waiting_on == "answered" else "it open until he presses it"
         say(
             f"His words count at once: act on them, then report in your own words with reply Q{number} FILE, without --said. "
-            f"Launchplane shows "
-            f"{shows} there, or until its chat can record what he types."
+            f"Launchplane shows {shows} there, or until its chat can record what he types."
         )
     try:
         mine = questions()
-        told = [what_the_reply_may_have_missed(before, numbered(number, mine)), next_to_bring(mine, after=number)]
+        told = [what_the_reply_may_have_missed(before, numbered(number, mine)), "" if said else next_to_bring(mine, after=number)]
     except NoAnswerError as error:
         told = [f"What waits now could not be read: {error}. Run read before you go on."]
     for text in filter(None, told):
@@ -376,7 +390,6 @@ def arguments_given(arguments: list[str] | None) -> argparse.Namespace:
     replying.add_argument("number", type=question_number, help="the question's number, such as Q14")
     replying.add_argument("file", help="a file with the text, or - for standard input")
     replying.add_argument("--said", action="store_true", help="the text is what Chris said in the terminal, word for word")
-    replying.add_argument("--again", action="store_true", help="send it although the last message is already yours")
     return parser.parse_args(arguments)
 
 
@@ -386,7 +399,7 @@ def main(arguments: list[str] | None = None) -> int:
         if given.call == "ask":
             return ask(given.file)
         if given.call == "reply":
-            return reply(given.number, given.file, said=given.said, again=given.again)
+            return reply(given.number, given.file, said=given.said)
         return read_for_look() if given.for_look else read()
     except RefusedError as error:
         say(f"REFUSED: {error}")

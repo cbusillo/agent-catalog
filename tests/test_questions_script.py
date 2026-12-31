@@ -312,6 +312,7 @@ def test_a_reply_tells_the_seat_that_he_changed_his_answer_while_it_acted(desk: 
 
     assert "His answer as it stands:\n    Keep\n" in said
     assert "Before that it was:\n    Drop\n" in said
+    assert said.count("reply Q14 FILE\n") == 1
     assert "He also wrote since your last message:\n    Wait\n" in said
 
 
@@ -357,13 +358,13 @@ def test_what_chris_said_in_the_terminal_is_kept_whole_and_not_called_decided_in
 def test_a_question_he_answered_here_gives_the_next_one_its_turn(desk: Desk, launchplane: Launchplane) -> None:
     launchplane.asks("Which color?")
     launchplane.asks("Which size?")
-    for text, flags in (("keep it", ["--said"]), ("Kept it.", [])):
-        assert "\nQ15: Which size?\nIt matters.\n" in desk.run("reply", "14", desk.file(text), *flags)[1]
+    assert "Q15" not in desk.run("reply", "14", desk.file("keep it"), "--said")[1]
+    assert "\nQ15: Which size?\nIt matters.\n" in desk.run("reply", "14", desk.file("Kept it."))[1]
 
     said = desk.run("read")[1]
 
     assert "FOR CHRIS, the one to bring him now unless he already has it:\nQ15: Which size?" in said
-    assert "\nQ14 answered in the terminal, still open in Launchplane, " in said
+    assert "\nQ14 ANSWERED in the terminal, still open in Launchplane, " in said
     assert desk.glance() == {"lines": [], "for_chris": [15]}
     desk.run("reply", "15", desk.file("the big one"), "--said")
     assert desk.ask()[1].endswith(WHOLE_QUESTION.replace("Q14", "Q16"))
@@ -382,15 +383,40 @@ def test_a_question_he_answered_here_and_then_wrote_on_waits_for_the_seat_and_th
     assert desk.glance() == {"lines": [], "for_chris": [14]}
 
 
-def test_the_seats_report_after_his_words_is_sent_once_and_never_as_his(desk: Desk, launchplane: Launchplane) -> None:
+def test_an_answer_kept_from_the_terminal_is_not_lost_when_the_session_ends_before_it_acts(
+    desk: Desk, launchplane: Launchplane
+) -> None:
     launchplane.asks("Which color?")
-    desk.run("reply", "14", desk.file("keep it"), "--said")
+    launchplane.asks("Which size?")
+    desk.run("reply", "14", desk.file('keep "it" & <the> rest\n\n\n  50% of it'), "--said")
 
-    assert "leave out --said" in desk.run("reply", "14", desk.file("I kept it."), "--said")[1]
-    for _ in range(2):
-        desk.run("reply", "14", desk.file("I kept it."))
+    assert "FOR YOU" in (said := desk.run("read")[1])
+    assert 'still open in Launchplane, Dec 30, 12:05 PM ET: Which color?\n    keep "it" & <the> rest\n' in said
+    assert desk.glance()["for_chris"] == [15]
+    assert 'keep "it" & <the> rest 50% of it' in desk.glance()["lines"][0]
 
-    assert [body for _, body in launchplane.posts] == ["Chris said in the terminal, word for word:\nkeep it", "I kept it."]
+    desk.run("reply", "14", desk.file("Kept it."))
+    assert desk.glance() == {"lines": [], "for_chris": [15]}
+
+
+def test_a_conversation_that_does_not_fit_its_messages_is_no_answer_instead_of_words_on_the_wrong_message(
+    desk: Desk, launchplane: Launchplane
+) -> None:
+    launchplane.asks("Which color?")
+    desk.run("reply", "14", desk.file("blue"), "--said")
+    launchplane.shown[101] += "<div>one too many</div>"
+
+    assert desk.run("read")[0] == questions.NO_ANSWER
+
+
+def test_an_answer_in_the_terminal_is_not_lost_when_the_seat_spoke_last_in_launchplane(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which color?")
+    launchplane.chris_writes(14, "Which are there?")
+    desk.run("reply", "14", desk.file("Blue and red."))
+    desk.run("reply", "14", desk.file("blue"), "--said")
+
+    assert launchplane.posts[-1] == (14, "Chris said in the terminal, word for word:\nblue")
+    assert desk.glance()["for_chris"] == []
 
 
 def test_an_ordinary_reply_of_the_seat_is_not_taken_for_his_answer(desk: Desk, launchplane: Launchplane) -> None:
@@ -411,14 +437,16 @@ def test_a_question_he_answered_here_is_not_filed_again_while_launchplane_shows_
     assert len(launchplane.rows) == 1
 
 
-def test_the_same_words_sent_twice_are_on_the_question_once_and_new_ones_go_with_again(desk: Desk, launchplane: Launchplane) -> None:
+def test_the_same_message_run_twice_is_on_the_question_once_until_he_says_something_else(
+    desk: Desk, launchplane: Launchplane
+) -> None:
     launchplane.asks("Which one?")
-    desk.run("reply", "14", desk.file("drop it"), "--said")
+    for text, flags in (("drop\n\n\n it & <go>", ["--said"]), ("Done.", []), ("no, keep it", ["--said"]), ("Done.", [])):
+        for _ in range(2):
+            desk.run("reply", "14", desk.file(text), *flags)
 
-    assert "Nothing was sent" in desk.run("reply", "14", desk.file("drop it"), "--said")[1]
-    assert len(launchplane.posts) == 1
-    desk.run("reply", "14", desk.file("no, keep it"), "--said", "--again")
-    assert launchplane.posts[-1][1].endswith("no, keep it")
+    mark = "Chris said in the terminal, word for word:\n"
+    assert [body for _, body in launchplane.posts] == [f"{mark}drop\n\n\n it & <go>", "Done.", f"{mark}no, keep it", "Done."]
 
 
 def test_a_lost_answer_to_a_message_does_not_send_it_twice(desk: Desk, launchplane: Launchplane) -> None:
@@ -437,6 +465,24 @@ def test_words_given_in_place_of_a_file_are_refused_with_the_way_to_send_them(de
     assert code == questions.REFUSED
     assert "Write the text to a file" in said
     assert launchplane.posts == []
+
+
+def test_a_message_that_never_arrived_is_not_taken_for_sent_because_he_pressed_meanwhile(
+    desk: Desk, launchplane: Launchplane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launchplane.asks("Which one?")
+
+    def lose_it_while_he_presses(number: int, _: str) -> int:
+        launchplane.chris_presses(number, "Keep")
+        return 0
+
+    launchplane.loses_answers_to = {"message_post"}
+    monkeypatch.setattr(launchplane, "post", lose_it_while_he_presses)
+
+    code, said = desk.run("reply", "14", desk.file("drop it"), "--said")
+
+    assert code == questions.NO_ANSWER
+    assert "Nothing shows that it arrived" in said
 
 
 def test_a_number_that_is_not_this_seats_question_is_refused_and_gets_no_message(desk: Desk, launchplane: Launchplane) -> None:
