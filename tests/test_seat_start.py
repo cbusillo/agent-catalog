@@ -72,15 +72,19 @@ from pathlib import Path
 
 words, state = sys.argv[1:], Path(os.environ["STATE"])
 given = {{word: words[at + 1] for at, word in enumerate(words[:-1]) if word.startswith("--")}}
+if words[:2] == ["plugin", "list"]:
+    folder = state.parent / "plugin"
+    found = {{"id": "dui@discord-blue", "installPath": "/an/old/copy", "readFromFolder": str(folder)}}
+    print(json.dumps([found] if folder.is_dir() else []))
+    sys.exit()
 settings = json.loads(Path(given["--settings"]).read_text())
-asked_for = json.loads(Path(given["--mcp-config"]).read_text())["mcpServers"] if "--mcp-config" in given else {{}}
-chat_settings = [Path(server["args"][1]) for server in asked_for.values()]
+chat_settings = [Path(file) for file in [settings["env"].get("DISCORD_BLUE_CHANNEL_CONFIG")] if file]
 if "-p" not in words:
     seen = {{
         "words": words, "settings": settings, "gh": shutil.which("gh"), "author": os.environ["GIT_AUTHOR_NAME"],
         "prompt": Path(given["--append-system-prompt-file"]).read_text(), "login": os.environ["CLAUDE_CONFIG_DIR"],
         "credentials": [name for name in {CREDENTIALS} if name in os.environ], "environment": dict(os.environ),
-        "servers": asked_for, "chat": [file.read_text() for file in chat_settings],
+        "chat": [file.read_text() for file in chat_settings],
     }}
     (state / "session.json").write_text(json.dumps(seen))
     for ended in json.loads(os.environ.get("ENDED_SESSIONS", "[]")):
@@ -97,13 +101,19 @@ skills = [
 BUILT_IN = {{"name": "simplify", "source": "built-in"}}
 persons = [] if given.get("--setting-sources") == "project" else [{{"source": "userSettings", "settings": {{}}}}]
 servers = [] if "--strict-mcp-config" in words else [{{"name": "claude.ai GitHub", "config": {{}}}}]
-servers += [{{"name": name, "config": {{key: server[key] for key in ("command", "args")}}}} for name, server in asked_for.items()]
+if settings.get("enabledPlugins") == {{"dui@discord-blue": True}} and "--strict-mcp-config" not in words:
+    config = {{"command": "discord-blue-claude-channel", "args": []}}
+    allowed = settings["allowedMcpServers"] == [{{"serverCommand": [config["command"]]}}]
+    is_alone = allowed and settings["disableClaudeAiConnectors"] and settings["enableAllProjectMcpServers"]
+    servers = [*([] if is_alone else servers), {{"name": "plugin:dui:dui", "source": "plugin", "config": config}}]
+approval = {{"channelsEnabled": True, "allowedChannelPlugins": [{{"plugin": "dui", "marketplace": "discord-blue"}}]}}
+effective = settings | approval
 if any(file.exists() for file in chat_settings):
     (state / "could-connect-during-the-check").touch()
 answers = {{
     "get_context_usage": {{"memoryFiles": [], "skills": {{"skillFrontmatter": [BUILT_IN, *skills]}}}},
     "mcp_status": {{"mcpServers": servers}},
-    "get_settings": {{"sources": [{{"source": "flagSettings", "settings": settings}}, *persons]}},
+    "get_settings": {{"sources": [{{"source": "flagSettings", "settings": settings}}, *persons], "effective": effective}},
 }}
 exec(os.environ.get("CLAUDE_ALSO", ""))
 for line in sys.stdin:
@@ -1544,9 +1554,16 @@ CLIENTS_EVENTS: Final = (
 )
 
 
-def shipped_hooks(kind: str = "mcp_tool") -> str:
-    hook = {"type": kind, "server": "plugin:dui:dui", "tool": "dui_hook_event", "timeout": 86400}
+def shipped_hooks(kind: str = "mcp_tool", server: str = "plugin:dui:dui") -> str:
+    hook = {"type": kind, "server": server, "tool": "dui_hook_event"}
     return json.dumps({"hooks": {event: [{"hooks": [hook | {"input": {"event": event}}]}] for event in CLIENTS_EVENTS}})
+
+
+PLUGIN_AS_SHIPPED: Final = {
+    ".claude-plugin/plugin.json": '{"name": "dui"}',
+    ".mcp.json": '{"mcpServers": {"dui": {"command": "discord-blue-claude-channel"}}}',
+    "hooks/hooks.json": shipped_hooks(),
+}
 
 
 @contextmanager
@@ -1574,13 +1591,12 @@ def launchplanes_chat(status_for_its_key: int = 101) -> Generator[str]:
 @pytest.fixture
 def chatty(desk: Desk) -> Desk:
     desk.checkout.rename(desk.folder / "home/shop")
-    client = desk.folder / "client/venv/bin/discord-blue-claude-channel"
-    hooks = desk.folder / "client/source/claude-plugin/dui/hooks/hooks.json"
-    for file, text in ((client, "#!/bin/sh\necho 1\n"), (hooks, shipped_hooks())):
-        file.parent.mkdir(parents=True)
-        file.write_text(text)
+    client = desk.folder / "bin/discord-blue-claude-channel"
+    client.write_text("#!/bin/sh\necho 1\n")
     client.chmod(0o700)
-    (desk.folder / "bin" / client.name).symlink_to(client)
+    for name, text in PLUGIN_AS_SHIPPED.items():
+        (desk.folder / "plugin" / name).parent.mkdir(parents=True, exist_ok=True)
+        (desk.folder / "plugin" / name).write_text(text)
     return replace(desk, place="home/shop")
 
 
@@ -1596,34 +1612,57 @@ def give_a_login(desk: Desk, address: str, key: str = CHATS_KEY) -> Path:
 
 def works_without_the_chat(desk: Desk, done: subprocess.CompletedProcess[str]) -> bool:
     session = desk.session()
-    asks_for_channels = "--dangerously-load-development-channels" in session["words"]
-    return done.returncode == SESSIONS_OWN_EXIT and not asks_for_channels and not session["servers"] and "dui" not in str(session)
+    is_strict = "--strict-mcp-config" in session["words"] and "--channels" not in session["words"]
+    no_label = "DISCORD_BLUE_SESSION_KIND" not in session["environment"]
+    return done.returncode == SESSIONS_OWN_EXIT and is_strict and no_label and "dui" not in str(session["settings"])
 
 
-def test_a_trial_brings_the_client_with_the_seats_own_address_and_key_file_and_never_says_chris_started_it(chatty: Desk) -> None:
+def test_a_trial_brings_the_approved_plugin_with_the_seats_own_address_and_key_file_and_never_says_chris_started_it(
+    chatty: Desk,
+) -> None:
     with launchplanes_chat() as address:
         key_file = give_a_login(chatty, address)
-        chatty.first_start("--trial")
+        done = chatty.first_start("--trial")
 
     session = chatty.session()
-    [(name, server)] = session["servers"].items()
-    at = session["words"].index("--dangerously-load-development-channels")
-    assert session["words"][at + 1 : at + 3] == ["server:dui", "plugin:dui@inline"]
-    assert (name, Path(server["command"]).name) == ("dui", "discord-blue-claude-channel")
-    assert server["env"] == {"DISCORD_BLUE_SESSION_KIND": "spawned"}
+    words = session["words"]
+    assert words[words.index("--channels") + 1] == "plugin:dui@discord-blue"
+    assert words[words.index("--setting-sources") + 1] == "project"
+    assert not any("development" in word for word in words)
+    assert session["settings"]["enabledPlugins"] == {"dui@discord-blue": True}
+    assert session["environment"]["DISCORD_BLUE_SESSION_KIND"] == "spawned"
     assert session["chat"] == [f'server_url = "{address.replace("http", "ws")}/agent-session/connect"\ntoken_file = "{key_file}"\n']
     assert CHATS_KEY not in json.dumps(session)
+    assert "press Enter" not in done.stdout
 
 
-def test_no_hook_of_the_client_runs_with_a_command_or_a_dialog_and_none_can_hold_a_prompt_for_long(chatty: Desk) -> None:
+def test_the_settings_that_enable_the_client_name_its_file_so_it_never_falls_back_to_the_one_for_discord(chatty: Desk) -> None:
     with launchplanes_chat() as address:
         give_a_login(chatty, address)
-        chatty.first_start("--trial")
+        chatty.first_start("--trial", DISCORD_BLUE_CHANNEL_CONFIG="/the/file/for/discord.toml")
 
-    hooks = chatty.session()["settings"]["hooks"]
-    clients = {event: hook for event, groups in hooks.items() for group in groups for hook in group["hooks"] if "server" in hook}
-    assert clients.keys() == {"SessionStart", "SessionEnd", "UserPromptSubmit", "Notification", "Stop", "StopFailure"}
-    assert {(hook["server"], hook["timeout"]) for hook in clients.values()} == {("dui", 3)}
+    settings = chatty.session()["settings"]
+    file = Path(settings["env"]["DISCORD_BLUE_CHANNEL_CONFIG"])
+    assert settings["enabledPlugins"]
+    assert file.is_relative_to(chatty.folder / "home/.agent-seat")
+    assert not file.exists()
+
+
+@pytest.mark.parametrize(("file", "left"), [("/a/seats/chat.toml", "unset unset"), (None, "spawned unset")])
+def test_no_command_of_a_session_inherits_who_started_it_from_the_chat_and_a_builder_keeps_its_own_label(
+    file: str | None, left: str
+) -> None:
+    environment = {"PATH": os.environ["PATH"], "DISCORD_BLUE_SESSION_KIND": "director" if file else "spawned"}
+    asks = '. "$0"; echo "${DISCORD_BLUE_SESSION_KIND-unset} ${DISCORD_BLUE_CHANNEL_CONFIG-unset}"'
+    done = subprocess.run(  # noqa: S603 this catalog's own file, read by the system's shell
+        ["/bin/sh", "-c", asks, str(CATALOG / "seat/shell/claude-env.sh")],
+        env=environment | ({"DISCORD_BLUE_CHANNEL_CONFIG": file} if file else {}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert done.stdout.strip() == left
 
 
 def test_the_client_the_check_starts_has_no_settings_so_it_opens_no_conversation(chatty: Desk) -> None:
@@ -1664,22 +1703,15 @@ def test_a_key_launchplane_refuses_starts_the_seat_without_the_client(chatty: De
 
 
 @pytest.mark.parametrize(
-    ("client", "hooks", "why"),
-    [
-        (None, shipped_hooks(), "is not installed"),
-        ("#!/bin/sh\necho no module >&2; exit 1\n", shipped_hooks(), "its client exited 1 (no module)"),
-        ("#!/bin/sh\n", shipped_hooks("command"), "its client's hooks now do more than call"),
-        ("#!/bin/sh\n", '{"hooks": {}}', "its client's hooks could not be read"),
-    ],
+    ("client", "why"),
+    [(None, "is not installed"), ("#!/bin/sh\necho no module >&2; exit 1\n", "its client exited 1 (no module)")],
 )
-def test_a_client_that_is_missing_broken_or_changed_starts_the_seat_without_it(
-    chatty: Desk, client: str | None, hooks: str, why: str
-) -> None:
-    installed = chatty.folder / "client/venv/bin/discord-blue-claude-channel"
-    installed.write_text(client or "")
-    (chatty.folder / "client/source/claude-plugin/dui/hooks/hooks.json").write_text(hooks)
+def test_a_client_that_is_missing_or_broken_starts_the_seat_without_it(chatty: Desk, client: str | None, why: str) -> None:
+    installed = chatty.folder / "bin/discord-blue-claude-channel"
     if client is None:
-        (chatty.folder / "bin" / installed.name).unlink()
+        installed.unlink()
+    else:
+        installed.write_text(client)
     with launchplanes_chat() as address:
         give_a_login(chatty, address)
         done = chatty.first_start("--trial")
@@ -1688,17 +1720,73 @@ def test_a_client_that_is_missing_broken_or_changed_starts_the_seat_without_it(
     assert why in done.stdout
 
 
+@pytest.mark.parametrize(
+    ("name", "text", "why"),
+    [
+        ("hooks/hooks.json", shipped_hooks("command"), "now does more than start"),
+        ("hooks/hooks.json", shipped_hooks(server="other"), "now does more than start"),
+        ("hooks/hooks.json", '{"hooks": []}', "its plugin could not be read"),
+        (".mcp.json", '{"mcpServers": {"dui": {"command": "other"}}}', "now does more than start"),
+        (".claude-plugin/plugin.json", '{"name": "dui", "hooks": {}}', "now does more than start"),
+    ],
+)
+def test_a_plugin_that_changed_starts_the_seat_without_it(chatty: Desk, name: str, text: str, why: str) -> None:
+    (chatty.folder / "plugin" / name).write_text(text)
+    with launchplanes_chat() as address:
+        give_a_login(chatty, address)
+        done = chatty.first_start("--trial")
+
+    assert works_without_the_chat(chatty, done)
+    assert why in done.stdout
+
+
+def test_an_account_without_the_plugin_starts_the_seat_without_the_chat(chatty: Desk) -> None:
+    (chatty.folder / "plugin").rename(chatty.folder / "never-installed")
+    with launchplanes_chat() as address:
+        give_a_login(chatty, address)
+        done = chatty.first_start("--trial")
+
+    assert works_without_the_chat(chatty, done)
+    assert "has 0 plugins named dui@discord-blue on this account" in done.stdout
+
+
+@pytest.mark.parametrize("approved", ["{}", '{"channelsEnabled": True, "allowedChannelPlugins": []}'])
+def test_a_mac_that_does_not_approve_the_channel_starts_the_seat_without_the_chat(chatty: Desk, approved: str) -> None:
+    unapproved = f'answers["get_settings"]["effective"] = settings | {approved}'
+    with launchplanes_chat() as address:
+        give_a_login(chatty, address)
+        done = chatty.first_start("--trial", CLAUDE_ALSO=unapproved)
+
+    assert works_without_the_chat(chatty, done)
+    assert "did not load the approval of the chat's channel" in done.stdout
+
+
+def test_another_plugin_of_the_same_marketplace_is_refused_with_the_chat(chatty: Desk) -> None:
+    also = 'effective["enabledPlugins"] = effective.get("enabledPlugins", {}) | {"other@discord-blue": True}'
+    with launchplanes_chat() as address:
+        give_a_login(chatty, address)
+        done = chatty.first_start("--trial", CLAUDE_ALSO=also)
+
+    assert works_without_the_chat(chatty, done)
+    assert "Claude Code would also load the plugin other@discord-blue" in done.stdout
+
+
 def test_a_seat_started_while_launchplane_is_down_keeps_the_client_that_connects_once_it_is_back(chatty: Desk) -> None:
     with launchplanes_chat() as address:
         give_a_login(chatty, address)
     done = chatty.first_start("--trial")
 
-    assert list(chatty.session()["servers"]) == ["dui"]
+    assert "--channels" in chatty.session()["words"]
     assert "chat is not connected yet: it could not be reached" in done.stdout
 
 
 @pytest.mark.parametrize(
-    "server", ['{"name": "other", "config": {"command": "other"}}', '{"name": "dui", "config": {"command": "other", "args": []}}']
+    "server",
+    [
+        '{"name": "other", "config": {"command": "other"}}',
+        '{"name": "plugin:dui:dui", "source": "plugin", "config": {"command": "other", "args": []}}',
+        '{"name": "plugin:dui:dui", "config": {"command": "discord-blue-claude-channel", "args": []}}',
+    ],
 )
 def test_any_other_mcp_server_beside_the_client_stops_the_start_even_under_its_name(chatty: Desk, server: str) -> None:
     with launchplanes_chat() as address:
@@ -1710,7 +1798,7 @@ def test_any_other_mcp_server_beside_the_client_stops_the_start_even_under_its_n
 
 
 def test_a_claude_code_that_dropped_the_channel_option_starts_the_seat_without_the_chat(chatty: Desk) -> None:
-    dropped = 'if "--dangerously-load-development-channels" in words: sys.exit("error: unknown option")'
+    dropped = 'if "--channels" in words: sys.exit("error: unknown option")'
     with launchplanes_chat() as address:
         give_a_login(chatty, address)
         done = chatty.first_start("--trial", CLAUDE_ALSO=dropped)
