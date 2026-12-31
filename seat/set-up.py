@@ -113,11 +113,6 @@ def main() -> int:
         }
     )
     (folder / "claude.json").write_text(json.dumps({"env": environment}, indent=2, ensure_ascii=False) + "\n")
-    (folder / "codex.config.toml").write_text(codex_settings(environment))
-    sys.stdout.write(f"Claude Code: claude --settings {folder / 'claude.json'}\n")
-    sys.stdout.write(
-        f"Codex: put {folder / 'codex.config.toml'} at $CODEX_HOME/agent-bot.config.toml, then codex --profile agent-bot\n"
-    )
     return 0
 
 
