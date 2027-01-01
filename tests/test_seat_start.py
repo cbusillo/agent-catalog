@@ -1184,12 +1184,19 @@ def test_an_option_it_does_not_know_whole_starts_nothing_and_shows_the_ones_it_d
     assert f"unrecognized arguments: {option}" in done.stderr
 
 
+WITH_KEYS_THAT_SIGNAL: Final = (
+    "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execv(sys.argv[1], sys.argv[1:])"
+)
+
+
 @contextmanager
 def terminal(desk: Desk) -> Generator[int]:
     ours, theirs = pty.openpty()
     environment = desk.environment() | {"TERM": "dumb", "PS1": "ready> "}
-    zsh = [shutil.which("zsh") or "zsh", "-f", "-i"]
-    with subprocess.Popen(zsh, cwd=desk.checkout, env=environment, stdin=theirs, stdout=theirs, stderr=theirs) as shell:  # noqa: S603 the person's shell, without their files
+    zsh = [sys.executable, "-c", WITH_KEYS_THAT_SIGNAL, shutil.which("zsh") or "zsh", "-f", "-i"]
+    with subprocess.Popen(  # noqa: S603 the person's shell, without their files
+        zsh, cwd=desk.checkout, env=environment, stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True
+    ) as shell:
         os.close(theirs)
         try:
             yield ours

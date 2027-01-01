@@ -85,11 +85,17 @@ It names the conversation it opens. On January 1, 2027 the seven seats then open
 
 ## A session of his own
 
-`claude` runs what it always did, on the same account. `seat/catalog.zsh` adds one thing: a session typed in a terminal window, with [no sign of an agent](#the-chat), gets the label `director` and the chat file `~/.config/launchplane-next/agent/own-sessions.chat.toml`, when that file is there. Pipes, `-p`, subcommands and agents' shells get nothing. When the check cannot run, `claude` starts without the label and says so. The commands for one account, such as `claude-work`, call the program directly and get no label.
+`claude` runs what it always did. `seat/catalog.zsh` adds two things to a session typed in a terminal window with [no sign of an agent](#the-chat): the account, and the label for Launchplane's chat. Pipes, `-p`, subcommands and agents' shells get neither. When the check cannot run, `claude` starts without them and says so. The commands for one account, such as `claude-work`, call the program directly and get neither.
+
+**The account** is the one Context Panel's Use next picks (Chris, January 1, 2027), from the same [account file](launch.md#the-account) as a seat's, also with `--resume`, which finds the conversation because his accounts share one `projects` folder. One line says which and why. It never asks. Without an answer in 5 seconds, or without a pick, the session starts on the default account, and one line says why. When the terminal already sets `CLAUDE_CONFIG_DIR`, that account stays and nothing is picked. The account holds for that one process, which also gets none of the variables that would replace its login, such as `ANTHROPIC_API_KEY`. Context Panel is told of the start in the background. When that fails nothing says so, and Use next counts the start once it next reads that account.
+
+On January 1, 2027, `claude` took 1.4 seconds to reach the program with the pick, nearly all of it Context Panel's, and 0.1 seconds for a subcommand. Ctrl-C during the pick starts nothing.
+
+**The label** is `director`, with the chat file `~/.config/launchplane-next/agent/own-sessions.chat.toml`, when that file is there.
 
 The label is set for that one process. `CLAUDE_ENV_FILE` takes it out again before each command in the session, as in a seat. Without that, an agent started there by hand would pass as Chris's. In a real session on Claude Code 2.1.358 a command saw the label without that file and not with it. Hooks still see it. When the terminal already sets `CLAUDE_ENV_FILE`, `claude` gets no label.
 
-A new subcommand of Claude Code gets the label until `seat/own.py` knows its name.
+A new subcommand of Claude Code gets the account and the label until `seat/own.py` knows its name.
 
 ## Where its work stands
 
