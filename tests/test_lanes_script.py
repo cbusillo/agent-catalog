@@ -175,6 +175,18 @@ def test_a_lanes_failed_request_is_told_though_it_no_longer_waits_or_runs(desk: 
     assert f"Failed: {FAILED['failed']}" in said
 
 
+def test_a_request_shown_only_on_its_lane_is_not_denied_at_the_end(desk: Desk) -> None:
+    _, said = desk.told(PRODUCT | {"lanes": [TESTING | {"state": "Updating", "request": WORKING}]}, "bikes")
+
+    assert "No other request waits or runs." in said
+
+
+def test_an_update_with_no_known_end_is_not_said_to_have_ended(desk: Desk) -> None:
+    _, said = desk.told(PRODUCT | {"lanes": [TESTING | {"version": VERSION | {"update_ended_at": None}}]}, "bikes")
+
+    assert "ended" not in said
+
+
 def test_a_missing_preview_says_why_who_is_next_and_what_helps_in_launchplanes_words(desk: Desk) -> None:
     code, said = desk.told(NO_PREVIEW, "bikes", "change", "12")
 

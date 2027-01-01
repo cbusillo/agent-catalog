@@ -150,7 +150,8 @@ def facts(**known: str) -> list[str]:
 def described_version(version: Version | str) -> str:
     if isinstance(version, str):
         return version
-    started = f"started by request {version.started_by_request}, which ended {at(version.update_ended_at)}"
+    ended = f", which ended {at(version.update_ended_at)}" if version.update_ended_at else ""
+    started = f"started by request {version.started_by_request}{ended}"
     return f"run {version.run} {version.run_url}".strip() + f", {started}, build {version.build}"
 
 
@@ -224,7 +225,8 @@ def tell_product(name: str) -> None:
         say(f"Hold on {lane}: {hold}")
     for request in answer.requests:
         say("\n".join(described_request(request)))
-    say(f"{'No other' if answer.requests else 'No'} request waits or runs. What this leaves out: {WHAT_IT_LEAVES_OUT}")
+    shown = [*answer.requests, *(lane.request for lane in answer.lanes if lane.request and not lane.request.ended_at)]
+    say(f"{'No other' if shown else 'No'} request waits or runs. What this leaves out: {WHAT_IT_LEAVES_OUT}")
 
 
 def tell_change(name: str, number: int) -> None:
