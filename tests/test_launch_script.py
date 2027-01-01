@@ -309,7 +309,7 @@ def test_a_builder_outlives_the_python_of_its_launcher_because_it_gets_nothing_o
 def test_a_launched_claude_session_adds_no_co_author_trailer_or_pull_request_credit(seat: Seat) -> None:
     seat.launch("start", "demo", "--brief", "brief.md")
 
-    assert claude_worker_settings(seat)["attribution"] == {"commit": "", "pr": ""}
+    assert claude_worker_settings(seat)["attribution"] == {"commit": "", "pr": "", "sessionUrl": False}
 
 
 @needs_tmux
@@ -621,7 +621,7 @@ def test_a_claude_worker_keeps_its_logins_limits_model_and_effort_but_loads_only
 
     settings = claude_worker_settings(seat)
     equipment = {name: settings.pop(name) for name in ("env", "hooks")}
-    assert settings == kept | {"attribution": {"commit": "", "pr": ""}, "autoMemoryEnabled": False}
+    assert settings == kept | {"attribution": {"commit": "", "pr": "", "sessionUrl": False}, "autoMemoryEnabled": False}
     assert equipment["env"] == BOT
     assert seat.saw(".arguments").startswith("-p\n--setting-sources\nproject\n--strict-mcp-config\n--settings\n")
 
@@ -770,7 +770,7 @@ def test_a_start_with_no_account_chosen_gets_none_of_the_equipment_and_no_word_a
 
     words = seat.saw(".arguments").splitlines()
     assert starting.returncode == 0, starting.stdout
-    assert json.loads(words[words.index("--settings") + 1]) == {"attribution": {"commit": "", "pr": ""}}
+    assert json.loads(words[words.index("--settings") + 1]) == {"attribution": {"commit": "", "pr": "", "sessionUrl": False}}
     assert "--plugin-dir" not in words
     assert "Its worker" not in starting.stdout
 
@@ -1061,7 +1061,11 @@ def test_a_seat_with_no_account_file_set_still_launches_on_its_own_environment_r
 
     assert starting.returncode == 0
     assert wait_for_the_agent(seat) == "/own/profile unset"
-    assert seat.saw(".arguments").splitlines() == ["-p", "--settings", '{"attribution": {"commit": "", "pr": ""}}']
+    assert seat.saw(".arguments").splitlines() == [
+        "-p",
+        "--settings",
+        '{"attribution": {"commit": "", "pr": "", "sessionUrl": false}}',
+    ]
     assert seat.receipts() == []
     assert "no account chosen" in seat.runs()[-1]["message"]
 
