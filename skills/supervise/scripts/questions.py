@@ -340,8 +340,7 @@ def next_to_bring(mine: list[Question], *, after: int) -> str:
     return f"The next question, for your message to Chris now unless he already has it, whole:\n{put_to_chris(first.id, first)}"
 
 
-def reply(number: int, file: str, *, said: bool) -> int:
-    words = text_in(file)
+def reply(number: int, words: str, *, said: bool) -> int:
 
     def stands_on(question: Question, since_message: int) -> bool:
         texts = since(since_message - 1, question.said if said else question.reports)
@@ -372,8 +371,7 @@ def reply(number: int, file: str, *, said: bool) -> int:
     return DONE
 
 
-def close_with_his_words(number: int, file: str, sentence: str) -> int:
-    words, reading = text_in(file), on_one_line(sentence)
+def close_with_his_words(number: int, words: str, reading: str) -> int:
 
     def is_closed() -> bool:
         return on_one_line(numbered(number, questions()).answer or "") == reading
@@ -384,7 +382,7 @@ def close_with_his_words(number: int, file: str, sentence: str) -> int:
             called(object, "decision", "create", vals_list=[decided])
         except RefusedError as refusal:
             say(f"REFUSED: {refusal}\nQ{number} is NOT closed in Launchplane. His words are kept on it instead:")
-            return reply(number, file, said=True)
+            return reply(number, words, said=True)
         except NoAnswerError as lost:
             looked_for(is_closed, lost)
     say(
@@ -443,10 +441,10 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         if given.call == "ask":
             return ask(given.file)
-        if given.call == "reply" and given.said and given.answer:
-            return close_with_his_words(given.number, given.file, given.answer)
+        if given.call == "reply" and given.said and (sentence := on_one_line(given.answer or "")):
+            return close_with_his_words(given.number, text_in(given.file), sentence)
         if given.call == "reply":
-            return reply(given.number, given.file, said=given.said)
+            return reply(given.number, text_in(given.file), said=given.said)
         if given.call == "withdraw":
             return withdraw(given.number, given.file)
         return read_for_look() if given.for_look else read()

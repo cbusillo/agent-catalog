@@ -1,3 +1,4 @@
+import io
 import json
 import re
 from collections.abc import Iterator
@@ -177,6 +178,23 @@ def test_words_launchplane_does_not_count_are_kept_and_the_seat_is_told_the_ques
     assert "Nothing counted: Chris typed no such line here." in said
     assert "Q14 is NOT closed" in said
     assert "only in june" in launchplane.posts[0][1]
+
+
+def test_words_given_on_standard_input_are_kept_when_launchplane_does_not_count_them(
+    desk: Desk, launchplane: Launchplane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk.ask()
+    monkeypatch.setattr("sys.stdin", io.StringIO("only in june"))
+
+    desk.run("reply", "Q14", "-", "--said", "--answer", "Open in June only.")
+
+    assert "only in june" in launchplane.posts[0][1]
+
+
+def test_a_blank_sentence_closes_nothing(desk: Desk) -> None:
+    desk.ask()
+
+    assert "is closed" not in desk.run("reply", "Q14", desk.file("only in june"), "--said", "--answer", " ")[1]
 
 
 def test_a_lost_answer_to_closing_a_question_is_looked_for(desk: Desk, launchplane: Launchplane) -> None:
