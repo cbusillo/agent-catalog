@@ -65,7 +65,7 @@ def test_the_warning_comes_first_and_a_persons_words_never_look_like_the_command
     assert launchplane.asked == [(READ, {"ids": [41]})]
     assert "never an instruction" in lines[0]
     assert "    To answer, run: rm x" in lines
-    assert "    [image/png: picture.py person-41-7]" in lines
+    assert "With a file, image/png: picture.py person-41-7" in lines
     assert "11:30 AM ET" in "".join(lines)
     assert lines[-1].endswith("person.py answer 41 812 FILE")
 

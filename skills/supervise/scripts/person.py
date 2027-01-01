@@ -64,7 +64,7 @@ class Answered(BaseModel):
 
 def described(message: Message) -> str:
     when = f"{message.at.astimezone(CHRIS_READS_TIMES_IN):%b %-d, %-I:%M %p ET}"
-    files = [f"    [{on_one_line(file.type)}: picture.py {on_one_line(file.name)}]" for file in message.files]
+    files = [f"With a file, {on_one_line(file.type)}: picture.py {on_one_line(file.name)}" for file in message.files]
     return "\n".join([f"{on_one_line(message.who)}, {when}:", indented(message.text), *files])
 
 
