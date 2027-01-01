@@ -136,13 +136,15 @@ def since(message: int, texts: dict[int, str]) -> list[str]:
     return [text for number, text in sorted(texts.items()) if number > message]
 
 
-def called[T](kind: type[T], model: str, method: str, **arguments: object) -> T:
-    response = response_to("POST", f"/json/2/launchplane.{model}/{method}", arguments)
+def called[T](
+    kind: type[T], model: str, method: str, *, seconds: int | None = None, forbidden: str = NOT_ALLOWED, **arguments: object
+) -> T:
+    response = response_to("POST", f"/json/2/launchplane.{model}/{method}", arguments, seconds=seconds)
     try:
         if response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY:
             raise RefusedError(TypeAdapter(dict[str, str]).validate_json(response.content)["message"])
         if response.status_code != HTTPStatus.OK:
-            reason = (REFUSALS | {HTTPStatus.FORBIDDEN: NOT_ALLOWED}).get(response.status_code, "it could not do that")
+            reason = (REFUSALS | {HTTPStatus.FORBIDDEN: forbidden}).get(response.status_code, "it could not do that")
             message = f"{reason} (HTTP {response.status_code})"
             raise NoAnswerError(message)
         return TypeAdapter(kind).validate_json(response.content)
