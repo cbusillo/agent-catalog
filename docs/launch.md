@@ -58,7 +58,8 @@ At least 30 of 190 builders in two weeks of real seats needed a real correction 
 - **Pull requests.** `failed` when the head's checks failed, `conflict` when GitHub says it cannot merge, `ready` when checks passed and it merges, `draft` for a draft in that state, otherwise `waiting`. `ready` says nothing about review: GitHub does not know of an outside review.
 - **Unanswered.** An open issue or pull request whose last comment or review, or whose description when it has none, is not by the account `gh` answers as, which in a seat is the bot. Longest waiting first.
 - **Questions to Chris.** What [questions.py](questions.md) finds in Launchplane: each answer the seat has not replied to and each message he wrote back come first in `look`, and what waits for him is only a count. A seat without a login sees nothing about it.
-- **Its size.** At most 57 lines of 240 characters: eight lines for each of the five parts, then how many it left out. When there is nothing to list, it is one line.
+- **Why still open.** For a product [the stranger](stranger.md) asks about: how many items of its newest round wait for the seat and since when, in one line, and a round with a problem as `UNKNOWN`.
+- **Its size.** At most 60 lines of 240 characters: eight lines for each of the five other parts, then how many it left out. When there is nothing to list, it is one line.
 
 ## The provider
 
