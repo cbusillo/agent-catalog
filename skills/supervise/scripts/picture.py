@@ -64,7 +64,7 @@ def as_a_jpeg(picture: Path) -> Path:
     try:
         subprocess.run(command, capture_output=True, timeout=CONVERT_SECONDS, check=True)  # noqa: S603 the Mac's own converter
     except (OSError, subprocess.SubprocessError) as error:
-        message = f"the picture is an iPhone's {picture.suffix[1:]} and could not be converted ({type(error).__name__}). It is in {picture}"
+        message = f"{picture} is as an iPhone took it and could not be converted ({type(error).__name__})"
         raise RefusedError(message) from error
     return converted
 
