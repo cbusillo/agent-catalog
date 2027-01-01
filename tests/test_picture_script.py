@@ -1,3 +1,5 @@
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Final
 
@@ -83,3 +85,16 @@ def test_a_picture_from_his_own_session_is_asked_for_with_that_key_and_a_seats_n
     key.write_text("made-up")
     key.chmod(0o600)
     assert picture.main(["chat-114-137"]) == picture.DONE
+
+
+@pytest.mark.parametrize("shell", ["zsh", "bash", "sh"])
+def test_a_session_finds_the_command_by_the_bare_name_a_message_gives_and_hides_no_other_program(shell: str) -> None:
+    if (found := shutil.which(shell)) is None:
+        pytest.skip(f"{shell} is not here")
+    catalog = Path(__file__).resolve().parents[1]
+    environment = {"PATH": "/usr/bin:/bin", "CLAUDE_ENV_FILE": str(catalog / "seat/shell/claude-env.sh")}
+    asks = [found, "-c", '. "$CLAUDE_ENV_FILE"; command -v picture.py; echo "$PATH"']
+    said = subprocess.run(asks, env=environment, capture_output=True, text=True, check=True).stdout.splitlines()  # noqa: S603 a shell of this machine
+
+    assert said[0] == str(catalog / "skills/supervise/scripts/picture.py")
+    assert said[1].startswith("/usr/bin:/bin:")
