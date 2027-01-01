@@ -1245,6 +1245,7 @@ def test_a_snapshot_that_ranks_no_provider_it_can_start_is_refused(seat: Seat) -
     assert nothing_recorded(seat)
 
 
+@needs_tmux
 @pytest.mark.parametrize(
     "arguments",
     [
