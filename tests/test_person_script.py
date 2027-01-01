@@ -8,7 +8,7 @@ import pytest
 import questions
 from launchplane import NoAnswerError
 
-RUN: Final = f"uv run --script --quiet {Path(person.__file__).resolve().parent}"
+RUN: Final = f"uv run --script --quiet {Path(__file__).resolve().parents[1] / 'skills/supervise/scripts'}"
 READ: Final = "/json/2/launchplane.assistant.wait/read_chat"
 ANSWER: Final = "/json/2/launchplane.assistant.wait/answer"
 CHAT: Final = {
