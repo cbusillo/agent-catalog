@@ -25,7 +25,7 @@ UV = f"""#!/bin/sh
 exec '{sys.executable}' "$4" "$5" "$6"
 """
 SEATS_KEY = "made-up-key-of-the-example-seat"
-MOST_LINES = 57
+MOST_LINES = 60
 WIDTH = 240
 LONG_AGO = "2026-01-01T00:00:00Z"
 NEVER_A_PROCESS = "99999999"
@@ -372,7 +372,7 @@ def test_outside_a_checkout_each_part_that_needs_one_is_unknown_and_nothing_fail
 
 
 @needs_tmux
-def test_look_never_prints_more_than_57_lines_of_240_characters_and_says_how_many_it_left_out(seat: Seat, checkout: Path) -> None:
+def test_look_never_prints_more_than_60_lines_of_240_characters_and_says_how_many_it_left_out(seat: Seat, checkout: Path) -> None:
     for number in range(30):
         record_by_hand(seat, f"builder-{number}", seat=seat_of(checkout), issue=f"#{number + 1}")
         git(checkout, "worktree", "add", "-q", "-b", f"work/{number}", str(seat.folder / f"tree-{number}"))
@@ -553,6 +553,35 @@ def test_when_launchplane_is_down_its_part_is_unknown_and_the_rest_is_printed(se
 
     assert "Questions to Chris: UNKNOWN: Launchplane was asked for this seat's questions, but it could not be reached" in said
     assert "#7 Change 7  checks passed, no conflict" in said
+
+
+def saved_round(seat: Seat, checkout: Path, **changed: object) -> dict[str, str]:
+    git(checkout, "remote", "set-url", "origin", "https://github.com/cbusillo/launchplane-next.git")
+    folder = seat.folder / "evidence" / "agent-catalog" / "stranger-rounds" / "launchplane"
+    folder.mkdir(parents=True)
+    asked = [
+        {"number": number, "touched_at": LONG_AGO, "verdict": "false wait", "waiting_since": day}
+        for number, day in ((1, "2026-01-03"), (2, "2026-01-02"))
+    ]
+    found = {"repository": "cbusillo/launchplane-next", "day": "2026-01-03", "items": asked, "problems": []} | changed
+    (folder / "2026-01-03.json").write_text(json.dumps(found))
+    return {"AGENT_EVIDENCE_ROOT": str(seat.folder / "evidence")}
+
+
+def test_what_the_stranger_asked_is_counted_on_one_line_with_the_day_the_first_has_waited_since(seat: Seat, checkout: Path) -> None:
+    github_says(seat, [], [])
+
+    said = look(seat, checkout, **saved_round(seat, checkout)).stdout
+
+    assert "  2 items wait for your answer, the first since 2026-01-02: stranger.py read\n" in said
+
+
+def test_a_strangers_round_that_failed_is_unknown_and_not_a_quiet_result(seat: Seat, checkout: Path) -> None:
+    github_says(seat, [], [])
+
+    said = look(seat, checkout, **saved_round(seat, checkout, items=[], problems=["the reader hit its limit"])).stdout
+
+    assert "UNKNOWN: 1 problem in the round of 2026-01-03: the reader hit its limit" in said
 
 
 def test_a_stalled_launchplane_does_not_hold_up_the_rest(seat: Seat, checkout: Path) -> None:

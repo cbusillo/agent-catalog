@@ -42,6 +42,7 @@ GITHUB_SECONDS: Final = 15
 GIT_SECONDS: Final = 10
 QUESTIONS_SECONDS: Final = 15
 QUESTIONS: Final = SKILLS / "supervise" / "scripts" / "questions.py"
+STRANGER: Final = SKILLS / "supervise" / "scripts" / "stranger.py"
 AT_ONCE: Final = 8
 PULL_REQUESTS_READ: Final = 30
 ISSUES_READ: Final = 50
@@ -427,6 +428,24 @@ def questions_parts() -> list[Part]:
     return [part] if part else []
 
 
+def stranger_parts() -> list[Part]:
+    title = "Why still open, asked by the stranger"
+    try:
+        said = said_by("stranger.py", ["uv", "run", "--script", "--quiet", str(STRANGER), "read", "--for-look"], QUESTIONS_SECONDS)
+        found = json.loads(said)
+        days, problems = list(map(str, found["since"])), list(map(str, found["problems"]))
+        lines: list[str] = []
+        if days:
+            waits = counted(len(days), "item waits", "items wait")
+            lines.append(f"{waits} for your answer, the first since {min(days)}: stranger.py read")
+        if problems:
+            count = counted(len(problems), "problem", "problems")
+            lines.append(f"UNKNOWN: {count} in the round of {found['day']}: {problems[0]}")
+        return [Part(title, tuple(lines))] if lines else []
+    except UNREADABLE as error:
+        return [Part(title, unknown=f"{error.__class__.__name__}: {error}")]
+
+
 def together[T](asked: dict[str, Callable[[], T]], late: Callable[[str], T]) -> dict[str, T]:
     answers: dict[str, T] = {}
 
@@ -481,6 +500,7 @@ def looked(here: Path, now: datetime) -> str:
     late = f"did not answer within {ANSWER_WITHIN_SECONDS} seconds"
     asked: dict[str, Callable[[], tuple[list[Part], str]]] = {
         "Questions to Chris": lambda: (questions_parts(), ""),
+        "Why still open": lambda: (stranger_parts(), ""),
         "Builders": lambda: ([builders_part(found.result()[1], now)], ""),
         "Unsaved work": lambda: ([unsaved_part(here, found.result()[1])], ""),
         "Pull requests and comments": lambda: github_parts(now),

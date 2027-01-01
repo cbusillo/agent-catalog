@@ -14,7 +14,10 @@ def test_the_routine_does_not_grow_unnoticed() -> None:
     assert len(SUPERVISE) <= A_ROUTINE_A_SEAT_CAN_FOLLOW
 
 
-@pytest.mark.parametrize("script", ["launch/scripts/launch.py", "worktree/scripts/worktree.py", "supervise/scripts/questions.py"])
+@pytest.mark.parametrize(
+    "script",
+    ["launch/scripts/launch.py", "worktree/scripts/worktree.py", "supervise/scripts/questions.py", "supervise/scripts/stranger.py"],
+)
 def test_no_step_names_a_command_its_script_does_not_have(script: str) -> None:
     named = set(re.findall(rf"`{Path(script).name} ([a-z]+)", SUPERVISE))
     has = set(re.findall(r'add_parser\("([a-z]+)"', (SKILLS / script).read_text()))
