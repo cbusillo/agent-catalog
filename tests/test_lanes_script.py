@@ -281,7 +281,9 @@ def test_a_warning_launchplane_no_longer_sends_is_named_and_not_taken_for_all_is
 def test_a_release_that_is_offered_names_both_versions_and_never_invites_the_seat_to_release(desk: Desk) -> None:
     _, said = desk.told(RELEASE, "bikes", "release")
 
-    assert "Can it be released now? Yes" in said
+    assert "Can it be released now? Launchplane is ready, and its page offers Release to: Director." in said
+    assert "no reason to release or to ask for it" in said
+    assert "Next:" not in said
     assert "A seat never releases" in said
     assert "Live: commit aaa111, run 7" in said
     assert "Testing: commit bbb222, run 9" in said

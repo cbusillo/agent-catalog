@@ -265,7 +265,8 @@ def described_running(running: Running) -> str:
 def tell_release(name: str) -> None:
     answer = read(Release, name, "release", seconds=SECONDS_TO_ASK_THE_SERVERS)
     offered = {
-        True: "Yes: its page offers Release to the person who may press it. A seat never releases",
+        True: f"Launchplane is ready, and its page offers Release to: {answer.next or UNKNOWN}. "
+        "That alone is no reason to release or to ask for it, and a seat never releases",
         False: "No",
         None: "NOT KNOWN. Launchplane cannot tell, which is neither yes nor no",
     }
@@ -273,7 +274,7 @@ def tell_release(name: str) -> None:
     say(f"{answer.product}, {at(answer.read_at)}\nCan it be released now? {offered[answer.can_release]}.")
     for fact in facts(
         why=answer.why,
-        next=answer.next,
+        next="" if answer.can_release else answer.next,
         request=f"{answer.request}, more with: lanes.py {name} request {answer.request}" if answer.request else "",
         live=described_running(answer.live) if answer.live else "nothing yet",
         testing=described_running(answer.testing),
