@@ -350,10 +350,17 @@ def what_the_reply_may_have_missed(before: Question, now: Question) -> str:
     return "\n".join([*stands, *retracted, *changed, *(wrote if words else [])])
 
 
+def reading_of(decision: int | None) -> str:
+    try:
+        return "\n".join(row.reading for row in found(Decision, "decision", ("id", "=", decision)))
+    except NoAnswerError as error:
+        return f"(not known: {error})"
+
+
 def how_he_changed_it(number: int, answer_before: int | None) -> list[str]:
     return [
         "He changed it since your last message. Before that it was:",
-        *[indented(decision.reading) for decision in found(Decision, "decision", ("id", "=", answer_before))],
+        indented(reading_of(answer_before)),
         f"If you acted on that one, act on his answer as it stands and reply again: reply Q{number} FILE",
     ]
 

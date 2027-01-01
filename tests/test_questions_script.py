@@ -498,6 +498,20 @@ def test_an_answer_he_took_back_is_not_called_the_one_before_it(desk: Desk, laun
     assert "He changed it" not in said
 
 
+def test_a_changed_answer_is_told_even_when_the_one_before_it_cannot_be_read(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which one?")
+    launchplane.chris_presses(14, "Drop")
+    launchplane.chris_presses(14, "Keep")
+    for decision in launchplane.decided:
+        del decision["reading"]
+
+    said = desk.run("reply", "14", desk.file("Dropped it."))[1]
+
+    assert "His answer as it stands:\n    Keep\n" in said
+    assert "He changed it since your last message." in said
+    assert "not known" in said
+
+
 def test_a_reply_to_an_answer_that_did_not_change_says_so_little_that_no_change_is_suspected(
     desk: Desk, launchplane: Launchplane
 ) -> None:
