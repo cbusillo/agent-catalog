@@ -305,7 +305,8 @@ def ask(file: str | None) -> int:
         )
     else:
         say(
-            f"Q{number}\nFiled. If you have another question for him, file it now too. Put this one to Chris in the terminal, whole, as the only question in your answer:"
+            f"Q{number}\nFiled. If you have another question for him, file it now too. Put this one to Chris in the terminal, "
+            "whole, as the only question in your answer:"
         )
         say(put_to_chris(number, Brief.model_validate(question)))
     return DONE

@@ -126,6 +126,13 @@ class Launchplane:
         self.rows[number]["waiting_on"] = "answered" if self.rows[number]["current_id"] else "you"
         return message
 
+    @staticmethod
+    def withdraw(question: dict[str, Any]) -> Answer:
+        if question["current_id"]:
+            return 422, {"message": "This question already has an answer, so it cannot be withdrawn."}
+        question["waiting_on"] = "withdrawn"
+        return 200, True
+
     def answer_to(self, path: str, body: dict[str, Any]) -> Answer:
         tables = {"question": list(self.rows.values()), "decision": self.decided, "turn": self.turns}
         model, _, method = path.removeprefix("/json/2/launchplane.").partition("/")
@@ -139,11 +146,7 @@ class Launchplane:
             case "message_post":
                 return 200, self.post(body["ids"][0], body["body"])
             case "withdraw":
-                question = self.rows[body["ids"][0]]
-                if question["current_id"]:
-                    return 422, {"message": "This question already has an answer, so it cannot be withdrawn."}
-                question["waiting_on"] = "withdrawn"
-                return 200, True
+                return self.withdraw(self.rows[body["ids"][0]])
             case "search_read":
                 rows = [
                     self.with_its_conversation(row) for row in tables[model] if all(holds(row, *clause) for clause in body["domain"])
