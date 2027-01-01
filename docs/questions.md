@@ -7,6 +7,7 @@ The [supervise](../skills/supervise/SKILL.md) skill's `questions.py` files a sea
 | `ask FILE` | Files the one question in `FILE`, a JSON object, and gives its number and the whole question to put to Chris in the terminal: why it matters, each choice with what happens, the recommendation and the catch. Without `FILE`, and with a refusal, it lists each field in Launchplane's own words. |
 | `read` | First the questions that wait for the seat, with Chris's words, then those that wait for him, the oldest first and whole, as the seat puts it to him. |
 | `reply Q14 FILE` | Says on the question what the seat did, or answers what he wrote. With `--said`, the text is what he said in the terminal, kept word for word and marked so. |
+| `withdraw Q14 FILE` | Takes back a question that no longer needs an answer, with the reason in `FILE`. Launchplane takes that only from the seat that asked, and not once the question is answered. To change a question, withdraw it and ask anew. While words of Chris's on it wait for the seat, it is refused: act on them and `reply` first. |
 
 It exits 0 when done, 3 when refused and 6 when Launchplane gave no answer.
 
@@ -25,4 +26,4 @@ It exits 0 when done, 3 when refused and 6 when Launchplane gave no answer.
 - **A few marks change on the way.** Launchplane gives control characters and a typed `&nbsp;` back differently. A message that holds one is not recognized as already sent, so running it again sends it twice. It is never lost.
 - **An answer from a reading.** When Chris confirms a seat's reading of his words, Launchplane adds a line after it. A message the seat sent between the two is taken for its reply to the answer. Nothing in this catalog makes a reading.
 - **A very slow `create`.** If Launchplane finishes one only after the script's last look and the seat has already run `ask` again, there are two questions.
-- **Left out until a seat needs it.** Withdrawing a question, and reading the decisions in force. A question that would overturn one gives `replaces_id` when the seat knows its number, and otherwise names the decision in its text.
+- **Left out until a seat needs it.** Reading the decisions in force. A question that would overturn one gives `replaces_id` when the seat knows its number, and otherwise names the decision in its text.

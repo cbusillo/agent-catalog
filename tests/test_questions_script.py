@@ -130,6 +130,38 @@ def test_what_chris_answered_another_seat_is_not_taken_for_an_answer_to_this_one
     assert desk.ask()[1].splitlines()[0] == "Q15"
 
 
+def test_a_withdrawn_question_lets_the_next_one_reach_chris_and_an_answered_one_stays(desk: Desk, launchplane: Launchplane) -> None:
+    desk.ask()
+    why = desk.file("The shop closed.")
+
+    assert desk.run("withdraw", "Q14", why)[0] == questions.DONE
+    assert desk.run("withdraw", "Q14", why)[0] == questions.DONE
+    assert "Put this one to Chris" in desk.ask(subject="Which color?")[1]
+
+    launchplane.chris_presses(15, "Drop")
+    desk.run("reply", "Q15", desk.file("Dropped."))
+    code, said = desk.run("withdraw", "Q15", why)
+    assert (code, "already has an answer" in said) == (questions.REFUSED, True)
+
+
+def test_a_question_is_not_withdrawn_while_chris_s_words_on_it_wait_for_the_seat(desk: Desk) -> None:
+    desk.ask()
+    desk.run("reply", "Q14", desk.file("only in june"), "--said")
+
+    code, said = desk.run("withdraw", "Q14", desk.file("Answered."))
+
+    assert (code, "still wait for you" in said) == (questions.REFUSED, True)
+    desk.run("reply", "Q14", desk.file("Set for June."))
+    assert desk.run("withdraw", "Q14", desk.file("Answered."))[0] == questions.DONE
+
+
+def test_withdrawing_the_first_question_brings_the_next(desk: Desk) -> None:
+    desk.ask()
+    desk.ask(subject="Which color?")
+
+    assert "Which color?" in desk.run("withdraw", "Q14", desk.file("The shop closed."))[1]
+
+
 def test_a_second_question_is_filed_and_the_seat_is_told_to_keep_it_from_chris_for_now(desk: Desk, launchplane: Launchplane) -> None:
     desk.ask()
 

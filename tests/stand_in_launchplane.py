@@ -138,6 +138,12 @@ class Launchplane:
                 return (422, refusal) if problems else (200, self.create(body["vals_list"]))
             case "message_post":
                 return 200, self.post(body["ids"][0], body["body"])
+            case "withdraw":
+                question = self.rows[body["ids"][0]]
+                if question["current_id"]:
+                    return 422, {"message": "This question already has an answer, so it cannot be withdrawn."}
+                question["waiting_on"] = "withdrawn"
+                return 200, True
             case "search_read":
                 rows = [
                     self.with_its_conversation(row) for row in tables[model] if all(holds(row, *clause) for clause in body["domain"])
