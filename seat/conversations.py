@@ -14,6 +14,7 @@ WRITTEN_IN_A_LINE_WORTH_READING: Final = (b'"timestamp":', b'"permissionMode":',
 TYPED_IN_A_TERMINAL: Final = "cli"
 HIS_WAY_OF_WORKING: Final = "bypassPermissions"
 A_BRIEF_HAS_CHARACTERS: Final = 1000
+TAKES_OVER: Final = "Opened with seat --new to take over from the session before it: the seat "
 A_DAY: Final = timedelta(days=1)
 CODEX_IN_A_TERMINAL: Final = "codex-tui"
 CODEX_SOURCES: Final = ("cli", "vscode")
@@ -29,6 +30,8 @@ class Conversation:
     last_used: datetime
     looks_like_a_helpers: bool
     account: str | None = None
+    takes_over: bool = False
+    file: Path | None = None
 
 
 def lines_at_both_ends(file: Path) -> tuple[list[bytes], list[bytes]]:
@@ -59,9 +62,9 @@ def text_of(prompt: dict[str, Any]) -> str:
     return content if isinstance(content, str) else "".join(part.get("text", "") for part in content)
 
 
-def begins_with_a_brief(records: list[dict[str, Any]]) -> bool:
+def first_prompt_in(records: list[dict[str, Any]]) -> str:
     prompts = (text_of(record) for record in records if record.get("type") == "user" and record.get("promptSource") == "typed")
-    return len(next(prompts, "")) >= A_BRIEF_HAS_CHARACTERS
+    return next(prompts, "")
 
 
 def claude_conversation(file: Path, account: str | None) -> Conversation | None:
@@ -71,14 +74,18 @@ def claude_conversation(file: Path, account: str | None) -> Conversation | None:
     moments = [datetime.fromisoformat(record["timestamp"]) for record in records if record.get("timestamp")]
     if not moments or next((record["entrypoint"] for record in records if "entrypoint" in record), None) != TYPED_IN_A_TERMINAL:
         return None
+    first_prompt = first_prompt_in(start)
+    takes_over = first_prompt.startswith(TAKES_OVER)
     was_his_way = any(record.get("permissionMode") == HIS_WAY_OF_WORKING for record in records)
     return Conversation(
         id=file.stem,
         title=last_of(records, "customTitle") or last_of(records, "aiTitle"),
         began=moments[0],
         last_used=max(moments),
-        looks_like_a_helpers=not was_his_way and begins_with_a_brief(start),
+        looks_like_a_helpers=not (was_his_way or takes_over) and len(first_prompt) >= A_BRIEF_HAS_CHARACTERS,
         account=account,
+        takes_over=takes_over,
+        file=file,
     )
 
 
@@ -138,7 +145,14 @@ def newest_first(conversations: list[Conversation]) -> list[Conversation]:
 
 
 def could_be_the_seats(conversations: list[Conversation]) -> list[Conversation]:
-    return newest_first([conversation for conversation in conversations if not conversation.looks_like_a_helpers])
+    handed_over = max((conversation.began for conversation in conversations if conversation.takes_over), default=None)
+    return newest_first(
+        [
+            conversation
+            for conversation in conversations
+            if not conversation.looks_like_a_helpers and (handed_over is None or conversation.began >= handed_over)
+        ]
+    )
 
 
 def surely_the_last(newest: Conversation, older: list[Conversation]) -> bool:

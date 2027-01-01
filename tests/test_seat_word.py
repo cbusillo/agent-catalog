@@ -233,13 +233,98 @@ def test_a_claude_that_cannot_say_what_is_open_opens_nothing(mac: Desk) -> None:
     assert not (mac.state / "session.json").exists()
 
 
-def test_new_starts_a_fresh_conversation(mac: Desk) -> None:
+def first_message_of(mac: Desk) -> str:
+    *_, first_message = mac.session()["words"]
+    return first_message
+
+
+def test_a_new_seat_is_told_which_seat_it_is_and_where_the_conversation_before_it_is_saved(mac: Desk) -> None:
     transcript(mac, "the-seats", began=90, last_used=1)
 
-    seat(mac, "example", "--new")
+    _, said = seat(mac, "example", "--new", "--account", "spare")
 
-    assert mac.session()["folder"] == str(mac.checkout)
+    [saved] = (mac.folder / "projects").glob("*/the-seats.jsonl")
+    first_message = first_message_of(mac)
+    assert first_message.splitlines()[0].endswith("to take over from the session before it: the seat example.")
+    assert f"{saved} is the saved conversation" in first_message
     assert resumed(mac) is None
+    assert mac.session()["folder"] == str(mac.checkout)
+    assert mac.session()["environment"]["CLAUDE_CONFIG_DIR"].endswith("spare@example.invalid")
+    assert "Taking over from:" in said
+
+
+def test_new_asks_which_conversation_to_take_over_when_more_than_one_could_be_the_last(mac: Desk) -> None:
+    transcript(mac, "another", began=3, last_used=2)
+    transcript(mac, "the-seats", began=90, last_used=5)
+
+    seat(mac, "example", "--new", typed="2\n")
+
+    assert "/the-seats.jsonl is the saved conversation" in first_message_of(mac)
+
+
+def test_new_takes_nothing_over_from_a_seat_that_is_open(mac: Desk) -> None:
+    transcript(mac, "the-seats", began=90, last_used=1)
+    are_open(mac, "the-seats")
+
+    code, said = seat(mac, "example", "--new")
+
+    assert code == 1
+    assert "example is open already" in said
+    assert not (mac.state / "session.json").exists()
+
+
+def test_new_looks_for_the_last_conversation_on_every_account_when_he_names_one_to_run_on(mac: Desk) -> None:
+    transcript(mac, "the-seats", began=90, last_used=1)
+    spare = next(mac.folder / folder for folder in (place for _, place in ACCOUNTS.values()) if "spare@" in folder)
+    (spare / "projects").unlink()
+
+    seat(mac, "example", "--new", "--account", "spare")
+
+    assert "/the-seats.jsonl is the saved conversation" in first_message_of(mac)
+
+
+def test_new_starts_empty_and_says_so_when_there_is_no_conversation_before_it(mac: Desk) -> None:
+    _, said = seat(mac, "example", "--new")
+
+    assert first_message_of(mac) == "1M"
+    assert "starts empty" in said
+
+
+@pytest.mark.parametrize("mode", ["bypassPermissions", "auto"])
+def test_a_seat_that_took_over_opens_without_a_list_though_the_one_before_it_was_used_the_same_day(mac: Desk, mode: str) -> None:
+    transcript(mac, "before", began=90, last_used=3)
+    seat(mac, "example", "--new")
+    told = first_message_of(mac) + " And more." * 100
+    transcript(mac, "after", began=2, last_used=1, prompt=told, mode=mode)
+    transcript(mac, "before", began=90, last_used=0)
+
+    _, said = seat(mac, "example")
+
+    assert resumed(mac) == "after"
+    assert "Which conversation?" not in said
+
+
+def test_he_chooses_when_he_used_the_folder_himself_after_a_seat_took_over(mac: Desk) -> None:
+    transcript(mac, "before", began=90, last_used=6)
+    seat(mac, "example", "--new")
+    transcript(mac, "after", began=5, last_used=2, prompt=first_message_of(mac))
+    transcript(mac, "his-own", began=3, last_used=1)
+
+    _, said = seat(mac, "example", typed="2\n")
+
+    assert resumed(mac) == "after"
+    assert "Which conversation?" in said
+    assert "before" not in said
+
+
+def test_list_still_shows_the_conversation_a_seat_took_over_from(mac: Desk) -> None:
+    transcript(mac, "before", began=90, last_used=6)
+    seat(mac, "example", "--new")
+    transcript(mac, "after", began=5, last_used=2, prompt=first_message_of(mac))
+
+    seat(mac, "example", "--list", typed="2\n")
+
+    assert resumed(mac) == "before"
 
 
 def test_list_shows_a_conversation_the_finder_left_out(mac: Desk) -> None:
@@ -272,6 +357,19 @@ def test_a_seat_on_this_catalog_starts_through_its_own_command(mac: Desk) -> Non
     folder, words = (mac.state / "new").read_text().splitlines()
     assert folder == str(mac.checkout)
     assert words == f"{CATALOG / 'seat/start.py'} claude-catalog --account work --resume the-seats"
+
+
+def test_a_new_seat_on_this_catalog_gets_the_same_first_message(mac: Desk) -> None:
+    transcript(mac, "the-seats", began=90, last_used=1)
+    seat(mac, "example", "--new")
+    on_the_old_catalog = first_message_of(mac)
+    write_seats(mac, one_seat(mac, catalog="new"))
+    (mac.folder / "bin/uv").write_text('#!/bin/sh\nshift 4\nprintf "%s\\0" "$@" > "$STATE/new"\n')
+
+    seat(mac, "example", "--new", "--account", "work")
+
+    words = (mac.state / "new").read_text().split("\0")[:-1]
+    assert words == ["claude-catalog", "--account", "work", "--first-message", on_the_old_catalog]
 
 
 CODEX: Final = f"""\
@@ -316,6 +414,13 @@ def test_a_codex_conversation_resumes_on_the_account_it_began_on(codex_mac: Desk
         "home": str(codex_mac.folder / "codex-logins/spare"),
         "folder": str(codex_mac.checkout),
     }
+
+
+def test_a_new_codex_seat_starts_empty_and_says_it_is_not_told_of_the_one_before(codex_mac: Desk) -> None:
+    _, said = seat(codex_mac, "example", "--new", "--account", "spare")
+
+    assert codex_mac.session()["words"] == []
+    assert "Codex is not told of it" in said
 
 
 def test_a_codex_conversation_another_codex_has_open_is_not_opened_a_second_time(
