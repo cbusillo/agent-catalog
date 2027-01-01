@@ -23,6 +23,7 @@ from launchplane import REFUSALS, NoAnswerError, launchplane_address, response_t
 HEALTHY: Final = "Healthy"
 RUNNING: Final = "Running"
 UNKNOWN: Final = "Unknown"
+SECONDS_TO_ASK_THE_SERVERS: Final = 60
 WHAT_IT_LEAVES_OUT: Final = "https://github.com/cbusillo/launchplane-next#read-the-state-of-a-product"
 
 
@@ -107,6 +108,23 @@ class Change(BaseModel):
     version: Version | Text = ""
 
 
+class Running(BaseModel):
+    run: Text
+    commit: Text
+
+
+class Release(BaseModel):
+    read_at: Text
+    product: Text
+    can_release: bool | None
+    why: Text
+    next: Text
+    request: int | None
+    live: Running | None
+    testing: Running
+    testing_commits_ahead: int | None
+
+
 class OneRequest(Request):
     read_at: Text
     product: Text
@@ -119,8 +137,8 @@ def own_words(content: bytes) -> str:
         return ""
 
 
-def read[T: BaseModel](kind: type[T], *path: str | int) -> T:
-    response = response_to("GET", "/".join(["/lanes", *(quote(str(part), safe="") for part in path)]))
+def read[T: BaseModel](kind: type[T], *path: str | int, seconds: int | None = None) -> T:
+    response = response_to("GET", "/".join(["/lanes", *(quote(str(part), safe="") for part in path)]), seconds=seconds)
     status, words = response.status_code, own_words(response.content)
     if words and status in (HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND):
         message = f"{words} (HTTP {status})"
@@ -240,6 +258,31 @@ def tell_change(name: str, number: int) -> None:
         say("\n".join(["The last request for it:", *described_request(answer.request)]))
 
 
+def described_running(running: Running) -> str:
+    return f"commit {running.commit or UNKNOWN}, run {running.run or UNKNOWN}"
+
+
+def tell_release(name: str) -> None:
+    answer = read(Release, name, "release", seconds=SECONDS_TO_ASK_THE_SERVERS)
+    offered = {
+        True: f"Launchplane is ready, and its page offers Release to: {answer.next or UNKNOWN}. "
+        "That alone is no reason to release or to ask for it, and a seat never releases",
+        False: "No",
+        None: "NOT KNOWN. Launchplane cannot tell, which is neither yes nor no",
+    }
+    ahead = answer.testing_commits_ahead
+    say(f"{answer.product}, {at(answer.read_at)}\nCan it be released now? {offered[answer.can_release]}.")
+    for fact in facts(
+        why=answer.why,
+        next="" if answer.can_release else answer.next,
+        request=f"{answer.request}, more with: lanes.py {name} request {answer.request}" if answer.request else "",
+        live=described_running(answer.live) if answer.live else "nothing yet",
+        testing=described_running(answer.testing),
+        testing_is_ahead_by=f"{UNKNOWN}" if ahead is None else f"{ahead} commits, which is not a number of changes",
+    ):
+        say(fact)
+
+
 def tell_request(name: str, number: int) -> None:
     answer = read(OneRequest, name, "requests", number)
     say("\n".join([f"{answer.product}, {at(answer.read_at)}", *described_request(answer)]))
@@ -258,17 +301,22 @@ def main(arguments: list[str] | None = None) -> int:
     )
     parser.add_argument("product", nargs="?", help="what runs where and what waits; without it, the products this seat holds")
     parser.add_argument(
-        "about", nargs="?", choices=["change", "request"], help="a pull request's preview, or where a request stands"
+        "about",
+        nargs="?",
+        choices=["change", "request", "release"],
+        help="a pull request's preview, where a request stands, or whether it can be released now",
     )
     parser.add_argument("number", nargs="?", type=positive, help="the pull request's or the request's number")
     given = parser.parse_args(arguments)
-    if given.product == "" or (given.about and not given.number):
-        parser.error("name a product, and after change or request a number, such as: example-shop change 12")
+    if given.product == "" or (given.about is not None and (given.about == "release") == bool(given.number)):
+        parser.error("name a product, and a number after change or request only, such as: example-shop change 12")
     try:
         if given.about == "change":
             tell_change(given.product, given.number)
         elif given.about == "request":
             tell_request(given.product, given.number)
+        elif given.about == "release":
+            tell_release(given.product)
         elif given.product:
             tell_product(given.product)
         else:
