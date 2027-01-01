@@ -96,5 +96,6 @@ def test_a_session_finds_the_command_by_the_bare_name_a_message_gives_and_hides_
     asks = [found, "-c", '. "$CLAUDE_ENV_FILE"; command -v picture.py; echo "$PATH"']
     said = subprocess.run(asks, env=environment, capture_output=True, text=True, check=True).stdout.splitlines()  # noqa: S603 a shell of this machine
 
-    assert said[0] == str(catalog / "skills/supervise/scripts/picture.py")
-    assert said[1].startswith("/usr/bin:/bin:")
+    commands = catalog / "skills/supervise/scripts"
+    assert said[0] == str(commands / "picture.py")
+    assert said[1].endswith(f"/usr/bin:/bin:{commands}")
