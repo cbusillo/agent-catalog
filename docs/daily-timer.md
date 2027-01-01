@@ -1,10 +1,10 @@
 # The daily timer
 
-`seat/timer.py` puts one launchd agent of the user on the Mac. Every morning at 6:00 on the Mac's own clock it runs what this catalog lists for the day. No session has to be open. Chris decided on it on December 31, 2026 (Q1830, cbusillo/agent-catalog#258), because a restart lost the rounds that a seat's session started.
+`seat/timer.py` puts one launchd agent of the user on the Mac. Every morning at 9:00 on the Mac's own clock it runs what this catalog lists for the day. No session has to be open. Chris decided on it on December 31, 2026 (Q1830, cbusillo/agent-catalog#258), because a restart lost the rounds that a seat's session started.
 
 | Call | What it does |
 | --- | --- |
-| `seat/timer.py install` | Installs it, or replaces one with other settings. When nothing differs, it changes nothing. It starts a run at once, which does nothing before 6:00 or when the day's work is done. |
+| `seat/timer.py install` | Installs it, or replaces one with other settings. When nothing differs, it changes nothing. It starts a run at once, which does nothing before 9:00 or when the day's work is done. |
 | `seat/timer.py show` | Whether it is installed, when it starts, how the last run ended and the end of its log. |
 | `seat/timer.py remove` | Stops and removes it, with a run that is going on. The log stays. |
 
@@ -12,8 +12,9 @@ Install it from the checkout on main in the home folder. `--label NAME --at HH:M
 
 ## When it starts
 
-- **Asleep at 6:00:** launchd starts it when the Mac wakes.
-- **Off at 6:00:** it starts at the next login. launchd does not catch up by itself after a start, so the agent also runs whenever it is loaded. Before 6:00 such a run does nothing.
+- **Why 9:00:** the run may file a question to Chris, and a filed question rings on his devices.
+- **Asleep at 9:00:** launchd starts it when the Mac wakes.
+- **Off at 9:00:** it starts at the next login. launchd does not catch up by itself after a start, so the agent also runs whenever it is loaded. Before 9:00 such a run does nothing.
 - **Twice on one day:** each job looks for itself whether its work is done. The stranger's round asks nobody twice.
 
 ## What it runs

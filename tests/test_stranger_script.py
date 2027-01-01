@@ -482,6 +482,17 @@ def test_an_item_an_open_question_of_any_seat_belongs_to_is_not_listed(
     assert for_look(desk)["nobody_asked"] == 1
 
 
+def test_the_rounds_own_question_about_a_silent_seat_does_not_count_as_asking_chris_what_an_item_waits_for(
+    desk: Desk, launchplane: Launchplane
+) -> None:
+    link = f"https://github.com/{REPOSITORY}/issues/1"
+    launchplane.asks("Should the Launchplane seat be told to answer?", checked=link, step="The stranger's daily round")
+    desk.has(item(1, body=ASKS_CHRIS), n1=answer("keep"))
+    desk.round()
+
+    assert for_look(desk)["nobody_asked"] == 1
+
+
 def test_when_launchplane_does_not_answer_nobody_is_said_to_have_forgotten_to_ask(desk: Desk, launchplane: Launchplane) -> None:
     desk.has(item(1, body=ASKS_CHRIS), n1=answer("keep"))
     desk.round()

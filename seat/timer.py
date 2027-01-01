@@ -17,7 +17,7 @@ from typing import Any, Final
 CHECKOUT: Final = Path(__file__).resolve().parents[1]
 OTHER_DISKS: Final = Path("/Volumes")
 LABEL: Final = "agent-catalog.daily"
-MORNING: Final = "06:00"
+MORNING: Final = "09:00"
 SEAT_ROOT: Final = "AGENT_SEAT_ROOT"
 LAUNCHCTL_SECONDS: Final = 30
 SECONDS_TO_STOP: Final = 20

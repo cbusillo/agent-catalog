@@ -123,7 +123,7 @@ def test_the_timer_names_no_python_and_no_versioned_path_an_update_could_remove(
 
     written = plistlib.loads(mac.timer_file.read_bytes())
     seat = mac.checkout / "seat"
-    assert written["ProgramArguments"] == [str(seat / "as-bot"), str(seat / "daily.py"), "--from", "06:00"]
+    assert written["ProgramArguments"] == [str(seat / "as-bot"), str(seat / "daily.py"), "--from", "09:00"]
     assert written["RunAtLoad"] is True
 
 

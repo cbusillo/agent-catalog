@@ -37,6 +37,7 @@ class OpenQuestion(BaseModel):
     senior: Text
     you_do: Text
     checked: Text
+    step: Text
     conversation: Text
 
 
@@ -68,7 +69,11 @@ def where_it_says_it_waits_for_chris(text: str) -> str | None:
 
 def open_questions() -> dict[int, str]:
     asked = found(OpenQuestion, "question", ("waiting_on", "in", list(OPEN)))
-    return {question.id: " ".join(str(value) for value in question.model_dump().values()) for question in asked}
+    return {
+        question.id: " ".join(str(value) for value in question.model_dump().values())
+        for question in asked
+        if question.step != THE_ROUND
+    }
 
 
 def question_about(silence: Silence, overdue: list[tuple[date, str]]) -> dict[str, object]:
