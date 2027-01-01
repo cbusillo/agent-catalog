@@ -476,6 +476,12 @@ def withdraw(number: int, file: str) -> int:
             f"Chris's words on Q{number} still wait for you. Act on them and say so with reply Q{number} FILE, then withdraw it."
         )
         raise RefusedError(message)
+    if any(question.id == number and question.is_answered_in_the_terminal for question in mine):
+        message = (
+            f"Chris answered Q{number} in the terminal, and withdrawn it would look as if he never had. Close it with his words: "
+            f'reply Q{number} FILE --said --answer "what he decided, in one sentence".'
+        )
+        raise RefusedError(message)
     called(bool, "question", "withdraw", ids=[number], reason=why)
     say(f"Q{number} is withdrawn, with your reason on it. Chris is no longer asked.")
     if following := next_to_bring([question for question in mine if question.id != number], after=number):

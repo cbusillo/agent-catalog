@@ -172,7 +172,7 @@ def test_a_withdrawn_question_lets_the_next_one_reach_chris_and_an_answered_one_
     assert (code, "already has an answer" in said) == (questions.REFUSED, True)
 
 
-def test_a_question_is_not_withdrawn_while_chris_s_words_on_it_wait_for_the_seat(desk: Desk) -> None:
+def test_a_question_chris_answered_in_the_terminal_is_never_withdrawn_but_closed_with_his_words(desk: Desk) -> None:
     desk.ask()
     desk.run("reply", "Q14", desk.file("only in june"), "--said")
 
@@ -180,7 +180,8 @@ def test_a_question_is_not_withdrawn_while_chris_s_words_on_it_wait_for_the_seat
 
     assert (code, "still wait for you" in said) == (questions.REFUSED, True)
     desk.run("reply", "Q14", desk.file("Set for June."))
-    assert desk.run("withdraw", "Q14", desk.file("Answered."))[0] == questions.DONE
+    code, said = desk.run("withdraw", "Q14", desk.file("Answered."))
+    assert (code, "--answer" in said) == (questions.REFUSED, True)
 
 
 def test_his_own_words_close_the_question_and_it_waits_for_the_seats_report(desk: Desk, launchplane: Launchplane) -> None:
