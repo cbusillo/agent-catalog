@@ -284,7 +284,7 @@ def test_a_release_that_is_offered_names_both_versions_and_never_invites_the_sea
     assert "Can it be released now? Launchplane is ready, and its page offers Release to: Director." in said
     assert "no reason to release or to ask for it" in said
     assert "Next:" not in said
-    assert "A seat never releases" in said
+    assert "a seat never releases" in said
     assert "Live: commit aaa111, run 7" in said
     assert "Testing: commit bbb222, run 9" in said
     assert "4 commits, which is not a number of changes" in said
