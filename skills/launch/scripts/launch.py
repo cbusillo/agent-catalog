@@ -34,7 +34,7 @@ NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 ISSUE: Final = re.compile(r"(?P<repository>[\w.-]+/[\w.-]+)?#?(?P<number>[1-9]\d*)")
 STARTED_BY: Final = "AGENT_SEAT"
 WATCH: Final = "AGENT_SEAT_WATCH"
-CLAUDE_SETTINGS: Final = {"attribution": {"commit": "", "pr": ""}}
+CLAUDE_SETTINGS: Final = {"attribution": {"commit": "", "pr": "", "sessionUrl": False}}
 CLAUDE_REPOSITORY_FILES_ONLY: Final = ("--setting-sources", "project", "--strict-mcp-config")
 CLAUDE_WORK_SETTINGS: Final = (
     "permissions",
