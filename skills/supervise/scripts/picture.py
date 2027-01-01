@@ -15,12 +15,14 @@ from pathlib import Path
 from typing import Final
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "people" / "scripts"))
-from launchplane import REFUSALS, NoAnswerError, response_to
+from launchplane import REFUSALS, NoAnswerError, NoLoginError, key_in, response_to, signed_with
 
 DONE: Final = 0
 REFUSED: Final = 3
 NO_ANSWER: Final = 6
 SECONDS_FOR_A_PICTURE: Final = 60
+IN_A_SESSION_OF_HIS_OWN: Final = re.compile(r"chat-[0-9]+-[0-9]+")
+KEY_OF_HIS_OWN_SESSIONS: Final = ".config/launchplane-next/agent/own-sessions.key"
 ENDINGS: Final = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
 
 
@@ -39,13 +41,20 @@ def picture_name(given: str) -> str:
     return given
 
 
+def signature_for(name: str) -> dict[str, str] | None:
+    if not IN_A_SESSION_OF_HIS_OWN.fullmatch(name):
+        return None
+    missing = f"{name} is from a session of Chris's own, and their key, ~/{KEY_OF_HIS_OWN_SESSIONS}, is not there"
+    return signed_with(key_in(Path.home() / KEY_OF_HIS_OWN_SESSIONS, NoLoginError(missing)))
+
+
 def fetched(name: str) -> tuple[bytes, str]:
-    response = response_to("GET", f"/seat-files/{name}", seconds=SECONDS_FOR_A_PICTURE)
+    response = response_to("GET", f"/seat-files/{name}", seconds=SECONDS_FOR_A_PICTURE, headers=signature_for(name))
     match response.status_code:
         case HTTPStatus.OK:
             return response.content, response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
         case HTTPStatus.NOT_FOUND:
-            message = f"Launchplane has no picture {name} for this seat"
+            message = f"Launchplane has no picture {name} for this session"
             raise RefusedError(message)
         case HTTPStatus.UNSUPPORTED_MEDIA_TYPE:
             message = f"Launchplane does not give {name} out: {' '.join(response.text.split())[:300]}"

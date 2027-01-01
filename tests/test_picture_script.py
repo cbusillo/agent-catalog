@@ -15,8 +15,8 @@ PNG: Final = (
 def launchplane(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, httpx2.Response]:
     gives: dict[str, httpx2.Response] = {}
 
-    def response_to(_method: str, path: str, **_: object) -> httpx2.Response:
-        return gives[path]
+    def response_to(_method: str, path: str, *, headers: dict[str, str] | None, **_: object) -> httpx2.Response:
+        return gives[f"{path} with {headers['Authorization']}" if headers else path]
 
     monkeypatch.setattr(picture, "response_to", response_to)
     monkeypatch.setattr(picture.tempfile, "tempdir", str(tmp_path))
@@ -54,7 +54,7 @@ def test_a_file_name_from_outside_never_decides_where_something_is_written(
 @pytest.mark.parametrize(
     ("answer", "code", "said"),
     [
-        (httpx2.Response(404), picture.REFUSED, "no picture chat-3 for this seat"),
+        (httpx2.Response(404), picture.REFUSED, "no picture chat-3 for this session"),
         (httpx2.Response(415, text="Only pictures\ncan be fetched."), picture.REFUSED, "Only pictures can be fetched."),
         (sent(b"<svg/>", "image/svg+xml"), picture.REFUSED, "nothing was saved"),
         (httpx2.Response(503), picture.NO_ANSWER, "HTTP 503"),
@@ -67,3 +67,19 @@ def test_what_is_no_picture_for_this_seat_is_refused_in_words(
 
     assert picture.main(["chat-3"]) == code
     assert said in capsys.readouterr().out
+
+
+def test_a_picture_from_his_own_session_is_asked_for_with_that_key_and_a_seats_never_is(
+    launchplane: dict[str, httpx2.Response], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    launchplane["/seat-files/chat-114-137 with Bearer made-up"] = sent(PNG, "image/png")
+
+    assert picture.main(["chat-114-137"]) == picture.NO_ANSWER
+    assert "own-sessions.key, is not there" in capsys.readouterr().out
+
+    key = tmp_path / picture.KEY_OF_HIS_OWN_SESSIONS
+    key.parent.mkdir(parents=True)
+    key.write_text("made-up")
+    key.chmod(0o600)
+    assert picture.main(["chat-114-137"]) == picture.DONE
