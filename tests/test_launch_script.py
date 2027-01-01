@@ -1243,3 +1243,21 @@ def test_a_snapshot_that_ranks_no_provider_it_can_start_is_refused(seat: Seat) -
 
     assert "ranks no provider" in seat.launch("start", "demo", "--brief", "brief.md").stdout
     assert nothing_recorded(seat)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("--harness", "claude", "--because", "a reason", "--form", "form", "--answer", "answer"),
+        ("--harness", "codex", "--because", "a reason"),
+    ],
+    ids=["claude", "no-answer-file"],
+)
+def test_a_session_that_should_only_read_is_refused_where_nothing_would_hold_it_to_that(
+    seat: Seat, arguments: tuple[str, ...]
+) -> None:
+    seat.stand_in("codex", AGENT)
+    done = seat.launch("start", "demo", "--brief", str(seat.folder / "brief.md"), "--only-reads", *arguments)
+
+    assert (done.returncode, "--only-reads" in done.stdout + done.stderr) == (REFUSED, True)
+    assert not (seat.root / "demo.json").exists()

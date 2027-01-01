@@ -438,6 +438,11 @@ def stranger_parts() -> list[Part]:
         if days:
             waits = counted(len(days), "item waits", "items wait")
             lines.append(f"{waits} for your answer, the first since {min(days)}: stranger.py read")
+        if nobody_asked := int(found["nobody_asked"]):
+            says = counted(nobody_asked, "of them says it waits", "of them say they wait")
+            lines.append(f"{says} for Chris, and nobody asked him")
+        if found["late"]:
+            lines.append(f"LATE: {found['late']}")
         if problems:
             count = counted(len(problems), "problem", "problems")
             lines.append(f"UNKNOWN: {count} in the round of {found['day']}: {problems[0]}")

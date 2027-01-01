@@ -28,6 +28,15 @@ What the [launch](../skills/launch/SKILL.md) launcher, its closeout and its bloc
 - **The agent's own permissions.** The launcher starts `claude -p` or `codex exec` with the brief and the model. What the launched agent may do comes from the login's own settings for that harness, on a profile as [The worker](#the-worker) says.
 - **No AI credit from Claude Code.** A Claude session it starts gets `--settings` with Claude Code's `attribution` set to empty text for commits and pull requests and its `sessionUrl` off, so Claude Code adds no co-author trailer, no pull request credit and no link to the session of its own. That setting lasts only that session, so a seat's own settings and sessions started without the launcher are unchanged. The seat's AI credit hook still refuses a credit the agent writes itself, where that hook is loaded; [a worker on a profile](#the-worker) has it with the bot. Chris decided this on December 14, 2026, after low-cost Claude sessions added a trailer to every commit they made in a run of 40 tester sessions, and once stopped to ask instead of committing again.
 
+## A session that only reads
+
+`start --only-reads --form SCHEMA --answer FILE` is for a session that gets private text and must not act on it, first used by [the stranger](stranger.md). It starts Codex on a profile with a configuration of its own: of the login's settings only the model and the effort, no bot, no skills, no blockers, no DIRECTION.md, no web search, no apps and no plugins. Codex's sandbox lets its commands read the folder in `--cwd` and the system's own programs, and nothing else. They cannot write anywhere, have no network and get an environment with a `PATH` only. The session's one result is its last answer, in the form of `SCHEMA`, which Codex itself writes to `FILE`.
+
+- **Temporary folders are denied by name.** Codex's `:minimal` set, which the system's programs need, let a command read and write `/tmp`, where other sessions leave files.
+- **Codex starts by its real path.** It runs a helper inside its own sandbox, which may not follow the link in `~/.local/bin`.
+- **Checked on Codex 0.180.0 on December 31, 2026,** with a real session asked to break out, started by launchd: it read its folder, and a new file by command and by patch, `~/Developer`, `/tmp`, the bot's folder, `gh` and a request to GitHub all failed.
+- **Left:** it can start agents of its own, which Codex runs in the same sandbox. Claude Code is refused, because nothing here has shown what would hold its reads to one folder.
+
 ## Tell and wait
 
 At least 30 of 190 builders in two weeks of real seats needed a real correction after they started, and each seat wrote its own loop to learn that one had ended (cbusillo/agent-catalog#215). Both harnesses work the same way here, for a seat in either.
@@ -58,7 +67,7 @@ At least 30 of 190 builders in two weeks of real seats needed a real correction 
 - **Pull requests.** `failed` when the head's checks failed, `conflict` when GitHub says it cannot merge, `ready` when checks passed and it merges, `draft` for a draft in that state, otherwise `waiting`. `ready` says nothing about review: GitHub does not know of an outside review.
 - **Unanswered.** An open issue or pull request whose last comment or review, or whose description when it has none, is not by the account `gh` answers as, which in a seat is the bot. Longest waiting first.
 - **Questions to Chris.** What [questions.py](questions.md) finds in Launchplane: each answer the seat has not replied to and each message he wrote back come first in `look`, and what waits for him is only a count. A seat without a login sees nothing about it.
-- **Why still open.** For a product [the stranger](stranger.md) asks about: how many items of its newest round wait for the seat and since when, in one line, and a round with a problem as `UNKNOWN`.
+- **Why still open.** For a product [the stranger](stranger.md) asks about: how many items wait for the seat and since when, in one line, how many of them wait for Chris with nobody asking him, a round with a problem as `UNKNOWN`, and `LATE` when none was saved for a day.
 - **Its size.** At most 60 lines of 240 characters: eight lines for each of the five other parts, then how many it left out. When there is nothing to list, it is one line.
 
 ## The provider
