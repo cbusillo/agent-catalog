@@ -42,7 +42,7 @@ class RefusedError(Exception):
 
 def none_if_unknown(lines: object, known: ValidatorFunctionWrapHandler) -> object:
     try:
-        return known(lines)
+        return known(lines or [])
     except ValidationError:
         return None
 
