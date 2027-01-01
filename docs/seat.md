@@ -46,6 +46,51 @@ The start stops, and shows a file to paste, when the file is missing or not JSON
 
 **The old way** needs nothing undone. The command changes neither the checkout nor the login's settings. As always, Claude Code keeps the session's transcript and its own state in the login's folder. Codex keeps them in the seat's [Codex home](#how-it-is-put-together), so a session started here is not in the list of a plain `codex resume`, and an old one is not in this command's list.
 
+## One word for each seat
+
+```sh
+seat                 # the seats
+seat example         # open that seat in its folder, with its last conversation
+seat example --new   # a fresh conversation
+seat example --list  # choose from every conversation there, helpers' too
+```
+
+`--account NAME` names an account for once. Otherwise Context Panel's Use next picks it, as [above](#seat). The seats are in one file, `~/.config/agent-catalog/seats.toml`, with a block for each:
+
+```toml
+[example]
+folder = "/Users/example/code/project"
+tool = "claude"
+catalog = "old"
+
+[second]
+folder = "/Users/example/code/second"
+tool = "claude"
+catalog = "new"
+```
+
+`tool` is `claude` or `codex`. `catalog` is `new` for a seat that starts through `claude-catalog` or `codex-catalog`, and `old` for one that starts on the person's own setup. The file holds nothing else, and no account (Chris, January 1, 2027). Anything else in it stops the start.
+
+**The last conversation** is looked up each time and stored nowhere. Builders, trials and other sessions keep their transcripts in the same folder, so `seat` reads the two ends of each:
+
+- One that a program started is never the seat's. Its `entrypoint` is not `cli`.
+- One that begins with a prompt of 1,000 characters or more, and shows no sign of bypassed permissions, looks like a helper's. Only `--list` shows it.
+- The newest of the rest opens at once when it is the only one, or when it spans a day or more and no other was used within a day of it. Otherwise `seat` shows up to nine, with time and title, and asks.
+
+It names the conversation it opens. On January 1, 2027 the seven seats then open were each the newest of their folder's 11 to 179 transcripts. Six would have opened at once. The seventh's folder had others used that day, so it would have asked. The slowest folder took a second.
+
+**An open conversation is not opened twice.** `claude agents --json` names the open sessions of each account. When it gives no clear answer, nothing opens. For Codex, `seat` looks at which transcripts a running Codex has open. Codex itself lists the conversations each account began, and one resumes there.
+
+**A Claude Code seat on the old catalog** gets its chat from `~/.config/launchplane-next/agent/NAME-seat.chat.toml`, under [the same rule](#the-chat) for who started it. It also gets `AGENT_SEAT`, its folder, so that the commands it finds there, such as `person.py`, use its own Launchplane login. Opened by an agent, it says `spawned` and gets no chat file.
+
+## A session of his own
+
+`claude` runs what it always did, on the same account. `seat/catalog.zsh` adds one thing: a session typed in a terminal window, with [no sign of an agent](#the-chat), gets the label `director` and the chat file `~/.config/launchplane-next/agent/own-sessions.chat.toml`, when that file is there. Pipes, `-p`, subcommands and agents' shells get nothing. When the check cannot run, `claude` starts without the label and says so. The commands for one account, such as `claude-work`, call the program directly and get no label.
+
+The label is set for that one process. `CLAUDE_ENV_FILE` takes it out again before each command in the session, as in a seat. Without that, an agent started there by hand would pass as Chris's. In a real session on Claude Code 2.1.358 a command saw the label without that file and not with it. Hooks still see it. When the terminal already sets `CLAUDE_ENV_FILE`, `claude` gets no label.
+
+A new subcommand of Claude Code gets the label until `seat/own.py` knows its name.
+
 ## Where its work stands
 
 A seat forgets what it started: its conversation is summarized, it is restarted, or a new seat takes over. So both harnesses run the launch skill's [`look.py`](launch.md#look) from a `SessionStart` hook with no matcher, which fires at a start, a resume, a `/clear` and after a summary, and puts what it prints in front of the model. Nobody has to remember to run it, and there is no handoff note. The hook has 30 seconds and cannot fail a start: `look` always exits 0, and a hook that runs out of time is dropped. The seat's launcher gets `AGENT_SEAT`, the checkout the seat was started in, so a builder started from another folder is still this seat's.
@@ -104,7 +149,7 @@ A folder that is not in a checkout, or whose repository has no `origin`, is name
 ## How it is put together
 
 - **One rule, one place.** The bot, the directions, the list of blockers, the check that they run and the messages are the same code for both harnesses. What a clean start leaves out, which limits it keeps from the login, how it reads the directions, and what a seat and [a builder](launch.md#the-equipment) both get (the skills, the skill reminder, the blockers and where the bot's settings are) are the [launch](../skills/launch/SKILL.md) skill's, imported from its script. The look and the person's way of working are added here, since a worker has no one looking. That skill is installed as a copy and must run alone, so the shared code lives there, and `seat`, which runs only from this checkout, reads it.
-- **The shell part**, `seat/catalog.zsh`, holds the two commands and their Tab completion. It finds `seat/start.py` beside itself and asks it for the names, so it sets nothing.
+- **The shell part**, `seat/catalog.zsh`, holds the commands and their Tab completion. It finds the scripts beside itself and asks them for the names, so it sets nothing.
 - **The ID that ended** comes from a `SessionEnd` hook beside the blockers, which writes what Claude Code tells it into a temporary file of that start. An ID chosen at the start would be the wrong one after a `/clear`.
 - **Skills in Claude Code** load as a plugin for that session only, so their names start with `agent-catalog:`. The plugin links to this checkout's `skills`, so nothing is installed and nothing goes stale. `--add-dir` loads them too, but in a terminal Claude Code then asks at every start whether to trust the folder, with "No, start without it" chosen.
 - **The directions in Claude Code** are appended to the system prompt with `--system-prompt-snapshot off`. With Claude Code's default, a resumed conversation keeps the prompt recorded at its first request until its next summary, so a session begun the old way would have no direction.

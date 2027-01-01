@@ -14,11 +14,10 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import Annotated, Any, Final
-from xml.etree.ElementTree import ParseError, fromstring
+from typing import Annotated, Any, Final, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter, ValidationError, ValidatorFunctionWrapHandler, WrapValidator
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "people" / "scripts"))
 from launchplane import REFUSALS, NoAnswerError, NoLoginError, response_to
@@ -29,7 +28,6 @@ NO_ANSWER: Final = 6
 SECONDS_BEFORE_EACH_LOOK_FOR_A_LOST_ONE: Final = (1, 5)
 CHRIS_READS_TIMES_IN: Final = ZoneInfo("America/New_York")
 SAID_IN_THE_TERMINAL: Final = "Chris said in the terminal, word for word:"
-COMMENT_PARTS: Final = 2
 NOT_ALLOWED: Final = "this seat may not do that, or it named a product, a decision or a field that is not open to it"
 WITHOUT_A_LOGIN: Final = (
     "Without one, write the question on its issue's next line first, then ask Chris in the terminal. Keep his exact words on the "
@@ -42,25 +40,26 @@ class RefusedError(Exception):
     pass
 
 
-def number_of(link: object) -> object:
-    return TypeAdapter(tuple[int, str | bool]).validate_python(link)[0] if isinstance(link, list) else link or None
+def none_if_unknown(lines: object, known: ValidatorFunctionWrapHandler) -> object:
+    try:
+        return known(lines)
+    except ValidationError:
+        return None
 
 
-type Link = Annotated[int | None, BeforeValidator(number_of)]
 type Text = Annotated[str, BeforeValidator(lambda text: text or "")]
 
 
 class Decision(BaseModel):
-    question_id: Link
     reading: str
-    message_id: Annotated[int, BeforeValidator(number_of)]
-    retracted_message_id: Link
 
 
-class Turn(BaseModel):
-    question_id: Link
-    entry: int
+class Line(BaseModel):
+    id: int
+    author: Literal["seat", "director", "launchplane"] = Field(alias="from")
+    kind: Literal["message", "reading", "answer", "retraction", "withdrawal", "note"]
     text: str
+    decision_id: int | None = None
 
 
 class Choice(BaseModel):
@@ -86,18 +85,45 @@ class Question(Brief):
     waiting_on: str
     since: datetime
     answer: Annotated[str | None, BeforeValidator(lambda text: text or None)]
-    message_ids: list[int]
-    conversation: Text
-    answers: dict[int, str] = Field(default_factory=dict[int, str], exclude=True)
-    words: dict[int, str] = Field(default_factory=dict[int, str], exclude=True)
-    said: dict[int, str] = Field(default_factory=dict[int, str], exclude=True)
-    reports: dict[int, str] = Field(default_factory=dict[int, str], exclude=True)
-    retractions: dict[int, str] = Field(default_factory=dict[int, str], exclude=True)
-    conversation_unknown: bool = Field(default=False, exclude=True)
+    lines: Annotated[list[Line] | None, WrapValidator(none_if_unknown)]
+
+    @property
+    def conversation_unknown(self) -> bool:
+        return self.lines is None
+
+    @property
+    def words(self) -> dict[int, str]:
+        return {line.id: line.text for line in self.lines or [] if line.author == "director"}
+
+    @property
+    def retractions(self) -> dict[int, str]:
+        return {line.id: line.text for line in self.lines or [] if line.kind == "retraction"}
+
+    @property
+    def answers(self) -> dict[int, int | None]:
+        last_retraction = max(self.retractions, default=0)
+        return {line.id: line.decision_id for line in self.lines or [] if line.kind == "answer" and line.id > last_retraction}
+
+    @property
+    def from_the_seat(self) -> dict[int, str]:
+        return {line.id: line.text for line in self.lines or [] if line.author == "seat"}
+
+    @property
+    def said(self) -> dict[int, str]:
+        last_retraction = max(self.retractions, default=0)
+        return {
+            number: text.removeprefix(SAID_IN_THE_TERMINAL).strip()
+            for number, text in self.from_the_seat.items()
+            if text.startswith(SAID_IN_THE_TERMINAL) and number > last_retraction
+        }
+
+    @property
+    def reports(self) -> dict[int, str]:
+        return {number: text for number, text in self.from_the_seat.items() if not text.startswith(SAID_IN_THE_TERMINAL)}
 
     @property
     def last_from_chris(self) -> int:
-        return max(self.answers | self.words | self.said | self.retractions, default=0)
+        return max([*self.answers, *self.words, *self.said, *self.retractions], default=0)
 
     @property
     def waits_for_the_seat(self) -> bool:
@@ -132,17 +158,19 @@ def indented(text: str) -> str:
     return "\n".join(f"    {line}" for line in text.splitlines())
 
 
-def since(message: int, texts: dict[int, str]) -> list[str]:
+def since[T](message: int, texts: dict[int, T]) -> list[T]:
     return [text for number, text in sorted(texts.items()) if number > message]
 
 
-def called[T](kind: type[T], model: str, method: str, **arguments: object) -> T:
-    response = response_to("POST", f"/json/2/launchplane.{model}/{method}", arguments)
+def called[T](
+    kind: type[T], model: str, method: str, *, seconds: int | None = None, forbidden: str = NOT_ALLOWED, **arguments: object
+) -> T:
+    response = response_to("POST", f"/json/2/launchplane.{model}/{method}", arguments, seconds=seconds)
     try:
         if response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY:
             raise RefusedError(TypeAdapter(dict[str, str]).validate_json(response.content)["message"])
         if response.status_code != HTTPStatus.OK:
-            reason = (REFUSALS | {HTTPStatus.FORBIDDEN: NOT_ALLOWED}).get(response.status_code, "it could not do that")
+            reason = (REFUSALS | {HTTPStatus.FORBIDDEN: forbidden}).get(response.status_code, "it could not do that")
             message = f"{reason} (HTTP {response.status_code})"
             raise NoAnswerError(message)
         return TypeAdapter(kind).validate_json(response.content)
@@ -152,74 +180,12 @@ def called[T](kind: type[T], model: str, method: str, **arguments: object) -> T:
 
 
 def found[T: BaseModel](kind: type[T], model: str, *domain: tuple[str, str, object]) -> list[T]:
-    fields = [name for name, field in kind.model_fields.items() if not field.exclude]
     # noinspection PyTypeHints
-    return called(list[kind], model, "search_read", domain=domain, fields=fields, order="id")
-
-
-def seat_comments_and_notices(question: Question) -> tuple[dict[int, str], dict[int, str]]:
-    comments: dict[int, str] = {}
-    notices: dict[int, str] = {}
-    message = f"the conversation on Q{question.id} was not one this script knows"
-    try:
-        lines = fromstring(f"<div>{question.conversation}</div>")  # noqa: S314 nothing can be declared inside an element
-    except ParseError as error:
-        raise NoAnswerError(message) from error
-    if len(lines) != len(question.message_ids):
-        raise NoAnswerError(message)
-    for number, line in zip(sorted(question.message_ids), lines, strict=True):
-        classes = line.get("class", "").split()
-        if "text-center" in classes:
-            notices[number] = "".join(line.itertext()).rpartition("\n")[0]
-        elif len(line) != COMMENT_PARTS:
-            raise NoAnswerError(message)
-        elif "align-items-start" in classes and "align-items-end" not in classes:
-            comments[number] = "".join(line[0].itertext())
-        elif "align-items-end" not in classes or number not in question.words:
-            raise NoAnswerError(message)
-    return comments, notices
-
-
-def record_conversation(question: Question, decisions: list[Decision]) -> None:
-    comments, notices = seat_comments_and_notices(question)
-    linked = {row.message_id for row in decisions}
-    retracted = {row.retracted_message_id for row in decisions if row.retracted_message_id is not None}
-    if (linked | retracted) - notices.keys() or question.words.keys() & comments.keys():
-        message = f"the conversation on Q{question.id} did not match its answers, retractions or comments"
-        raise NoAnswerError(message)
-    question.retractions = {number: notices[number] for number in retracted}
-    question.answers = {row.message_id: row.reading for row in decisions if row.retracted_message_id is None}
-    for number, text in notices.items():
-        if number not in linked and text.startswith("Answered: "):
-            proposals = [
-                entry
-                for entry, answer in question.answers.items()
-                if entry < number and (text == f"Answered: {answer}" or text.startswith(f"Answered: {answer}\n"))
-            ]
-            if proposal := max(proposals, default=0):
-                question.answers[number] = question.answers.pop(proposal)
-    last_retraction = max(retracted, default=0)
-    for number, text in comments.items():
-        if not text.startswith(SAID_IN_THE_TERMINAL):
-            question.reports[number] = text
-        elif number > last_retraction:
-            question.said[number] = text.removeprefix(SAID_IN_THE_TERMINAL).strip()
+    return called(list[kind], model, "search_read", domain=domain, fields=list(kind.model_fields), order="id")
 
 
 def questions() -> list[Question]:
-    mine = found(Question, "question", ("mine", "=", True), ("waiting_on", "!=", "withdrawn"))
-    numbers = [question.id for question in mine]
-    decisions = (
-        found(Decision, "decision", ("question_id", "in", numbers), ("state", "in", ["decided", "retracted"])) if mine else []
-    )
-    turns = found(Turn, "turn", ("question_id", "in", numbers)) if mine else []
-    for question in mine:
-        question.words = {turn.entry: turn.text for turn in turns if turn.question_id == question.id}
-        try:
-            record_conversation(question, [row for row in decisions if row.question_id == question.id])
-        except NoAnswerError:
-            question.conversation_unknown = True
-    return mine
+    return found(Question, "question", ("mine", "=", True), ("waiting_on", "!=", "withdrawn"))
 
 
 def unfinished_with_subject(subject: str, mine: list[Question]) -> Question | None:
@@ -378,14 +344,25 @@ def what_the_reply_may_have_missed(before: Question, now: Question) -> str:
     last_report = max(before.reports, default=0)
     answers, words = since(last_report, now.answers), since(last_report, now.words)
     stands = ["His answer as it stands:", indented(now.answer)] if now.answer else []
-    changed = [
-        "He changed it since your last message. Before that it was:",
-        *[indented(answer) for answer in answers[-2:-1]],
-        f"If you acted on that one, act on his answer as it stands and reply again: reply Q{now.id} FILE",
-    ]
     wrote = ["He also wrote since your last message:", *[indented(text) for text in words]]
     retracted = since(last_report, now.retractions)
-    return "\n".join([*stands, *retracted, *(changed if len(answers) > 1 else []), *(wrote if words else [])])
+    changed = how_he_changed_it(now.id, answers[-2]) if len(answers) > 1 else []
+    return "\n".join([*stands, *retracted, *changed, *(wrote if words else [])])
+
+
+def reading_of(decision: int | None) -> str:
+    try:
+        return "\n".join(row.reading for row in found(Decision, "decision", ("id", "=", decision)))
+    except NoAnswerError as error:
+        return f"(not known: {error})"
+
+
+def how_he_changed_it(number: int, answer_before: int | None) -> list[str]:
+    return [
+        "He changed it since your last message. Before that it was:",
+        indented(reading_of(answer_before)),
+        f"If you acted on that one, act on his answer as it stands and reply again: reply Q{number} FILE",
+    ]
 
 
 def numbered(number: int, mine: list[Question]) -> Question:
@@ -412,7 +389,7 @@ def reply(number: int, words: str, *, said: bool) -> int:
         return any(sent.split() == words.split() for sent in texts)
 
     before = numbered(number, questions())
-    next_message = max(before.message_ids, default=0) + 1
+    next_message = max((line.id for line in before.lines or []), default=0) + 1
     if not stands_on(before, before.last_from_chris):
         body = f"{SAID_IN_THE_TERMINAL}\n{words}" if said else words
         try:

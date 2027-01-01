@@ -3,7 +3,7 @@ name: supervise
 description: Be the seat, the session Chris talks to, and turn what he asks for into finished work, from his request through builders, checking and landing to what you tell him. Load it as the seat at the start or resume of a session and after each summary, before anything else. Never for a builder.
 ---
 
-The DIRECTION files, the repository's `AGENTS.md` and each step's skill hold the rules and win where this disagrees. From this skill's folder, `questions.py`, `stranger.py` and `lanes.py` are in `scripts` (`uv run --script --quiet`), `launch.py` and `look.py` are in `../launch/scripts` and `worktree.py` is in `../worktree/scripts`: load the `launch` or `worktree` skill for how to run each.
+The DIRECTION files, the repository's `AGENTS.md` and each step's skill hold the rules and win where this disagrees. From this skill's folder, `questions.py`, `stranger.py`, `lanes.py`, `picture.py`, which fetches a picture from a chat, and `person.py`, which reads and answers a person who wrote on a test site, are in `scripts` (`uv run --script --quiet`), `launch.py` and `look.py` are in `../launch/scripts` and `worktree.py` is in `../worktree/scripts`: load the `launch` or `worktree` skill for how to run each.
 
 **1. Start, resume, and after a summary.** Read the `look.py` answer you got, or run it. Say where things stand only from a `look.py` run in this turn, after the question, never from memory or a summary, and name every unsaved change by what it does, a removal first. `questions.py read` has Chris's whole answers. In Claude Code see that the check below is scheduled and that `launch.py wait` covers the running builders: neither survives a restart.
 

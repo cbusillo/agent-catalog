@@ -354,8 +354,7 @@ class Desk:
         return done.returncode == 1 and names_the_old_way and not (self.state / "session.json").exists()
 
 
-@pytest.fixture
-def desk(tmp_path: Path) -> Desk:
+def furnished_desk(tmp_path: Path) -> Desk:
     desk = Desk(tmp_path.resolve())
     for folder in ("bin", "home/.agents/skills/old", "state", "checkout/inner", *(folder for _, folder in ACCOUNTS.values())):
         (desk.folder / folder).mkdir(parents=True)
@@ -401,6 +400,11 @@ def desk(tmp_path: Path) -> Desk:
     (desk.codex_login / "AGENTS.md").write_text("The person's own rules.")
     (desk.codex_login / "config.toml").write_text(CODEX_LOGINS_SETTINGS)
     return desk
+
+
+@pytest.fixture
+def desk(tmp_path: Path) -> Desk:
+    return furnished_desk(tmp_path)
 
 
 def printed_by(command: str) -> str:

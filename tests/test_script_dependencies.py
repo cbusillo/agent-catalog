@@ -31,7 +31,13 @@ def test_a_script_runs_on_the_same_versions_its_tests_run_on(name: str) -> None:
 
 
 def scripts_run_alone() -> list[str]:
-    paths = [":(glob)skills/*/scripts/*.py", "skills/harness-test/scripts/prove", "checks/new-comments.py", "seat/start.py"]
+    paths = [
+        ":(glob)skills/*/scripts/*.py",
+        "skills/harness-test/scripts/prove",
+        "checks/new-comments.py",
+        "seat/start.py",
+        "seat/seat.py",
+    ]
     listed = subprocess.run(["git", "ls-files", *paths], cwd=ROOT, capture_output=True, text=True, check=True)  # noqa: S603, S607 git from the PATH
     return [name for name in listed.stdout.splitlines() if '__name__ == "__main__"' in (ROOT / name).read_text()]
 
