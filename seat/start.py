@@ -481,8 +481,12 @@ def ended_by_the_person(command: list[str], pick: Account | None = None) -> int:
     return session.returncode
 
 
+def codex_home_of(root: Path, login: Path) -> Path:
+    return root / "codex" / hashlib.sha256(str(login).encode()).hexdigest()[:12]
+
+
 def codex_home(root: Path, login: Path) -> Path:
-    home = root / "codex" / hashlib.sha256(str(login).encode()).hexdigest()[:12]
+    home = codex_home_of(root, login)
     make_private(home / "skills")
     if not (home / CODEX_LOGIN).is_symlink():
         link_codex_login(home, login)
