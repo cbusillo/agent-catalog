@@ -33,7 +33,7 @@ from conversations import (  # noqa: E402 found through the line above
     codex_conversations,
     could_be_the_seats,
     is_open_in_codex,
-    newest_first,
+    seats_before_helpers,
     surely_the_last,
 )
 from launch import (  # noqa: E402 start puts the launch skill's scripts on the path
@@ -85,6 +85,7 @@ It may hold secrets: never print or copy one. Its timers and background waits en
 First tell Chris where things stand."""
 )
 LISTED: Final = 9
+LISTED_WHEN_ASKED: Final = 20
 TITLE_CHARACTERS: Final = 70
 
 
@@ -191,8 +192,7 @@ def described(conversation: Conversation) -> str:
     return f"{conversation.last_used.astimezone():%a %b %-d, %-I:%M %p}  {title or '(no title)'}"
 
 
-def chosen_by_the_person(conversations: list[Conversation], is_open: set[str]) -> Conversation:
-    shown = conversations[:LISTED]
+def chosen_by_the_person(shown: list[Conversation], is_open: set[str]) -> Conversation:
     say("Which conversation? Each with when it was last used:")
     for number, conversation in enumerate(shown, 1):
         say(f"  {number}  {described(conversation)}{'  (open now)' if conversation.id in is_open else ''}")
@@ -210,7 +210,7 @@ def chosen_by_the_person(conversations: list[Conversation], is_open: set[str]) -
 
 def last_conversation(options: argparse.Namespace, seat: SeatLine) -> Conversation | None:
     found = conversations_of(seat, accounts_to_look_in(seat.tool, None if options.new else options.account))
-    likely = newest_first(found) if options.list else could_be_the_seats(found)
+    likely = seats_before_helpers(found)[:LISTED_WHEN_ASKED] if options.list else could_be_the_seats(found)[:LISTED]
     if not likely:
         other = f" {len(found)} there look like helpers': seat {options.name} --list shows them." if found else ""
         nothing = f"no conversation of {options.name} was found in {seat.folder}.{other}"
@@ -219,7 +219,7 @@ def last_conversation(options: argparse.Namespace, seat: SeatLine) -> Conversati
             raise RefusedError(message)
         say(f"This one starts empty: {nothing}")
         return None
-    is_open = are_open(seat.tool, likely[:LISTED])
+    is_open = are_open(seat.tool, likely)
     newest, *older = likely
     chosen = newest if not options.list and surely_the_last(newest, older) else chosen_by_the_person(likely, is_open)
     if chosen.id in is_open:

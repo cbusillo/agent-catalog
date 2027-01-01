@@ -74,7 +74,7 @@ catalog = "new"
 **The last conversation** is looked up each time and stored nowhere. Builders, trials and other sessions keep their transcripts in the same folder, so `seat` reads the two ends of each:
 
 - One that a program started is never the seat's. Its `entrypoint` is not `cli`.
-- One that begins with a prompt of 1,000 characters or more, and shows no sign of bypassed permissions, looks like a helper's. Only `--list` shows it.
+- One that begins with a prompt of 1,000 characters or more, and shows no sign of bypassed permissions, looks like a helper's. Only `--list` shows it, which lists up to 20, helpers last.
 - The newest of the rest opens at once when it is the only one, or when it spans a day or more and no other was used within a day of it. Otherwise `seat` shows up to nine, with time and title, and asks.
 
 It names the conversation it opens. On January 1, 2027 the seven seats then open were each the newest of their folder's 11 to 179 transcripts. Six would have opened at once. The seventh's folder had others used that day, so it would have asked. The slowest folder took a second.

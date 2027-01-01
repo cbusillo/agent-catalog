@@ -331,9 +331,19 @@ def test_list_shows_a_conversation_the_finder_left_out(mac: Desk) -> None:
     transcript(mac, "the-seats", began=90, last_used=30)
     transcript(mac, "left-out", began=20, last_used=1, mode="auto", prompt="A long paste. " * 100)
 
-    seat(mac, "example", "--list", typed="1\n")
+    seat(mac, "example", "--list", typed="2\n")
 
     assert resumed(mac) == "left-out"
+
+
+def test_helpers_never_push_the_seat_before_a_handover_off_the_list(mac: Desk) -> None:
+    transcript(mac, "handed-over", began=90, last_used=40)
+    for number in range(25):
+        transcript(mac, f"helper-{number}", began=30, last_used=1, mode="auto", prompt="A long brief. " * 100)
+
+    seat(mac, "example", "--list", typed="1\n")
+
+    assert resumed(mac) == "handed-over"
 
 
 def test_a_seat_an_agent_opens_does_not_pass_as_chriss(mac: Desk) -> None:

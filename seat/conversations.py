@@ -144,6 +144,10 @@ def newest_first(conversations: list[Conversation]) -> list[Conversation]:
     return sorted(conversations, key=lambda conversation: conversation.last_used, reverse=True)
 
 
+def seats_before_helpers(conversations: list[Conversation]) -> list[Conversation]:
+    return sorted(newest_first(conversations), key=lambda conversation: conversation.looks_like_a_helpers)
+
+
 def could_be_the_seats(conversations: list[Conversation]) -> list[Conversation]:
     handed_over = max((conversation.began for conversation in conversations if conversation.takes_over), default=None)
     return newest_first(
