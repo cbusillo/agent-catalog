@@ -5,11 +5,13 @@ description: Inspect changed code with this catalog's `inspect-python` and read 
 
 **When.** After your last edit to code, before you hand back. An edit after it needs a new run. A change to text alone needs none.
 
-**Command.** Run the one the repository names, in its `AGENTS.md`, `scripts/inspect` or `qualityGate.inspection` in `.github/github.json`. If that is a bare `inspect-python`, or there is none, run it in the worktree you changed as:
+**Command.** Run the one the repository's `AGENTS.md`, `scripts/inspect` or `qualityGate.inspection.command` in `.github/github.json` names (its `prepare` is for the inspector, never for you), in the worktree you changed, with the arguments it gives: some want the whole repository inspected, not only what changed. Where it names none, use:
 
 ```sh
 uvx --from "git+https://github.com/cbusillo/agent-catalog" inspect-python --changed
 ```
+
+When `inspect-python` is named but not installed, put the same `uvx --from ...` before it, with `@COMMIT` after the address if the repository pins one, and keep its arguments.
 
 **The answer.**
 
