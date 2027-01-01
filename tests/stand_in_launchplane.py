@@ -102,24 +102,49 @@ class Launchplane:
                 "current_id": False,
                 "message_ids": [],
             }
-            self.rows[number] = question | {"id": number} | state
+            context = dict.fromkeys(("you_do", "due", "checked", "replaces_why"), False)
+            self.rows[number] = context | question | {"id": number} | state
             made.append(number)
         return made
 
-    def chris_presses(self, number: int, answer: str, *, through_a_reading: bool = False) -> None:
-        reading = self.next_message(number, log_line(f"I took that as: {answer}" if through_a_reading else f"Answered: {answer}"))
-        message = reading
-        if through_a_reading:
-            self.next_message(number, log_line(f"Answered: {answer}"))
-        turn: object = [5, "a turn"] if through_a_reading else False
-        about = {"question_id": [number, "a question"], "state": "decided", "reading": answer}
-        self.decided.append({"id": len(self.decided) + 1, "message_id": [message, False], "turn_id": turn} | about)
+    def proposes(self, number: int, reading: str) -> int:
+        return self.next_message(number, notice(f"I took that as: {reading}"))
+
+    def chris_presses(self, number: int, answer: str, *, proposed: int | None = None) -> None:
+        self.decide(number, answer, f"Answered: {answer}", proposed=proposed, words=answer if proposed else None)
+
+    def decide(self, number: int, answer: str, told: str, *, proposed: int | None = None, words: str | None = None) -> None:
+        if words:
+            self.newest_message += 1
+        turn = self.keep_turn(self.newest_message, words) if words else False
+        message = self.next_message(number, notice(told))
+        about = {"question_id": [number, "a question"], "state": "decided", "reading": answer, "retracted_message_id": False}
+        self.decided.append({"id": len(self.decided) + 1, "message_id": [proposed or message, False], "turn_id": turn} | about)
         self.rows[number] |= {"waiting_on": "answered", "answer": answer, "current_id": [len(self.decided), answer]}
 
+    def chris_types(self, number: int, answer: str) -> None:
+        if self.rows[number]["current_id"]:
+            self.next_message(number, notice(f"Written in Sam's chat: {answer}. It didn't count: it already has an answer."))
+        else:
+            self.decide(number, answer, f"Answered in the chat: {answer}", words=answer)
+
+    def chris_retracts(self, number: int) -> None:
+        retracted = self.next_message(number, notice(f"Retracted: {self.rows[number]['answer']}"))
+        for decision in self.decided:
+            if decision["question_id"][0] == number and decision["state"] == "decided":
+                decision |= {"state": "retracted", "retracted_message_id": [retracted, False]}
+        self.rows[number] |= {"waiting_on": "you", "answer": False, "current_id": False}
+
     def chris_writes(self, number: int, text: str) -> None:
-        entry = str(self.next_message(number, comment(text)))
-        self.turns.append({"id": len(self.turns) + 1, "entry": entry, "text": text, "question_id": [number, "a question"]})
+        self.keep_turn(self.next_message(number, comment(text, from_seat=False)), text, question=number)
         self.rows[number]["waiting_on"] = "seat"
+
+    def keep_turn(self, entry: int, text: str, *, question: int | None = None) -> list[int | str]:
+        turn = len(self.turns) + 1
+        self.turns.append(
+            {"id": turn, "entry": str(entry), "text": text, "question_id": [question, "a question"] if question else False}
+        )
+        return [turn, str(entry)]
 
     def file(self, questions: list[dict[str, Any]]) -> Answer:
         problems = [problem for question in questions for problem in problems_of(question)]
@@ -129,10 +154,13 @@ class Launchplane:
     def close(self, decided: dict[str, Any]) -> Answer:
         number = decided["question_id"]
         if self.rows[number]["current_id"]:
-            return 422, {"message": "Nothing counted: This question already has an answer."}
+            return 422, {"message": "Nothing counted: it already has an answer."}
         if not any(decided["words"] in line for line in self.typed):
-            return 422, {"message": "Nothing counted: Chris typed no such line here."}
-        self.chris_presses(number, decided["reading"])
+            return 422, {
+                "message": "Nothing counted: the Director wrote no line with these words in your chat "
+                "since the question last changed. Copy the words exactly."
+            }
+        self.decide(number, decided["reading"], f"Answered. In the seat's words: {decided['reading']}", words=decided["words"])
         return 200, [len(self.decided)]
 
     def post(self, number: int, body: str) -> int:
@@ -141,10 +169,12 @@ class Launchplane:
         self.rows[number]["waiting_on"] = "answered" if self.rows[number]["current_id"] else "you"
         return message
 
-    @staticmethod
-    def withdraw(question: dict[str, Any]) -> Answer:
+    def withdraw(self, number: int, reason: str) -> Answer:
+        question = self.rows[number]
         if question["current_id"]:
             return 422, {"message": "This question already has an answer, so it cannot be withdrawn."}
+        if question["waiting_on"] != "withdrawn":
+            self.next_message(number, notice(f"Withdrawn: {reason}"))
         question["waiting_on"] = "withdrawn"
         return 200, True
 
@@ -159,7 +189,7 @@ class Launchplane:
             case "message_post":
                 return 200, self.post(body["ids"][0], body["body"])
             case "withdraw":
-                return self.withdraw(self.rows[body["ids"][0]])
+                return self.withdraw(body["ids"][0], body["reason"])
             case "search_read":
                 rows = [
                     self.with_its_conversation(row) for row in tables[model] if all(holds(row, *clause) for clause in body["domain"])
@@ -174,14 +204,25 @@ class Launchplane:
         return row | {"conversation": "".join(lines) or False}
 
 
-def log_line(text: str) -> str:
-    return f'<div class="text-center">{html.escape(text)}\nSam, Dec 30</div>'
+def notice(text: str) -> str:
+    return (
+        '<div class="text-center text-muted small my-3" style="white-space: pre-wrap; overflow-wrap: anywhere">'
+        f"{html.escape(text)}\nSam · Dec 30, 12:05 PM</div>"
+    )
 
 
-def comment(text: str) -> str:
+def comment(text: str, *, from_seat: bool = True) -> str:
     as_odoo_gives_it_back = re.sub(r"[ \t]+", " ", re.sub(r"\n{3,}", "\n\n", text)).strip()
     said = html.escape(as_odoo_gives_it_back)
-    return f'<div class="d-flex"><div class="rounded">{said}</div><div class="small">Sam, Dec 30</div></div>'
+    side, tone, author = (
+        ("align-items-start", "bg-body border", "Sam") if from_seat else ("align-items-end", "text-bg-primary", "Jo")
+    )
+    return (
+        f'<div class="d-flex flex-column {side} mb-2">'
+        f'<div class="{tone} rounded-3 px-3 py-2" style="max-width: 85%; white-space: pre-wrap; overflow-wrap: anywhere">'
+        f"{said}</div>"
+        f'<div class="text-muted small mt-1">{author} · Dec 30, 12:05 PM</div></div>'
+    )
 
 
 def holds(row: dict[str, Any], name: str, sign: str, wanted: object) -> bool:

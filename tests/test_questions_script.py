@@ -84,6 +84,33 @@ def test_a_filed_question_gives_its_number_first_and_arrives_as_the_seat_wrote_i
     assert launchplane.calls[-1] == ("/json/2/launchplane.question/create", {"vals_list": [QUESTION]})
 
 
+@pytest.mark.parametrize("call", ["ask", "read", "reply"])
+def test_the_question_keeps_the_action_date_supporting_link_and_reason_for_replacing_it(
+    desk: Desk, launchplane: Launchplane, call: str
+) -> None:
+    if call == "reply":
+        launchplane.asks("Which logo?")
+    code, said = desk.ask(
+        choices=[QUESTION["choices"][0] | {"keeps": True}, QUESTION["choices"][1]],
+        you_do="If keeping it, inform the shop.",
+        due="2027-01-08",
+        checked="Order counts at https://example.com/orders",
+        replaces_id=5,
+        replaces_why="The old page now takes orders again.",
+    )
+    if call == "read":
+        code, said = desk.run("read")
+    elif call == "reply":
+        launchplane.chris_presses(14, "Keep")
+        code, said = desk.run("reply", "Q14", desk.file("Kept the logo."))
+
+    assert code == questions.DONE
+    assert "You do: If keeping it, inform the shop." in said
+    assert "By when: 2027-01-08" in said
+    assert "What I checked: Order counts at https://example.com/orders" in said
+    assert "What changed: The old page now takes orders again." in said
+
+
 def test_a_refusal_shows_every_problem_and_not_only_the_first(desk: Desk) -> None:
     code, said = desk.ask(why="", senior="", choices=[])
 
@@ -165,6 +192,8 @@ def test_his_own_words_close_the_question_and_it_waits_for_the_seats_report(desk
     assert "Q14 is closed" in desk.run(*closing)[1]
     assert (len(launchplane.decided), launchplane.posts) == (1, [])
     assert "It works in both." in desk.run("read")[1]
+    assert desk.run("reply", "Q14", desk.file("Kept both."))[0] == questions.DONE
+    assert desk.glance() == {"lines": [], "for_chris": []}
 
 
 def test_words_launchplane_does_not_count_are_kept_and_the_seat_is_told_the_question_is_open(
@@ -175,7 +204,7 @@ def test_words_launchplane_does_not_count_are_kept_and_the_seat_is_told_the_ques
     code, said = desk.run("reply", "Q14", desk.file("only in june"), "--said", "--answer", "Open in June only.")
 
     assert code == questions.DONE
-    assert "Nothing counted: Chris typed no such line here." in said
+    assert "Nothing counted: the Director wrote no line with these words" in said
     assert "Q14 is NOT closed" in said
     assert "only in june" in launchplane.posts[0][1]
 
@@ -348,11 +377,48 @@ def test_a_changed_answer_is_shown_again(desk: Desk, launchplane: Launchplane) -
     assert desk.glance()["lines"] == ["Q14 ANSWERED, Dec 30, 12:05 PM ET: Which one? Keep Which means: Nothing changes."]
 
 
+def test_a_retraction_asks_again_and_stays_visible_until_a_fresh_report(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which one?")
+    desk.run("reply", "Q14", desk.file("the old one please"), "--said")
+    launchplane.chris_presses(14, "Keep")
+    receipt = "The old one is still here."
+    report = ("reply", "Q14", desk.file(receipt))
+    desk.run(*report)
+    launchplane.chris_retracts(14)
+
+    waiting = desk.glance()
+    assert waiting["for_chris"] == [14]
+    assert "Retracted: Keep" in waiting["lines"][0]
+    assert "the old one please" not in desk.run("read")[1]
+    desk.run(*report)
+    assert launchplane.posts[-2:] == [(14, receipt)] * 2
+    assert desk.glance() == {"lines": [], "for_chris": [14]}
+
+
+def test_a_rejected_chat_answer_does_not_hide_the_one_he_pressed(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which one?")
+    launchplane.chris_presses(14, "Keep")
+    launchplane.chris_types(14, "Drop")
+
+    assert desk.glance()["lines"] == ["Q14 ANSWERED, Dec 30, 12:05 PM ET: Which one? Keep Which means: Nothing changes."]
+
+
+def test_one_report_is_enough_after_he_answers_in_chat(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which one?")
+    launchplane.chris_types(14, "Keep")
+
+    assert "Keep" in desk.glance()["lines"][0]
+    desk.run("reply", "Q14", desk.file("Kept it."))
+    assert desk.glance() == {"lines": [], "for_chris": []}
+
+
 def test_an_answer_he_confirmed_from_a_reading_is_not_taken_for_one_the_seat_replied_to(
     desk: Desk, launchplane: Launchplane
 ) -> None:
     launchplane.asks("Which one?")
-    launchplane.chris_presses(14, "Drop the old one", through_a_reading=True)
+    reading = launchplane.proposes(14, "Drop the old one")
+    desk.run("reply", "14", desk.file("I will wait for your confirmation."))
+    launchplane.chris_presses(14, "Drop the old one", proposed=reading)
 
     assert "Drop the old one" in desk.run("read")[1]
     desk.run("reply", "14", desk.file("Dropped it."))
@@ -481,14 +547,67 @@ def test_an_answer_kept_from_the_terminal_is_not_lost_when_the_session_ends_befo
     assert desk.glance() == {"lines": [], "for_chris": [15]}
 
 
-def test_a_conversation_that_does_not_fit_its_messages_is_no_answer_instead_of_words_on_the_wrong_message(
-    desk: Desk, launchplane: Launchplane
-) -> None:
+def test_a_conversation_that_does_not_fit_its_messages_sends_the_seat_to_its_page(desk: Desk, launchplane: Launchplane) -> None:
     launchplane.asks("Which color?")
     desk.run("reply", "14", desk.file("blue"), "--said")
     launchplane.shown[101] += "<div>one too many</div>"
 
-    assert desk.run("read")[0] == questions.NO_ANSWER
+    code, said = desk.run("read")
+    assert code == questions.DONE
+    assert "Q14: its conversation holds a line this command does not know; look at its page" in said
+    assert "blue" not in said
+
+
+def test_an_unknown_line_leaves_other_questions_and_their_replies_available(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which one?")
+    launchplane.chris_presses(14, "Keep")
+    launchplane.next_message(14, '<div class="new-kind-of-line">Something happened.</div>')
+    launchplane.asks("Which size?")
+    launchplane.chris_presses(15, "Drop")
+    launchplane.asks("Which color?")
+
+    code, said = desk.run("read")
+    page = "Q14: its conversation holds a line this command does not know; look at its page"
+    assert code == questions.DONE
+    assert "FOR YOU" in said
+    assert page in said
+    assert "Q15 ANSWERED" in said
+    assert "Q16: Which color?" in said
+    waiting = desk.glance()
+    assert waiting["lines"][0] == page
+    assert waiting["lines"][1].startswith("Q15 ANSWERED")
+    assert waiting["for_chris"] == [16]
+    assert desk.run("reply", "Q15", desk.file("Dropped it."))[0] == questions.DONE
+    assert desk.glance() == {"lines": [page], "for_chris": [16]}
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_ask_holds_its_turn_for_an_unreadable_question_only_while_it_lacks_an_answer(
+    desk: Desk, launchplane: Launchplane, *, answered: bool
+) -> None:
+    launchplane.asks("Which one?")
+    if answered:
+        launchplane.chris_presses(14, "Keep")
+    launchplane.next_message(14, '<div class="new-kind-of-line">Something happened.</div>')
+
+    code, said = desk.ask()
+
+    assert code == questions.DONE
+    assert ("waits its turn behind Q14" in said) is not answered
+    assert ("Put this one to Chris" in said) is answered
+
+
+def test_presentation_classes_do_not_hide_an_answer_or_the_report_on_it(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which one?")
+    launchplane.chris_presses(14, "Keep")
+    launchplane.chris_writes(14, "Leave the photos too.")
+    launchplane.shown[101] = launchplane.shown[101].replace("text-center text-muted small my-3", "my-2 text-center")
+    launchplane.shown[102] = launchplane.shown[102].replace("d-flex flex-column align-items-end mb-2", "mb-4 align-items-end")
+
+    assert desk.glance()["lines"][0].endswith("He also wrote: Leave the photos too.")
+    assert desk.run("reply", "Q14", desk.file("Kept both."))[0] == questions.DONE
+    launchplane.shown[103] = launchplane.shown[103].replace("d-flex flex-column align-items-start mb-2", "mb-4 align-items-start")
+    assert desk.glance() == {"lines": [], "for_chris": []}
 
 
 def test_an_answer_in_the_terminal_is_not_lost_when_the_seat_spoke_last_in_launchplane(desk: Desk, launchplane: Launchplane) -> None:
