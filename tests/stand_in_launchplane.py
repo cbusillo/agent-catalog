@@ -121,6 +121,11 @@ class Launchplane:
         self.turns.append({"id": len(self.turns) + 1, "entry": entry, "text": text, "question_id": [number, "a question"]})
         self.rows[number]["waiting_on"] = "seat"
 
+    def file(self, questions: list[dict[str, Any]]) -> Answer:
+        problems = [problem for question in questions for problem in problems_of(question)]
+        refusal = {"message": "Fix this question before asking:\n- " + "\n- ".join(problems)}
+        return (422, refusal) if problems else (200, self.create(questions))
+
     def close(self, decided: dict[str, Any]) -> Answer:
         number = decided["question_id"]
         if self.rows[number]["current_id"]:
@@ -149,12 +154,8 @@ class Launchplane:
         match method:
             case "fields_get":
                 return 200, FIELDS
-            case "create" if model == "decision":
-                return self.close(body["vals_list"][0])
             case "create":
-                problems = [problem for question in body["vals_list"] for problem in problems_of(question)]
-                refusal = {"message": "Fix this question before asking:\n- " + "\n- ".join(problems)}
-                return (422, refusal) if problems else (200, self.create(body["vals_list"]))
+                return self.close(body["vals_list"][0]) if model == "decision" else self.file(body["vals_list"])
             case "message_post":
                 return 200, self.post(body["ids"][0], body["body"])
             case "withdraw":

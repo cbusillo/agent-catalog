@@ -392,6 +392,15 @@ def close_with_his_words(number: int, words: str, reading: str) -> int:
     return DONE
 
 
+def reply_as_given(given: argparse.Namespace) -> int:
+    words, sentence = text_in(given.file), on_one_line(given.answer or "")
+    return (
+        close_with_his_words(given.number, words, sentence)
+        if given.said and sentence
+        else reply(given.number, words, said=given.said)
+    )
+
+
 def withdraw(number: int, file: str) -> int:
     why, mine = text_in(file), questions()
     if any(question.id == number and question.waits_for_the_seat for question in mine):
@@ -441,10 +450,8 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         if given.call == "ask":
             return ask(given.file)
-        if given.call == "reply" and given.said and (sentence := on_one_line(given.answer or "")):
-            return close_with_his_words(given.number, text_in(given.file), sentence)
         if given.call == "reply":
-            return reply(given.number, text_in(given.file), said=given.said)
+            return reply_as_given(given)
         if given.call == "withdraw":
             return withdraw(given.number, given.file)
         return read_for_look() if given.for_look else read()
