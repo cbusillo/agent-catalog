@@ -109,12 +109,11 @@ def is_quiet_for(clearing: Clearing, days: int, item: Path) -> bool:
     while waiting:
         require_time(clearing)
         path = waiting.popleft()
-        with contextlib.suppress(PermissionError):
-            status = os.lstat(path)
-            if status.st_ctime > clearing.now - days * SECONDS_A_DAY or status.st_dev != clearing.device:
-                return False
-            if stat.S_ISDIR(status.st_mode):
-                waiting.extend(f"{path}/{name}" for name in os.listdir(path))  # noqa: PTH208 a Path for each of a folder's many files is slower
+        status = os.lstat(path)
+        if status.st_ctime > clearing.now - days * SECONDS_A_DAY or status.st_dev != clearing.device:
+            return False
+        if stat.S_ISDIR(status.st_mode):
+            waiting.extend(f"{path}/{name}" for name in os.listdir(path))  # noqa: PTH208 a Path for each of a folder's many files is slower
     return True
 
 

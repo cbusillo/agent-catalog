@@ -213,6 +213,21 @@ def test_clearing_leaves_the_keep_folder_and_its_files_in_place(
     assert (keep / "saved" / "log.txt").read_text() == "measured\n"
 
 
+@pytest.mark.parametrize("place", ["shop/fix", "../old-evidence/2020-01-01/shop/fix"])
+def test_a_folder_it_cannot_look_into_stays_and_is_named_since_a_program_may_still_write_there(machine: Machine, place: str) -> None:
+    closed = machine.makes(place) / "closed"
+    closed.mkdir()
+    closed.chmod(0)
+    machine.waits(60)
+    try:
+        cleared = clears()
+    finally:
+        closed.chmod(0o700)
+
+    assert (cleared.moved, cleared.deleted) == ([], [])
+    assert "closed" in cleared.left[0]
+
+
 def test_nothing_moves_when_nobody_says_where_the_live_records_are(machine: Machine, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_SESSION_ROOT")
     machine.waits(30)
