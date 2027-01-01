@@ -155,6 +155,38 @@ def test_a_question_is_not_withdrawn_while_chris_s_words_on_it_wait_for_the_seat
     assert desk.run("withdraw", "Q14", desk.file("Answered."))[0] == questions.DONE
 
 
+def test_his_own_words_close_the_question_and_it_waits_for_the_seats_report(desk: Desk, launchplane: Launchplane) -> None:
+    desk.ask()
+    launchplane.typed.append("works in Safari and PWA")
+    closing = ("reply", "Q14", desk.file("works in Safari"), "--said", "--answer", "It works in both.")
+
+    assert "Q14 is closed" in desk.run(*closing)[1]
+    assert "Q14 is closed" in desk.run(*closing)[1]
+    assert (len(launchplane.decided), launchplane.posts) == (1, [])
+    assert "It works in both." in desk.run("read")[1]
+
+
+def test_words_launchplane_does_not_count_are_kept_and_the_seat_is_told_the_question_is_open(
+    desk: Desk, launchplane: Launchplane
+) -> None:
+    desk.ask()
+
+    code, said = desk.run("reply", "Q14", desk.file("only in june"), "--said", "--answer", "Open in June only.")
+
+    assert code == questions.DONE
+    assert "Nothing counted: Chris typed no such line here." in said
+    assert "Q14 is NOT closed" in said
+    assert "only in june" in launchplane.posts[0][1]
+
+
+def test_a_lost_answer_to_closing_a_question_is_looked_for(desk: Desk, launchplane: Launchplane) -> None:
+    desk.ask()
+    launchplane.typed.append("yes, both")
+    launchplane.loses_answers_to = {"create"}
+
+    assert "Q14 is closed" in desk.run("reply", "Q14", desk.file("yes, both"), "--said", "--answer", "Keep both.")[1]
+
+
 def test_withdrawing_the_first_question_brings_the_next(desk: Desk) -> None:
     desk.ask()
     desk.ask(subject="Which color?")

@@ -71,6 +71,7 @@ class Launchplane:
     decided: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     turns: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     posts: list[tuple[int, str]] = field(default_factory=list[tuple[int, str]])
+    typed: list[str] = field(default_factory=list[str])
     calls: list[tuple[str, Any]] = field(default_factory=list[tuple[str, Any]])
     newest_message: int = 100
     shown: dict[int, str] = field(default_factory=dict[int, str])
@@ -120,6 +121,15 @@ class Launchplane:
         self.turns.append({"id": len(self.turns) + 1, "entry": entry, "text": text, "question_id": [number, "a question"]})
         self.rows[number]["waiting_on"] = "seat"
 
+    def close(self, decided: dict[str, Any]) -> Answer:
+        number = decided["question_id"]
+        if self.rows[number]["current_id"]:
+            return 422, {"message": "Nothing counted: This question already has an answer."}
+        if not any(decided["words"] in line for line in self.typed):
+            return 422, {"message": "Nothing counted: Chris typed no such line here."}
+        self.chris_presses(number, decided["reading"])
+        return 200, [len(self.decided)]
+
     def post(self, number: int, body: str) -> int:
         message = self.next_message(number, comment(body))
         self.posts.append((number, body))
@@ -139,6 +149,8 @@ class Launchplane:
         match method:
             case "fields_get":
                 return 200, FIELDS
+            case "create" if model == "decision":
+                return self.close(body["vals_list"][0])
             case "create":
                 problems = [problem for question in body["vals_list"] for problem in problems_of(question)]
                 refusal = {"message": "Fix this question before asking:\n- " + "\n- ".join(problems)}

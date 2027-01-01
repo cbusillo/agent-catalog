@@ -372,6 +372,28 @@ def reply(number: int, file: str, *, said: bool) -> int:
     return DONE
 
 
+def close_with_his_words(number: int, file: str, sentence: str) -> int:
+    words, reading = text_in(file), on_one_line(sentence)
+
+    def is_closed() -> bool:
+        return on_one_line(numbered(number, questions()).answer or "") == reading
+
+    if not is_closed():
+        decided = {"question_id": number, "reading": reading, "words": words}
+        try:
+            called(object, "decision", "create", vals_list=[decided])
+        except RefusedError as refusal:
+            say(f"REFUSED: {refusal}\nQ{number} is NOT closed in Launchplane. His words are kept on it instead:")
+            return reply(number, file, said=True)
+        except NoAnswerError as lost:
+            looked_for(is_closed, lost)
+    say(
+        f"Q{number} is closed in Launchplane: {reading}\nHis own words stand below it. Act on them, then report in your own words "
+        f"with reply Q{number} FILE."
+    )
+    return DONE
+
+
 def withdraw(number: int, file: str) -> int:
     why, mine = text_in(file), questions()
     if any(question.id == number and question.waits_for_the_seat for question in mine):
@@ -405,6 +427,11 @@ def arguments_given(arguments: list[str] | None) -> argparse.Namespace:
     replying.add_argument("number", type=question_number, help="the question's number, such as Q14")
     replying.add_argument("file", help="a file with the text, or - for standard input")
     replying.add_argument("--said", action="store_true", help="the text is what Chris said in the terminal, word for word")
+    replying.add_argument(
+        "--answer",
+        metavar="SENTENCE",
+        help="with --said: close the question with what he decided, in one sentence that stands alone",
+    )
     withdrawing = calls.add_parser("withdraw", help="take back a question that no longer needs an answer, or ask it anew")
     withdrawing.add_argument("number", type=question_number, help="the question's number, such as Q14")
     withdrawing.add_argument("file", help="a file that says why in plain words, or - for standard input")
@@ -416,6 +443,8 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         if given.call == "ask":
             return ask(given.file)
+        if given.call == "reply" and given.said and given.answer:
+            return close_with_his_words(given.number, given.file, given.answer)
         if given.call == "reply":
             return reply(given.number, given.file, said=given.said)
         if given.call == "withdraw":
