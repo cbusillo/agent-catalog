@@ -20,16 +20,24 @@ seat() {
 
 # "function", because he has an alias of this name, which "claude()" would expand.
 function claude {
-  local chat=$HOME/.config/launchplane-next/agent/own-sessions.chat.toml
-  if [[ -t 0 && -t 1 && -f $chat && -z ${CLAUDE_ENV_FILE-} && -n ${_agent_catalog_own-} ]]; then
-    "$_agent_catalog_own" "$@" </dev/null >/dev/null 2>&1
+  local chat=$HOME/.config/launchplane-next/agent/own-sessions.chat.toml answer told word where='your default account'
+  local -a label account
+  [[ -z ${CLAUDE_CONFIG_DIR-} ]] || where="the account this terminal names"
+  if [[ -t 0 && -t 1 && -n ${_agent_catalog_own-} ]]; then
+    if [[ -f $chat && -z ${CLAUDE_ENV_FILE-} ]]; then
+      label=("DISCORD_BLUE_CHANNEL_CONFIG=$chat" DISCORD_BLUE_SESSION_KIND=director "CLAUDE_ENV_FILE=$_agent_catalog_takes_the_label_out")
+    fi
+    answer=$("$_agent_catalog_own" "$@" </dev/null 2>/dev/null)
     case $? in
       0)
-        DISCORD_BLUE_CHANNEL_CONFIG=$chat DISCORD_BLUE_SESSION_KIND=director \
-          CLAUDE_ENV_FILE=$_agent_catalog_takes_the_label_out command claude "$@"
+        { IFS= read -r told; while IFS= read -r word; do account+=("$word"); done; } <<< "$answer"
+        [[ -z $told ]] || print -u2 -r -- "$told"
+        command env "${account[@]}" "${label[@]}" claude "$@"
         return ;;
       3) ;;
-      *) print -u2 "This session will not show in Launchplane's chat: $_agent_catalog_own could not run." ;;
+      *)
+        (( ${#label[@]} == 0 )) || where+=" and will not show in Launchplane's chat"
+        print -u2 "This session starts on $where: $_agent_catalog_own could not run." ;;
     esac
   fi
   command claude "$@"
