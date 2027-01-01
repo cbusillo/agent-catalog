@@ -46,6 +46,32 @@ CLAUDE_WORK_SETTINGS: Final = (
     "effortLevel",
 )
 CODEX_WORK_SETTINGS: Final = ("approval_policy", "approvals_reviewer", "sandbox_mode", "model", "model_reasoning_effort")
+CODEX_READER_SETTINGS: Final = ("model", "model_reasoning_effort")
+CODEX_READS_NOTHING_ELSE: Final = """approval_policy = "never"
+web_search = "disabled"
+default_permissions = "reader"
+
+[features]
+apps = false
+hooks = false
+image_generation = false
+memories = false
+plugins = false
+
+[shell_environment_policy]
+inherit = "none"
+set = { PATH = "/usr/bin:/bin:/usr/sbin:/sbin" }
+
+[permissions.reader.network]
+enabled = false
+
+[permissions.reader.filesystem]
+":minimal" = "read"
+":workspace_roots" = "read"
+":slash_tmp" = "deny"
+":tmpdir" = "deny"
+"/private/var/tmp" = "deny"
+"""
 CODEX_UNPASSED_LIMITS: Final = ("sandbox_workspace_write", "default_permissions")
 CODEX_LOGIN: Final = "auth.json"
 TOLD_IT_IS_A_BUILDER: Final = (
@@ -78,6 +104,7 @@ WITH_EACH_PROMPT: Final = f"Name each step's owning skill and load it before act
 PLUGIN: Final = "agent-catalog"
 SEAT_ROOT: Final = "AGENT_SEAT_ROOT"
 BOT_SETTINGS: Final = "bot/claude.json"
+ONLY_READS: Final = "\nIt can read its own folder, and nothing else: no write, no network, no bot, no skills and no direction."
 RUNS_THE_HOOKS_THE_LAUNCHER_WROTE: Final = "--dangerously-bypass-hook-trust"
 TMUX_SECONDS: Final = 30
 STOP_WITHIN_SECONDS: Final = 5
@@ -690,10 +717,21 @@ def toml_text(key: str, value: str) -> str:
     return f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
 
 
-def codex_worker_settings(profile: Path) -> str:
+def require_codex_login(profile: Path) -> None:
     if not (profile / CODEX_LOGIN).is_file():
         message = f"the Codex profile has no {CODEX_LOGIN}, so there is no login to run on; sign in to it with codex login"
         raise RefusedError(message)
+
+
+def codex_reader_settings(profile: Path, program: str) -> str:
+    require_codex_login(profile)
+    login = login_settings(profile, "codex", tomllib.loads)
+    kept = "".join(toml_text(key, login[key]) for key in CODEX_READER_SETTINGS if isinstance(login.get(key), str))
+    return f'{kept}{CODEX_READS_NOTHING_ELSE}{json.dumps(program)} = "read"\n'
+
+
+def codex_worker_settings(profile: Path) -> str:
+    require_codex_login(profile)
     login = login_settings(profile, "codex", tomllib.loads)
     kept = {key: login[key] for key in CODEX_WORK_SETTINGS if key in login}
     unpassed = [key for key in CODEX_UNPASSED_LIMITS if key in login]
@@ -992,6 +1030,31 @@ def prepared_worker(folder: Path | None, choice: Choice, settings: str, given: l
     return Worker(codex_skill_words(folder, equipped), ("-e", f"{PROFILE_VARIABLES[harness]}={folder}"), folder)
 
 
+def settings_of(options: argparse.Namespace, choice: Choice, program: str) -> str:
+    if options.only_reads and choice.account.profile is not None:
+        return codex_reader_settings(choice.account.profile, program)
+    return worker_settings(choice.harness, choice.account)
+
+
+def require_a_codex_reader(options: argparse.Namespace, choice: Choice) -> None:
+    if choice.harness != "codex" or choice.account.profile is None:
+        message = "--only-reads holds only for Codex on a profile. Name --harness codex, and set AGENT_ACCOUNTS or name --profile"
+        raise RefusedError(message)
+    if not (options.form and options.answer):
+        message = "--only-reads leaves one answer and nothing else: name its JSON schema with --form and its file with --answer"
+        raise RefusedError(message)
+
+
+def prepared_reader(folder: Path | None, profile: Path | None, settings: str, options: argparse.Namespace) -> Worker:
+    if folder is None or profile is None:
+        message = "a session that only reads needs a profile"
+        raise RefusedError(message)
+    (folder / SETTINGS_FILES["codex"]).write_text(settings)
+    link_codex_login(folder, profile)
+    files = ("--output-schema", str(Path(options.form).resolve()), "--output-last-message", str(Path(options.answer).resolve()))
+    return Worker(("--skip-git-repo-check", "--ignore-rules", *files), ("-e", f"{PROFILE_VARIABLES['codex']}={folder}"), folder)
+
+
 def where_it_runs(account: Account) -> str:
     if account.account_id:
         return f"the {account.provider} account {account.label!r} Use next chose"
@@ -1117,14 +1180,24 @@ def start(options: argparse.Namespace) -> Outcome:
     choice = chosen(options)
     harness, account = choice.harness, choice.account
     program = installed_agent(harness)
-    settings = worker_settings(harness, account)
-    given = [] if account.profile is None else directions(cwd)
-    equipped = Equipment() if account.profile is None else equipment()
+    if options.only_reads:
+        program = os.path.realpath(program)
+    if options.only_reads:
+        require_a_codex_reader(options, choice)
+    is_a_builder = account.profile is not None and not options.only_reads
+    given = directions(cwd) if is_a_builder else []
+    equipped = equipment() if is_a_builder else Equipment()
+    settings = settings_of(options, choice, program)
     with held(root, options.name):
         path = socket_for(root, options.name)
         require_unrecorded(root, options.name)
         require_unused(path)
-        worker = prepared_worker(session_folder(root, options.name, account), choice, settings, given, equipped)
+        folder = session_folder(root, options.name, account)
+        worker = (
+            prepared_reader(folder, account.profile, settings, options)
+            if options.only_reads
+            else prepared_worker(folder, choice, settings, given, equipped)
+        )
         conversation = str(uuid.uuid4()) if worker.folder else None
         begins = agent_words(program, HARNESSES[harness], options.model, worker)
         continues = agent_words(program, CONTINUES[harness], options.model, worker)
@@ -1156,7 +1229,8 @@ def start(options: argparse.Namespace) -> Outcome:
         written(root, options.name, record)
     message = (
         f"started {options.name}: {harness} works on {brief} in {cwd}, on {where_it_runs(account)}."
-        f"{''.join(map(told_at_the_start, given))}{told_of_the_equipment(choice, equipped)}\n"
+        f"{''.join(map(told_at_the_start, given))}"
+        f"{ONLY_READS if options.only_reads else told_of_the_equipment(choice, equipped)}\n"
         f"Why {harness}: {choice.why}.\n"
         f"Watch it with: {attach_command(record)}\n"
         f"When it has ended, close it with: launch.py close {options.name}{choice.capacity}"
@@ -1816,6 +1890,9 @@ def parsed(arguments: list[str]) -> argparse.Namespace:
     starting.add_argument("--cwd", help="the folder the session works in (default the current folder)")
     starting.add_argument("--issue", help="the issue the session works for: a number, or OWNER/REPOSITORY#NUMBER")
     starting.add_argument("--profile", help="the profile folder to run on, instead of the account Context Panel's Use next chooses")
+    starting.add_argument("--only-reads", action="store_true", help="Codex reads --cwd and nothing else, and leaves one answer")
+    starting.add_argument("--form", help="with --only-reads: the file with the JSON schema of the answer")
+    starting.add_argument("--answer", help="with --only-reads: the file the answer goes to")
     checking = actions.add_parser("status", help="say whether a recorded session is running, ended or closed")
     checking.add_argument("name")
     closing = actions.add_parser("close", help="close a recorded session that has ended, keeping its output")

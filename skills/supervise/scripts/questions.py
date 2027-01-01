@@ -466,8 +466,7 @@ def reply_as_given(given: argparse.Namespace) -> int:
     )
 
 
-def withdraw(number: int, file: str) -> int:
-    why, mine = text_in(file), questions()
+def take_back(number: int, why: str, mine: list[Question]) -> None:
     waiting = next((question for question in mine if question.id == number and question.waits_for_the_seat), None)
     if waiting:
         if waiting.conversation_unknown:
@@ -483,6 +482,11 @@ def withdraw(number: int, file: str) -> int:
         )
         raise RefusedError(message)
     called(bool, "question", "withdraw", ids=[number], reason=why)
+
+
+def withdraw(number: int, file: str) -> int:
+    why, mine = text_in(file), questions()
+    take_back(number, why, mine)
     say(f"Q{number} is withdrawn, with your reason on it. Chris is no longer asked.")
     if following := next_to_bring([question for question in mine if question.id != number], after=number):
         say(following)

@@ -6,6 +6,7 @@ import threading
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -98,6 +99,7 @@ class Launchplane:
                 "mine": True,
                 "waiting_on": "you",
                 "since": "2026-12-30 17:05:00",
+                "create_date": f"{datetime.now(UTC):%Y-%m-%d %H:%M:%S}",
                 "answer": False,
                 "current_id": False,
                 "message_ids": [],
@@ -195,7 +197,7 @@ class Launchplane:
                     self.with_its_conversation(row) for row in tables[model] if all(holds(row, *clause) for clause in body["domain"])
                 ]
                 rows.sort(key=lambda row: int(row["id"]), reverse=body.get("order") != "id")
-                return 200, [{name: row[name] for name in ("id", *body["fields"])} for row in rows]
+                return 200, [{name: row.get(name, False) for name in ("id", *body["fields"])} for row in rows]
             case _:
                 return 404, {"error": "Seats cannot do that here."}
 

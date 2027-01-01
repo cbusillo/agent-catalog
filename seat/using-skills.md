@@ -15,6 +15,7 @@ At the start of each turn, name the steps it will take and the skill that owns e
 | Read a pull request's or issue's thread | `thread-read` |
 | Write to, assign, credit or ask about a named person, or find out who one is | `people` |
 | Get an outside review of a change or of evidence | `outside-review` |
+| Inspect changed code before you hand it back, push it or call it done | `inspect` |
 | Test how a session behaves with a skill, an instruction or a setting | `harness-test` |
 
 Use the harness's skill tool when it has one, where the names start with `agent-catalog:`. Otherwise open the skill's `SKILL.md`. Read its instructions before acting, and read what it links to only when that applies. Within a turn, one load covers every step the skill owns. In a later turn, and after the conversation is summarized, load it again before its next step. A skill loaded in an earlier turn, a remembered command or a summary does not replace loading it.
