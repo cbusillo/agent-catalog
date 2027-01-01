@@ -24,6 +24,10 @@ UV = f"""#!/bin/sh
 [ -z "$UV_STALLS" ] || exec sleep "$UV_STALLS"
 exec '{sys.executable}' "$4" "$5" "$6"
 """
+UV_WITH_A_ROUND = f"""#!/bin/sh
+case "$4" in */stranger.py) ;; *) exec '{sys.executable}' "$4" "$5" "$6" ;; esac
+echo '{{"day": "2026-01-03", "since": ["2026-01-03", "2026-01-02", "2026-01-03"], "nobody_asked": 2, "late": "", "problems": []}}'
+"""
 SEATS_KEY = "made-up-key-of-the-example-seat"
 MOST_LINES = 60
 WIDTH = 240
@@ -557,15 +561,21 @@ def test_when_launchplane_is_down_its_part_is_unknown_and_the_rest_is_printed(se
 
 def saved_round(seat: Seat, checkout: Path, **changed: object) -> dict[str, str]:
     git(checkout, "remote", "set-url", "origin", "https://github.com/cbusillo/launchplane-next.git")
-    folder = seat.folder / "evidence" / "agent-catalog" / "stranger-rounds" / "launchplane"
+    folder = seat.folder / ".local/state/agent-catalog/stranger-rounds/launchplane"
     folder.mkdir(parents=True)
     asked = [
         {"number": number, "touched_at": LONG_AGO, "verdict": "false wait", "waiting_since": day}
         for number, day in ((1, "2026-01-03"), (2, "2026-01-02"))
     ]
-    found = {"repository": "cbusillo/launchplane-next", "day": "2026-01-03", "items": asked, "problems": []} | changed
+    found = {
+        "repository": "cbusillo/launchplane-next",
+        "day": "2026-01-03",
+        "started_at": LONG_AGO,
+        "items": asked,
+        "problems": [],
+    } | changed
     (folder / "2026-01-03.json").write_text(json.dumps(found))
-    return {"AGENT_EVIDENCE_ROOT": str(seat.folder / "evidence")}
+    return {"HOME": str(seat.folder)}
 
 
 def test_what_the_stranger_asked_is_counted_on_one_line_with_the_day_the_first_has_waited_since(seat: Seat, checkout: Path) -> None:
@@ -574,6 +584,24 @@ def test_what_the_stranger_asked_is_counted_on_one_line_with_the_day_the_first_h
     said = look(seat, checkout, **saved_round(seat, checkout)).stdout
 
     assert "  2 items wait for your answer, the first since 2026-01-02: stranger.py read\n" in said
+
+
+def test_a_round_that_never_ran_is_late_and_not_a_quiet_result(seat: Seat, checkout: Path) -> None:
+    github_says(seat, [], [])
+
+    said = look(seat, checkout, **saved_round(seat, checkout, items=[])).stdout
+
+    assert "  LATE: no round was saved since 2026-01-03" in said
+
+
+def test_what_waits_for_chris_with_nobody_asking_him_is_counted_on_its_own_line(seat: Seat, checkout: Path) -> None:
+    github_says(seat, [], [])
+    seat.stand_in("uv", UV_WITH_A_ROUND)
+
+    said = look(seat, checkout).stdout
+
+    assert "  3 items wait for your answer, the first since 2026-01-02: stranger.py read\n" in said
+    assert "  2 of them say they wait for Chris, and nobody asked him\n" in said
 
 
 def test_a_strangers_round_that_failed_is_unknown_and_not_a_quiet_result(seat: Seat, checkout: Path) -> None:
