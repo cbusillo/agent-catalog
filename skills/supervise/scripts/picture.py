@@ -8,7 +8,6 @@
 # ///
 import argparse
 import re
-import subprocess
 import sys
 import tempfile
 from http import HTTPStatus
@@ -22,9 +21,7 @@ DONE: Final = 0
 REFUSED: Final = 3
 NO_ANSWER: Final = 6
 SECONDS_FOR_A_PICTURE: Final = 60
-CONVERT_SECONDS: Final = 30
-OPENED_AS_THEY_ARE: Final = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
-AN_IPHONES_OWN: Final = {"image/heic": ".heic", "image/heif": ".heif"}
+ENDINGS: Final = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
 
 
 class RefusedError(Exception):
@@ -58,26 +55,14 @@ def fetched(name: str) -> tuple[bytes, str]:
             raise NoAnswerError(message)
 
 
-def as_a_jpeg(picture: Path) -> Path:
-    converted = picture.with_suffix(".jpg")
-    command = ["/usr/bin/sips", "--setProperty", "format", "jpeg", str(picture), "--out", str(converted)]
-    try:
-        subprocess.run(command, capture_output=True, timeout=CONVERT_SECONDS, check=True)  # noqa: S603 the Mac's own converter
-        converted.stat()
-    except (OSError, subprocess.SubprocessError) as error:
-        message = f"{picture} is as an iPhone took it and could not be converted ({type(error).__name__})"
-        raise RefusedError(message) from error
-    return converted
-
-
 def saved(name: str, content: bytes, kind: str) -> Path:
-    ending = (OPENED_AS_THEY_ARE | AN_IPHONES_OWN).get(kind)
+    ending = ENDINGS.get(kind)
     if ending is None:
         message = f"{name} is {kind or 'of no named kind'}, not a picture, so nothing was saved"
         raise RefusedError(message)
     picture = Path(tempfile.mkdtemp(prefix="launchplane-picture.")) / f"{name}{ending}"
     picture.write_bytes(content)
-    return as_a_jpeg(picture) if kind in AN_IPHONES_OWN else picture
+    return picture
 
 
 def main(arguments: list[str] | None = None) -> int:

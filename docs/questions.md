@@ -25,7 +25,7 @@ It exits 0 when done, 3 when refused and 6 when Launchplane gave no answer.
 
 ## Pictures in the chat
 
-Chris, December 30, 2026: "I should see pictures in chat that you surface and you should see mine." A message in a seat's chat names each picture he sent, and `scripts/picture.py NAME` fetches it with the seat's login, saves it in a temporary folder only this user can read, and prints the path. A session then opens it like any file. An iPhone's HEIC is converted to JPEG first, since Claude Code cannot open it. The ending follows from what Launchplane says the file is, never from a file name in the answer. It exits 0, 3 and 6 as `questions.py` does.
+Chris, December 30, 2026: "I should see pictures in chat that you surface and you should see mine." A message in a seat's chat names each picture he sent, and `scripts/picture.py NAME` fetches it with the seat's login, saves it in a temporary folder only this user can read, and prints the path. A session then opens it like any file. Launchplane takes only PNG, JPEG, WebP and GIF, up to 10 MB. The ending follows from what Launchplane says the file is, never from a file name in the answer. It exits 0, 3 and 6 as `questions.py` does.
 
 ## Known limits
 

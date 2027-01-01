@@ -1,5 +1,3 @@
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Final
 
@@ -51,29 +49,6 @@ def test_a_file_name_from_outside_never_decides_where_something_is_written(
         picture.main(["../decisions"])
 
     assert [file.name for file in tmp_path.rglob("*") if file.is_file()] == ["chat-1.png"]
-
-
-@pytest.mark.skipif(shutil.which("sips") is None, reason="only a Mac converts an iPhone's picture")
-def test_an_iphones_picture_is_converted_to_one_a_session_can_open(
-    launchplane: dict[str, httpx2.Response], capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    (tmp_path / "made.png").write_bytes(PNG)
-    made = tmp_path / "made.heic"
-    subprocess.run(["sips", "-s", "format", "heic", tmp_path / "made.png", "--out", made], check=True, capture_output=True)  # noqa: S603, S607
-    launchplane["/seat-files/chat-2"] = sent(made.read_bytes(), "image/heic")
-
-    assert picture.main(["chat-2"]) == picture.DONE
-    assert Path(capsys.readouterr().out.strip()).read_bytes().startswith(b"\xff\xd8")
-
-
-@pytest.mark.skipif(shutil.which("sips") is None, reason="only a Mac converts an iPhone's picture")
-def test_a_damaged_iphone_picture_is_never_answered_with_a_path_to_nothing(
-    launchplane: dict[str, httpx2.Response], capsys: pytest.CaptureFixture[str]
-) -> None:
-    launchplane["/seat-files/chat-4"] = sent(b"not a picture", "image/heic")
-
-    assert picture.main(["chat-4"]) == picture.REFUSED
-    assert "could not be converted" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
