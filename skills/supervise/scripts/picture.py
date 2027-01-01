@@ -63,6 +63,7 @@ def as_a_jpeg(picture: Path) -> Path:
     command = ["/usr/bin/sips", "--setProperty", "format", "jpeg", str(picture), "--out", str(converted)]
     try:
         subprocess.run(command, capture_output=True, timeout=CONVERT_SECONDS, check=True)  # noqa: S603 the Mac's own converter
+        converted.stat()
     except (OSError, subprocess.SubprocessError) as error:
         message = f"{picture} is as an iPhone took it and could not be converted ({type(error).__name__})"
         raise RefusedError(message) from error

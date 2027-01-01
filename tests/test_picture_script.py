@@ -66,6 +66,16 @@ def test_an_iphones_picture_is_converted_to_one_a_session_can_open(
     assert Path(capsys.readouterr().out.strip()).read_bytes().startswith(b"\xff\xd8")
 
 
+@pytest.mark.skipif(shutil.which("sips") is None, reason="only a Mac converts an iPhone's picture")
+def test_a_damaged_iphone_picture_is_never_answered_with_a_path_to_nothing(
+    launchplane: dict[str, httpx2.Response], capsys: pytest.CaptureFixture[str]
+) -> None:
+    launchplane["/seat-files/chat-4"] = sent(b"not a picture", "image/heic")
+
+    assert picture.main(["chat-4"]) == picture.REFUSED
+    assert "could not be converted" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     ("answer", "code", "said"),
     [
