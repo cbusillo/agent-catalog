@@ -21,7 +21,7 @@ seat() {
 # "function", because he has an alias of this name, which "claude()" would expand.
 function claude {
   local chat=$HOME/.config/launchplane-next/agent/own-sessions.chat.toml
-  if [[ -t 0 && -t 1 && -f $chat && -z $CLAUDE_ENV_FILE && -n $_agent_catalog_own ]]; then
+  if [[ -t 0 && -t 1 && -f $chat && -z ${CLAUDE_ENV_FILE-} && -n ${_agent_catalog_own-} ]]; then
     "$_agent_catalog_own" "$@" </dev/null >/dev/null 2>&1
     case $? in
       0)
