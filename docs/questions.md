@@ -4,16 +4,18 @@ The [supervise](../skills/supervise/SKILL.md) skill's `questions.py` files a sea
 
 | Call | What it does |
 | --- | --- |
-| `ask FILE` | Files the one question in `FILE`, a JSON object, and gives its number and the whole question to put to Chris in the terminal: why it matters, each choice with what happens, the recommendation and the catch. Without `FILE`, and with a refusal, it lists each field in Launchplane's own words. |
+| `ask FILE` | Files the one question in `FILE`, a JSON object, and gives its number and the whole question to put to Chris in the terminal. The brief includes each choice, the recommendation, the catch and any action, deadline, supporting link or reason for replacing a decision. Without `FILE`, and with a refusal, it lists each field in Launchplane's own words. |
 | `read` | First the questions that wait for the seat, with Chris's words, then those that wait for him, the oldest first and whole, as the seat puts it to him. |
-| `reply Q14 FILE` | Says on the question what the seat did, or answers what he wrote. With `--said`, the text is what he said in the terminal, kept word for word and marked so. |
-| `withdraw Q14 FILE` | Takes back a question that no longer needs an answer, with the reason in `FILE`. Launchplane takes that only from the seat that asked, and not once the question is answered. To change a question, withdraw it and ask anew. While words of Chris's on it wait for the seat, it is refused: act on them and `reply` first. |
+| `reply Q14 FILE` | Says on the question what the seat did, or answers what he wrote. With `--said`, the text is what he said in the terminal, kept word for word and marked so. With `--said --answer SENTENCE`, Launchplane also closes the question with that sentence, and shows his whole line below it (Chris, December 31, 2026, Q2013: "Yes, it counts at once"). It takes that only when his words stand in a line he typed in this seat's chat after the question was asked. When it refuses, the command says so and keeps the words as `--said` alone does. |
+| `withdraw Q14 FILE` | Takes back a question that no longer needs an answer, with the reason in `FILE`. Launchplane takes that only from the seat that asked, and not once the question is answered. To change a question, withdraw it and ask anew. While words of Chris's on it wait for the seat, it is refused: act on them and `reply` first. Once he answered it in the terminal, it is refused too: `--answer` closes it, and it does not look as if he had never decided. |
 
 It exits 0 when done, 3 when refused and 6 when Launchplane gave no answer.
 
 ## What it looks at
 
-- **New since the seat last looked.** Nothing is stored. An answer counts as new until the seat has replied after it, which Launchplane's order of messages shows. So an answer survives a restart, a summary or a lost session, and only acting on it and saying so takes it off the list. A changed answer is new again. What he wrote since the seat's last message is shown with it.
+- **New since the seat last looked.** An answer waits until the seat reports after it. Launchplane's notices leave it waiting. A changed answer is new again. A retraction asks the question again, expires any earlier `--said` answer, and waits for the seat to report. Chris's words since the seat's last report appear with the answer.
+- **Conversation on the page.** Centered lines are Launchplane notices, and two-part messages aligned to the start are from the seat and to the end are from Chris.
+- **A line the command cannot read.** The question goes under FOR YOU with a prompt to open its page. Other questions still work. When filing another question, `ask` counts the unreadable one as waiting for Chris unless Launchplane already has an answer.
 - **Answered in the terminal.** An answer he types in the session's own window counts at once, without a press (Chris, December 30, 2026, Q1799: "I would get super frustrated being required to click a button.  My normal flow is TUI chat."). Launchplane cannot record that yet: it shows the question open until he presses it there, or until its chat can record what he types. `--said` marks his words, and while they came after the last message he wrote there himself, the question no longer waits for him and the next one gets its turn. Until the seat reports what it did, it waits for the seat, with his words, so a session that ends before it acts loses nothing. If he writes on it later, it waits for the seat again.
 - **Not filed twice.** `ask` first looks for a question with the same subject that is open, or answered but not replied to, and gives that one's number.
 - **A lost answer.** When Launchplane did not answer a `create` or a message, the script looks for it twice before it says `NO ANSWER`. Running the command again looks first.
@@ -24,6 +26,5 @@ It exits 0 when done, 3 when refused and 6 when Launchplane gave no answer.
 ## Known limits
 
 - **A few marks change on the way.** Launchplane gives control characters and a typed `&nbsp;` back differently. A message that holds one is not recognized as already sent, so running it again sends it twice. It is never lost.
-- **An answer from a reading.** When Chris confirms a seat's reading of his words, Launchplane adds a line after it. A message the seat sent between the two is taken for its reply to the answer. Nothing in this catalog makes a reading.
 - **A very slow `create`.** If Launchplane finishes one only after the script's last look and the seat has already run `ask` again, there are two questions.
 - **Left out until a seat needs it.** Reading the decisions in force. A question that would overturn one gives `replaces_id` when the seat knows its number, and otherwise names the decision in its text.

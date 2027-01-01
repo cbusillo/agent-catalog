@@ -18,7 +18,7 @@ from typing import Annotated, Any, Final
 from xml.etree.ElementTree import ParseError, fromstring
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, BeforeValidator, TypeAdapter, ValidationError
+from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter, ValidationError
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "people" / "scripts"))
 from launchplane import REFUSALS, NoAnswerError, NoLoginError, response_to
@@ -29,6 +29,7 @@ NO_ANSWER: Final = 6
 SECONDS_BEFORE_EACH_LOOK_FOR_A_LOST_ONE: Final = (1, 5)
 CHRIS_READS_TIMES_IN: Final = ZoneInfo("America/New_York")
 SAID_IN_THE_TERMINAL: Final = "Chris said in the terminal, word for word:"
+COMMENT_PARTS: Final = 2
 NOT_ALLOWED: Final = "this seat may not do that, or it named a product, a decision or a field that is not open to it"
 WITHOUT_A_LOGIN: Final = (
     "Without one, write the question on its issue's next line first, then ask Chris in the terminal. Keep his exact words on the "
@@ -46,13 +47,14 @@ def number_of(link: object) -> object:
 
 
 type Link = Annotated[int | None, BeforeValidator(number_of)]
+type Text = Annotated[str, BeforeValidator(lambda text: text or "")]
 
 
 class Decision(BaseModel):
     question_id: Link
     reading: str
-    message_id: Link
-    turn_id: Link
+    message_id: Annotated[int, BeforeValidator(number_of)]
+    retracted_message_id: Link
 
 
 class Turn(BaseModel):
@@ -73,6 +75,10 @@ class Brief(BaseModel):
     why: str
     choices: list[Choice]
     senior: str
+    you_do: Text = ""
+    due: Text = ""
+    checked: Text = ""
+    replaces_why: Text = ""
 
 
 class Question(Brief):
@@ -80,21 +86,22 @@ class Question(Brief):
     waiting_on: str
     since: datetime
     answer: Annotated[str | None, BeforeValidator(lambda text: text or None)]
-    current_id: Link
     message_ids: list[int]
-    conversation: Annotated[str, BeforeValidator(lambda html: html or "")]
-    answers: dict[int, str] = {}
-    words: dict[int, str] = {}
-    said: dict[int, str] = {}
-    reports: dict[int, str] = {}
+    conversation: Text
+    answers: dict[int, str] = Field(default_factory=dict[int, str], exclude=True)
+    words: dict[int, str] = Field(default_factory=dict[int, str], exclude=True)
+    said: dict[int, str] = Field(default_factory=dict[int, str], exclude=True)
+    reports: dict[int, str] = Field(default_factory=dict[int, str], exclude=True)
+    retractions: dict[int, str] = Field(default_factory=dict[int, str], exclude=True)
+    conversation_unknown: bool = Field(default=False, exclude=True)
 
     @property
     def last_from_chris(self) -> int:
-        return max(self.answers | self.words | self.said, default=0)
+        return max(self.answers | self.words | self.said | self.retractions, default=0)
 
     @property
     def waits_for_the_seat(self) -> bool:
-        return self.last_from_chris > max(self.reports, default=0)
+        return self.conversation_unknown or self.last_from_chris > max(self.reports, default=0)
 
     @property
     def is_answered_in_the_terminal(self) -> bool:
@@ -102,7 +109,7 @@ class Question(Brief):
 
     @property
     def waits_for_chris(self) -> bool:
-        return self.waiting_on == "you" and not self.is_answered_in_the_terminal
+        return self.waiting_on == "you" and not (self.conversation_unknown or self.is_answered_in_the_terminal)
 
 
 class FormField(BaseModel):
@@ -145,40 +152,73 @@ def called[T](kind: type[T], model: str, method: str, **arguments: object) -> T:
 
 
 def found[T: BaseModel](kind: type[T], model: str, *domain: tuple[str, str, object]) -> list[T]:
-    fields = [name for name, field in kind.model_fields.items() if field.is_required()]
+    fields = [name for name, field in kind.model_fields.items() if not field.exclude]
     # noinspection PyTypeHints
     return called(list[kind], model, "search_read", domain=domain, fields=fields, order="id")
 
 
-def line_of(answer: Decision, message_ids: list[int]) -> int:
-    message = answer.message_id or 0
-    is_a_confirmed_reading = answer.turn_id is not None
-    return min((later for later in message_ids if later > message), default=message) if is_a_confirmed_reading else message
-
-
-def texts_by_message(question: Question) -> dict[int, str]:
+def seat_comments_and_notices(question: Question) -> tuple[dict[int, str], dict[int, str]]:
+    comments: dict[int, str] = {}
+    notices: dict[int, str] = {}
+    message = f"the conversation on Q{question.id} was not one this script knows"
     try:
         lines = fromstring(f"<div>{question.conversation}</div>")  # noqa: S314 nothing can be declared inside an element
-        texts = ["".join((line[0] if len(line) else line).itertext()) for line in lines]
-        return dict(zip(sorted(question.message_ids), texts, strict=True))
-    except (ParseError, ValueError) as error:
-        message = f"the conversation on Q{question.id} was not one this script knows"
+    except ParseError as error:
         raise NoAnswerError(message) from error
+    if len(lines) != len(question.message_ids):
+        raise NoAnswerError(message)
+    for number, line in zip(sorted(question.message_ids), lines, strict=True):
+        classes = line.get("class", "").split()
+        if "text-center" in classes:
+            notices[number] = "".join(line.itertext()).rpartition("\n")[0]
+        elif len(line) != COMMENT_PARTS:
+            raise NoAnswerError(message)
+        elif "align-items-start" in classes and "align-items-end" not in classes:
+            comments[number] = "".join(line[0].itertext())
+        elif "align-items-end" not in classes or number not in question.words:
+            raise NoAnswerError(message)
+    return comments, notices
+
+
+def record_conversation(question: Question, decisions: list[Decision]) -> None:
+    comments, notices = seat_comments_and_notices(question)
+    linked = {row.message_id for row in decisions}
+    retracted = {row.retracted_message_id for row in decisions if row.retracted_message_id is not None}
+    if (linked | retracted) - notices.keys() or question.words.keys() & comments.keys():
+        message = f"the conversation on Q{question.id} did not match its answers, retractions or comments"
+        raise NoAnswerError(message)
+    question.retractions = {number: notices[number] for number in retracted}
+    question.answers = {row.message_id: row.reading for row in decisions if row.retracted_message_id is None}
+    for number, text in notices.items():
+        if number not in linked and text.startswith("Answered: "):
+            proposals = [
+                entry
+                for entry, answer in question.answers.items()
+                if entry < number and (text == f"Answered: {answer}" or text.startswith(f"Answered: {answer}\n"))
+            ]
+            if proposal := max(proposals, default=0):
+                question.answers[number] = question.answers.pop(proposal)
+    last_retraction = max(retracted, default=0)
+    for number, text in comments.items():
+        if not text.startswith(SAID_IN_THE_TERMINAL):
+            question.reports[number] = text
+        elif number > last_retraction:
+            question.said[number] = text.removeprefix(SAID_IN_THE_TERMINAL).strip()
 
 
 def questions() -> list[Question]:
     mine = found(Question, "question", ("mine", "=", True), ("waiting_on", "!=", "withdrawn"))
     numbers = [question.id for question in mine]
-    decided = found(Decision, "decision", ("question_id", "in", numbers), ("state", "=", "decided")) if mine else []
+    decisions = (
+        found(Decision, "decision", ("question_id", "in", numbers), ("state", "in", ["decided", "retracted"])) if mine else []
+    )
     turns = found(Turn, "turn", ("question_id", "in", numbers)) if mine else []
     for question in mine:
-        question.answers = {line_of(row, question.message_ids): row.reading for row in decided if row.question_id == question.id}
         question.words = {turn.entry: turn.text for turn in turns if turn.question_id == question.id}
-        for number, text in texts_by_message(question).items():
-            if text.startswith(SAID_IN_THE_TERMINAL):
-                question.said[number] = text.removeprefix(SAID_IN_THE_TERMINAL).strip()
-            elif number not in question.answers and number not in question.words:
-                question.reports[number] = text
+        try:
+            record_conversation(question, [row for row in decisions if row.question_id == question.id])
+        except NoAnswerError:
+            question.conversation_unknown = True
     return mine
 
 
@@ -188,15 +228,19 @@ def unfinished_with_subject(subject: str, mine: list[Question]) -> Question | No
 
 
 def described(question: Question) -> str:
+    if question.conversation_unknown:
+        return f"Q{question.id}: its conversation holds a line this command does not know; look at its page"
     when = f"{question.since.replace(tzinfo=UTC).astimezone(CHRIS_READS_TIMES_IN):%b %-d, %-I:%M %p ET}"
     state = {"you": "waits for Chris", "seat": "Chris wrote back, which is no answer"}.get(question.waiting_on, "ANSWERED")
     if question.is_answered_in_the_terminal:
         state = "ANSWERED in the terminal, still open in Launchplane"
     outcome = [f"  Which means: {choice.outcome}" for choice in question.choices if choice.label == question.answer]
     answer = [indented(question.answer), *outcome] if question.answer else []
-    wrote = [indented(text) for text in since(max(question.reports, default=0), question.words | question.said)]
+    last_report = max(question.reports, default=0)
+    retracted = [indented(text) for text in since(last_report, question.retractions)]
+    wrote = [indented(text) for text in since(last_report, question.words | question.said)]
     also = ["  He also wrote:"] if answer and wrote else []
-    return "\n".join([f"Q{question.id} {state}, {when}: {question.subject}", *answer, *also, *wrote])
+    return "\n".join([f"Q{question.id} {state}, {when}: {question.subject}", *answer, *retracted, *also, *wrote])
 
 
 def put_to_chris(number: int, brief: Brief) -> str:
@@ -205,7 +249,17 @@ def put_to_chris(number: int, brief: Brief) -> str:
         f"{on_one_line(f'{choice.outcome} {choice.reason if choice.recommended else ""}')}"
         for choice in brief.choices
     ]
-    return "\n".join([f"Q{number}: {brief.subject}", brief.why, *choices, f"The catch: {brief.senior}"])
+    context = [
+        f"{label}: {text}"
+        for label, text in (
+            ("You do", brief.you_do),
+            ("By when", brief.due),
+            ("What I checked", brief.checked),
+            ("What changed", brief.replaces_why),
+        )
+        if text
+    ]
+    return "\n".join([f"Q{number}: {brief.subject}", brief.why, *choices, f"The catch: {brief.senior}", *context])
 
 
 def read() -> int:
@@ -298,7 +352,15 @@ def ask(file: str | None) -> int:
         say(f"Q{already.id}\nIt was already asked, so nothing was filed now. To add something, reply on it.\n{described(already)}")
         return DONE
     number = filed(question, subject)
-    if first := next((other for other in mine if other.waits_for_chris), None):
+    first = next(
+        (
+            other
+            for other in mine
+            if other.waits_for_chris or (other.conversation_unknown and other.waiting_on != "answered" and not other.answer)
+        ),
+        None,
+    )
+    if first:
         say(
             f"Q{number}\nFiled. It waits its turn behind Q{first.id}, so tell Chris only that another question waits, not what it "
             f"is about. Bring it once Q{first.id} is answered, or with it when the two belong together; `read` then has its text."
@@ -322,12 +384,15 @@ def what_the_reply_may_have_missed(before: Question, now: Question) -> str:
         f"If you acted on that one, act on his answer as it stands and reply again: reply Q{now.id} FILE",
     ]
     wrote = ["He also wrote since your last message:", *[indented(text) for text in words]]
-    return "\n".join([*stands, *(changed if len(answers) > 1 else []), *(wrote if words else [])])
+    retracted = since(last_report, now.retractions)
+    return "\n".join([*stands, *retracted, *(changed if len(answers) > 1 else []), *(wrote if words else [])])
 
 
 def numbered(number: int, mine: list[Question]) -> Question:
     for question in mine:
         if question.id == number:
+            if question.conversation_unknown:
+                raise NoAnswerError(described(question))
             return question
     message = f"Q{number} is not a question this seat has asked, or it was withdrawn."
     raise RefusedError(message)
@@ -340,8 +405,7 @@ def next_to_bring(mine: list[Question], *, after: int) -> str:
     return f"The next question, for your message to Chris now unless he already has it, whole:\n{put_to_chris(first.id, first)}"
 
 
-def reply(number: int, file: str, *, said: bool) -> int:
-    words = text_in(file)
+def reply(number: int, words: str, *, said: bool) -> int:
 
     def stands_on(question: Question, since_message: int) -> bool:
         texts = since(since_message - 1, question.said if said else question.reports)
@@ -372,10 +436,49 @@ def reply(number: int, file: str, *, said: bool) -> int:
     return DONE
 
 
+def close_with_his_words(number: int, words: str, reading: str) -> int:
+    def is_closed() -> bool:
+        return on_one_line(numbered(number, questions()).answer or "") == reading
+
+    if stands := numbered(number, questions()).answer:
+        say(f"Q{number} already has an answer: {on_one_line(stands)}. His words are kept beside it, and may change it:")
+        return reply(number, words, said=True)
+    try:
+        called(object, "decision", "create", vals_list=[{"question_id": number, "reading": reading, "words": words}])
+    except RefusedError as refusal:
+        say(f"REFUSED: {refusal}\nQ{number} is NOT closed in Launchplane. His words are kept on it instead:")
+        return reply(number, words, said=True)
+    except NoAnswerError as lost:
+        looked_for(is_closed, lost)
+    say(
+        f"Q{number} is closed in Launchplane: {reading}\nHis own words stand below it. Act on them, then report in your own words "
+        f"with reply Q{number} FILE."
+    )
+    return DONE
+
+
+def reply_as_given(given: argparse.Namespace) -> int:
+    words, sentence = text_in(given.file), on_one_line(given.answer or "")
+    return (
+        close_with_his_words(given.number, words, sentence)
+        if given.said and sentence
+        else reply(given.number, words, said=given.said)
+    )
+
+
 def take_back(number: int, why: str, mine: list[Question]) -> None:
-    if any(question.id == number and question.waits_for_the_seat for question in mine):
+    waiting = next((question for question in mine if question.id == number and question.waits_for_the_seat), None)
+    if waiting:
+        if waiting.conversation_unknown:
+            raise RefusedError(described(waiting))
         message = (
             f"Chris's words on Q{number} still wait for you. Act on them and say so with reply Q{number} FILE, then withdraw it."
+        )
+        raise RefusedError(message)
+    if any(question.id == number and question.is_answered_in_the_terminal for question in mine):
+        message = (
+            f"Chris answered Q{number} in the terminal, and withdrawn it would look as if he never had. Close it with his words: "
+            f'reply Q{number} FILE --said --answer "what he decided, in one sentence".'
         )
         raise RefusedError(message)
     called(bool, "question", "withdraw", ids=[number], reason=why)
@@ -409,6 +512,11 @@ def arguments_given(arguments: list[str] | None) -> argparse.Namespace:
     replying.add_argument("number", type=question_number, help="the question's number, such as Q14")
     replying.add_argument("file", help="a file with the text, or - for standard input")
     replying.add_argument("--said", action="store_true", help="the text is what Chris said in the terminal, word for word")
+    replying.add_argument(
+        "--answer",
+        metavar="SENTENCE",
+        help="with --said: close the question with what he decided, in one sentence that stands alone",
+    )
     withdrawing = calls.add_parser("withdraw", help="take back a question that no longer needs an answer, or ask it anew")
     withdrawing.add_argument("number", type=question_number, help="the question's number, such as Q14")
     withdrawing.add_argument("file", help="a file that says why in plain words, or - for standard input")
@@ -421,7 +529,7 @@ def main(arguments: list[str] | None = None) -> int:
         if given.call == "ask":
             return ask(given.file)
         if given.call == "reply":
-            return reply(given.number, given.file, said=given.said)
+            return reply_as_given(given)
         if given.call == "withdraw":
             return withdraw(given.number, given.file)
         return read_for_look() if given.for_look else read()
