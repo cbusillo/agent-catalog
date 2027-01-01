@@ -51,7 +51,7 @@ NAMES: Final = re.compile(
 )
 COMMENT: Final = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+#issuecomment-(\d+)")
 QUESTION: Final = re.compile(r"\bQ\d{3,4}\b")
-ITEM_FIELDS: Final = """number title url createdAt updatedAt authorAssociation author { __typename login }
+ITEM_FIELDS: Final = """number title url updatedAt author { login }
   milestone { title } labels(first: 30) { nodes { name } }"""
 OPEN_ITEMS: Final = """query($owner: String!, $repo: String!, $endCursor: String) {
   viewer { login }
@@ -59,12 +59,12 @@ OPEN_ITEMS: Final = """query($owner: String!, $repo: String!, $endCursor: String
     pageInfo { hasNextPage endCursor } nodes { __typename %s } } }
 }"""
 NAMED_FIELDS: Final = """__typename
-  ... on Issue { url title state createdAt closedAt repository { isPrivate } %s }
-  ... on PullRequest { url title state createdAt closedAt mergedAt repository { isPrivate } %s }"""
+  ... on Issue { url title state createdAt closedAt repository { visibility } %s }
+  ... on PullRequest { url title state createdAt closedAt mergedAt repository { visibility } %s }"""
 NAMED_BY: Final = """timelineItems(itemTypes: CROSS_REFERENCED_EVENT, last: 60) { nodes { ... on CrossReferencedEvent {
   createdAt source {
-  ... on Issue { url title state createdAt closedAt repository { isPrivate } }
-  ... on PullRequest { url title state createdAt closedAt mergedAt repository { isPrivate } } } } } }"""
+  ... on Issue { url title state createdAt closedAt repository { visibility } }
+  ... on PullRequest { url title state createdAt closedAt mergedAt repository { visibility } } } } } }"""
 ANSWER_FORM: Final = {
     "type": "object",
     "additionalProperties": False,
@@ -216,13 +216,13 @@ def state_of(item: dict[str, Any]) -> str:
 
 def is_public(item: dict[str, Any]) -> bool:
     repository = item.get("repository")
-    return is_object(repository) and repository.get("isPrivate") is False
+    return is_object(repository) and repository.get("visibility") == "PUBLIC"
 
 
 @cache
 def is_public_repository(repository: str) -> bool:
     try:
-        return json.loads(said_by(["gh", "api", f"repos/{repository}"])).get("private") is False
+        return json.loads(said_by(["gh", "api", f"repos/{repository}"])).get("visibility") == "public"
     except RoundError:
         return False
 
@@ -447,7 +447,7 @@ def attempted[Given, Made](
     def attempt(one: Given) -> Made | str:
         try:
             return work(one)
-        except (RoundError, ValueError, KeyError, TypeError) as error:
+        except (RoundError, ValueError, KeyError, TypeError, AttributeError) as error:
             return f"{named(one)}: {error.__class__.__name__}: {error}"
 
     with ThreadPoolExecutor(at_once) as pool:
@@ -514,7 +514,7 @@ def save(found: dict[str, Any]) -> None:
 def whole_or_failed_round(product: str, now: datetime) -> dict[str, Any]:
     try:
         return one_round(product, now)
-    except (RoundError, ValueError, KeyError, TypeError) as error:
+    except (RoundError, ValueError, KeyError, TypeError, AttributeError) as error:
         return {
             "product": product,
             "repository": PRODUCTS[product],

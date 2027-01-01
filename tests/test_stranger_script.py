@@ -34,7 +34,7 @@ elif "graphql" in asked:
 elif "issues/comments/" in asked:
     print(json.dumps({{"html_url": asked, "created_at": "{LONG_AGO}", "body": world["comments"][asked.rsplit("/", 1)[1]]}}))
 elif asked.startswith("api repos/") and asked.count("/") == 2:
-    print(json.dumps({{"private": asked.removeprefix("api repos/") in world["private"]}}))
+    print(json.dumps({{"visibility": "private" if asked.removeprefix("api repos/") in world["private"] else "public"}}))
 elif asked.endswith("/comments"):
     print("[[]]")
 else:
@@ -73,7 +73,7 @@ def item(number: int, **changed: object) -> dict[str, Any]:
         "createdAt": LONG_AGO,
         "updatedAt": LONG_AGO,
         "closedAt": None,
-        "repository": {"isPrivate": False},
+        "repository": {"visibility": "PUBLIC"},
         "author": {"__typename": "Bot", "login": "seat-app"},
         "milestone": None,
         "labels": {"nodes": []},
@@ -263,7 +263,7 @@ def test_the_reader_sees_whether_what_an_item_waits_for_has_happened_and_the_pub
 
 
 def test_nothing_from_a_private_repository_a_public_thread_names_reaches_the_outside_reader(desk: Desk) -> None:
-    hidden = {"repository": {"isPrivate": True}, "updatedAt": JUST_NOW}
+    hidden = {"repository": {"visibility": "PRIVATE"}, "updatedAt": JUST_NOW}
     cited = "https://github.com/owner/closed/issues/3#issuecomment-31"
     naming = {"source": item(8, title="Names it in private", **hidden)}
     asked = item(1, body=f"See #7, {cited} and Q1234.", timelineItems={"nodes": [naming]})
