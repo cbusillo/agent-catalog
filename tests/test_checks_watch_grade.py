@@ -839,8 +839,7 @@ def test_second_command_on_the_same_run_id_is_refused_while_the_first_runs(tmp_p
         pass
 
 
-def test_timed_out_session_whose_child_ignores_sigterm_is_stopped_and_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(harness, "STOP_WITHIN_SECONDS", 1)
+def test_timed_out_session_whose_child_ignores_sigterm_is_stopped_and_confirmed() -> None:
     session = subprocess.Popen(
         ["/bin/bash", "-c", "bash -c 'trap \"\" TERM; while :; do sleep 1; done' & wait"], start_new_session=True, text=True
     )

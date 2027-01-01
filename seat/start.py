@@ -41,7 +41,15 @@ SEAT: Final = Path(__file__).resolve().parent
 sys.path.append(str(SEAT.parent / "skills" / "launch" / "scripts"))
 
 from bot import act_as_the_bot_from_here_on, bot_environment, make_private  # noqa: E402 bot uses the same launch script
-from chat import Chat, NoChatError, chat_of, sign_of_an_agent  # noqa: E402 chat uses the same launch script
+from chat import (  # noqa: E402 chat uses the same launch script
+    Chat,
+    NoChatError,
+    chat_of,
+    is_approved,
+    is_the_chats_server,
+    other_plugins,
+    sign_of_an_agent,
+)
 from launch import (  # noqa: E402 the launch skill's own script, found through the line above
     ACCOUNTS,
     CLAUDE_REPOSITORY_FILES_ONLY,
@@ -288,16 +296,15 @@ def look_hook() -> dict[str, Any]:
     return {"type": "command", "command": f'uv run --script --quiet "{LOOK}"', "timeout": LOOK_SECONDS}
 
 
-def claude_hooks(chat: Chat | None) -> dict[str, Any]:
+def claude_hooks() -> dict[str, Any]:
     says_which_session_ended = {"type": "command", "command": f'cat > "${{{ENDED}:-/dev/null}}"'}
     reminders = skill_reminders()
     at_each_start_and_after_a_summary = [*reminders["SessionStart"], {"hooks": [look_hook()]}]
-    hooks = (
+    return (
         blocker_hooks()
         | reminders
         | {"SessionStart": at_each_start_and_after_a_summary, "SessionEnd": [{"hooks": [says_which_session_ended]}]}
     )
-    return hooks | {event: [*hooks.get(event, []), *groups] for event, groups in (chat.hooks if chat else {}).items()}
 
 
 def told_to_the_seat(given: list[Direction]) -> str:
@@ -317,8 +324,15 @@ def kept_of_the_persons_environment(persons: dict[str, Any]) -> dict[str, str]:
 def claude_folder(seat: Seat, chat: Chat | None) -> Path:
     persons = login_settings(seat.profile, "claude", json.loads)
     worker = json.loads(claude_worker_settings(seat.profile))
-    environment = kept_of_the_persons_environment(persons) | seat.environment
-    settings = kept_of_the_persons(persons) | worker | NO_SUMMARY_WHILE_IDLE | {"env": environment, "hooks": claude_hooks(chat)}
+    environment = kept_of_the_persons_environment(persons) | seat.environment | (chat.environment if chat else {})
+    settings = {
+        **kept_of_the_persons(persons),
+        **worker,
+        **NO_SUMMARY_WHILE_IDLE,
+        **(chat.settings if chat else {}),
+        "env": environment,
+        "hooks": claude_hooks(),
+    }
     files = plugin_files() | {
         "settings.json": json.dumps(settings, indent=2, ensure_ascii=False) + "\n",
         "DIRECTION.md": told_to_the_seat(seat.given),
@@ -335,13 +349,12 @@ def claude_flags(folder: Path, chat: Chat | None) -> list[str]:
     files = ("--settings", str(folder / "settings.json"), "--append-system-prompt-file", str(folder / "DIRECTION.md"))
     chosen = (NO_BROWSER_OF_THE_PERSON, *NOT_ASKING_FOR_PERMISSION)
     return [
-        *CLAUDE_REPOSITORY_FILES_ONLY,
+        *(chat.flags if chat else CLAUDE_REPOSITORY_FILES_ONLY),
         *chosen,
         *FULL_PROMPT_ON_RESUME,
         *files,
         "--plugin-dir",
         str(folder),
-        *(chat.flags() if chat else []),
     ]
 
 
@@ -369,7 +382,8 @@ def what_claude_should_not_load(answers: dict[str, Any], checkout: Path, chat: C
     skills = [skill for skill in usage["skills"]["skillFrontmatter"] if skill["source"] != "built-in"]
     servers = answers["mcp_status"]["mcpServers"]
     return [
-        *(f"the MCP server {server['name']}" for server in servers if not (chat and chat.is_server(server))),
+        *(f"the MCP server {server['name']}" for server in servers if not (chat and is_the_chats_server(server))),
+        *(f"the plugin {name}" for name in (other_plugins(answers["get_settings"]["effective"]) if chat else [])),
         *(f"the instructions {file['path']}" for file in usage["memoryFiles"] if not is_inside(file["path"], checkout)),
         *(f"the skill {skill['name']}" for skill in skills if not is_inside(skill.get("path") or "/", checkout, SKILLS)),
         *(
@@ -384,11 +398,12 @@ def what_claude_is_missing(answers: dict[str, Any], chat: Chat | None) -> list[s
     loaded = {Path(skill.get("path") or "/").resolve() for skill in answers["get_context_usage"]["skills"]["skillFrontmatter"]}
     given = [found["settings"] for found in answers["get_settings"]["sources"] if found["source"] == "flagSettings"]
     servers = answers["mcp_status"]["mcpServers"]
-    has_blockers = any(settings.get("hooks") == claude_hooks(chat) for settings in given)
+    has_blockers = any(settings.get("hooks") == claude_hooks() for settings in given)
     return [
         *skills_not_in(loaded),
         *([] if has_blockers else ["the blockers and the skill reminder"]),
-        *(["the chat's client"] if chat and not any(chat.is_server(server) for server in servers) else []),
+        *(["the chat's client"] if chat and not any(is_the_chats_server(server) for server in servers) else []),
+        *(["the approval of the chat's channel"] if chat and not is_approved(answers["get_settings"]["effective"]) else []),
     ]
 
 
@@ -425,7 +440,7 @@ def checked_flags_with(chat: Chat, claude: str, seat: Seat) -> list[str]:
 
 def flags_with_the_chat_if_it_can(claude: str, seat: Seat, folder: Path) -> list[str]:
     try:
-        chat = chat_of(seat.checkout, folder, seat.sign_of_an_agent, is_trial=seat.is_trial)
+        chat = chat_of(claude, seat.checkout, folder, seat.sign_of_an_agent, is_trial=seat.is_trial)
         if chat is None:
             return checked_flags(claude, seat, None)
         flags = checked_flags_with(chat, claude, seat)
@@ -434,7 +449,7 @@ def flags_with_the_chat_if_it_can(claude: str, seat: Seat, folder: Path) -> list
         return checked_flags(claude, seat, None)
     chat.may_connect()
     state = f"is not connected yet: {chat.waits_for}. Its client keeps trying" if chat.waits_for else "takes this seat's key"
-    say(f"Launchplane's chat {state}. Claude Code first warns about a development channel: press Enter.")
+    say(f"Launchplane's chat {state}.")
     return flags
 
 

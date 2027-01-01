@@ -27,18 +27,18 @@ from launchplane import (  # noqa: E402 the people skill's script, found through
 )
 
 CLIENT: Final = "discord-blue-claude-channel"
-SHIPPED_HOOKS: Final = "source/claude-plugin/dui/hooks/hooks.json"
-SERVER: Final = "dui"
-SERVER_IN_ITS_HOOKS: Final = "plugin:dui:dui"
-CHANNELS: Final = ("--dangerously-load-development-channels", f"server:{SERVER}", f"plugin:{SERVER}@inline")
+PLUGIN: Final = "dui@discord-blue"
+APPROVAL: Final = {"plugin": "dui", "marketplace": "discord-blue"}
+SERVER: Final = "plugin:dui:dui"
+ITS_SERVERS: Final = {"mcpServers": {"dui": {"command": CLIENT}}}
+WHICH_FILE_TO_READ: Final = "DISCORD_BLUE_CHANNEL_CONFIG"
+WHO_STARTED_IT: Final = "DISCORD_BLUE_SESSION_KIND"
 CONNECT: Final = "/agent-session/connect"
-WHAT_THE_CHAT_NEEDS: Final = ("SessionStart", "SessionEnd", "UserPromptSubmit", "Notification", "Stop", "StopFailure")
-LONGEST_HOLD_SECONDS: Final = 3
 CLIENT_SECONDS: Final = 10
 LAUNCHPLANE_SECONDS: Final = 5
 A_PERSONS_WINDOW: Final = "login"
 BETWEEN_A_WINDOW_AND_A_START: Final = frozenset({"uv", "zsh", "bash", "sh", "fish"})
-SET_BY_AGENTS: Final = ("CLAUDECODE", "CODEX_THREAD_ID", "AI_AGENT", "AGENT_SEAT", "DISCORD_BLUE_SESSION_KIND")
+SET_BY_AGENTS: Final = ("CLAUDECODE", "CODEX_THREAD_ID", "AI_AGENT", "AGENT_SEAT", WHO_STARTED_IT)
 SWITCHED_OFF: Final = "it has no chat for this seat. Chris switches one on there"
 
 
@@ -48,30 +48,48 @@ class NoChatError(Exception):
 
 @dataclass(frozen=True)
 class Chat:
-    folder: Path
-    command: str
+    file: Path
     kind: str
-    hooks: dict[str, Any]
     login: str
     waits_for: str
 
+    # --strict-mcp-config would leave out the plugin's server too, so the allowed list keeps every other one out. The
+    # repository's own count as approved only so that Claude Code does not ask about servers that list then drops.
     @property
-    def arguments(self) -> list[str]:
-        return ["--config", str(self.folder / "chat.toml")]
+    def settings(self) -> dict[str, Any]:
+        return {
+            "enabledPlugins": {PLUGIN: True},
+            "allowedMcpServers": [{"serverCommand": [CLIENT]}],
+            "enableAllProjectMcpServers": True,
+            "disableClaudeAiConnectors": True,
+        }
 
-    def flags(self) -> list[str]:
-        server = {"command": self.command, "args": self.arguments, "env": {"DISCORD_BLUE_SESSION_KIND": self.kind}}
-        file = self.folder / "mcp.json"
-        file.write_text(json.dumps({"mcpServers": {SERVER: server}}))
-        return ["--mcp-config", str(file), *CHANNELS]
+    # In the settings that enable the plugin, so no session has the client without it: alone, it would post to Discord.
+    @property
+    def environment(self) -> dict[str, str]:
+        return {WHICH_FILE_TO_READ: str(self.file)}
 
-    def is_server(self, server: dict[str, Any]) -> bool:
-        found = server["config"]
-        return (server["name"], found.get("command"), found.get("args")) == (SERVER, self.command, self.arguments)
+    @property
+    def flags(self) -> tuple[str, ...]:
+        return "--setting-sources", "project", "--channels", f"plugin:{PLUGIN}"
 
     # Until this, the client connects nowhere: it is told to read this file and takes no other.
     def may_connect(self) -> None:
-        (self.folder / "chat.toml").write_text(self.login)
+        os.environ[WHO_STARTED_IT] = self.kind
+        self.file.write_text(self.login)
+
+
+def is_the_chats_server(server: dict[str, Any]) -> bool:
+    found = server["config"]
+    return (server["name"], server.get("source"), found.get("command"), found.get("args")) == (SERVER, "plugin", CLIENT, [])
+
+
+def other_plugins(settings: dict[str, Any]) -> list[str]:
+    return [name for name, is_on in settings.get("enabledPlugins", {}).items() if is_on and name != PLUGIN]
+
+
+def is_approved(settings: dict[str, Any]) -> bool:
+    return settings.get("channelsEnabled") is True and APPROVAL in settings.get("allowedChannelPlugins", [])
 
 
 def sign_of_an_agent() -> str | None:
@@ -101,7 +119,7 @@ def kind_of(sign: str | None, *, is_trial: bool) -> str:
     return "director"
 
 
-def installed_client() -> str:
+def require_a_client_that_runs() -> None:
     found = shutil.which(CLIENT)
     if found is None:
         message = f"its client, {CLIENT}, is not installed"
@@ -110,27 +128,33 @@ def installed_client() -> str:
         said_by("its client", [found, "--version"], CLIENT_SECONDS)
     except UnavailableError as error:
         raise NoChatError(str(error)) from error
-    return found
 
 
-def only_the_clients_own(hook: dict[str, Any]) -> dict[str, Any]:
-    if (hook["type"], hook["server"]) != ("mcp_tool", SERVER_IN_ITS_HOOKS):
-        message = f"its client's hooks now do more than call {SERVER_IN_ITS_HOOKS}"
-        raise NoChatError(message)
-    return hook | {"server": SERVER, "timeout": LONGEST_HOLD_SECONDS}
-
-
-def hooks_of_the_client(client: str) -> dict[str, Any]:
-    file = Path(client).resolve().parents[2] / SHIPPED_HOOKS
+def folder_of_the_plugin(claude: str) -> Path:
     try:
-        shipped = json.loads(file.read_text())["hooks"]
-        return {
-            event: [group | {"hooks": [only_the_clients_own(hook) for hook in group["hooks"]]} for group in shipped[event]]
-            for event in WHAT_THE_CHAT_NEEDS
-        }
-    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
-        message = f"its client's hooks could not be read ({type(error).__name__}: {error})"
+        installed = json.loads(said_by("claude plugin list", [claude, "plugin", "list", "--json"], CLIENT_SECONDS))
+        folders = [Path(found.get("readFromFolder") or found["installPath"]) for found in installed if found["id"] == PLUGIN]
+    except (UnavailableError, ValueError, KeyError, TypeError) as error:
+        message = f"Claude Code did not say where its plugin is ({type(error).__name__}: {error})"
         raise NoChatError(message) from error
+    if len(folders) != 1:
+        message = f"Claude Code has {len(folders)} plugins named {PLUGIN} on this account, not one"
+        raise NoChatError(message)
+    return folders[0]
+
+
+def require_a_plugin_that_only_calls_the_client(folder: Path) -> None:
+    try:
+        servers = json.loads((folder / ".mcp.json").read_text())
+        events = json.loads((folder / "hooks" / "hooks.json").read_text())["hooks"]
+        called = {(hook["type"], hook.get("server")) for groups in events.values() for group in groups for hook in group["hooks"]}
+        added = {"hooks", "mcpServers"} & json.loads((folder / ".claude-plugin" / "plugin.json").read_text()).keys()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        message = f"its plugin could not be read ({type(error).__name__}: {error})"
+        raise NoChatError(message) from error
+    if servers != ITS_SERVERS or called != {("mcp_tool", SERVER)} or added:
+        message = f"its plugin in {folder} now does more than start {CLIENT} and call it"
+        raise NoChatError(message)
 
 
 def what_it_waits_for() -> str:
@@ -156,7 +180,7 @@ def login_of_the_client(seat: Path) -> str:
     return toml_text("server_url", str(url)) + toml_text("token_file", str(key_file(seat)))
 
 
-def chat_of(seat: Path, folder: Path, sign: str | None, *, is_trial: bool) -> Chat | None:
+def chat_of(claude: str, seat: Path, folder: Path, sign: str | None, *, is_trial: bool) -> Chat | None:
     try:
         seat_key()
         login = login_of_the_client(seat)
@@ -165,5 +189,6 @@ def chat_of(seat: Path, folder: Path, sign: str | None, *, is_trial: bool) -> Ch
     except NoAnswerError as error:
         raise NoChatError(str(error)) from error
     kind = kind_of(sign, is_trial=is_trial)
-    client = installed_client()
-    return Chat(folder, client, kind, hooks_of_the_client(client), login, what_it_waits_for())
+    require_a_client_that_runs()
+    require_a_plugin_that_only_calls_the_client(folder_of_the_plugin(claude))
+    return Chat(folder / "chat.toml", kind, login, what_it_waits_for())
