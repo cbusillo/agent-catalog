@@ -40,6 +40,7 @@ from pydantic import RootModel
 SEAT: Final = Path(__file__).resolve().parent
 sys.path.append(str(SEAT.parent / "skills" / "launch" / "scripts"))
 
+from accounts import account_name, use_the_usual_account_file_unless_another_is_named  # noqa: E402 found beside this script
 from bot import act_as_the_bot_from_here_on, bot_environment, make_private  # noqa: E402 bot uses the same launch script
 from chat import (  # noqa: E402 chat uses the same launch script
     Chat,
@@ -51,7 +52,6 @@ from chat import (  # noqa: E402 chat uses the same launch script
     sign_of_an_agent,
 )
 from launch import (  # noqa: E402 the launch skill's own script, found through the line above
-    ACCOUNTS,
     CLAUDE_REPOSITORY_FILES_ONLY,
     CODEX_LOGIN,
     CODEX_WORK_SETTINGS,
@@ -101,7 +101,6 @@ TOLD_IT_IS_THE_SEAT: Final = (
     "You are the seat: the session Chris talks to, and the Supervisor of the work he asks for.\n"
     "Load the `supervise` skill before your first step, when you are resumed, and again after your conversation is summarized."
 )
-USUAL_ACCOUNTS: Final = ".config/agent-catalog/accounts.json"
 SETTINGS: Final = ".config/agent-catalog/settings.json"
 SKILL_ROOTS: Final = {"worktrees": "AGENT_WORKTREE_ROOT", "sessions": "AGENT_SESSION_ROOT", "evidence": EVIDENCE, "keep": KEEP}
 EXAMPLE_SETTINGS: Final = json.dumps({key: f"/Users/example/agents/{key}" for key in SKILL_ROOTS}, indent=2)
@@ -166,11 +165,7 @@ class AsCodexSaidIt(RootModel[dict[str, Any]]):
 
 
 def accounts_by_name(harness: Harness) -> dict[str, set[Path]]:
-    file = os.environ.get(ACCOUNTS) or str(Path.home() / USUAL_ACCOUNTS)
-    if not Path(file).exists():
-        message = f"there is no account file at {file}. Write it as docs/launch.md shows, or name another with {ACCOUNTS}"
-        raise RefusedError(message)
-    os.environ[ACCOUNTS] = file
+    file = use_the_usual_account_file_unless_another_is_named()
     accounts: defaultdict[str, set[Path]] = defaultdict(set)
     for entry in seat_entries():
         if entry["provider"] == PROVIDERS[harness.agent]:
@@ -179,10 +174,6 @@ def accounts_by_name(harness: Harness) -> dict[str, set[Path]]:
         message = f"the account file {file} has no {harness.name} account"
         raise RefusedError(message)
     return accounts
-
-
-def account_name(profile: Path) -> str:
-    return profile.name.partition("@")[0]
 
 
 def names_of_one_account(accounts: dict[str, set[Path]]) -> list[str]:

@@ -4,6 +4,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,6 +41,7 @@ if words == ["agents", "--json"]:
     sys.exit()
 names = {(*LABELS, "CLAUDE_CONFIG_DIR", "AGENT_SEAT")!r}
 seen = {{"words": words, "folder": os.getcwd(), "environment": {{name: os.environ.get(name) for name in names}}}}
+seen["key"] = os.environ.get("ANTHROPIC_API_KEY")
 seen["piped"] = None if sys.stdin.isatty() else sys.stdin.read()
 (state / "session.json").write_text(json.dumps(seen))
 print("claude ran", flush=True)
@@ -437,6 +439,121 @@ def test_claude_is_plain_while_there_is_no_chat_file_for_his_own_sessions(mac: D
 
     assert labels_of(session) == [None, None, None]
     assert "will not show" not in said
+
+
+A_PANEL_THAT_TAKES_A_RECEIPT_ONLY_ONCE_THE_SESSION_RUNS: Final = """\
+#!/bin/sh
+echo "$1" >> "$STATE/panel-calls"
+[ "$1" = --account-snapshot ] && exec cat "$STATE/snapshot.json"
+until [ -s "$STATE/session.json" ]; do sleep 0.1; done
+cat > "$STATE/receipt.partial" && mv "$STATE/receipt.partial" "$STATE/receipts"
+"""
+A_PANEL_THAT_HANGS: Final = '#!/bin/sh\necho "$1" >> "$STATE/panel-calls"\necho is being asked > /dev/tty\nexec sleep 30\n'
+WITH_NO_ACCOUNT_SET: Final = "unset CLAUDE_CONFIG_DIR; "
+AND_WHAT_HIS_SHELL_KEPT: Final = '; echo "kept [$CLAUDE_CONFIG_DIR] [$ANTHROPIC_API_KEY]"; (exit $code)'
+
+
+def set_panel(mac: Desk, text: str) -> None:
+    (mac.folder / "bin/context-panel").write_text(text)
+
+
+def waited_for(file: Path) -> bool:
+    deadline = time.monotonic() + 20
+    while not file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return file.exists()
+
+
+@needs_zsh
+@pytest.mark.parametrize("has_chat", [True, False])
+def test_claude_in_his_window_runs_on_use_nexts_account_for_that_session_alone_and_context_panel_hears_of_it(
+    mac: Desk, *, has_chat: bool
+) -> None:
+    set_panel(mac, A_PANEL_THAT_TAKES_A_RECEIPT_ONLY_ONCE_THE_SESSION_RUNS)
+    if not has_chat:
+        (mac.folder / CHATS / "own-sessions.chat.toml").unlink()
+    line = f"{WITH_NO_ACCOUNT_SET}claude --resume 'two words' ''; code=$?{AND_WHAT_HIS_SHELL_KEPT}"
+
+    session, said = typed_in_his_window(mac, line, ANTHROPIC_API_KEY="his-own")
+
+    assert session["environment"]["CLAUDE_CONFIG_DIR"] == str(mac.login)
+    assert session["key"] is None
+    assert session["words"] == ["--flag", "--resume", "two words", ""]
+    assert session["piped"] is None
+    assert labels_of(session)[1] == ("director" if has_chat else None)
+    assert "Account: work. Context Panel's Use next picked it" in said
+    assert "kept [] [his-own]" in said
+    assert f"exited {SESSIONS_OWN_EXIT} []" in said
+    assert waited_for(mac.state / "receipts")
+    assert [receipt["accountID"] for receipt in mac.receipts()] == ["id-claude-work"]
+
+
+@needs_zsh
+@pytest.mark.parametrize("problem", ["hangs", "has no pick", "no account file"])
+def test_claude_starts_soon_on_his_default_account_and_says_why_when_there_is_no_pick(mac: Desk, problem: str) -> None:
+    why = {"hangs": "did not answer within 5 seconds", "has no pick": "not JSON", "no account file": "no account file"}[problem]
+    if problem == "hangs":
+        set_panel(mac, A_PANEL_THAT_HANGS)
+    elif problem == "has no pick":
+        (mac.state / "snapshot.json").write_text("nothing")
+    else:
+        mac.account_file.unlink()
+
+    session, said = typed_in_his_window(mac, f"{WITH_NO_ACCOUNT_SET}claude")
+
+    assert session["environment"]["CLAUDE_CONFIG_DIR"] is None
+    assert labels_of(session)[1] == "director"
+    [line] = [line for line in said.splitlines() if "This session starts on your default account" in line]
+    assert why in line
+    assert "--record-launch" not in mac.panel_calls()
+
+
+@needs_zsh
+@pytest.mark.parametrize(
+    ("line", "parents"),
+    [
+        ("claude", HIS_WINDOW),
+        (f"{WITH_NO_ACCOUNT_SET}claude", ("uv", "zsh", "tmux")),
+        (f"{WITH_NO_ACCOUNT_SET}claude -p hello", HIS_WINDOW),
+        (f"{WITH_NO_ACCOUNT_SET}claude mcp list", HIS_WINDOW),
+        (f"{WITH_NO_ACCOUNT_SET}echo hello | claude", HIS_WINDOW),
+    ],
+    ids=["an account he set", "an agent", "print", "a subcommand", "a pipe"],
+)
+def test_claude_asks_context_panel_for_no_start_but_his_own_without_an_account(
+    mac: Desk, line: str, parents: tuple[str, ...]
+) -> None:
+    session, said = typed_in_his_window(mac, line, *parents)
+
+    his = mac.environment()["CLAUDE_CONFIG_DIR"] if line == "claude" else None
+    assert session["environment"]["CLAUDE_CONFIG_DIR"] == his
+    assert mac.panel_calls() == []
+    assert "Account: " not in said
+    assert "your default account" not in said
+
+
+@needs_zsh
+def test_claude_says_it_starts_on_his_default_account_when_this_catalogs_part_cannot_run(mac: Desk) -> None:
+    session, said = typed_in_his_window(mac, f"{WITH_NO_ACCOUNT_SET}claude", UV_IS_BROKEN="yes")
+
+    assert session["environment"]["CLAUDE_CONFIG_DIR"] is None
+    assert "starts on your default account and will not show in Launchplane's chat" in said
+
+
+@needs_zsh
+def test_ctrl_c_while_the_account_is_picked_starts_nothing_and_gives_the_prompt_back(mac: Desk) -> None:
+    set_panel(mac, A_PANEL_THAT_HANGS)
+    with terminal(InThatWindow(mac.folder, given=environment(mac, *HIS_WINDOW))) as screen:
+        os.write(screen, f"source {SHELL_PART}; {WITH_NO_ACCOUNT_SET}claude\n".encode())
+        shown(screen, "is being asked")
+        os.write(screen, b"\x03")
+        os.write(screen, b"echo back''again\n")
+        said = shown(screen, "backagain")
+
+    assert mac.panel_calls() == ["--account-snapshot"]
+    assert "backagain" in said
+    assert "starts on your default account" not in said
+    assert not (mac.state / "session.json").exists()
 
 
 @needs_zsh

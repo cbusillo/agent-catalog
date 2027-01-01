@@ -414,9 +414,9 @@ def said_by(asked: str, command: list[str], seconds: int, given: str = "") -> st
     return done.stdout
 
 
-def context_panel(*arguments: str, given: str = "") -> str:
+def context_panel(*arguments: str, given: str = "", seconds: int = CONTEXT_PANEL_SECONDS) -> str:
     program = os.environ.get(CONTEXT_PANEL) or CONTEXT_PANEL_APP
-    return said_by(f"Context Panel {arguments[0]}", [program, *arguments], CONTEXT_PANEL_SECONDS, given)
+    return said_by(f"Context Panel {arguments[0]}", [program, *arguments], seconds, given)
 
 
 def without_context_panel(reason: str) -> NoPickError:
@@ -454,9 +454,9 @@ def require_fresh(snapshot: dict[str, Any]) -> None:
         raise without_context_panel(reason)
 
 
-def account_snapshot() -> dict[str, Any]:
+def account_snapshot(seconds: int = CONTEXT_PANEL_SECONDS) -> dict[str, Any]:
     try:
-        said = context_panel("--account-snapshot")
+        said = context_panel("--account-snapshot", seconds=seconds)
     except UnavailableError as error:
         raise without_context_panel(str(error)) from error
     try:
