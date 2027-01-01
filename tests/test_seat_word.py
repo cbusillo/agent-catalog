@@ -38,7 +38,7 @@ state, words = Path(os.environ["STATE"]), sys.argv[1:]
 if words == ["agents", "--json"]:
     print((state / "open.json").read_text())
     sys.exit()
-names = {(*LABELS, "CLAUDE_CONFIG_DIR")!r}
+names = {(*LABELS, "CLAUDE_CONFIG_DIR", "AGENT_SEAT")!r}
 seen = {{"words": words, "folder": os.getcwd(), "environment": {{name: os.environ.get(name) for name in names}}}}
 seen["piped"] = None if sys.stdin.isatty() else sys.stdin.read()
 (state / "session.json").write_text(json.dumps(seen))
@@ -143,6 +143,7 @@ def test_a_seat_opens_in_its_folder_on_the_picked_account_with_its_last_conversa
         "DISCORD_BLUE_CHANNEL_CONFIG": str(mac.folder / CHATS / "example-seat.chat.toml"),
         "DISCORD_BLUE_SESSION_KIND": "director",
         "CLAUDE_ENV_FILE": str(CATALOG / "seat/shell/claude-env.sh"),
+        "AGENT_SEAT": str(mac.checkout),
     }
     assert "Context Panel's Use next picked it" in said
     assert len(mac.receipts()) == 1
@@ -255,6 +256,7 @@ def test_a_seat_an_agent_opens_does_not_pass_as_chriss(mac: Desk) -> None:
 
     labels = mac.session()["environment"]
     assert (labels["DISCORD_BLUE_SESSION_KIND"], labels["DISCORD_BLUE_CHANNEL_CONFIG"]) == ("spawned", None)
+    assert labels["AGENT_SEAT"] is None
     assert "chat is not connected" in said
 
 

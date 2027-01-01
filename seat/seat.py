@@ -38,6 +38,7 @@ from conversations import (  # noqa: E402 found through the line above
 from launch import (  # noqa: E402 start puts the launch skill's scripts on the path
     NAME,
     PROFILE_VARIABLES,
+    STARTED_BY,
     RefusedError,
     UnavailableError,
     installed_agent,
@@ -214,12 +215,12 @@ def why_it_has_no_chat(file: Path, sign: str | None) -> str | None:
     return None if file.is_file() else f"there is no {file}"
 
 
-def give_it_its_chat(name: str, sign: str | None) -> None:
+def give_it_its_chat(name: str, folder: Path, sign: str | None) -> None:
     file = Path.home() / CHATS / f"{name}-seat.chat.toml"
     problem = why_it_has_no_chat(file, sign)
     if problem is None:
         label = {WHICH_FILE_TO_READ: str(file), WHO_STARTED_IT: kind_of(sign, is_trial=False)}
-        os.environ |= label | {READ_BEFORE_EACH_COMMAND: str(TAKES_THE_LABEL_OUT)}
+        os.environ |= label | {STARTED_BY: str(folder), READ_BEFORE_EACH_COMMAND: str(TAKES_THE_LABEL_OUT)}
         return
     say(f"Launchplane's chat is not connected: {problem}.")
     os.environ.pop(WHICH_FILE_TO_READ, None)
@@ -233,7 +234,7 @@ def start_on_the_old_catalog(seat: SeatLine, resumed: list[str], account: str | 
     say(f"Account: {login.name}. {login.why.removesuffix('.')}.")
     use_only_this_login(seat.tool, login.profile)
     if seat.tool == "claude":
-        give_it_its_chat(name, sign)
+        give_it_its_chat(name, seat.folder, sign)
     exit_code = ended_by_the_person([installed_agent(seat.tool), *OLD_CATALOG[seat.tool], *resumed], login.pick)
     say(f"To come back, run: seat {name}")
     return exit_code

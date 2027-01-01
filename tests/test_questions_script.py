@@ -427,13 +427,24 @@ def test_an_answer_he_confirmed_from_a_reading_is_not_taken_for_one_the_seat_rep
     desk: Desk, launchplane: Launchplane
 ) -> None:
     launchplane.asks("Which one?")
-    reading = launchplane.proposes(14, "Drop the old one")
+    launchplane.proposes(14, "Drop the old one")
     desk.run("reply", "14", desk.file("I will wait for your confirmation."))
-    launchplane.chris_presses(14, "Drop the old one", proposed=reading)
+    launchplane.chris_presses(14, "Drop the old one")
 
     assert "Drop the old one" in desk.run("read")[1]
     desk.run("reply", "14", desk.file("Dropped it."))
     assert "No question" in desk.run("read")[1]
+
+
+def test_a_reading_or_a_notice_is_not_taken_for_his_answer(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which one?")
+    launchplane.proposes(14, "Drop the old one")
+    assert desk.glance() == {"lines": [], "for_chris": [14]}
+
+    launchplane.chris_presses(14, "Keep")
+    desk.run("reply", "14", desk.file("Kept it."))
+    launchplane.chris_types(14, "Drop")
+    assert desk.glance() == {"lines": [], "for_chris": []}
 
 
 def test_everything_he_wrote_since_the_seats_last_message_is_shown_and_not_called_an_answer(
@@ -473,6 +484,32 @@ def test_a_reply_tells_the_seat_that_he_changed_his_answer_while_it_acted(desk: 
     assert "Before that it was:\n    Drop\n" in said
     assert said.count("reply Q14 FILE\n") == 1
     assert "He also wrote since your last message:\n    Wait\n" in said
+
+
+def test_an_answer_he_took_back_is_not_called_the_one_before_it(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which one?")
+    launchplane.chris_presses(14, "Drop")
+    launchplane.chris_retracts(14)
+    launchplane.chris_presses(14, "Keep")
+
+    said = desk.run("reply", "14", desk.file("Kept it."))[1]
+
+    assert "His answer as it stands:\n    Keep\nRetracted: Drop" in said
+    assert "He changed it" not in said
+
+
+def test_a_changed_answer_is_told_even_when_the_one_before_it_cannot_be_read(desk: Desk, launchplane: Launchplane) -> None:
+    launchplane.asks("Which one?")
+    launchplane.chris_presses(14, "Drop")
+    launchplane.chris_presses(14, "Keep")
+    for decision in launchplane.decided:
+        del decision["reading"]
+
+    said = desk.run("reply", "14", desk.file("Dropped it."))[1]
+
+    assert "His answer as it stands:\n    Keep\n" in said
+    assert "He changed it since your last message." in said
+    assert "not known" in said
 
 
 def test_a_reply_to_an_answer_that_did_not_change_says_so_little_that_no_change_is_suspected(
@@ -558,10 +595,11 @@ def test_an_answer_kept_from_the_terminal_is_not_lost_when_the_session_ends_befo
     assert desk.glance() == {"lines": [], "for_chris": [15]}
 
 
-def test_a_conversation_that_does_not_fit_its_messages_sends_the_seat_to_its_page(desk: Desk, launchplane: Launchplane) -> None:
+def test_a_conversation_with_a_line_that_lacks_its_text_sends_the_seat_to_its_page(desk: Desk, launchplane: Launchplane) -> None:
     launchplane.asks("Which color?")
     desk.run("reply", "14", desk.file("blue"), "--said")
-    launchplane.shown[101] += "<div>one too many</div>"
+    launchplane.next_line(14, "launchplane", "note", "Something happened.")
+    del launchplane.rows[14]["lines"][-1]["text"]
 
     code, said = desk.run("read")
     assert code == questions.DONE
@@ -572,7 +610,7 @@ def test_a_conversation_that_does_not_fit_its_messages_sends_the_seat_to_its_pag
 def test_an_unknown_line_leaves_other_questions_and_their_replies_available(desk: Desk, launchplane: Launchplane) -> None:
     launchplane.asks("Which one?")
     launchplane.chris_presses(14, "Keep")
-    launchplane.next_message(14, '<div class="new-kind-of-line">Something happened.</div>')
+    launchplane.next_line(14, "launchplane", "new-kind-of-line", "Something happened.")
     launchplane.asks("Which size?")
     launchplane.chris_presses(15, "Drop")
     launchplane.asks("Which color?")
@@ -599,7 +637,7 @@ def test_ask_holds_its_turn_for_an_unreadable_question_only_while_it_lacks_an_an
     launchplane.asks("Which one?")
     if answered:
         launchplane.chris_presses(14, "Keep")
-    launchplane.next_message(14, '<div class="new-kind-of-line">Something happened.</div>')
+    launchplane.next_line(14, "launchplane", "new-kind-of-line", "Something happened.")
 
     code, said = desk.ask()
 
@@ -608,16 +646,16 @@ def test_ask_holds_its_turn_for_an_unreadable_question_only_while_it_lacks_an_an
     assert ("Put this one to Chris" in said) is answered
 
 
-def test_presentation_classes_do_not_hide_an_answer_or_the_report_on_it(desk: Desk, launchplane: Launchplane) -> None:
+def test_what_launchplane_adds_to_a_line_does_not_hide_an_answer_or_the_report_on_it(desk: Desk, launchplane: Launchplane) -> None:
     launchplane.asks("Which one?")
     launchplane.chris_presses(14, "Keep")
     launchplane.chris_writes(14, "Leave the photos too.")
-    launchplane.shown[101] = launchplane.shown[101].replace("text-center text-muted small my-3", "my-2 text-center")
-    launchplane.shown[102] = launchplane.shown[102].replace("d-flex flex-column align-items-end mb-2", "mb-4 align-items-end")
+    for line in launchplane.rows[14]["lines"]:
+        line["new_field"] = "new"
 
     assert desk.glance()["lines"][0].endswith("He also wrote: Leave the photos too.")
     assert desk.run("reply", "Q14", desk.file("Kept both."))[0] == questions.DONE
-    launchplane.shown[103] = launchplane.shown[103].replace("d-flex flex-column align-items-start mb-2", "mb-4 align-items-start")
+    launchplane.rows[14]["lines"][-1]["new_field"] = "new"
     assert desk.glance() == {"lines": [], "for_chris": []}
 
 
@@ -695,6 +733,22 @@ def test_a_message_that_never_arrived_is_not_taken_for_sent_because_he_pressed_m
 
     assert code == questions.NO_ANSWER
     assert "Nothing shows that it arrived" in said
+
+
+def test_the_same_words_from_before_he_wrote_are_not_taken_for_a_message_that_never_arrived(
+    desk: Desk, launchplane: Launchplane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launchplane.asks("Which one?")
+    desk.run("reply", "14", desk.file("Done."))
+    launchplane.chris_writes(14, "Really?")
+    launchplane.loses_answers_to = {"message_post"}
+
+    def lose_it(_number: int, _body: str) -> int:
+        return 0
+
+    monkeypatch.setattr(launchplane, "post", lose_it)
+
+    assert desk.run("reply", "14", desk.file("Done."))[0] == questions.NO_ANSWER
 
 
 def test_a_number_that_is_not_this_seats_question_is_refused_and_gets_no_message(desk: Desk, launchplane: Launchplane) -> None:

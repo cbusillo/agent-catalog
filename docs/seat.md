@@ -81,7 +81,7 @@ It names the conversation it opens. On January 1, 2027 the seven seats then open
 
 **An open conversation is not opened twice.** `claude agents --json` names the open sessions of each account. When it gives no clear answer, nothing opens. For Codex, `seat` looks at which transcripts a running Codex has open. Codex itself lists the conversations each account began, and one resumes there.
 
-**A Claude Code seat on the old catalog** gets its chat from `~/.config/launchplane-next/agent/NAME-seat.chat.toml`, under [the same rule](#the-chat) for who started it. Opened by an agent, it says `spawned` and gets no chat file.
+**A Claude Code seat on the old catalog** gets its chat from `~/.config/launchplane-next/agent/NAME-seat.chat.toml`, under [the same rule](#the-chat) for who started it. It also gets `AGENT_SEAT`, its folder, so that the commands it finds there, such as `person.py`, use its own Launchplane login. Opened by an agent, it says `spawned` and gets no chat file.
 
 ## A session of his own
 
