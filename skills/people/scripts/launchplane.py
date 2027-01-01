@@ -54,16 +54,18 @@ def seat_key() -> str:
         message = f"this session does not say which seat it belongs to ({SEAT} is not set), so it has no Launchplane login"
         raise NoLoginError(message)
     file = key_file(Path(seat))
-    shown = f"~/{from_home(file)}"
-    key = text_of(
-        file,
-        NoLoginError(
-            f"this seat has no Launchplane login yet. Chris decides which seat gets one, so ask him; its key goes in {shown}, "
-            "readable by him alone. Never use another seat's"
-        ),
+    message = (
+        f"this seat has no Launchplane login yet. Chris decides which seat gets one, so ask him; its key goes in "
+        f"~/{from_home(file)}, readable by him alone. Never use another seat's"
     )
+    return key_in(file, NoLoginError(message))
+
+
+def key_in(file: Path, missing: NoAnswerError) -> str:
+    shown = f"~/{from_home(file)}"
+    key = text_of(file, missing)
     if file.stat().st_mode & OPEN_TO_OTHERS:
-        message = f"others on this machine may read this seat's key. Ask Chris to run: chmod 600 {shown}"
+        message = f"others on this machine may read the key. Ask Chris to run: chmod 600 {shown}"
         raise NoAnswerError(message)
     if not re.fullmatch(r"[!-~]+", key):
         message = f"{shown} does not hold one key and nothing else"
@@ -99,12 +101,18 @@ def launchplane_address() -> str:
     return address
 
 
+def signed_with(key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {key}"}
+
+
 def response_to(
     method: str, path: str, body: object = None, *, headers: dict[str, str] | None = None, seconds: int | None = None
 ) -> httpx2.Response:
-    key, address = seat_key(), launchplane_address()
+    sent = dict(headers or {})
+    if "Authorization" not in sent:
+        sent |= signed_with(seat_key())
+    address = launchplane_address()
     within = seconds or ANSWER_SECONDS
-    sent = {**(headers or {}), "Authorization": f"Bearer {key}"}
     try:
         with httpx2.Client(timeout=within, trust_env=False) as client:
             return client.request(method, f"{address.rstrip('/')}{path}", json=body, headers=sent)
