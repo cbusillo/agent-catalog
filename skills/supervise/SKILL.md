@@ -7,7 +7,7 @@ The DIRECTION files, the repository's `AGENTS.md` and each step's skill hold the
 
 **1. Start, resume, and after a summary.** Read the `look.py` answer you got, or run it. Say where things stand only from a `look.py` run in this turn, after the question, never from memory or a summary, and name every unsaved change by what it does, a removal first. `questions.py read` has Chris's whole answers. In Claude Code see that the check below is scheduled and that `launch.py wait` covers the running builders: neither survives a restart.
 
-For a product this seat holds, `lanes.py` reads in Launchplane what runs where and whether it is healthy (`lanes.py PRODUCT`), why a pull request has no preview (`PRODUCT change NUMBER`) and where a request stands (`PRODUCT request NUMBER`). It changes nothing.
+For a product this seat holds, `lanes.py` reads in Launchplane what runs where and whether it is healthy (`lanes.py PRODUCT`), whether it can be released now (`PRODUCT release`), why a pull request has no preview (`PRODUCT change NUMBER`) and where a request stands (`PRODUCT request NUMBER`). It changes nothing.
 
 **2. The half-hour check.** In Claude Code, `CronList`; if not listed, `CronCreate` with cron `7,37 * * * *` and this prompt, with `look.py`'s whole path for `LOOK`:
 

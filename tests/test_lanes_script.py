@@ -77,6 +77,18 @@ NO_PREVIEW: Final[dict[str, Any]] = {
     "request": FAILED,
 }
 
+RELEASE: Final[dict[str, Any]] = {
+    "read_at": READ_AT,
+    "product": "bikes",
+    "can_release": True,
+    "why": "",
+    "next": "Director",
+    "request": None,
+    "live": {"run": "7", "commit": "aaa111"},
+    "testing": {"run": "9", "commit": "bbb222"},
+    "testing_commits_ahead": 4,
+}
+
 
 class Desk:
     def __init__(self, said: pytest.CaptureFixture[str]) -> None:
@@ -84,7 +96,7 @@ class Desk:
         self.answer = httpx2.Response(200)
         self.asked: list[tuple[str, str]] = []
 
-    def response_to(self, method: str, path: str) -> httpx2.Response:
+    def response_to(self, method: str, path: str, **_: object) -> httpx2.Response:
         self.asked.append((method, path))
         return self.answer
 
@@ -107,9 +119,17 @@ def test_every_question_is_only_a_read_of_its_own_address(desk: Desk) -> None:
     desk.told(PRODUCT, "bikes")
     desk.told(NO_PREVIEW, "bikes", "change", "12")
     desk.told({"read_at": READ_AT, "product": "bikes"} | WORKING, "bikes", "request", "41")
+    desk.told(RELEASE, "bikes", "release")
     desk.told(PRODUCT, "bikes/changes/12?x")
 
-    paths = ["/lanes", "/lanes/bikes", "/lanes/bikes/changes/12", "/lanes/bikes/requests/41", "/lanes/bikes%2Fchanges%2F12%3Fx"]
+    paths = [
+        "/lanes",
+        "/lanes/bikes",
+        "/lanes/bikes/changes/12",
+        "/lanes/bikes/requests/41",
+        "/lanes/bikes/release",
+        "/lanes/bikes%2Fchanges%2F12%3Fx",
+    ]
     assert desk.asked == [("GET", path) for path in paths]
 
 
@@ -258,7 +278,37 @@ def test_a_warning_launchplane_no_longer_sends_is_named_and_not_taken_for_all_is
     assert "Healthy" not in said
 
 
-@pytest.mark.parametrize("arguments", [["bikes", "change"], ["bikes", "request", "0"], ["bikes", "promote", "12"], [""]])
+def test_a_release_that_is_offered_names_both_versions_and_never_invites_the_seat_to_release(desk: Desk) -> None:
+    _, said = desk.told(RELEASE, "bikes", "release")
+
+    assert "Can it be released now? Yes" in said
+    assert "A seat never releases" in said
+    assert "Live: commit aaa111, run 7" in said
+    assert "Testing: commit bbb222, run 9" in said
+    assert "4 commits, which is not a number of changes" in said
+
+
+def test_a_release_launchplane_cannot_judge_is_told_as_neither_yes_nor_no(desk: Desk) -> None:
+    unknown = {"can_release": None, "why": "GitHub did not answer.", "testing_commits_ahead": None, "live": None}
+    _, said = desk.told(RELEASE | unknown, "bikes", "release")
+
+    assert "Can it be released now? NOT KNOWN." in said
+    assert "Why: GitHub did not answer." in said
+    assert "Testing is ahead by: Unknown" in said
+    assert "Live: nothing yet" in said
+
+
+def test_a_release_that_is_held_up_says_why_who_acts_and_where_to_read_more(desk: Desk) -> None:
+    held = {"can_release": False, "why": "A request is running.", "next": "Launchplane", "request": 41}
+    _, said = desk.told(RELEASE | held, "bikes", "release")
+
+    assert "Can it be released now? No.\n  Why: A request is running.\n  Next: Launchplane\n" in said
+    assert "lanes.py bikes request 41" in said
+
+
+@pytest.mark.parametrize(
+    "arguments", [["bikes", "change"], ["bikes", "request", "0"], ["bikes", "promote", "12"], ["bikes", "release", "12"], [""]]
+)
 def test_an_incomplete_question_asks_launchplane_nothing(desk: Desk, arguments: list[str]) -> None:
     with pytest.raises(SystemExit):
         lanes.main(arguments)
