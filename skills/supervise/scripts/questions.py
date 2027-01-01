@@ -305,7 +305,8 @@ def ask(file: str | None) -> int:
         )
     else:
         say(
-            f"Q{number}\nFiled. If you have another question for him, file it now too. Put this one to Chris in the terminal, whole:"
+            f"Q{number}\nFiled. If you have another question for him, file it now too. Put this one to Chris in the terminal, "
+            "whole, as the only question in your answer:"
         )
         say(put_to_chris(number, Brief.model_validate(question)))
     return DONE
@@ -371,6 +372,20 @@ def reply(number: int, file: str, *, said: bool) -> int:
     return DONE
 
 
+def withdraw(number: int, file: str) -> int:
+    why, mine = text_in(file), questions()
+    if any(question.id == number and question.waits_for_the_seat for question in mine):
+        message = (
+            f"Chris's words on Q{number} still wait for you. Act on them and say so with reply Q{number} FILE, then withdraw it."
+        )
+        raise RefusedError(message)
+    called(bool, "question", "withdraw", ids=[number], reason=why)
+    say(f"Q{number} is withdrawn, with your reason on it. Chris is no longer asked.")
+    if following := next_to_bring([question for question in mine if question.id != number], after=number):
+        say(following)
+    return DONE
+
+
 def question_number(given: str) -> int:
     digits = given.upper().removeprefix("Q")
     if not digits.isdigit():
@@ -390,6 +405,9 @@ def arguments_given(arguments: list[str] | None) -> argparse.Namespace:
     replying.add_argument("number", type=question_number, help="the question's number, such as Q14")
     replying.add_argument("file", help="a file with the text, or - for standard input")
     replying.add_argument("--said", action="store_true", help="the text is what Chris said in the terminal, word for word")
+    withdrawing = calls.add_parser("withdraw", help="take back a question that no longer needs an answer, or ask it anew")
+    withdrawing.add_argument("number", type=question_number, help="the question's number, such as Q14")
+    withdrawing.add_argument("file", help="a file that says why in plain words, or - for standard input")
     return parser.parse_args(arguments)
 
 
@@ -400,6 +418,8 @@ def main(arguments: list[str] | None = None) -> int:
             return ask(given.file)
         if given.call == "reply":
             return reply(given.number, given.file, said=given.said)
+        if given.call == "withdraw":
+            return withdraw(given.number, given.file)
         return read_for_look() if given.for_look else read()
     except RefusedError as error:
         say(f"REFUSED: {error}")
