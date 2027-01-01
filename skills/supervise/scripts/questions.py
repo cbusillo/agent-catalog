@@ -437,19 +437,19 @@ def reply(number: int, words: str, *, said: bool) -> int:
 
 
 def close_with_his_words(number: int, words: str, reading: str) -> int:
-
     def is_closed() -> bool:
         return on_one_line(numbered(number, questions()).answer or "") == reading
 
-    if not is_closed():
-        decided = {"question_id": number, "reading": reading, "words": words}
-        try:
-            called(object, "decision", "create", vals_list=[decided])
-        except RefusedError as refusal:
-            say(f"REFUSED: {refusal}\nQ{number} is NOT closed in Launchplane. His words are kept on it instead:")
-            return reply(number, words, said=True)
-        except NoAnswerError as lost:
-            looked_for(is_closed, lost)
+    if stands := numbered(number, questions()).answer:
+        say(f"Q{number} already has an answer: {on_one_line(stands)}. His words are kept beside it, and may change it:")
+        return reply(number, words, said=True)
+    try:
+        called(object, "decision", "create", vals_list=[{"question_id": number, "reading": reading, "words": words}])
+    except RefusedError as refusal:
+        say(f"REFUSED: {refusal}\nQ{number} is NOT closed in Launchplane. His words are kept on it instead:")
+        return reply(number, words, said=True)
+    except NoAnswerError as lost:
+        looked_for(is_closed, lost)
     say(
         f"Q{number} is closed in Launchplane: {reading}\nHis own words stand below it. Act on them, then report in your own words "
         f"with reply Q{number} FILE."

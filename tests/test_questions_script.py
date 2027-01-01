@@ -189,11 +189,21 @@ def test_his_own_words_close_the_question_and_it_waits_for_the_seats_report(desk
     closing = ("reply", "Q14", desk.file("works in Safari"), "--said", "--answer", "It works in both.")
 
     assert "Q14 is closed" in desk.run(*closing)[1]
-    assert "Q14 is closed" in desk.run(*closing)[1]
     assert (len(launchplane.decided), launchplane.posts) == (1, [])
     assert "It works in both." in desk.run("read")[1]
     assert desk.run("reply", "Q14", desk.file("Kept both."))[0] == questions.DONE
     assert desk.glance() == {"lines": [], "for_chris": []}
+
+
+def test_what_he_adds_to_an_answer_he_pressed_is_kept_and_waits_for_the_seat(desk: Desk, launchplane: Launchplane) -> None:
+    desk.ask()
+    launchplane.chris_presses(14, "Keep")
+    desk.run("reply", "Q14", desk.file("Kept."))
+
+    said = desk.run("reply", "Q14", desk.file("keep, but only until june"), "--said", "--answer", "Keep")[1]
+
+    assert "already has an answer: Keep" in said
+    assert "keep, but only until june" in desk.run("read")[1]
 
 
 def test_words_launchplane_does_not_count_are_kept_and_the_seat_is_told_the_question_is_open(
