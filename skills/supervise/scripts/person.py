@@ -28,7 +28,7 @@ from questions import (
 )
 
 WAITS: Final = "assistant.wait"
-SECONDS_TO_READ: Final = 45
+SECONDS_TO_READ: Final = 75
 SECONDS_TO_ANSWER: Final = 90
 NOBODY_WAITS: Final = "nobody with this number waits for this seat, which is also so once they have their answer"
 
