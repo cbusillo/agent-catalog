@@ -172,14 +172,15 @@ def test_the_first_seat_on_the_new_chat_gets_exactly_one_program_and_only_that_o
     (mac.folder / CHATS / "launchplane-seat.chat.toml").write_text("")
     (mac.state / "plugins.json").write_text(json.dumps(plugins))
     transcript(mac, "the-seats", began=90, last_used=1)
-    left_over = {"LAUNCHPLANE_CHAT_CONFIG": "/left", "DISCORD_BLUE_CHANNEL_CONFIG": "/over"}
 
-    code, said = seat(mac, "launchplane", *words, **left_over)
+    code, said = seat(mac, "launchplane", *words, LAUNCHPLANE_CHAT_CONFIG="/left", DISCORD_BLUE_CHANNEL_CONFIG="/over")
 
     session = mac.session()
     assert (code, session["words"][:2]) == (SESSIONS_OWN_EXIT, ["--channels", f"plugin:{program}"])
-    read = {name: session["environment"][name] for name in left_over}
-    assert read == dict.fromkeys(left_over) | {reads: str(mac.folder / CHATS / "launchplane-seat.chat.toml")}
+    both = ("LAUNCHPLANE_CHAT_CONFIG", "DISCORD_BLUE_CHANNEL_CONFIG")
+    assert {name: session["environment"][name] for name in both} == dict.fromkeys(both) | {
+        reads: str(mac.folder / CHATS / "launchplane-seat.chat.toml")
+    }
     assert session["environment"]["DISCORD_BLUE_SESSION_KIND"] == "director"
     assert ("seat launchplane --old-chat" in said) is (program == "chat@launchplane")
 
