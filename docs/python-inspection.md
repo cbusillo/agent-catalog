@@ -209,7 +209,7 @@ The original headless measurements used PyCharm build PY-263.7307.206. The track
       - uses: cbusillo/agent-catalog/.github/actions/inspect@SHA
 ```
 
-Chris, January 2, 2027, on moving the inspections off his Mac: "yes". A private repository runs it on a lane of its own on his build server. That lasting runner brings [what Linux needs](#on-linux), `uv` and the limit of cores and memory, and keeps PyCharm between runs; the step installs something only on GitHub's own machines. Two real Odoo repositories gave the Mac's answer there with no license, in 5 to 8 minutes with 6 cores. One with a preparation needs up to 11 GB, one without about 6.
+Chris, January 2, 2027, on moving the inspections off his Mac: "yes". A private repository runs it on a lane of its own on his build server. That lasting runner brings [what Linux needs](#on-linux) and the limit of cores and memory, and keeps PyCharm between runs. The step brings `uv`, and installs the sandbox only on GitHub's own machines. Runs on one machine share PyCharm under the tool's own locks. Two real Odoo repositories gave the Mac's answer there with no license, in 5 to 8 minutes with 6 cores. One with a preparation needs up to 11 GB, one without about 6.
 
 ## On Linux
 
