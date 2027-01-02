@@ -27,8 +27,11 @@ runs:
         status=0
         uvx --python 3.15 --from "$GITHUB_ACTION_PATH/../../.." inspect-python --backlog --base "origin/$BASE" --evidence "$LOGS" \
           > "$RUNNER_TEMP/inspection.log" || status=$?
-        cat "$RUNNER_TEMP/inspection.log"
-        sed '/^backlog: /,$d' "$RUNNER_TEMP/inspection.log" | head -c 60000 >> "$GITHUB_STEP_SUMMARY"
+        echo "::group::Findings in files this pull request did not touch, which block nothing"
+        sed -n '/^backlog: /,$p' "$RUNNER_TEMP/inspection.log"
+        echo "::endgroup::"
+        sed '/^backlog: /,$d' "$RUNNER_TEMP/inspection.log" | tee "$RUNNER_TEMP/answer.log"
+        head -c 60000 "$RUNNER_TEMP/answer.log" >> "$GITHUB_STEP_SUMMARY"
         exit "$status"
     - name: Keep PyCharm's log when it could not say
       if: failure()
