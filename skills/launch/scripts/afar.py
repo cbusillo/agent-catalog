@@ -170,7 +170,7 @@ def launcher_there(desk: Desk, *words: str, given: str = "") -> subprocess.Compl
 
 
 def rsync(source: str, target: str, *filters: str) -> None:
-    command = ["rsync", "-a", "--delete", "--modify-window=-1", *LEFT_BEHIND, *filters, "-e", shlex.join(SSH), source, target]
+    command = ["rsync", "-a", "--delete-after", "--modify-window=-1", *LEFT_BEHIND, *filters, "-e", shlex.join(SSH), source, target]
     ran(f"rsync from {source}", command)
 
 
