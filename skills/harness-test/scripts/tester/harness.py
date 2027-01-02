@@ -35,6 +35,7 @@ type Events = list[tuple[datetime, dict[str, Any]]]
 
 LOW_COST: Final = json.loads((Path(__file__).resolve().parents[1] / "low-cost.json").read_text())
 STOP_WITHIN_SECONDS: Final = 5
+GONE_AFTER_A_KILL_WITHIN_SECONDS: Final = 60
 DRAIN_WITHIN_SECONDS: Final = 5
 PROBE_SECONDS: Final = 60
 CLAUDE_SETTINGS: Final = {"sandbox": {"enabled": False}}
@@ -241,8 +242,8 @@ def stop_group(process: subprocess.Popen[str]) -> None:
 
 
 def signal_group_until_stopped(process: subprocess.Popen[str]) -> None:
-    for sent in (signal.SIGTERM, signal.SIGKILL):
-        deadline = time.monotonic() + STOP_WITHIN_SECONDS
+    for sent, within in ((signal.SIGTERM, STOP_WITHIN_SECONDS), (signal.SIGKILL, GONE_AFTER_A_KILL_WITHIN_SECONDS)):
+        deadline = time.monotonic() + within
         signal_own_group(process, sent)
         while process.returncode is None and is_group_running(process.pid) and time.monotonic() <= deadline:
             time.sleep(0.1)

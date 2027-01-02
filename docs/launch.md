@@ -54,6 +54,31 @@ At least 30 of 190 builders in two weeks of real seats needed a real correction 
 - **Who else can write the folder.** A process that can write a session's `told` folder can tell that builder anything, as [it could change its settings](#the-launcher). A message grants nothing: the builder is told so at its start.
 - **Not chosen, December 28, 2026.** Stopping a running builder and continuing it would be one path instead of two, but it ends the command that runs and loses a half-written answer, and the launcher would have to signal a process. Claude Code's own `SendMessage` reaches only Claude Code builders, from Claude Code seats, and reports a message as sent before anyone has read it.
 
+## On another machine
+
+```sh
+launch.py start NAME --brief FILE --cwd WORKTREE --on MACHINE
+```
+
+`--on` runs the builder on another machine, reached by ssh. `status`, `wait`, `tell`, `look` and `close` take the same words as before. First called for by Chris on January 2, 2027, because builders' tests slowed his Mac and each other (cbusillo/agent-catalog#279). There is no service. Each builder has one folder there, `~/builders/FOLDER`, and the same folder here, `there` in the session's own folder. rsync keeps the two alike, git joins the checkout in it with the worktree, and every command runs [the same launcher](#the-launcher) there. A dropped connection stops nothing.
+
+- **The machine file.** `~/.config/agent-catalog/machines.json`, or the file `AGENT_MACHINES` names. `ssh` is a name ssh reaches without a question. All builders run as that one user, because a login renewed in place cannot be shared with a second user. `most` is how many run at once, `limits` are systemd properties each builder's agent runs under, and `profiles` names for each profile folder here the one there with the same login. The account is chosen [as always](#the-account), and one without a profile there starts nothing. A builder stays on its login: after a limit resets, `tell --same-account` continues it.
+
+  ```json
+  {"MACHINE": {
+    "ssh": "SSH-NAME", "most": 2, "limits": ["CPUQuota=1200%", "MemoryMax=40G"],
+    "profiles": {"/absolute/profile/here": "/absolute/profile/there"}
+  }}
+  ```
+
+- **What the user there needs, once.** `git`, `uv`, `tmux`, `rsync`, `claude` and `codex` on the `PATH` its `.profile` sets, a systemd user manager that lingers, and a sign-in in each profile with its own `settings.json` or `config.toml`, because [what a worker may do](#the-worker) is read there. A builder whose login is missing there ends at once, and `status` shows what it said.
+- **The limits.** The agent's own command runs in a systemd scope. Limits on the launcher would miss it, because tmux moves each window into a scope of its own. Without `OOMPolicy=continue`, which the launcher adds, one command over the memory limit ends the whole builder, not just that command. Docker containers are outside the scope, so the builder is told to name and limit its own, and never to prune Docker.
+- **What travels.** The commits of the worktree's branch and of origin's branches, every file Git does not ignore with its uncommitted changes, this catalog, the brief, the two [directions](#the-direction) read here, and the bot's name for commits. No ignored file, GitHub login or agent forwarding does. So the builder cannot read an issue: put what it needs in the brief.
+- **What comes back, and when.** All of its folder but rebuildable ones such as `.venv`, and its transcript: when `status`, `wait` or an open Codex seat's watch finds it ended, and while it runs when the last copy is five minutes old, since the machine may be rebuilt at any time. `look` only reads. Once it ended, its changes also go into the worktree, uncommitted, its own commits included. Those commits, its ignored files and any repository it made inside stay in the copy.
+- **When both sides changed.** Leave the worktree alone while its builder runs. If its files changed since they were sent, or an ignored file is in the way, nothing is put in, and the answer says where the builder's files are and what to run. A `tell` to an ended builder first brings its changes in and then sends the worktree as it is now, so what the seat committed or merged arrives too.
+- **Close** ends the session there, brings everything back once more, and removes the folder there only when that worked and the changes are in the worktree. When a step fails, run it again.
+- **When the machine is away.** `status`, `wait` and `close` answer `UNKNOWN` and change nothing, and the first two say where the last copy is. A machine that was rebuilt no longer has the builder: take what you want from the copy and move the record aside by hand.
+
 ## Look
 
 `look.py` is for a seat that forgot: after a summary, a restart, or a handover to a new seat. In two weeks of real seats, where things stand was what Chris most often had to ask for (cbusillo/agent-catalog#215). The old catalog answered with ledgers, claims and status parsers, which went stale, disagreed with the machine and then needed guards. This reads everything each time and keeps nothing.
