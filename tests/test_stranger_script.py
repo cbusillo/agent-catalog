@@ -42,7 +42,8 @@ if "(states: OPEN" in asked:
 elif "graphql" in asked:
     numbers = re.findall(r"(n\\d+): .*?number: (\\d+)", asked)
     if world.get("lost_repository"):
-        print(json.dumps({{"data": {{name: None for name, _ in numbers}}, "errors": [{{"type": "NOT_FOUND", "path": [name]}} for name, _ in numbers]}}))
+        lost = [{{"type": "NOT_FOUND", "path": [name]}} for name, _ in numbers]
+        print(json.dumps({{"data": {{name: None for name, _ in numbers}}, "errors": lost}}))
         sys.exit("Could not resolve to a Repository")
     data = {{name: {{"issueOrPullRequest": items.get(int(number))}} for name, number in numbers}}
     error_type = world.get("missing_item_error", "NOT_FOUND")
