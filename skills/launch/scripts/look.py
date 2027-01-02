@@ -33,6 +33,7 @@ from launch import (
     seat_of,
     untaken,
 )
+lazy from afar import line_there
 
 QUIET_AFTER: Final = timedelta(minutes=5)
 MOST_SHOWN: Final = 8
@@ -184,7 +185,16 @@ def what_an_ended_builder_did(record: dict[str, Any], now: datetime) -> str:
     return f"ran {span(ended - datetime.fromisoformat(record['started_at']))}, ended {span(now - ended)} ago, not closed"
 
 
+def builder_line_from_a_machine(record: dict[str, Any]) -> tuple[int, str]:
+    try:
+        return line_there(record)
+    except UNREADABLE as error:
+        return NEED["unknown"], f"unknown  {record['name']}  {record.get('issue') or 'no issue'}  {record['harness']}  {error}"
+
+
 def builder_line(record: dict[str, Any], now: datetime) -> tuple[int, str]:
+    if record.get("on"):
+        return builder_line_from_a_machine(record)
     try:
         state = need_of(record)
         if state == "running":

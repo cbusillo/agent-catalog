@@ -26,6 +26,8 @@ from functools import cache
 from pathlib import Path
 from typing import Any, Final, TypeGuard
 
+lazy from afar import close_there, heard_from, start_there, tell_there
+
 ROOT: Final = "AGENT_SESSION_ROOT"
 EVIDENCE: Final = "AGENT_EVIDENCE_ROOT"
 KEEP: Final = "AGENT_KEEP_ROOT"
@@ -86,6 +88,11 @@ TOLD_HOW_IT_HEARS_AND_ASKS: Final = (
 ACTS_AS_THE_BOT: Final = (
     "Act as the repository's bot with git and gh by default, and as Chris only on a command he asked for or approved."
 )
+AWAY_FROM_THE_SEAT: Final = (
+    "You run on a machine apart from the seat's. It has no GitHub login, so gh, a push and a fetch of a private repository do not "
+    "work there, and a commit you make names the repository's bot. The machine may vanish at any time. The seat gets back every "
+    "file in this repository that Git does not ignore, your evidence folder and your transcript, and nothing else."
+)
 HARNESSES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec"]}
 CONTINUES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec", "resume"]}
 HEAR: Final = Path(__file__).resolve().with_name("hear.py")
@@ -109,6 +116,10 @@ RUNS_THE_HOOKS_THE_LAUNCHER_WROTE: Final = "--dangerously-bypass-hook-trust"
 TMUX_SECONDS: Final = 30
 STOP_WITHIN_SECONDS: Final = 5
 INHERITED_TMUX: Final = ("TMUX", "TMUX_PANE")
+REACHED_BY: Final = "AGENT_REACHED_BY"
+AWAY_SECONDS: Final = 300
+GIT_WITH_HOOKS_FROM_SETTINGS: Final = (2, 54)
+LOOK_AGAIN_THERE_SECONDS: Final = 15
 NOBODY_AT_THE_TERMINAL: Final = "DISCORD_BLUE_SESSION_KIND=spawned"
 SOCKETS: Final = Path("/tmp")  # noqa: S108 one fixed place every session of a seat finds, inside the 104-byte socket path limit
 SHOWN_LINES: Final = 20
@@ -170,6 +181,10 @@ class UnknownError(Exception):
 
 
 class NothingStartedError(UnknownError):
+    pass
+
+
+class AwayError(UnknownError):
     pass
 
 
@@ -331,7 +346,9 @@ def is_recorded_server(record: dict[str, Any]) -> bool:
 
 
 def attach_command(record: dict[str, Any]) -> str:
-    return f"tmux -S {record['socket']} attach -t '{record['session_id']}'"
+    attach = f"tmux -S {record['socket']} attach -t '{record['session_id']}'"
+    reached_by = os.environ.get(REACHED_BY)
+    return f"ssh -t {reached_by} {shlex.quote(attach)}" if reached_by else attach
 
 
 def record_path(root: Path, name: str) -> Path:
@@ -525,27 +542,26 @@ def is_seat_entry(value: object) -> TypeGuard[dict[str, str]]:
     )
 
 
-def unreadable(error: Exception) -> RefusedError:
-    problem = error.__class__.__name__
-    return RefusedError(f"the account file {ACCOUNTS} names could not be read ({problem}); fix it")
+THE_ACCOUNT_FILE: Final = f"the account file {ACCOUNTS} names"
 
 
-def private_text(path: Path) -> str:
+def unreadable(error: Exception, file: str = THE_ACCOUNT_FILE) -> RefusedError:
+    return RefusedError(f"{file} could not be read ({error.__class__.__name__}); fix it")
+
+
+def private_text(path: Path, file: str = THE_ACCOUNT_FILE) -> str:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except OSError as error:
-        raise unreadable(error) from error
+        raise unreadable(error, file) from error
     with os.fdopen(descriptor) as handle:
         if not is_private_file(os.fstat(descriptor)) or is_inside_a_checkout(path):
-            message = (
-                f"the account file {ACCOUNTS} names must be a file only you can read, outside every checkout; "
-                "move it, or run chmod 600 on it"
-            )
+            message = f"{file} must be a file only you can read, outside every checkout; move it, or run chmod 600 on it"
             raise RefusedError(message)
         try:
             return handle.read()
         except (OSError, ValueError) as error:
-            raise unreadable(error) from error
+            raise unreadable(error, file) from error
 
 
 def seat_entries() -> list[dict[str, str]]:
@@ -783,6 +799,12 @@ def directions(cwd: Path) -> list[Direction]:
     return [merged_direction(repository) for repository in dict.fromkeys((OVERALL_DIRECTION, own))]
 
 
+def directions_for(options: argparse.Namespace, cwd: Path) -> list[Direction]:
+    if options.directions:
+        return [Direction(**handed_over) for handed_over in json.loads(Path(options.directions).read_text())]
+    return directions(cwd)
+
+
 def told_to_the_worker(direction: Direction) -> str:
     if direction.problem:
         return (
@@ -819,9 +841,13 @@ def told_what_to_keep() -> str:
     )
 
 
+def told_where_it_acts() -> str:
+    return AWAY_FROM_THE_SEAT if os.environ.get(REACHED_BY) else ACTS_AS_THE_BOT
+
+
 def instructions(role: str, given: list[Direction]) -> str:
     return "\n".join(
-        (f"{role}\n{ACTS_AS_THE_BOT}\n{told_where_evidence_goes()}{told_what_to_keep()}", *map(told_to_the_worker, given))
+        (f"{role}\n{told_where_it_acts()}\n{told_where_evidence_goes()}{told_what_to_keep()}", *map(told_to_the_worker, given))
     )
 
 
@@ -898,6 +924,11 @@ def bot_of_a_builder() -> dict[str, str]:
         raise RefusedError(message) from error
 
 
+def git_runs_hooks_from_settings() -> bool:
+    found = re.search(r"(\d+)\.(\d+)", said_by("git version", ["git", "version"], GITHUB_SECONDS))
+    return found is not None and (int(found[1]), int(found[2])) >= GIT_WITH_HOOKS_FROM_SETTINGS
+
+
 def equipment() -> Equipment:
     missing: list[str] = []
     has_the_catalog = USING_SKILLS.is_file()
@@ -906,6 +937,11 @@ def equipment() -> Equipment:
             "this catalog's skills, skill reminder and blockers: this launcher is a copy that runs alone, without the rest "
             "of the catalog beside it. Start from a checkout of the catalog to give them"
         )
+    if os.environ.get(REACHED_BY):
+        missing.append("a GitHub login, so put what it needs from GitHub into its brief")
+        missing.append("the folder for what must be kept: it has only its evidence folder")
+        if not git_runs_hooks_from_settings():
+            missing.append("the check for AI credits in its commits: the Git there is older than 2.54")
     if not HEAR.is_file():
         missing.append(f"a way to be told anything while it runs: {HEAR.name} is not beside this launcher")
     return Equipment(has_the_catalog, bot_of_a_builder(), tuple(missing), HEAR.is_file())
@@ -977,7 +1013,7 @@ def told_of_the_equipment(choice: Choice, equipped: Equipment) -> str:
         return ""
     has = [
         *(["this catalog's skills, skill reminder and blockers"] if equipped.has_the_catalog else []),
-        "the bot's git and gh",
+        "the bot's name on its commits" if os.environ.get(REACHED_BY) else "the bot's git and gh",
     ]
     return "".join(
         (
@@ -1166,15 +1202,22 @@ def require_working_folder(record: dict[str, Any]) -> None:
         raise RefusedError(problem)
 
 
+def brief_named(given: str) -> Path:
+    brief = Path(given).resolve()
+    if not brief.is_file():
+        message = f"there is no brief at {brief}; write the task for the session into a file and name it with --brief"
+        raise RefusedError(message)
+    return brief
+
+
 def start(options: argparse.Namespace) -> Outcome:
+    if options.on:
+        return start_there(options)
     root = session_root()
     require_name(options.name)
     require_unrecorded(root, options.name)
     issue = issue_named(options.issue)
-    brief = Path(options.brief).resolve()
-    if not brief.is_file():
-        message = f"there is no brief at {brief}; write the task for the session into a file and name it with --brief"
-        raise RefusedError(message)
+    brief = brief_named(options.brief)
     require_tmux()
     cwd = Path(options.cwd or Path.cwd()).resolve()
     choice = chosen(options)
@@ -1185,7 +1228,7 @@ def start(options: argparse.Namespace) -> Outcome:
     if options.only_reads:
         require_a_codex_reader(options, choice)
     is_a_builder = account.profile is not None and not options.only_reads
-    given = directions(cwd) if is_a_builder else []
+    given = directions_for(options, cwd) if is_a_builder else []
     equipped = equipment() if is_a_builder else Equipment()
     settings = settings_of(options, choice, program)
     with held(root, options.name):
@@ -1325,6 +1368,8 @@ def ran_out(record: dict[str, Any]) -> bool:
 
 
 def need_of(record: dict[str, Any]) -> str:
+    if record.get("on"):
+        return heard_from(record)[0]
     state = state_of(record)
     if state != "ended":
         return state
@@ -1347,6 +1392,8 @@ def untaken(record: dict[str, Any]) -> list[Path]:
 
 
 def state_said(record: dict[str, Any]) -> tuple[str, str]:
+    if record.get("on"):
+        return heard_from(record)
     name = record["name"]
     state = need_of(record)
     message = f"{name}: {state}"
@@ -1355,7 +1402,10 @@ def state_said(record: dict[str, Any]) -> tuple[str, str]:
     if state == "ended" and is_recorded_server(record):
         message += f"\nIts last lines:\n{last_lines(output_of(record))}"
     if state == "limited":
-        message += f"\nLogin limit. Run launch.py tell {name} FILE for Use next or add --same-account after a reset"
+        ways = (
+            "with --same-account after a reset" if os.environ.get(REACHED_BY) else "for Use next or add --same-account after a reset"
+        )
+        message += f"\nLogin limit. Run launch.py tell {name} FILE {ways}"
     if state == "asks":
         message += f"\nIts last answer:\n{last_lines(question_of(record))}\nAnswer it with: launch.py tell {name} FILE"
     if state == "ended":
@@ -1663,6 +1713,9 @@ def tell(options: argparse.Namespace) -> Outcome:
     root = session_root()
     require_name(options.name)
     text = message_from(Path(options.file))
+    record = recorded(root, options.name)
+    if record is not None and record.get("on"):
+        return tell_there(root, record, text, options)
     message, again = left_once(root, options.name, text, choice=options.choice)
     deadline = time.monotonic() + options.within
     was_continued = False
@@ -1708,9 +1761,14 @@ def waited_for(root: Path, names: list[str], seat: str | None) -> tuple[list[dic
     return [record for record in found if record["name"] in names], []
 
 
-def what_it_needs(record: dict[str, Any]) -> str | None:
+def what_it_needs(record: dict[str, Any], away_since: dict[str, float]) -> str | None:
     try:
         decision, said = state_said(record)
+        away_since.pop(record["name"], None)
+    except AwayError as error:
+        if time.monotonic() - away_since.setdefault(record["name"], time.monotonic()) < AWAY_SECONDS:
+            return None
+        decision, said = "unknown", f"{record['name']}: unknown: {error}"
     except UnknownError as error:
         decision, said = "unknown", f"{record['name']}: unknown: {error}"
     if decision == "running":
@@ -1743,9 +1801,13 @@ def wait(options: argparse.Namespace) -> Outcome:
     if seat is None and not options.names:
         message = "this folder names no seat, so which builders are yours is unknown. Name them, or run wait in the seat's checkout"
         raise RefusedError(message)
+    away_since: dict[str, float] = {}
     while True:
         builders, problems = waited_for(root, options.names, seat)
-        needs = [*(f"UNKNOWN: {problem}" for problem in problems), *filter(None, map(what_it_needs, builders))]
+        needs = [
+            *(f"UNKNOWN: {problem}" for problem in problems),
+            *filter(None, (what_it_needs(builder, away_since) for builder in builders)),
+        ]
         if needs:
             return Outcome("wait", "needed", "", "\n\n".join(needs))
         if not builders:
@@ -1757,7 +1819,7 @@ def wait(options: argparse.Namespace) -> Outcome:
                 "once its turn has ended. Nothing is left to wait for in this turn, so it can end now"
             )
             return Outcome("wait", "watched", "", message)
-        time.sleep(LOOK_AGAIN_SECONDS)
+        time.sleep(LOOK_AGAIN_THERE_SECONDS if any(builder.get("on") for builder in builders) else LOOK_AGAIN_SECONDS)
 
 
 def unrecorded(root: Path, name: str) -> str:
@@ -1849,6 +1911,8 @@ def close(options: argparse.Namespace) -> Outcome:
         record = recorded(root, options.name)
         if record is None:
             raise RefusedError(unrecorded(root, options.name))
+        if record.get("on"):
+            return close_there(root, record)
         if record.get("closed_at"):
             return Outcome("close", "closed", options.name, f"{options.name} was already closed at {record['closed_at']}")
         return closed(root, record)
@@ -1890,6 +1954,8 @@ def parsed(arguments: list[str]) -> argparse.Namespace:
     starting.add_argument("--cwd", help="the folder the session works in (default the current folder)")
     starting.add_argument("--issue", help="the issue the session works for: a number, or OWNER/REPOSITORY#NUMBER")
     starting.add_argument("--profile", help="the profile folder to run on, instead of the account Context Panel's Use next chooses")
+    starting.add_argument("--on", metavar="MACHINE", help="run it on this machine instead of here, as docs/launch.md shows")
+    starting.add_argument("--directions", help=argparse.SUPPRESS)
     starting.add_argument("--only-reads", action="store_true", help="Codex reads --cwd and nothing else, and leaves one answer")
     starting.add_argument("--form", help="with --only-reads: the file with the JSON schema of the answer")
     starting.add_argument("--answer", help="with --only-reads: the file the answer goes to")
@@ -1911,23 +1977,28 @@ def parsed(arguments: list[str]) -> argparse.Namespace:
     return parser.parse_args(arguments)
 
 
-def main() -> int:
-    options = parsed(sys.argv[1:])
-    leave_the_environment_uv_made_for_this_script()
+def outcome_of(options: argparse.Namespace) -> Outcome:
     actions = {"start": start, "status": status, "close": close, "tell": tell, "wait": wait}
     name = getattr(options, "name", None) or ""
     try:
-        outcome = actions[options.action](options)
+        return actions[options.action](options)
     except RefusedError as error:
-        outcome = Outcome(options.action, "refused", name, f"refused: {error}")
+        return Outcome(options.action, "refused", name, f"refused: {error}")
     except FailedError as error:
-        outcome = Outcome(options.action, "failed", name, f"failed: {error}")
+        return Outcome(options.action, "failed", name, f"failed: {error}")
     except UnknownError as error:
-        outcome = Outcome(options.action, "unknown", name, f"UNKNOWN: {error}")
+        return Outcome(options.action, "unknown", name, f"UNKNOWN: {error}")
+
+
+def main() -> int:
+    options = parsed(sys.argv[1:])
+    leave_the_environment_uv_made_for_this_script()
+    outcome = outcome_of(options)
     say(outcome.message)
     log_run(outcome, options)
     return {"refused": 1, "failed": 2, "unknown": 2}.get(outcome.decision, outcome.exit_code)
 
 
 if __name__ == "__main__":
+    sys.modules["launch"] = sys.modules[__name__]
     sys.exit(main())

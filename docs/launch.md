@@ -54,6 +54,32 @@ At least 30 of 190 builders in two weeks of real seats needed a real correction 
 - **Who else can write the folder.** A process that can write a session's `told` folder can tell that builder anything, as [it could change its settings](#the-launcher). A message grants nothing: the builder is told so at its start.
 - **Not chosen, December 28, 2026.** Stopping a running builder and continuing it would be one path instead of two, but it ends the command that runs and loses a half-written answer, and the launcher would have to signal a process. Claude Code's own `SendMessage` reaches only Claude Code builders, from Claude Code seats, and reports a message as sent before anyone has read it.
 
+## On another machine
+
+```sh
+launch.py start NAME --brief FILE --cwd WORKTREE --on MACHINE
+```
+
+`--on` runs the builder on another machine, reached by ssh. `status`, `wait`, `tell`, `look` and `close` take the same words as before and say where it runs. Without `--on` nothing changes. First called for by Chris on January 2, 2027, because builders' tests slowed his Mac and each other (cbusillo/agent-catalog#279). There is no service: this catalog is copied there, and [the same launcher](#the-launcher) runs the builder in a tmux server of its own, so a dropped connection stops nothing.
+
+- **The machine file.** `~/.config/agent-catalog/machines.json`, or the file `AGENT_MACHINES` names, readable only by its owner and outside every checkout. `users` are names ssh reaches without a question, and each has one builder at a time: a start takes the first free one. `logins` are entries as in [the account file](#the-account), with `profile` named from the user's home there. Every user is signed in to all of them.
+
+  ```json
+  {"MACHINE": {
+    "users": ["SSH-NAME-1", "SSH-NAME-2"],
+    "logins": [{"provider": "anthropic", "configurationID": "CONFIGURATION-ID", "profile": ".claude"}]
+  }}
+  ```
+
+- **What a user there needs, once.** `git` (2.54 or later, or the start says [the AI credit check](bot-identity.md#what-it-changes) is missing), `uv`, `tmux`, `claude` and `codex` on its `PATH` or in `~/.local/bin`, `claude auth login` and `codex login`, and the login's own `settings.json` or `config.toml`, because [what a worker may do](#the-worker) is read there. Without that file a headless builder may run almost nothing. The start checks the programs and that a login file exists, and never reads the login.
+- **What travels.** The commits of the worktree's branch and of origin's main branch, every file Git lists in the worktree with its uncommitted changes, this catalog's files, the brief, the two [directions](#the-direction) read here, and the bot's name for commits. Ignored files stay, and a new `.env` or `.env.*` that Git does not ignore stops the start. ssh and Git run with six harmless variables of the caller's, without agent forwarding, and there is no GitHub or Launchplane login there. So the builder cannot read an issue: put what it needs in the brief. The start names what is missing.
+- **The login.** Context Panel picks as always. The start takes the first provider, by room, whose Use next account is signed in there, and the receipt goes out from here. When none is, it starts nothing and names both the picks and the logins there. To use one of those all the same, name it with `--harness`, `--because` and `--profile FOLDER`. A builder there stays on its login: `tell --use-next` is refused, and after a limit resets `--same-account` continues it.
+- **What comes back, and when.** The builder's changes go into the worktree, uncommitted. Its transcript, output, evidence and messages go into `back` in the session's own folder. `status`, `wait` and an open Codex seat's own watch bring all of it each time they look and the last copy is five minutes old, and as soon as the builder ends. So when the machine dies in the middle, at most the last five minutes before anyone looked are lost, and more when no seat was watching. `look` only reads. Ignored files outside rebuildable folders come once it has ended. What it wrote anywhere else there is not brought, and it is told so.
+- **How the worktree stays right.** Both sides are compared as Git trees. Changes are put in only when the worktree still holds what was last sent or put there, and the result is compared again. When both sides changed, or an ignored file is in the way, nothing is overwritten: the builder's files are kept as `refs/builders/FOLDER/back`, and the answer says what to do. When only the seat changed the worktree, such as by merging the main branch, the next `tell` to the ended builder sends that first.
+- **Close** brings everything back once more, and closes nothing unless that worked and the changes are in the worktree. Then it ends the session there and removes its folder, which frees the user. Commits of the builder's own stay as `refs/builders/FOLDER/back^`, and the answer says so. If only the removal failed it exits 2: run it again.
+- **When the machine is away.** `status` and `close` answer `UNKNOWN`, say when files last came back, and change nothing. `wait` goes on for five minutes first. A machine that was rebuilt no longer has the builder, which every command checks before it acts: take what came back and move the record aside by hand.
+- **Refused:** a repository with submodules, and a close while the work holds a repository of its own, since Git lists none of their files. A link that leads out of a brought folder is left behind.
+
 ## Look
 
 `look.py` is for a seat that forgot: after a summary, a restart, or a handover to a new seat. In two weeks of real seats, where things stand was what Chris most often had to ask for (cbusillo/agent-catalog#215). The old catalog answered with ledgers, claims and status parsers, which went stale, disagreed with the machine and then needed guards. This reads everything each time and keeps nothing.
