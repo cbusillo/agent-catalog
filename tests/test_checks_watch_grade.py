@@ -874,6 +874,7 @@ def test_an_exited_leader_is_reaped_however_stopping_its_group_ends(monkeypatch:
         raise psutil.AccessDenied
 
     monkeypatch.setattr(harness, "STOP_WITHIN_SECONDS", 0)
+    monkeypatch.setattr(harness, "GONE_AFTER_A_KILL_WITHIN_SECONDS", 0)
     monkeypatch.setattr(harness, "is_group_running", still_running if failure == "a member survives SIGKILL" else listing_fails)
     process = subprocess.Popen(["/usr/bin/true"], start_new_session=True, text=True)
     os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
