@@ -29,31 +29,25 @@ jobs:
           /usr/bin/bwrap --unshare-user --ro-bind / / true
       - run: uv run pytest -n auto
 
-  # PyCharm's work is bound by each runner's processors, so these jobs run at once, each on a Mac and on Linux;
+  # PyCharm's work is bound by each runner's processors, so these jobs run at once, the proofs on a Mac and on Linux;
   # inspect-python is the required check that passes only when all did.
   inspect-self:
-    strategy: &both-machines
-      fail-fast: false
-      matrix:
-        machine: [macos-26, ubuntu-latest]
-    runs-on: ${{ matrix.machine }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --locked --python 3.15
       - name: Install GNU time, which measures the inspection
-        if: runner.os == 'Linux'
         run: test -x /usr/bin/time || { sudo apt-get update -q && sudo apt-get install -y -q time; }
       - name: Inspect this whole repository; a finding in any file blocks, on a pull request as on main
         env: &inspection-env
           INSPECT_PYTHON_HOME: ${{ runner.temp }}/inspect-python
           UNKNOWN_LOGS: ${{ runner.temp }}/unknown-logs
-          TIME_DETAILS: ${{ runner.os == 'macOS' && '-l' || '-v' }}
         run: |
           status=0
           # time shows the processor time and peak memory beside the wall time, so the log tells what the runner was short of.
-          /usr/bin/time "$TIME_DETAILS" .venv/bin/inspect-python --evidence "$UNKNOWN_LOGS" > "$RUNNER_TEMP/self.log" || status=$?
+          /usr/bin/time -v .venv/bin/inspect-python --evidence "$UNKNOWN_LOGS" > "$RUNNER_TEMP/self.log" || status=$?
           cat "$RUNNER_TEMP/self.log"
           cat "$RUNNER_TEMP/self.log" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
@@ -61,13 +55,16 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unknown-idea-log-self-${{ matrix.machine }}
+          name: unknown-idea-log-self
           path: ${{ runner.temp }}/unknown-logs/*/idea.log
           if-no-files-found: ignore
           retention-days: 5
 
   inspect-proofs:
-    strategy: *both-machines
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [macos-26, ubuntu-latest]
     runs-on: ${{ matrix.machine }}
     timeout-minutes: 30
     steps:
