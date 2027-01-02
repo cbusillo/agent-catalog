@@ -9,9 +9,11 @@ if [[ ! $build =~ ^[0-9]+(\.[0-9]+)+$ || $work != /* ]]; then
 fi
 
 case "$(uname -sm)" in
-    'Darwin arm64') platform=macM1 ;;
-    'Darwin x86_64') platform=mac ;;
-    *) echo "The pinned PyCharm installer requires macOS." >&2; exit 1 ;;
+    'Darwin arm64') platform=macM1 archive=PyCharm.dmg check=(shasum -a 256 -c -) ;;
+    'Darwin x86_64') platform=mac archive=PyCharm.dmg check=(shasum -a 256 -c -) ;;
+    'Linux aarch64') platform=linuxARM64 archive=PyCharm.tar.gz check=(sha256sum -c -) ;;
+    'Linux x86_64') platform=linux archive=PyCharm.tar.gz check=(sha256sum -c -) ;;
+    *) echo "The pinned PyCharm installer knows macOS and Linux on arm64 and x86-64, not $(uname -sm)." >&2; exit 1 ;;
 esac
 
 cd "$work"
@@ -24,11 +26,17 @@ artifact=$(jq -ce --arg build "$build" --arg platform "$platform" '.PCP[] | sele
 url=$(jq -er '.link' <<<"$artifact")
 checksum_url=$(jq -er '.checksumLink' <<<"$artifact")
 "${download[@]}" "$checksum_url" -o vendor.sha256
-"${download[@]}" "$url" -o PyCharm.dmg
+"${download[@]}" "$url" -o "$archive"
 read -r checksum _ <vendor.sha256
-printf '%s  PyCharm.dmg\n' "$checksum" | shasum -a 256 -c - >&2
+printf '%s  %s\n' "$checksum" "$archive" | "${check[@]}" >&2
+
+if [[ $archive == *.tar.gz ]]; then
+    mkdir PyCharm
+    tar -xzf "$archive" -C PyCharm --strip-components=1 --no-same-owner
+    exit
+fi
 
 mkdir mount
 trap 'hdiutil detach "$work/mount" >/dev/null || true' EXIT
-hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" PyCharm.dmg >/dev/null
+hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" "$archive" >/dev/null
 ditto mount/PyCharm.app PyCharm.app

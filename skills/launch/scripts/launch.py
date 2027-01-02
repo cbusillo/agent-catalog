@@ -124,7 +124,7 @@ LOOK_AGAIN_THERE_SECONDS: Final = 15
 NOBODY_AT_THE_TERMINAL: Final = "DISCORD_BLUE_SESSION_KIND=spawned"
 SOCKETS: Final = Path("/tmp")  # noqa: S108 one fixed place every session of a seat finds, inside the 104-byte socket path limit
 SHOWN_LINES: Final = 20
-STARTED_FORMAT: Final = "#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pid}\t#{start_time}"
+STARTED_FORMAT: Final = "#{session_id} #{pane_id} #{pane_pid} #{pid} #{start_time}"
 SERVER: Final = "#{pid} #{start_time}"
 PANES: Final = "#{server_sessions} #{session_windows} #{window_panes} #{pane_id}"
 HAS_ENDED: Final = "#{!=:#{pane_dead_status}#{pane_dead_signal},}"
@@ -1159,8 +1159,8 @@ def started_ids(path: Path, name: str, command: list[str], cwd: Path, environmen
     if done.stderr.startswith((f"error creating {path} (", f"error connecting to {path} (")):
         message = f"tmux started nothing: {done.stderr.strip()}"
         raise NothingStartedError(message)
-    fields = done.stdout.strip().split("\t")
-    if done.returncode != 0 or len(fields) != len(STARTED_FORMAT.split("\t")):
+    fields = done.stdout.split()
+    if done.returncode != 0 or len(fields) != len(STARTED_FORMAT.split()):
         message = f"tmux gave no clear answer to the start ({' '.join(done.stderr.split()) or done.stdout.strip() or 'nothing'})"
         raise UnknownError(message)
     session_id, pane_id, pid, server_pid, server_started = fields
