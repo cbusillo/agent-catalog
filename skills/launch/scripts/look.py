@@ -33,7 +33,7 @@ from launch import (
     seat_of,
     untaken,
 )
-lazy from afar import line_there
+lazy from afar import state_there
 
 QUIET_AFTER: Final = timedelta(minutes=5)
 MOST_SHOWN: Final = 8
@@ -185,17 +185,17 @@ def what_an_ended_builder_did(record: dict[str, Any], now: datetime) -> str:
     return f"ran {span(ended - datetime.fromisoformat(record['started_at']))}, ended {span(now - ended)} ago, not closed"
 
 
-def builder_line_from_a_machine(record: dict[str, Any]) -> tuple[int, str]:
-    try:
-        return line_there(record)
-    except UNREADABLE as error:
-        return NEED["unknown"], f"unknown  {record['name']}  {record.get('issue') or 'no issue'}  {record['harness']}  {error}"
+def line_of(record: dict[str, Any], state: str, said: str) -> str:
+    seat = "" if record.get("seat") else "  (seat not recorded)"
+    return f"{state:<8} {record['name']}  {record.get('issue') or 'no issue'}  {record['harness']}  {said}{seat}"
 
 
 def builder_line(record: dict[str, Any], now: datetime) -> tuple[int, str]:
-    if record.get("on"):
-        return builder_line_from_a_machine(record)
     try:
+        if record.get("on"):
+            state = state_there(record)[0].replace("running", "working")
+            said = f"started {span(since(record['started_at'], now))} ago, on {record['on']['place']}"
+            return NEED.get(state, NEED["unknown"]), line_of(record, state, said)
         state = need_of(record)
         if state == "running":
             state, said = what_a_running_builder_does(record, now)
@@ -211,9 +211,7 @@ def builder_line(record: dict[str, Any], now: datetime) -> tuple[int, str]:
             said += f", {counted(waiting, 'message', 'messages')} not taken yet"
     except UNREADABLE as error:
         state, said = "unknown", str(error)
-    seat = "" if record.get("seat") else "  (seat not recorded)"
-    described = f"{state:<8} {record['name']}  {record.get('issue') or 'no issue'}  {record['harness']}  {said}{seat}"
-    return NEED[state], described
+    return NEED[state], line_of(record, state, said)
 
 
 def builders_part(builders: Builders, now: datetime) -> Part:

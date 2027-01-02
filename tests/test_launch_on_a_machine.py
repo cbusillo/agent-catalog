@@ -1,41 +1,37 @@
 import json
 import os
-import shutil
 import subprocess
 import sys
-import time
 import uuid
 from collections.abc import Generator
 from pathlib import Path
 
 import pytest
-from test_launch_script import CLAUDE_ACCOUNT, CODEX_ACCOUNT, CONTEXT_PANEL, FAILED, GH, OWN, REFUSED, end_every_server, needs_tmux
-from test_tell_script import BUILDER, LOOK, SCRIPTS, UV, WITHIN_SECONDS, Desk
+from test_launch_script import CONTEXT_PANEL, FAILED, GH, OWN, REFUSED, end_every_server, needs_tmux
+from test_tell_script import BUILDER, LOOK, UV, Desk
 
 pytestmark = needs_tmux
 BOTH = pytest.mark.parametrize("harness", ["claude", "codex"])
 SSH = """#!/bin/sh
 env > "FOLDER/ssh-environment"
 while :; do case $1 in -o) shift 2 ;; -*) shift ;; *) break ;; esac; done
-user=$1; shift
+shift
 refuse() { echo "Connection refused" >&2; exit 255; }
 [ ! -e "FOLDER/cut" ] || refuse
 if [ -e "FOLDER/cut-at" ]; then case "$*" in *"$(cat "FOLDER/cut-at")"*) refuse ;; esac; fi
-cd "FOLDER/machine/$user" || refuse
+cd "FOLDER/machine" || refuse
 env -i HOME="$PWD" PATH="MACHINE_PATH" BUILDER_DESK="FOLDER" sh -c "$*"
 done=$?
 if [ -e "FOLDER/drop-after" ]; then case "$*" in *"$(cat "FOLDER/drop-after")"*) refuse ;; esac; fi
 exit $done
 """
-SECRET = f"a-seats-secret-{uuid.uuid4()}"
-WITH_SHORT_WAITS = """
-import sys
-sys.path.insert(0, sys.argv.pop(1))
-import launch
-launch.LOOK_AGAIN_THERE_SECONDS = 0.1
-launch.AWAY_SECONDS = float(sys.argv.pop(1))
-sys.exit(launch.main())
+SYSTEMD_RUN = """#!/bin/sh
+echo "$*" >> "$BUILDER_DESK/limited"
+while :; do case $1 in -p) shift 2 ;; -*) shift ;; *) break ;; esac; done
+exec "$@"
 """
+THE_LOGIN_THERE = f"a-login-{uuid.uuid4()}"
+SECRET = f"a-seats-secret-{uuid.uuid4()}"
 
 
 def git(folder: Path, *words: str) -> str:
@@ -44,45 +40,45 @@ def git(folder: Path, *words: str) -> str:
 
 
 class Afar(Desk):
-    users: tuple[str, ...] = ("one", "two")
-
     @property
     def project(self) -> Path:
         return self.folder / "project"
 
-    def there(self, user: str = "one") -> Path:
-        return self.folder / "machine" / user / "builder"
+    @property
+    def machine(self) -> Path:
+        return self.folder / "machine"
+
+    def there(self, name: str = "demo") -> Path:
+        return self.machine / "builders" / self.files(name).name
 
     def env(self, **extra: str) -> dict[str, str]:
         return super().env(AGENT_MACHINES=str(self.folder / "private" / "machines.json"), **extra)
 
-    def has_a_machine(self, *accounts: dict[str, str]) -> None:
-        for user in self.users:
-            home = self.folder / "machine" / user
-            (home / ".local" / "bin").mkdir(parents=True)
-            for name, script in (("claude", BUILDER), ("codex", BUILDER), ("uv", UV)):
-                (home / ".local" / "bin" / name).write_text(script)
-                (home / ".local" / "bin" / name).chmod(0o755)
-            for login in (".claude/.credentials.json", ".codex/auth.json"):
-                (home / login).parent.mkdir()
-                (home / login).write_text("a login")
-        self.signed_in(*accounts)
+    def has_a_machine(self) -> None:
+        programs = self.machine / ".local" / "bin"
+        programs.mkdir(parents=True)
+        for name, script in (("claude", BUILDER), ("codex", BUILDER), ("uv", UV), ("systemd-run", SYSTEMD_RUN)):
+            (programs / name).write_text(script)
+            (programs / name).chmod(0o755)
+        (self.machine / ".profile").write_text(f'export PATH="{programs}:{os.environ["PATH"]}"\n')
+        for login in ("accounts/claude/.credentials.json", "accounts/codex/auth.json"):
+            (self.machine / login).parent.mkdir(parents=True)
+            (self.machine / login).write_text(THE_LOGIN_THERE)
+        self.signed_in(("claude-work", "claude"), ("codex-main", "codex"))
         self.stand_in("ssh", SSH.replace("FOLDER", str(self.folder)).replace("MACHINE_PATH", os.environ["PATH"]))
 
-    def signed_in(self, *accounts: dict[str, str]) -> None:
-        profiles = {"anthropic": ".claude", "openai": ".codex"}
-        logins = [
-            {"provider": it["provider"], "configurationID": it["configurationID"], "profile": profiles[it["provider"]]}
-            for it in accounts
-        ]
-        file = self.folder / "private" / "machines.json"
-        file.write_text(json.dumps({"linux": {"users": self.users, "logins": logins}}))
-        file.chmod(0o600)
+    def signed_in(self, *profiles: tuple[str, str]) -> None:
+        same = {str(self.profiles / here): str(self.machine / "accounts" / there) for here, there in profiles}
+        machine = {"ssh": "one", "most": 2, "limits": ["CPUQuota=1200%", "MemoryMax=40G"], "profiles": same}
+        (self.folder / "private" / "machines.json").write_text(json.dumps({"linux": machine}))
 
     def has_a_project(self) -> None:
         self.project.mkdir()
         git(self.project, "init", "-q", "-b", "work/task")
+        git(self.project, "config", "core.autocrlf", "false")
         git(self.project, "remote", "add", "origin", "git@github.com:example/project.git")
+        (self.project / "picture").write_bytes(bytes(range(256)))
+        (self.project / "windows.txt").write_bytes(b"one\r\ntwo \xe9\r\n")
         for name, text in (
             (".gitignore", ".env\nlocal/\n.venv/\n"),
             ("kept.py", "kept\n"),
@@ -92,6 +88,7 @@ class Afar(Desk):
             (self.project / name).write_text(text)
         git(self.project, "add", ".")
         git(self.project, "commit", "-qm", "base")
+        git(self.project, "update-ref", "refs/remotes/origin/main", "HEAD")
         (self.project / ".env").write_text(f"KEY={SECRET}\n")
         (self.project / "uncommitted.py").write_text("from the seat\n")
 
@@ -110,13 +107,13 @@ class Afar(Desk):
         (work / "changed.py").write_text("new\n")
         (work / "gone.py").unlink()
         (work / "added.py").write_text("added\n")
+        (work / "picture").write_bytes(bytes(range(255, -1, -1)))
+        (work / "windows.txt").write_bytes(b"one\r\nthree \xe9\r\n")
         (self.there() / "evidence" / "proof.txt").write_text("seen")
 
     def ended_there(self) -> None:
         (self.folder / "may-end").touch()
-        deadline = time.monotonic() + WITHIN_SECONDS
-        while "demo: running" in self.launch("status", "demo").stdout and time.monotonic() < deadline:
-            time.sleep(0.05)
+        assert "demo needs you: it ended" in self.launch("wait", "demo").stdout
 
     def cut(self) -> None:
         (self.folder / "cut").touch()
@@ -125,11 +122,7 @@ class Afar(Desk):
         (self.folder / "cut").unlink()
 
     def back(self) -> Path:
-        return self.files() / "back"
-
-    def waiting(self, patience: float) -> subprocess.Popen[str]:
-        command = [sys.executable, "-c", WITH_SHORT_WAITS, str(SCRIPTS), str(patience), "wait", "demo"]
-        return subprocess.Popen(command, cwd=self.folder, env=self.env(), stdout=subprocess.PIPE, text=True)  # noqa: S603 the catalog's own launcher
+        return self.files() / "there"
 
 
 @pytest.fixture
@@ -142,66 +135,47 @@ def afar(tmp_path: Path) -> Generator[Afar]:
     (tmp_path / "merged" / "example/project" / "HEAD:DIRECTION.md").write_text(OWN)
     made.has_a_bot()
     made.has_a_claude_and_a_codex_account()
-    made.has_a_machine(CLAUDE_ACCOUNT, CODEX_ACCOUNT)
+    made.has_a_machine()
     made.has_a_project()
     (tmp_path / "brief.md").write_text("Work through the steps.\n")
     yield made
     (tmp_path / "may-end").touch()
-    for user in made.users:
+    for folder in (tmp_path / "machine" / "builders").glob("*"):
         there = Afar(tmp_path)
-        there.root = made.there(user) / "sessions"
+        there.root = folder / "sessions"
         end_every_server(there)
 
 
 @BOTH
-def test_a_builder_on_a_machine_gets_the_work_its_brief_and_its_directions_and_the_start_says_where_it_runs_and_what_it_lacks(
+def test_a_builder_on_a_machine_gets_the_work_its_brief_its_directions_and_its_limits_and_the_start_says_what_it_lacks(
     afar: Afar, harness: str
 ) -> None:
     started = afar.start_there(harness)
     run = afar.runs_of_the_builder(1)[0]
+    work = afar.there() / "work"
 
     assert started.returncode == 0, started.stdout
-    assert started.stdout.startswith("started demo on linux, as one: ")
+    assert "It runs on linux, on the" in started.stdout
     assert "Its worker has the DIRECTION.md of example/project." in started.stdout
     assert "Its worker is MISSING a GitHub login" in started.stdout
-    assert "Watch it with: ssh -t one " in started.stdout
     assert run["prompt"] == "Work through the steps.\n"
-    assert Path(run["cwd"]).resolve() == (afar.there() / "work").resolve()
-    assert (afar.there() / "work" / "uncommitted.py").read_text() == "from the seat\n"
-    assert git(afar.there() / "work", "status", "--porcelain") == "?? uncommitted.py\n"
-    assert git(afar.there() / "work", "log", "--format=%s") == "base\n"
+    assert Path(run["cwd"]).resolve() == work.resolve()
+    assert (work / "uncommitted.py").read_text() == "from the seat\n"
+    assert git(work, "status", "--porcelain", "--branch").splitlines() == ["## work/task", "?? uncommitted.py"]
+    assert git(work, "log", "--format=%s", "origin/main") == "base\n"
+    assert "-p CPUQuota=1200% -p MemoryMax=40G /usr/bin/env" in (afar.folder / "limited").read_text()
     assert afar.receipts()[0]["provider"] == {"claude": "anthropic", "codex": "openai"}[harness]
 
 
-@pytest.mark.parametrize(("version", "is_missing"), [("2.47.3", True), ("2.54.0", False), ("3.0.1", False)])
-def test_a_start_says_when_the_git_there_is_too_old_to_refuse_an_ai_credit(afar: Afar, version: str, *, is_missing: bool) -> None:
-    there = afar.folder / "machine" / "one" / ".local" / "bin" / "git"
-    there.write_text(
-        f'#!/bin/sh\n[ "$*" != version ] || {{ echo "git version {version}"; exit; }}\nexec "{shutil.which("git")}" "$@"\n'
-    )
-    there.chmod(0o755)
+def test_no_ignored_file_and_nothing_of_the_seats_bot_or_its_logins_reaches_the_machine(afar: Afar) -> None:
+    bot = json.loads(afar.bot_settings.read_text())
+    bot["env"]["A_BOT_TOKEN"] = SECRET
+    afar.bot_settings.write_text(json.dumps(bot))
+    (afar.profiles / "claude-work" / ".credentials.json").write_text(SECRET)
+    assert afar.start_there(A_SEATS_KEY=SECRET).returncode == 0
 
-    assert ("MISSING the check for AI credits" in afar.start_there().stdout) == is_missing
-
-
-def test_no_ignored_file_and_nothing_of_the_seats_environment_reaches_the_machine(afar: Afar) -> None:
-    afar.start_there(A_SEATS_KEY=SECRET)
-
-    sent = subprocess.run(["grep", "-rl", SECRET, str(afar.folder / "machine")], capture_output=True, text=True, check=False)  # noqa: S603, S607 a search in the test's own folder
+    sent = subprocess.run(["grep", "-rl", SECRET, str(afar.machine)], capture_output=True, text=True, check=False)  # noqa: S603, S607 a search in the test's own folder
     assert sent.stdout == ""
-    assert SECRET not in (afar.folder / "ssh-environment").read_text()
-
-
-def test_an_environment_file_git_does_not_ignore_stops_the_start_before_anything_travels(afar: Afar) -> None:
-    (afar.project / "sub").mkdir()
-    (afar.project / "sub" / ".env.local").write_text("KEY=1\n")
-
-    refused = afar.start_there()
-
-    assert refused.returncode == REFUSED
-    assert "sub/.env.local" in refused.stdout
-    assert not afar.there().exists()
-    assert not (afar.root / "demo.json").exists()
 
 
 @BOTH
@@ -211,32 +185,58 @@ def test_close_brings_every_change_the_transcript_the_evidence_and_the_output_ba
     (afar.folder / "answer").write_text("The last words.")
     afar.started(harness)
     afar.builder_changes_its_files()
-    (afar.there() / "work" / "local").mkdir()
-    (afar.there() / "work" / "local" / "notes.txt").write_text("ignored")
-    (afar.there() / "work" / ".venv").mkdir()
-    (afar.there() / "work" / ".venv" / "big").touch()
+    for name in ("local", ".venv"):
+        (afar.there() / "work" / name).mkdir()
+        (afar.there() / "work" / name / "notes.txt").write_text("ignored")
+    there = afar.there()
     afar.ended_there()
 
     closed = afar.launch("close", "demo")
     again = afar.launch("close", "demo")
 
-    changes = {" M changed.py", " D gone.py", "?? added.py", "?? uncommitted.py"}
+    changes = {" M changed.py", " D gone.py", " M picture", " M windows.txt", "?? added.py", "?? uncommitted.py"}
     assert closed.returncode == 0, closed.stdout
     assert set(git(afar.project, "status", "--porcelain").splitlines()) == changes
+    assert (afar.project / "picture").read_bytes() == bytes(range(255, -1, -1))
+    assert (afar.project / "windows.txt").read_bytes() == b"one\r\nthree \xe9\r\n"
     assert (afar.project / ".env").read_text() == f"KEY={SECRET}\n"
-    assert "Work through the steps." in "".join(path.read_text() for path in afar.back().rglob("*.jsonl"))
+    assert "Work through the steps." in "".join(path.read_text() for path in afar.files().rglob("*.jsonl"))
     assert (afar.back() / "evidence" / "proof.txt").read_text() == "seen"
-    assert (afar.back() / "ignored" / "local" / "notes.txt").read_text() == "ignored"
-    assert not (afar.back() / "ignored" / ".venv").exists()
+    assert (afar.back() / "work" / "local" / "notes.txt").read_text() == "ignored"
+    assert not (afar.back() / "work" / ".venv").exists()
     assert "The last words." in (afar.root / "demo.log").read_text()
-    assert not afar.there().exists()
+    assert not there.exists()
     assert git(afar.project, "for-each-ref", "refs/builders") == ""
-    assert (again.returncode, "already closed" in again.stdout) == (0, True)
+    assert (again.returncode, again.stdout) == (0, closed.stdout)
+
+
+@BOTH
+def test_only_the_builders_own_transcript_and_never_the_login_there_comes_back(afar: Afar, harness: str) -> None:
+    other = afar.machine / "accounts" / "claude" / "projects" / "-another-builder" / "someone-elses.jsonl"
+    other.parent.mkdir(parents=True)
+    other.touch()
+    afar.started(harness)
+    afar.launch("status", "demo")
+
+    found = [path for path in afar.files().rglob("*") if path.is_file() and not path.is_symlink()]
+    assert other.name not in {path.name for path in found}
+    assert not [path for path in found if THE_LOGIN_THERE.encode() in path.read_bytes()]
+
+
+def test_an_edit_within_a_second_of_the_last_copy_that_keeps_the_size_still_comes_back(afar: Afar) -> None:
+    afar.started()
+    file = afar.there() / "work" / "changed.py"
+    for text, nanoseconds in (("one\n", 0), ("two\n", 1_000_000)):
+        file.write_text(text)
+        os.utime(file, ns=(nanoseconds, nanoseconds))
+        (afar.files() / "brought").unlink(missing_ok=True)
+        afar.launch("status", "demo")
+
+    assert (afar.back() / "work" / "changed.py").read_text() == "two\n"
 
 
 def test_close_closes_nothing_while_the_machine_does_not_answer_and_all_of_it_once_it_does(afar: Afar) -> None:
     afar.started()
-    afar.builder_changes_its_files()
     afar.ended_there()
     (afar.there() / "work" / "late.py").write_text("late\n")
     afar.cut()
@@ -246,83 +246,85 @@ def test_close_closes_nothing_while_the_machine_does_not_answer_and_all_of_it_on
     afar.connect()
     closed = afar.launch("close", "demo")
 
-    assert failed.returncode == FAILED
-    assert "nothing shows that all its work is back" in failed.stdout
-    assert still_open
+    assert (failed.returncode, still_open) == (FAILED, True)
+    assert "linux could not be reached" in failed.stdout
     assert closed.returncode == 0, closed.stdout
     assert (afar.project / "late.py").read_text() == "late\n"
 
 
-def test_a_running_builder_is_not_closed_and_its_changes_so_far_are_already_here_when_the_machine_vanishes(afar: Afar) -> None:
+def test_close_removes_nothing_there_when_the_bringing_back_breaks_and_works_when_run_again(afar: Afar) -> None:
+    afar.started()
+    afar.ended_there()
+    (afar.there() / "work" / "late.py").write_text("late\n")
+    (afar.folder / "cut-at").write_text("rsync --server")
+
+    failed = afar.launch("close", "demo")
+    kept = (afar.there() / "work" / "late.py").exists()
+    (afar.folder / "cut-at").unlink()
+    closed = afar.launch("close", "demo")
+
+    assert (failed.returncode, kept) == (FAILED, True)
+    assert "its work is not all back" in failed.stdout
+    assert closed.returncode == 0, closed.stdout
+    assert (afar.project / "late.py").read_text() == "late\n"
+
+
+def test_a_running_builder_is_not_closed_and_its_files_so_far_are_safe_here_when_the_machine_loses_it(afar: Afar) -> None:
     afar.started()
     afar.builder_changes_its_files()
     running = afar.launch("status", "demo")
     refused = afar.launch("close", "demo")
-    shutil.rmtree(afar.there() / "work")
-    (afar.there() / "for").unlink()
+    there = afar.there()
+    there.rename(there.with_name("lost"))
 
     gone = afar.launch("status", "demo")
     not_closed = afar.launch("close", "demo")
+    there.with_name("lost").rename(there)
 
     assert running.stdout.startswith("demo: running")
     assert refused.returncode == REFUSED
-    assert (afar.project / "added.py").read_text() == "added\n"
-    assert (afar.back() / "evidence" / "proof.txt").is_file()
-    assert "linux no longer has this builder" in gone.stdout
+    assert not (afar.project / "added.py").exists()
+    assert (afar.back() / "work" / "added.py").read_text() == "added\n"
+    assert gone.stdout.startswith("UNKNOWN: ")
+    assert f"is in {afar.files()}" in gone.stdout
     assert (not_closed.returncode, "closed_at" in afar.record()) == (FAILED, False)
 
 
-def test_work_changed_on_both_sides_is_overwritten_on_neither_and_the_builder_stays_open(afar: Afar) -> None:
+def test_work_changed_on_both_sides_is_overwritten_on_neither_until_the_seat_says_it_took_what_it_wants(afar: Afar) -> None:
     afar.started()
     afar.builder_changes_its_files()
     (afar.project / "changed.py").write_text("the seat's own\n")
     afar.ended_there()
 
     failed = afar.launch("close", "demo")
-    refs = f"refs/builders/{afar.files().name}"
+    told = afar.tell("Go on.")
     unchanged = (afar.project / "changed.py").read_text()
-    safe = git(afar.project, "show", f"{refs}/back:changed.py")
-    git(afar.project, "update-ref", f"{refs}/placed", f"{refs}/back")
+    safe = (afar.back() / "work" / "changed.py").read_text()
+    way_out = failed.stdout.partition("run git ")[2].partition(",")[0].split()
+    git(afar.project, *way_out)
     closed = afar.launch("close", "demo")
 
-    assert failed.returncode == FAILED
+    assert (failed.returncode, told.returncode) == (FAILED, FAILED)
     assert (unchanged, safe) == ("the seat's own\n", "new\n")
-    assert afar.there().exists() is False
-    assert closed.returncode == 0
+    assert closed.returncode == 0, closed.stdout
     assert (afar.project / "changed.py").read_text() == "the seat's own\n"
 
 
 def test_a_file_git_ignores_here_is_not_overwritten_by_one_the_builder_added_at_its_place(afar: Afar) -> None:
     afar.started()
+    (afar.there() / "work" / ".gitignore").write_text("local/\n")
     (afar.there() / "work" / ".env").write_text("KEY=a-test-value\n")
-    git(afar.there() / "work", "add", "-f", ".env")
     afar.ended_there()
 
     failed = afar.launch("close", "demo")
 
     assert failed.returncode == FAILED
-    assert "already has .env" in failed.stdout
+    assert ".env: already exists" in failed.stdout
     assert (afar.project / ".env").read_text() == f"KEY={SECRET}\n"
+    assert ".env" in (afar.project / ".gitignore").read_text()
 
 
-def test_a_repository_the_builder_made_inside_its_work_keeps_it_open_because_git_lists_none_of_its_files(afar: Afar) -> None:
-    afar.started()
-    inner = afar.there() / "work" / "inner"
-    inner.mkdir()
-    git(inner, "init", "-q")
-    (inner / "only-here.py").touch()
-    git(inner, "add", ".")
-    git(inner, "commit", "-qm", "inner")
-    afar.ended_there()
-
-    failed = afar.launch("close", "demo")
-
-    assert failed.returncode == FAILED
-    assert "inner" in failed.stdout
-    assert (inner / "only-here.py").exists()
-
-
-def test_commits_the_builder_made_are_kept_when_it_is_closed(afar: Afar) -> None:
+def test_what_the_builder_committed_comes_back_as_plain_changes(afar: Afar) -> None:
     afar.started()
     work = afar.there() / "work"
     (work / "added.py").write_text("added\n")
@@ -330,21 +332,10 @@ def test_commits_the_builder_made_are_kept_when_it_is_closed(afar: Afar) -> None
     git(work, "commit", "-qm", "its own commit")
     afar.ended_there()
 
-    closed = afar.launch("close", "demo")
-
-    assert "It also made commits no branch here has: 1" in closed.stdout
-    assert git(afar.project, "log", "-1", "--format=%s", f"refs/builders/{afar.files().name}/back^") == "its own commit\n"
-    assert git(afar.project, "log", "--format=%s") == "base\n"
-
-
-def test_a_link_out_of_the_evidence_folder_is_left_behind_and_does_not_keep_the_builder_open(afar: Afar) -> None:
-    afar.started()
-    (afar.there() / "evidence" / "out").symlink_to("/etc/hosts")
-    (afar.there() / "evidence" / "proof.txt").touch()
-    afar.ended_there()
-
     assert afar.launch("close", "demo").returncode == 0
-    assert [path.name for path in (afar.back() / "evidence").iterdir()] == ["proof.txt"]
+    assert git(afar.project, "status", "--porcelain") == "?? added.py\n?? uncommitted.py\n"
+    assert git(afar.project, "log", "--format=%s") == "base\n"
+    assert git(afar.back() / "work", "log", "-1", "--format=%s") == "its own commit\n"
 
 
 @BOTH
@@ -352,78 +343,78 @@ def test_a_message_reaches_a_builder_on_a_machine_running_or_ended_and_an_ended_
     afar: Afar, harness: str
 ) -> None:
     afar.started(harness)
+    (afar.there() / "work" / "local").mkdir()
+    (afar.there() / "work" / "local" / "notes.txt").touch()
     running = afar.tell("Use GREEN.")
+    (afar.there() / "work" / "added.py").write_text("added\n")
     afar.ended_there()
     (afar.project / "changed.py").write_text("after review\n")
+    git(afar.project, "add", "added.py")
     git(afar.project, "commit", "-qam", "landed by the seat")
 
     ended = afar.tell("Add a heading.")
     again = afar.tell("Add a heading.")
 
+    work = afar.there() / "work"
     assert (running.returncode, ended.returncode, again.returncode) == (0, 0, 0), running.stdout + ended.stdout + again.stdout
     assert "it had ended, and continues with it" in ended.stdout
     assert "was already told this text" in again.stdout
+    assert len((afar.folder / "limited").read_text().splitlines()) == len(afar.runs_of_the_builder(2))
     assert afar.runs_of_the_builder(2)[1]["prompt"].endswith("Add a heading.\n")
-    assert (afar.there() / "work" / "changed.py").read_text() == "after review\n"
-    assert git(afar.there() / "work", "log", "-1", "--format=%s") == "landed by the seat\n"
+    assert (work / "changed.py").read_text() == "after review\n"
+    assert (work / "local" / "notes.txt").is_file()
+    assert git(work, "log", "-1", "--format=%s") == "landed by the seat\n"
+    assert git(work, "status", "--porcelain") == "?? uncommitted.py\n"
 
 
-def test_use_next_picking_an_account_the_machine_is_not_signed_in_to_starts_nothing_and_says_what_is_there(afar: Afar) -> None:
-    afar.signed_in(CLAUDE_ACCOUNT | {"configurationID": "another"})
+def test_an_account_the_machine_is_not_signed_in_to_starts_nothing(afar: Afar) -> None:
+    afar.signed_in(("codex-main", "codex"))
 
     refused = afar.start_there()
 
     assert refused.returncode == REFUSED
-    assert "configurationID claude-source" in refused.stdout
-    assert "anthropic configurationID another in .claude" in refused.stdout
-    assert not afar.there().exists()
+    assert "linux is not signed in to the anthropic account 'work' Use next chose" in refused.stdout
+    assert not (afar.machine / "builders").exists()
     assert afar.receipts() == []
 
 
-def test_the_provider_with_most_room_is_passed_over_when_only_the_next_one_has_its_pick_signed_in_there(afar: Afar) -> None:
-    afar.signed_in(CODEX_ACCOUNT)
-
-    started = afar.launch("start", "demo", "--brief", "brief.md", "--cwd", str(afar.project), "--on", "linux")
-
-    assert started.returncode == 0, started.stdout
-    assert afar.record()["harness"] == "codex"
-
-
-def test_a_user_who_is_not_signed_in_is_named_with_the_command_to_sign_in(afar: Afar) -> None:
-    for user in afar.users:
-        (afar.folder / "machine" / user / ".claude" / ".credentials.json").unlink()
-
-    refused = afar.start_there()
-
-    assert refused.returncode == REFUSED
-    assert "one is not signed in: run ssh -t one 'claude auth login' once" in refused.stdout
-
-
-def test_each_user_has_one_builder_at_a_time_and_a_start_that_finds_none_free_leaves_no_record(afar: Afar) -> None:
+def test_a_machine_takes_only_so_many_builders_and_a_start_past_that_leaves_nothing(afar: Afar) -> None:
     afar.started()
     second = afar.start_there(name="second")
     third = afar.start_there(name="third")
 
-    assert second.stdout.startswith("started second on linux, as two: ")
+    assert second.returncode == 0, second.stdout
     assert third.returncode == REFUSED
-    assert "sessions/second" in third.stdout
+    assert afar.there("second").name in third.stdout
+    assert {path.name for path in afar.there().parent.iterdir()} == {afar.there().name, afar.there("second").name}
     assert not [path for path in afar.root.iterdir() if path.name.startswith("third")]
 
 
+def test_a_start_the_launcher_there_refuses_leaves_nothing_on_either_side(afar: Afar) -> None:
+    (afar.machine / ".local" / "bin" / "uv").write_text("#!/bin/sh\necho 'refused: a reason'\nexit 1\n")
+
+    refused = afar.start_there()
+
+    assert refused.returncode == REFUSED
+    assert "a reason" in refused.stdout
+    assert list((afar.machine / "builders").iterdir()) == []
+    assert not [path for path in afar.root.iterdir() if path.name.startswith("demo")]
+
+
 def test_a_start_cut_off_while_it_sends_starts_nothing_and_the_same_start_works_afterwards(afar: Afar) -> None:
-    (afar.folder / "cut-at").write_text("receive-pack")
+    (afar.folder / "cut-at").write_text("rsync --server")
     failed = afar.start_there()
-    left = (afar.there().exists(), (afar.root / "demo.json").exists())
+    left = (list((afar.machine / "builders").iterdir()), (afar.root / "demo.json").exists())
     (afar.folder / "cut-at").unlink()
 
     assert failed.returncode == FAILED
     assert "nothing was started on linux" in failed.stdout
-    assert left == (False, False)
+    assert left == ([], False)
     assert afar.start_there().returncode == 0
 
 
 def test_a_start_whose_answer_is_lost_keeps_its_record_so_the_builder_is_found_and_never_started_twice(afar: Afar) -> None:
-    (afar.folder / "drop-after").write_text("there.py run start")
+    (afar.folder / "drop-after").write_text("directions.json")
     unknown = afar.start_there()
     (afar.folder / "drop-after").unlink()
     again = afar.start_there()
@@ -435,27 +426,11 @@ def test_a_start_whose_answer_is_lost_keeps_its_record_so_the_builder_is_found_a
     assert len(afar.runs_of_the_builder(1)) == 1
 
 
-def test_a_wait_outlasts_a_short_cut_and_returns_with_the_work_in_place(afar: Afar) -> None:
-    afar.started()
-    afar.builder_changes_its_files()
-    afar.cut()
-    waiting = afar.waiting(patience=60)
-    time.sleep(1)
-    still_waits = waiting.poll() is None
-    afar.connect()
-    (afar.folder / "may-end").touch()
-    said = waiting.communicate(timeout=30)[0]
-
-    assert still_waits
-    assert "demo needs you: it ended" in said
-    assert (afar.project / "added.py").is_file()
-
-
-def test_a_wait_says_so_when_the_machine_stays_away(afar: Afar) -> None:
+def test_a_wait_says_so_when_the_machine_is_away(afar: Afar) -> None:
     afar.started()
     afar.cut()
 
-    said = afar.waiting(patience=0.5).communicate(timeout=30)[0]
+    said = afar.launch("wait", "demo").stdout
 
     assert "demo needs you: it cannot be read" in said
     assert "linux could not be reached" in said
@@ -473,5 +448,5 @@ def test_look_says_where_a_builder_runs_and_that_one_on_a_machine_that_is_away_i
     afar.cut()
 
     assert here.split()[0] == "working"
-    assert here.endswith("on linux")
+    assert ", on linux" in here
     assert looked().split()[0] == "unknown"

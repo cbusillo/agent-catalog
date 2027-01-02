@@ -90,8 +90,10 @@ ACTS_AS_THE_BOT: Final = (
 )
 AWAY_FROM_THE_SEAT: Final = (
     "You run on a machine apart from the seat's. It has no GitHub login, so gh, a push and a fetch of a private repository do not "
-    "work there, and a commit you make names the repository's bot. The machine may vanish at any time. The seat gets back every "
-    "file in this repository that Git does not ignore, your evidence folder and your transcript, and nothing else."
+    "work there, and a commit you make names the repository's bot. The machine may vanish at any time. The seat gets back the "
+    "files in this repository, your evidence folder and your transcript, and nothing else.\n"
+    "Other builders work there as the same user. Give each Docker container you start a name that begins with this session's "
+    "folder name, and limits with --cpus and --memory. Remove only those, by name: never prune Docker or stop all of it."
 )
 HARNESSES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec"]}
 CONTINUES: Final = {"claude": ["claude", "-p"], "codex": ["codex", "exec", "resume"]}
@@ -116,9 +118,8 @@ RUNS_THE_HOOKS_THE_LAUNCHER_WROTE: Final = "--dangerously-bypass-hook-trust"
 TMUX_SECONDS: Final = 30
 STOP_WITHIN_SECONDS: Final = 5
 INHERITED_TMUX: Final = ("TMUX", "TMUX_PANE")
-REACHED_BY: Final = "AGENT_REACHED_BY"
-AWAY_SECONDS: Final = 300
-GIT_WITH_HOOKS_FROM_SETTINGS: Final = (2, 54)
+APART: Final = "AGENT_APART"
+LIMITED_BY: Final = "AGENT_LIMITED_BY"
 LOOK_AGAIN_THERE_SECONDS: Final = 15
 NOBODY_AT_THE_TERMINAL: Final = "DISCORD_BLUE_SESSION_KIND=spawned"
 SOCKETS: Final = Path("/tmp")  # noqa: S108 one fixed place every session of a seat finds, inside the 104-byte socket path limit
@@ -181,10 +182,6 @@ class UnknownError(Exception):
 
 
 class NothingStartedError(UnknownError):
-    pass
-
-
-class AwayError(UnknownError):
     pass
 
 
@@ -346,9 +343,7 @@ def is_recorded_server(record: dict[str, Any]) -> bool:
 
 
 def attach_command(record: dict[str, Any]) -> str:
-    attach = f"tmux -S {record['socket']} attach -t '{record['session_id']}'"
-    reached_by = os.environ.get(REACHED_BY)
-    return f"ssh -t {reached_by} {shlex.quote(attach)}" if reached_by else attach
+    return f"tmux -S {record['socket']} attach -t '{record['session_id']}'"
 
 
 def record_path(root: Path, name: str) -> Path:
@@ -542,26 +537,27 @@ def is_seat_entry(value: object) -> TypeGuard[dict[str, str]]:
     )
 
 
-THE_ACCOUNT_FILE: Final = f"the account file {ACCOUNTS} names"
+def unreadable(error: Exception) -> RefusedError:
+    problem = error.__class__.__name__
+    return RefusedError(f"the account file {ACCOUNTS} names could not be read ({problem}); fix it")
 
 
-def unreadable(error: Exception, file: str = THE_ACCOUNT_FILE) -> RefusedError:
-    return RefusedError(f"{file} could not be read ({error.__class__.__name__}); fix it")
-
-
-def private_text(path: Path, file: str = THE_ACCOUNT_FILE) -> str:
+def private_text(path: Path) -> str:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except OSError as error:
-        raise unreadable(error, file) from error
+        raise unreadable(error) from error
     with os.fdopen(descriptor) as handle:
         if not is_private_file(os.fstat(descriptor)) or is_inside_a_checkout(path):
-            message = f"{file} must be a file only you can read, outside every checkout; move it, or run chmod 600 on it"
+            message = (
+                f"the account file {ACCOUNTS} names must be a file only you can read, outside every checkout; "
+                "move it, or run chmod 600 on it"
+            )
             raise RefusedError(message)
         try:
             return handle.read()
         except (OSError, ValueError) as error:
-            raise unreadable(error, file) from error
+            raise unreadable(error) from error
 
 
 def seat_entries() -> list[dict[str, str]]:
@@ -841,14 +837,9 @@ def told_what_to_keep() -> str:
     )
 
 
-def told_where_it_acts() -> str:
-    return AWAY_FROM_THE_SEAT if os.environ.get(REACHED_BY) else ACTS_AS_THE_BOT
-
-
 def instructions(role: str, given: list[Direction]) -> str:
-    return "\n".join(
-        (f"{role}\n{told_where_it_acts()}\n{told_where_evidence_goes()}{told_what_to_keep()}", *map(told_to_the_worker, given))
-    )
+    acts = AWAY_FROM_THE_SEAT if os.environ.get(APART) else ACTS_AS_THE_BOT
+    return "\n".join((f"{role}\n{acts}\n{told_where_evidence_goes()}{told_what_to_keep()}", *map(told_to_the_worker, given)))
 
 
 def instructions_with_the_skill_reminder(role: str, given: list[Direction]) -> str:
@@ -924,11 +915,6 @@ def bot_of_a_builder() -> dict[str, str]:
         raise RefusedError(message) from error
 
 
-def git_runs_hooks_from_settings() -> bool:
-    found = re.search(r"(\d+)\.(\d+)", said_by("git version", ["git", "version"], GITHUB_SECONDS))
-    return found is not None and (int(found[1]), int(found[2])) >= GIT_WITH_HOOKS_FROM_SETTINGS
-
-
 def equipment() -> Equipment:
     missing: list[str] = []
     has_the_catalog = USING_SKILLS.is_file()
@@ -937,11 +923,8 @@ def equipment() -> Equipment:
             "this catalog's skills, skill reminder and blockers: this launcher is a copy that runs alone, without the rest "
             "of the catalog beside it. Start from a checkout of the catalog to give them"
         )
-    if os.environ.get(REACHED_BY):
+    if os.environ.get(APART):
         missing.append("a GitHub login, so put what it needs from GitHub into its brief")
-        missing.append("the folder for what must be kept: it has only its evidence folder")
-        if not git_runs_hooks_from_settings():
-            missing.append("the check for AI credits in its commits: the Git there is older than 2.54")
     if not HEAR.is_file():
         missing.append(f"a way to be told anything while it runs: {HEAR.name} is not beside this launcher")
     return Equipment(has_the_catalog, bot_of_a_builder(), tuple(missing), HEAR.is_file())
@@ -1013,7 +996,7 @@ def told_of_the_equipment(choice: Choice, equipped: Equipment) -> str:
         return ""
     has = [
         *(["this catalog's skills, skill reminder and blockers"] if equipped.has_the_catalog else []),
-        "the bot's name on its commits" if os.environ.get(REACHED_BY) else "the bot's git and gh",
+        "the bot's name on its commits" if os.environ.get(APART) else "the bot's git and gh",
     ]
     return "".join(
         (
@@ -1128,7 +1111,8 @@ def agent_words(program: str, how: list[str], model: str | None, worker: Worker)
 
 def reading(prompt: Path, agent: list[str], overrides: tuple[str, ...]) -> list[str]:
     unset = [word for variable in (*INHERITED_TMUX, WATCH, *overrides) for word in ("-u", variable)]
-    return ["/usr/bin/env", *unset, NOBODY_AT_THE_TERMINAL, "/bin/sh", "-c", 'exec "$@" < "$0"', str(prompt), *agent]
+    limited = shlex.split(os.environ.get(LIMITED_BY, ""))
+    return [*limited, "/usr/bin/env", *unset, NOBODY_AT_THE_TERMINAL, "/bin/sh", "-c", 'exec "$@" < "$0"', str(prompt), *agent]
 
 
 def conversation_words(harness: str, conversation: str | None, *, continuing: bool) -> list[str]:
@@ -1368,7 +1352,7 @@ def ran_out(record: dict[str, Any]) -> bool:
 
 
 def need_of(record: dict[str, Any]) -> str:
-    if record.get("on"):
+    if record.get("on") and not record.get("closed_at"):
         return heard_from(record)[0]
     state = state_of(record)
     if state != "ended":
@@ -1392,7 +1376,7 @@ def untaken(record: dict[str, Any]) -> list[Path]:
 
 
 def state_said(record: dict[str, Any]) -> tuple[str, str]:
-    if record.get("on"):
+    if record.get("on") and not record.get("closed_at"):
         return heard_from(record)
     name = record["name"]
     state = need_of(record)
@@ -1402,10 +1386,7 @@ def state_said(record: dict[str, Any]) -> tuple[str, str]:
     if state == "ended" and is_recorded_server(record):
         message += f"\nIts last lines:\n{last_lines(output_of(record))}"
     if state == "limited":
-        ways = (
-            "with --same-account after a reset" if os.environ.get(REACHED_BY) else "for Use next or add --same-account after a reset"
-        )
-        message += f"\nLogin limit. Run launch.py tell {name} FILE {ways}"
+        message += f"\nLogin limit. Run launch.py tell {name} FILE for Use next or add --same-account after a reset"
     if state == "asks":
         message += f"\nIts last answer:\n{last_lines(question_of(record))}\nAnswer it with: launch.py tell {name} FILE"
     if state == "ended":
@@ -1478,7 +1459,7 @@ def tellable(root: Path, name: str) -> dict[str, Any]:
     if record.get("closed_at"):
         message = f"{name} was closed at {record['closed_at']}, and a closed builder is not reopened; start a new one for the work"
         raise RefusedError(message)
-    if not (record.get("files") and record.get("continues")):
+    if not (record.get("files") and (record.get("continues") or record.get("on"))):
         message = (
             f"{name} has no folder of its own to be told in: it was started with no account chosen, or by a launcher "
             "from before tell. Let it end and start the next one on a profile"
@@ -1713,8 +1694,7 @@ def tell(options: argparse.Namespace) -> Outcome:
     root = session_root()
     require_name(options.name)
     text = message_from(Path(options.file))
-    record = recorded(root, options.name)
-    if record is not None and record.get("on"):
+    if (record := tellable(root, options.name)).get("on"):
         return tell_there(root, record, text, options)
     message, again = left_once(root, options.name, text, choice=options.choice)
     deadline = time.monotonic() + options.within
@@ -1761,14 +1741,9 @@ def waited_for(root: Path, names: list[str], seat: str | None) -> tuple[list[dic
     return [record for record in found if record["name"] in names], []
 
 
-def what_it_needs(record: dict[str, Any], away_since: dict[str, float]) -> str | None:
+def what_it_needs(record: dict[str, Any]) -> str | None:
     try:
         decision, said = state_said(record)
-        away_since.pop(record["name"], None)
-    except AwayError as error:
-        if time.monotonic() - away_since.setdefault(record["name"], time.monotonic()) < AWAY_SECONDS:
-            return None
-        decision, said = "unknown", f"{record['name']}: unknown: {error}"
     except UnknownError as error:
         decision, said = "unknown", f"{record['name']}: unknown: {error}"
     if decision == "running":
@@ -1801,13 +1776,9 @@ def wait(options: argparse.Namespace) -> Outcome:
     if seat is None and not options.names:
         message = "this folder names no seat, so which builders are yours is unknown. Name them, or run wait in the seat's checkout"
         raise RefusedError(message)
-    away_since: dict[str, float] = {}
     while True:
         builders, problems = waited_for(root, options.names, seat)
-        needs = [
-            *(f"UNKNOWN: {problem}" for problem in problems),
-            *filter(None, (what_it_needs(builder, away_since) for builder in builders)),
-        ]
+        needs = [*(f"UNKNOWN: {problem}" for problem in problems), *filter(None, map(what_it_needs, builders))]
         if needs:
             return Outcome("wait", "needed", "", "\n\n".join(needs))
         if not builders:
@@ -1977,23 +1948,19 @@ def parsed(arguments: list[str]) -> argparse.Namespace:
     return parser.parse_args(arguments)
 
 
-def outcome_of(options: argparse.Namespace) -> Outcome:
-    actions = {"start": start, "status": status, "close": close, "tell": tell, "wait": wait}
-    name = getattr(options, "name", None) or ""
-    try:
-        return actions[options.action](options)
-    except RefusedError as error:
-        return Outcome(options.action, "refused", name, f"refused: {error}")
-    except FailedError as error:
-        return Outcome(options.action, "failed", name, f"failed: {error}")
-    except UnknownError as error:
-        return Outcome(options.action, "unknown", name, f"UNKNOWN: {error}")
-
-
 def main() -> int:
     options = parsed(sys.argv[1:])
     leave_the_environment_uv_made_for_this_script()
-    outcome = outcome_of(options)
+    actions = {"start": start, "status": status, "close": close, "tell": tell, "wait": wait}
+    name = getattr(options, "name", None) or ""
+    try:
+        outcome = actions[options.action](options)
+    except RefusedError as error:
+        outcome = Outcome(options.action, "refused", name, f"refused: {error}")
+    except FailedError as error:
+        outcome = Outcome(options.action, "failed", name, f"failed: {error}")
+    except UnknownError as error:
+        outcome = Outcome(options.action, "unknown", name, f"UNKNOWN: {error}")
     say(outcome.message)
     log_run(outcome, options)
     return {"refused": 1, "failed": 2, "unknown": 2}.get(outcome.decision, outcome.exit_code)
