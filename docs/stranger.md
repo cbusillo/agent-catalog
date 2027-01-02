@@ -47,7 +47,7 @@ The reader is another provider than the product's seat. When a seat changes side
 - **Private text, with Google.** At each round GitHub says which repositories are public. A private product is not asked about, and what a public thread names in a private repository appears as "private, not shown". What GitHub does not say is public counts as private.
 - **Private text, with a reader of ours.** It also gets the product's own repository, and the comments in `cbusillo/direction` that a thread cites. Every other private repository stays "private, not shown", so no product's text reaches another's round.
 - **Nothing stays.** A session of ours is closed through the launcher, and its folder in `~/.local/state/agent-catalog/stranger-readers` is deleted. One that could not be closed keeps its folder, and the round names it.
-- **Secrets.** `gitleaks` reads every thread and file first. A thread with a finding is left out and named as a problem, a file with one is left out. Without `gitleaks` nothing is sent.
+- **Secrets.** `gitleaks` scans the threads, the list of open titles and the files before the reader gets them. A finding leaves out the thread, title list or file that contains it. The round names thread and title list findings without quoting them. Without `gitleaks` nothing is sent.
 - **The login's own instructions.** A reader of ours gets none. `agy` has no option to skip the person's `GEMINI.md` or the list of their skills. Asked on December 31, 2026, it knew one line about Launchplane from that list and no milestone.
 
 ## Why this provider, with the code

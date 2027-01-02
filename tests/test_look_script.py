@@ -100,7 +100,14 @@ def issue(number: int, author: str = "seat-app", last_word: str | None = None) -
     }
 
 
-def github_says(seat: Seat, pulls: list[dict[str, Any]], issues: list[dict[str, Any]], main: str | None = "SUCCESS") -> None:
+def github_says(
+    seat: Seat,
+    pulls: list[dict[str, Any]],
+    issues: list[dict[str, Any]],
+    main: str | None = "SUCCESS",
+    *,
+    named: tuple[dict[str, str], ...] = (),
+) -> None:
     rollup = None if main is None else {"state": main}
     repository = {
         "defaultBranchRef": {"name": "main", "target": {"abbreviatedOid": "abc1234", "statusCheckRollup": rollup}},
@@ -111,6 +118,7 @@ def github_says(seat: Seat, pulls: list[dict[str, Any]], issues: list[dict[str, 
         "rateLimit": {"cost": 1, "remaining": 4999, "limit": 5000},
         "viewer": {"login": "seat-app[bot]"},
         "repository": repository,
+        **{f"n{index}": {"issueOrPullRequest": node} for index, node in enumerate(named)},
     }
     (seat.folder / "gh-answer.json").write_text(json.dumps({"data": data}))
 
@@ -579,7 +587,8 @@ def saved_round(seat: Seat, checkout: Path, **changed: object) -> dict[str, str]
 
 
 def test_what_the_stranger_asked_is_counted_on_one_line_with_the_day_the_first_has_waited_since(seat: Seat, checkout: Path) -> None:
-    github_says(seat, [], [])
+    live = {"state": "OPEN", "updatedAt": LONG_AGO, "body": "Still open."}
+    github_says(seat, [], [], named=(live, live))
 
     said = look(seat, checkout, **saved_round(seat, checkout)).stdout
 

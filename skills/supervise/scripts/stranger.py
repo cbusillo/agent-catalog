@@ -219,7 +219,9 @@ def names_in(text: str, home: str) -> set[tuple[str, int]]:
     }
 
 
-def named_items(names: Iterable[tuple[str, int]], more: str = "") -> dict[tuple[str, int], dict[str, Any]]:
+def named_items(
+    names: Iterable[tuple[str, int]], more: str = "", *, reject_partial: bool = False
+) -> dict[tuple[str, int], dict[str, Any]]:
     wanted = sorted(names)
     found: dict[tuple[str, int], dict[str, Any]] = {}
     for start in range(0, len(wanted), NAMED_IN_ONE_REQUEST):
@@ -237,7 +239,9 @@ def named_items(names: Iterable[tuple[str, int]], more: str = "") -> dict[tuple[
             check=False,
         )
         answer = json.loads(done.stdout or "{}")
-        if not is_object(answer.get("data")):
+        if not is_object(answer.get("data")) or (
+            reject_partial and any(error.get("type") != "NOT_FOUND" for error in answer.get("errors", []))
+        ):
             message = f"GitHub did not say what the named items are: {' '.join(done.stderr.split())[:300]}"
             raise RoundError(message)
         for index, name in enumerate(some):
@@ -575,10 +579,14 @@ def one_round(product: str, now: datetime) -> dict[str, Any]:
     problems += [f"{number} was left out: its thread seems to hold a secret" for number in secret]
     clear = [packet for packet in packets if packet.number not in secret]
     count = -(-len(clear) // ITEMS_A_READER_GETS)
+    titles = "\n".join(f"#{item['number']} {item['title']}" for item in items)
+    if titles and holds_a_secret(titles):
+        problems.append("the list of open titles was left out: it seems to hold a secret")
+        titles = "The list of open titles was left out."
     answers: dict[int, dict[str, Any]] = {}
     with tempfile.TemporaryDirectory(prefix="stranger-main.") as made:
         main_of(repository, Path(made))
-        (Path(made) / "main" / "open.txt").write_text("\n".join(f"#{item['number']} {item['title']}" for item in items))
+        (Path(made) / "main" / "open.txt").write_text(titles)
         read, unread = attempted(
             partial(read_by_the_stranger, reader, Path(made) / "main", now),
             [clear[start::count] for start in range(count)],
@@ -670,13 +678,13 @@ def untouched(product: str, asked: Sequence[dict[str, Any]]) -> list[dict[str, A
     if not asked:
         return []
     repository = PRODUCTS[product].repository
-    now = named_items({(repository, item["number"]) for item in asked}, "updatedAt body")
-    return [
-        item | {"text_now": live["body"] if live else ""}
-        for item in asked
-        if (live := now.get((repository, item["number"]))) is None
-        or (live["state"] == "OPEN" and live["updatedAt"] == item["touched_at"])
-    ]
+    now = named_items({(repository, item["number"]) for item in asked}, "updatedAt body", reject_partial=True)
+    waiting: list[dict[str, Any]] = []
+    for item in asked:
+        live = now.get((repository, item["number"]))
+        if live is not None and live["state"] == "OPEN" and live["updatedAt"] == item["touched_at"]:
+            waiting.append(item | {"text_now": live["body"]})
+    return waiting
 
 
 def is_asked_of_chris(product: str, item: dict[str, Any], questions: dict[int, str]) -> bool:

@@ -28,6 +28,7 @@ NO_ANSWER: Final = 6
 SECONDS_BEFORE_EACH_LOOK_FOR_A_LOST_ONE: Final = (1, 5)
 CHRIS_READS_TIMES_IN: Final = ZoneInfo("America/New_York")
 SAID_IN_THE_TERMINAL: Final = "Chris said in the terminal, word for word:"
+KEPT_AS_A_REMARK: Final = "Chris's words, recorded as a remark:"
 NOT_ALLOWED: Final = "this seat may not do that, or it named a product, a decision or a field that is not open to it"
 WITHOUT_A_LOGIN: Final = (
     "Without one, write the question on its issue's next line first, then ask Chris in the terminal. Keep his exact words on the "
@@ -85,6 +86,7 @@ class Question(Brief):
     waiting_on: str
     since: datetime
     answer: Annotated[str | None, BeforeValidator(lambda text: text or None)]
+    older_id: Literal[False] | tuple[int, str] = False
     lines: Annotated[list[Line] | None, WrapValidator(none_if_unknown)]
 
     @property
@@ -108,22 +110,30 @@ class Question(Brief):
     def from_the_seat(self) -> dict[int, str]:
         return {line.id: line.text for line in self.lines or [] if line.author == "seat"}
 
-    @property
-    def said(self) -> dict[int, str]:
-        last_retraction = max(self.retractions, default=0)
+    def quoted_words(self, mark: str) -> dict[int, str]:
+        last_retraction = max(self.retractions, default=0) if mark == SAID_IN_THE_TERMINAL else 0
         return {
-            number: text.removeprefix(SAID_IN_THE_TERMINAL).strip()
+            number: text.removeprefix(mark).strip()
             for number, text in self.from_the_seat.items()
-            if text.startswith(SAID_IN_THE_TERMINAL) and number > last_retraction
+            if text.startswith(mark) and number > last_retraction
         }
 
     @property
+    def said(self) -> dict[int, str]:
+        return self.quoted_words(SAID_IN_THE_TERMINAL)
+
+    @property
+    def remarks(self) -> dict[int, str]:
+        return self.quoted_words(KEPT_AS_A_REMARK)
+
+    @property
     def reports(self) -> dict[int, str]:
-        return {number: text for number, text in self.from_the_seat.items() if not text.startswith(SAID_IN_THE_TERMINAL)}
+        marks = (SAID_IN_THE_TERMINAL, KEPT_AS_A_REMARK)
+        return {number: text for number, text in self.from_the_seat.items() if not text.startswith(marks)}
 
     @property
     def last_from_chris(self) -> int:
-        return max([*self.answers, *self.words, *self.said, *self.retractions], default=0)
+        return max([*self.answers, *self.words, *self.said, *self.remarks, *self.retractions], default=0)
 
     @property
     def waits_for_the_seat(self) -> bool:
@@ -204,7 +214,7 @@ def described(question: Question) -> str:
     answer = [indented(question.answer), *outcome] if question.answer else []
     last_report = max(question.reports, default=0)
     retracted = [indented(text) for text in since(last_report, question.retractions)]
-    wrote = [indented(text) for text in since(last_report, question.words | question.said)]
+    wrote = [indented(text) for text in since(last_report, question.words | question.said | question.remarks)]
     also = ["  He also wrote:"] if answer and wrote else []
     return "\n".join([f"Q{question.id} {state}, {when}: {question.subject}", *answer, *retracted, *also, *wrote])
 
@@ -382,30 +392,34 @@ def next_to_bring(mine: list[Question], *, after: int) -> str:
     return f"The next question, for your message to Chris now unless he already has it, whole:\n{put_to_chris(first.id, first)}"
 
 
-def reply(number: int, words: str, *, said: bool) -> int:
+def what_was_kept(question: Question, mark: str) -> str:
+    if mark == SAID_IN_THE_TERMINAL and question.is_answered_in_the_terminal:
+        return (
+            f"His words count at once: act on them, then report with reply Q{question.id} FILE. "
+            "The question is still open in Launchplane."
+        )
+    return "His words are kept. The question still waits for him." if question.waits_for_chris else "His words are kept."
+
+
+def reply(before: Question, words: str, *, mark: str = "") -> int:
 
     def stands_on(question: Question, since_message: int) -> bool:
-        texts = since(since_message - 1, question.said if said else question.reports)
+        texts = since(since_message - 1, question.quoted_words(mark) if mark else question.reports)
         return any(sent.split() == words.split() for sent in texts)
 
-    before = numbered(number, questions())
+    number = before.id
     next_message = max((line.id for line in before.lines or []), default=0) + 1
     if not stands_on(before, before.last_from_chris):
-        body = f"{SAID_IN_THE_TERMINAL}\n{words}" if said else words
+        body = f"{mark}\n{words}" if mark else words
         try:
             called(object, "question", "message_post", ids=[number], body=body, message_type="comment")
         except NoAnswerError as lost:
             looked_for(lambda: stands_on(numbered(number, questions()), next_message), lost)
     say(f"It is on Q{number}.")
-    if said:
-        shows = "the answer he pressed until he changes it" if before.waiting_on == "answered" else "it open until he presses it"
-        say(
-            f"His words count at once: act on them, then report in your own words with reply Q{number} FILE, without --said. "
-            f"Launchplane shows {shows} there, or until its chat can record what he types."
-        )
     try:
         mine = questions()
-        told = [what_the_reply_may_have_missed(before, numbered(number, mine)), "" if said else next_to_bring(mine, after=number)]
+        now = numbered(number, mine)
+        told = [what_the_reply_may_have_missed(before, now), what_was_kept(now, mark) if mark else next_to_bring(mine, after=number)]
     except NoAnswerError as error:
         told = [f"What waits now could not be read: {error}. Run read before you go on."]
     for text in filter(None, told):
@@ -413,18 +427,36 @@ def reply(number: int, words: str, *, said: bool) -> int:
     return DONE
 
 
-def close_with_his_words(number: int, words: str, reading: str) -> int:
+def check_replaces(question: Question, *, replaces: bool | None) -> None:
+    if question.older_id and replaces is None:
+        message = (
+            f"Q{question.id} names a decision still in force. Add --replaces true to replace it or --replaces false to keep it."
+        )
+        raise RefusedError(message)
+    if not question.older_id and replaces is not None:
+        message = f"Q{question.id} names no decision still in force. Run again without --replaces."
+        raise RefusedError(message)
+
+
+def close_with_his_words(before: Question, words: str, reading: str, *, replaces: bool | None) -> int:
     def is_closed() -> bool:
         return on_one_line(numbered(number, questions()).answer or "") == reading
 
-    if stands := numbered(number, questions()).answer:
-        say(f"Q{number} already has an answer: {on_one_line(stands)}. His words are kept beside it, and may change it:")
-        return reply(number, words, said=True)
+    number = before.id
+    check_replaces(before, replaces=replaces)
+    if stands := before.answer:
+        say(f"Q{number} already has an answer: {on_one_line(stands)}.")
+        return reply(before, words, mark=KEPT_AS_A_REMARK)
+    values: dict[str, object] = {"question_id": number, "reading": reading, "words": words}
+    if replaces is not None:
+        values["replaces"] = replaces
     try:
-        called(object, "decision", "create", vals_list=[{"question_id": number, "reading": reading, "words": words}])
+        called(object, "decision", "create", vals_list=[values])
     except RefusedError as refusal:
-        say(f"REFUSED: {refusal}\nQ{number} is NOT closed in Launchplane. His words are kept on it instead:")
-        return reply(number, words, said=True)
+        say(f"REFUSED: {refusal}\nThis did not close Q{number} in Launchplane.")
+        now = numbered(number, questions())
+        check_replaces(now, replaces=replaces)
+        return reply(now, words, mark=KEPT_AS_A_REMARK if now.retractions or now.answer else SAID_IN_THE_TERMINAL)
     except NoAnswerError as lost:
         looked_for(is_closed, lost)
     say(
@@ -436,11 +468,13 @@ def close_with_his_words(number: int, words: str, reading: str) -> int:
 
 def reply_as_given(given: argparse.Namespace) -> int:
     words, sentence = text_in(given.file), on_one_line(given.answer or "")
-    return (
-        close_with_his_words(given.number, words, sentence)
-        if given.said and sentence
-        else reply(given.number, words, said=given.said)
-    )
+    if given.replaces is not None and not (given.said and sentence):
+        message = "Use --replaces only with --said and --answer SENTENCE."
+        raise RefusedError(message)
+    before = numbered(given.number, questions())
+    if given.said and sentence:
+        return close_with_his_words(before, words, sentence, replaces=None if given.replaces is None else given.replaces == "true")
+    return reply(before, words, mark=KEPT_AS_A_REMARK if given.said else "")
 
 
 def take_back(number: int, why: str, mine: list[Question]) -> None:
@@ -449,7 +483,7 @@ def take_back(number: int, why: str, mine: list[Question]) -> None:
         if waiting.conversation_unknown:
             raise RefusedError(described(waiting))
         message = (
-            f"Chris's words on Q{number} still wait for you. Act on them and say so with reply Q{number} FILE, then withdraw it."
+            f"Chris's words on Q{number} still wait for you. Read them and respond with reply Q{number} FILE, then withdraw it."
         )
         raise RefusedError(message)
     if any(question.id == number and question.is_answered_in_the_terminal for question in mine):
@@ -488,11 +522,14 @@ def arguments_given(arguments: list[str] | None) -> argparse.Namespace:
     replying = calls.add_parser("reply", help="say on a question what you did, answer him, or keep what he said")
     replying.add_argument("number", type=question_number, help="the question's number, such as Q14")
     replying.add_argument("file", help="a file with the text, or - for standard input")
-    replying.add_argument("--said", action="store_true", help="the text is what Chris said in the terminal, word for word")
+    replying.add_argument("--said", action="store_true", help="keep Chris's exact words as a remark unless --answer is given")
     replying.add_argument(
         "--answer",
         metavar="SENTENCE",
         help="with --said: close the question with what he decided, in one sentence that stands alone",
+    )
+    replying.add_argument(
+        "--replaces", choices=("true", "false"), help="with --answer, whether it replaces a decision still in force"
     )
     withdrawing = calls.add_parser("withdraw", help="take back a question that no longer needs an answer, or ask it anew")
     withdrawing.add_argument("number", type=question_number, help="the question's number, such as Q14")

@@ -95,8 +95,9 @@ def is_stand_in(process: psutil.Process, session: Path) -> bool:
 
 def is_server_in(process: psutil.Process, folder: Path) -> bool:
     with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-        bound = [Path(str(held.laddr)) for held in process.net_connections(kind="unix") if held.laddr]
-        return process.name().startswith("tmux") and any(path.parent == folder for path in bound)
+        return process.name().startswith("tmux") and any(
+            Path(str(held.laddr)).parent == folder for held in process.net_connections(kind="unix") if held.laddr
+        )
     return False
 
 
