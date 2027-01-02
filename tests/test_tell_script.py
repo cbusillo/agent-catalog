@@ -977,3 +977,49 @@ def test_the_same_answer_reaches_a_second_question_once(desk: Desk, harness: str
     assert desk.tell("Yes, go ahead.").returncode == 0
 
     assert desk.transcript().count("Yes, go ahead.") == THE_START_AND_ONE_MESSAGE
+
+
+@needs_tmux
+@both
+def test_a_question_asked_before_the_launcher_hears_back_from_tmux_is_kept(desk: Desk, harness: str) -> None:
+    desk.start(harness)
+    desk.asks("QUESTION: Paint the door?")
+    desk.ended()
+    (desk.folder / "answer").write_text("QUESTION: Paint the frame too?")
+    desk.stand_in(
+        "tmux",
+        f"""#!/bin/sh
+{shutil.which("tmux")} "$@" || exit
+[ "$5" = respawn-pane ] || exit 0
+for _ in $(seq 100); do
+    grep -q frame "{desk.files()}/question.md" && exit 0
+    sleep 0.1
+done
+""",
+    )
+
+    assert desk.tell("Yes, go ahead.").returncode == 0
+    desk.ended()
+
+    assert desk.launch("status", "demo").stdout.startswith("demo: asks")
+
+
+@needs_tmux
+def test_a_question_still_stands_when_tmux_refuses_to_continue_with_its_answer(desk: Desk) -> None:
+    desk.start("codex")
+    desk.asks("QUESTION: Paint the door?")
+    desk.ended()
+    desk.stand_in(
+        "tmux",
+        f"""#!/bin/sh
+[ "$5" = respawn-pane ] || exec {shutil.which("tmux")} "$@"
+echo 'respawn pane failed: unavailable' >&2
+exit 1
+""",
+    )
+
+    assert desk.tell("Yes, go ahead.").returncode == FAILED
+
+    asked = desk.launch("status", "demo").stdout
+    assert asked.startswith("demo: asks")
+    assert "Paint the door?" in asked

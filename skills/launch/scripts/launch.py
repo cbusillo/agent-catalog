@@ -1566,6 +1566,8 @@ def continued_with(root: Path, record: dict[str, Any], message: Path, *, choice:
     command = reading(prompt, words, CREDENTIAL_OVERRIDES[record["harness"]])
     message.replace(prompt)
     written(root, name, record | {"pid": None})
+    answered = question_of(record)
+    (folder / QUESTION).unlink(missing_ok=True)
     began = datetime.now(UTC)
     try:
         ids = (
@@ -1576,13 +1578,14 @@ def continued_with(root: Path, record: dict[str, Any], message: Path, *, choice:
     except (FailedError, NothingStartedError) as error:
         point_to(link, before)
         prompt.replace(message)
+        if answered:
+            (folder / QUESTION).write_text(answered)
         written(root, name, record)
         problem = f"{name} was not continued, and its message still waits. {error}"
         raise FailedError(problem) from error
     if record["harness"] == "claude":
         ids["continues"] = words
     written(root, name, record | ids | {"started_at": began.isoformat()})
-    (folder / QUESTION).unlink(missing_ok=True)
     if account.account_id:
         say(f"Continued {name} on {where_it_runs(account)}.")
         if unsent := receipt_problem(account, began):
