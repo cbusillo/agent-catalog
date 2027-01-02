@@ -1549,12 +1549,13 @@ def point_to(link: Path, target: Path | None) -> None:
 
 def respawned_ids(record: dict[str, Any], command: list[str], environment: tuple[str, ...]) -> dict[str, Any]:
     pane = record["pane_id"]
-    done = tmux(Path(record["socket"]), "respawn-pane", "-t", pane, "-c", record["cwd"], *environment, *command)
+    asks_its_pid = [";", "display-message", "-p", "-t", pane, "#{pane_pid}"]
+    done = tmux(Path(record["socket"]), "respawn-pane", "-t", pane, "-c", record["cwd"], *environment, *command, *asks_its_pid)
     if done.returncode and done.stderr.startswith(("respawn pane failed:", "can't find pane:")):
         problem = f"tmux refused to continue {record['name']}. Check its pane and run tell again"
         raise FailedError(problem)
     if done.returncode == 0 and is_recorded_server(record):
-        pid = (answer(record, "display-message", "-p", "-t", pane, "#{pane_pid}") or "").strip()
+        pid = done.stdout.strip()
         if pid.isdigit():
             return {"pid": pid, "boot": boot_id()}
     problem = f"tmux did not confirm the new process for {record['name']}. Check it with {attach_command(record)}"
@@ -1597,6 +1598,8 @@ def continued_with(root: Path, record: dict[str, Any], message: Path, *, choice:
     command = reading(prompt, words, CREDENTIAL_OVERRIDES[record["harness"]])
     message.replace(prompt)
     written(root, name, record | {"pid": None})
+    answered = question_of(record)
+    (folder / QUESTION).unlink(missing_ok=True)
     began = datetime.now(UTC)
     try:
         ids = (
@@ -1607,13 +1610,14 @@ def continued_with(root: Path, record: dict[str, Any], message: Path, *, choice:
     except (FailedError, NothingStartedError) as error:
         point_to(link, before)
         prompt.replace(message)
+        if answered:
+            (folder / QUESTION).write_text(answered)
         written(root, name, record)
         problem = f"{name} was not continued, and its message still waits. {error}"
         raise FailedError(problem) from error
     if record["harness"] == "claude":
         ids["continues"] = words
     written(root, name, record | ids | {"started_at": began.isoformat()})
-    (folder / QUESTION).unlink(missing_ok=True)
     if account.account_id:
         say(f"Continued {name} on {where_it_runs(account)}.")
         if unsent := receipt_problem(account, began):
