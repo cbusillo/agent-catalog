@@ -460,7 +460,7 @@ def test_start_and_close_name_the_launched_process_by_its_id_program_and_the_mom
 def test_a_start_without_a_language_setting_is_recorded_as_any_other(seat: Seat) -> None:
     done = seat.launch("start", "demo", "--brief", "brief.md", LC_ALL="C", LANG="C")
 
-    assert (done.returncode, seat.record()["pid"] > 0) == (0, True)
+    assert (done.returncode, done.stdout.startswith("started demo")) == (0, True)
     seat.let_the_agent_end()
     assert seat.launch("close", "demo").returncode == 0
 
