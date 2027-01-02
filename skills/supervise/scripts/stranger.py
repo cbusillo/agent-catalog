@@ -239,9 +239,8 @@ def named_items(
             check=False,
         )
         answer = json.loads(done.stdout or "{}")
-        if not is_object(answer.get("data")) or (
-            reject_partial and any(error.get("type") != "NOT_FOUND" for error in answer.get("errors", []))
-        ):
+        unreadable = [error for error in answer.get("errors", []) if error.get("type") != "NOT_FOUND" or len(error["path"]) == 1]
+        if not is_object(answer.get("data")) or (reject_partial and unreadable):
             message = f"GitHub did not say what the named items are: {' '.join(done.stderr.split())[:300]}"
             raise RoundError(message)
         for index, name in enumerate(some):

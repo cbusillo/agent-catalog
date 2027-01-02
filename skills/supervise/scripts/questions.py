@@ -393,11 +393,9 @@ def next_to_bring(mine: list[Question], *, after: int) -> str:
 
 
 def what_was_kept(question: Question, mark: str) -> str:
-    if mark == SAID_IN_THE_TERMINAL and question.is_answered_in_the_terminal:
-        return (
-            f"His words count at once: act on them, then report with reply Q{question.id} FILE. "
-            "The question is still open in Launchplane."
-        )
+    if mark == SAID_IN_THE_TERMINAL and question.said:
+        shows = "still shows the answer before it" if question.answer else "still shows the question open"
+        return f"His words count at once: act on them, then report with reply Q{question.id} FILE. Launchplane {shows}."
     return "His words are kept. The question still waits for him." if question.waits_for_chris else "His words are kept."
 
 
@@ -446,7 +444,7 @@ def close_with_his_words(before: Question, words: str, reading: str, *, replaces
     check_replaces(before, replaces=replaces)
     if stands := before.answer:
         say(f"Q{number} already has an answer: {on_one_line(stands)}.")
-        return reply(before, words, mark=KEPT_AS_A_REMARK)
+        return reply(before, words, mark=SAID_IN_THE_TERMINAL)
     values: dict[str, object] = {"question_id": number, "reading": reading, "words": words}
     if replaces is not None:
         values["replaces"] = replaces
@@ -456,7 +454,7 @@ def close_with_his_words(before: Question, words: str, reading: str, *, replaces
         say(f"REFUSED: {refusal}\nThis did not close Q{number} in Launchplane.")
         now = numbered(number, questions())
         check_replaces(now, replaces=replaces)
-        return reply(now, words, mark=KEPT_AS_A_REMARK if now.retractions or now.answer else SAID_IN_THE_TERMINAL)
+        return reply(now, words, mark=KEPT_AS_A_REMARK if now.retractions else SAID_IN_THE_TERMINAL)
     except NoAnswerError as lost:
         looked_for(is_closed, lost)
     say(

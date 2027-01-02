@@ -41,6 +41,9 @@ if "(states: OPEN" in asked:
     print(json.dumps([{{"data": {{"viewer": {{"login": "seat-app[bot]"}}, "repository": {{kind: page}}}}}}]))
 elif "graphql" in asked:
     numbers = re.findall(r"(n\\d+): .*?number: (\\d+)", asked)
+    if world.get("lost_repository"):
+        print(json.dumps({{"data": {{name: None for name, _ in numbers}}, "errors": [{{"type": "NOT_FOUND", "path": [name]}} for name, _ in numbers]}}))
+        sys.exit("Could not resolve to a Repository")
     data = {{name: {{"issueOrPullRequest": items.get(int(number))}} for name, number in numbers}}
     error_type = world.get("missing_item_error", "NOT_FOUND")
     errors = [{{"type": error_type, "path": [name, "issueOrPullRequest"]}} for name, number in numbers if int(number) not in items]
@@ -596,17 +599,24 @@ def test_a_gone_item_no_longer_waits_for_the_seats_answer(desk: Desk) -> None:
     assert for_look(desk)["since"] == [days_ago(3)]
 
 
-def test_an_incomplete_github_answer_cannot_end_a_silence(desk: Desk, launchplane: Launchplane) -> None:
+@pytest.mark.parametrize(
+    ("trouble", "said"),
+    [({"missing_item_error": "FORBIDDEN"}, "FORBIDDEN"), ({"lost_repository": True}, "Could not resolve to a Repository")],
+    ids=["item-not-shown", "repository-not-shown"],
+)
+def test_an_incomplete_github_answer_cannot_end_a_silence(
+    desk: Desk, launchplane: Launchplane, trouble: dict[str, Any], said: str
+) -> None:
     desk.has(item(1), item(2))
     desk.has_waited(n1=4, n2=2)
     assert desk.runs("silence", "launchplane").returncode == 0
     desk.has(item(2))
-    desk.world["missing_item_error"] = "FORBIDDEN"
+    desk.world |= trouble
 
     result = desk.runs("silence", "launchplane")
 
     assert result.returncode == 1
-    assert "GitHub did not say what the named items are: FORBIDDEN" in result.stdout
+    assert f"GitHub did not say what the named items are: {said}" in result.stdout
     assert launchplane.rows[14]["waiting_on"] == "you"
 
 

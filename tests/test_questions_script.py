@@ -196,7 +196,7 @@ def test_his_own_words_close_the_question_and_it_waits_for_the_seats_report(desk
     assert desk.glance() == {"lines": [], "for_chris": []}
 
 
-def test_what_he_adds_to_an_answer_he_pressed_is_kept_and_waits_for_the_seat(desk: Desk, launchplane: Launchplane) -> None:
+def test_a_change_of_mind_in_the_terminal_counts_at_once_over_the_answer_he_pressed(desk: Desk, launchplane: Launchplane) -> None:
     desk.ask()
     launchplane.chris_presses(14, "Keep")
     desk.run("reply", "Q14", desk.file("Kept."))
@@ -204,7 +204,8 @@ def test_what_he_adds_to_an_answer_he_pressed_is_kept_and_waits_for_the_seat(des
     said = desk.run("reply", "Q14", desk.file("keep, but only until june"), "--said", "--answer", "Keep")[1]
 
     assert "already has an answer: Keep" in said
-    assert "act on them" not in said
+    assert "His words count at once: act on them" in said
+    assert "still shows the answer before it" in said
     assert "keep, but only until june" in desk.run("read")[1]
 
 
