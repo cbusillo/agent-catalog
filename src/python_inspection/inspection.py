@@ -116,6 +116,7 @@ MARKERS: Final = (KEPT_MARKER, MADE_MARKER)
 # Where install-pycharm.sh mounts the disk image in its staging folder.
 INSTALLER_MOUNT: Final = "mount"
 HDIUTIL: Final = "/usr/bin/hdiutil"
+BEHIND_WHAT_THE_PERSON_USES: Final = ("/usr/sbin/taskpolicy", "-c", "utility") if sys.platform == "darwin" else ()
 # Ejecting leftover disk images is housekeeping: it never holds up an inspection for long.
 HOUSEKEEPING_SECONDS: Final = 30
 BUILD_NUMBER: Final = re.compile(r"[0-9]+(\.[0-9]+)+")
@@ -2612,7 +2613,7 @@ def run_inspector(run: Run, expected: list[str], launch: Launch) -> list[Finding
 def run_pycharm(command: list[str | Path], run: Run, settings: dict[str, str]) -> subprocess.CompletedProcess[str]:
     try:
         pycharm = subprocess.Popen(  # noqa: S603 the pinned PyCharm's own inspector
-            command,
+            [*BEHIND_WHAT_THE_PERSON_USES, *command],
             cwd=run.folder,
             env=settings,
             pass_fds=run.locks,

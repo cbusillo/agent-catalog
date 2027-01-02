@@ -457,6 +457,15 @@ def test_start_and_close_name_the_launched_process_by_its_id_program_and_the_mom
 
 
 @needs_tmux
+def test_a_start_without_a_language_setting_is_recorded_as_any_other(seat: Seat) -> None:
+    done = seat.launch("start", "demo", "--brief", "brief.md", LC_ALL="C", LANG="C")
+
+    assert (done.returncode, done.stdout.startswith("started demo")) == (0, True)
+    seat.let_the_agent_end()
+    assert seat.launch("close", "demo").returncode == 0
+
+
+@needs_tmux
 def test_a_name_too_long_for_a_socket_path_is_refused_before_anything_is_recorded(seat: Seat) -> None:
     starting = seat.launch("start", "a" * 63, "--brief", "brief.md")
     assert starting.returncode == REFUSED
