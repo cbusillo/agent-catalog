@@ -113,7 +113,7 @@ MARKERS: Final = (KEPT_MARKER, MADE_MARKER)
 # Where install-pycharm.sh mounts the disk image in its staging folder.
 INSTALLER_MOUNT: Final = "mount"
 HDIUTIL: Final = "/usr/bin/hdiutil"
-BEHIND_WHAT_THE_PERSON_USES: Final = ("/usr/sbin/taskpolicy", "-c", "utility")
+BEHIND_WHAT_THE_PERSON_USES: Final = ("/usr/sbin/taskpolicy", "-c", "utility") if sys.platform == "darwin" else ()
 # Ejecting leftover disk images is housekeeping: it never holds up an inspection for long.
 HOUSEKEEPING_SECONDS: Final = 30
 BUILD_NUMBER: Final = re.compile(r"[0-9]+(\.[0-9]+)+")
