@@ -24,7 +24,7 @@ from xml.etree.ElementTree import SubElement, fromstring, parse
 
 import pytest
 
-from python_inspection import inspection
+from python_inspection import inspection, machine
 from python_inspection.inspection import (
     ADVISORY_INSPECTIONS,
     ADVISORY_PROOFS,
@@ -199,7 +199,7 @@ def set_reports(home: Path, reports: Sequence[tuple[str, int, str, str | None] |
 
 
 def write_build(app: Path, build: str) -> None:
-    metadata = app / "Contents" / "Resources" / "product-info.json"
+    metadata = app / inspection.THIS_MACHINE.product_info
     metadata.parent.mkdir(parents=True, exist_ok=True)
     metadata.write_text(json.dumps({"productCode": "PY", "buildNumber": build, "dataDirectoryName": "PyCharm-under-test"}))
 
@@ -207,14 +207,14 @@ def write_build(app: Path, build: str) -> None:
 def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, *, pinned: bool = False) -> Path:
     inspector_home = home / "inspector-home"
     if pinned:
-        app = inspector_home / "ides" / inspection.PYCHARM_BUILD / "PyCharm.app"
+        app = inspector_home / "ides" / inspection.PYCHARM_BUILD / inspection.THIS_MACHINE.app
         monkeypatch.delenv("INSPECT_PYTHON_PYCHARM", raising=False)
     else:
-        app = home / "PyCharm.app"
+        app = home / inspection.THIS_MACHINE.app
         monkeypatch.setenv("INSPECT_PYTHON_PYCHARM", str(app))
     write_build(app, inspection.PYCHARM_BUILD)
-    pycharm, calls = app / "Contents", home / "inspector-calls"
-    (pycharm / "bin").mkdir(parents=True)
+    inspector, calls = app / inspection.THIS_MACHINE.inspector, home / "inspector-calls"
+    inspector.parent.mkdir(parents=True)
     script = FAKE_INSPECTOR.format(
         python=sys.executable,
         calls=str(calls),
@@ -224,10 +224,10 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, *, pinned:
         launch_log=str(home / "launch.log"),
         license=inspection.LICENSE,
     )
-    (pycharm / "bin" / "inspect.sh").write_text(script)
-    (pycharm / "bin" / "inspect.sh").chmod(0o755)
+    inspector.write_text(script)
+    inspector.chmod(0o755)
     # Dumps the threads the test left in threads.txt, and only while the launch it names is still running.
-    thread_dump = pycharm / "jbr" / "Contents" / "Home" / "bin" / "jstack"
+    thread_dump = app / inspection.THIS_MACHINE.thread_dump
     thread_dump.parent.mkdir(parents=True)
     thread_dump.write_text(f'#!/bin/sh\nkill -0 "$1" && cat {shlex.quote(str(home / "threads.txt"))}\n')
     thread_dump.chmod(0o755)
@@ -235,7 +235,7 @@ def install_fake_pycharm(home: Path, monkeypatch: pytest.MonkeyPatch, *, pinned:
     shutil.copy(SETUP_FINISHED, home / "launch.log")
     paths = {
         "PYCHARM": app,
-        "INSPECTOR": pycharm / "bin" / "inspect.sh",
+        "INSPECTOR": inspector,
         "THREAD_DUMP": thread_dump,
         "INSPECTOR_HOME": inspector_home,
     }
@@ -461,7 +461,7 @@ def test_pycharm_opens_the_private_project_once_so_no_launch_reads_a_module_file
 ) -> None:
     calls = install_fake_pycharm(tmp_path, monkeypatch)
     launcher = inspection.PYCHARM / "Contents" / "MacOS" / "pycharm"
-    launcher.parent.mkdir()
+    launcher.parent.mkdir(parents=True)
     launcher.write_text(f"#!/bin/sh\necho launcher >> {calls}\n")
     launcher.chmod(0o755)
 
@@ -517,12 +517,23 @@ def test_a_machine_without_a_license_inspects_without_one(tmp_path: Path, monkey
     assert not Path(f"{calls}-license").exists()
 
 
+def test_a_linux_machine_lends_pycharm_no_license(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inspection, "THIS_MACHINE", machine.LINUX)
+    monkeypatch.setattr(inspection, "USERS_JETBRAINS_CONFIG", machine.LINUX.users_jetbrains_config)
+    calls = install_fake_pycharm(tmp_path, monkeypatch)
+    own_license(tmp_path / "users-home" / ".config" / "JetBrains")
+
+    assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})).findings == []
+
+    assert not Path(f"{calls}-license").exists()
+
+
 def test_a_pycharm_that_does_not_name_its_config_folder_inspects_without_a_license(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, users_jetbrains_config_outside_the_real_home: Path
 ) -> None:
     calls = install_fake_pycharm(tmp_path, monkeypatch)
     own_license(users_jetbrains_config_outside_the_real_home)
-    (inspection.PYCHARM / "Contents" / "Resources" / "product-info.json").write_text("{}")
+    (inspection.PYCHARM / inspection.THIS_MACHINE.product_info).write_text("{}")
 
     assert inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"})).findings == []
 
@@ -1287,7 +1298,7 @@ def test_a_different_build_in_the_pinned_cache_cannot_inspect(tmp_path: Path, mo
 
 
 def copy_build(ides: Path, build: str) -> Path:
-    app = ides / build / "PyCharm.app"
+    app = ides / build / inspection.THIS_MACHINE.app
     shutil.copytree(inspection.PYCHARM, app)
     write_build(app, build)
     return app
@@ -1322,7 +1333,7 @@ def test_a_build_another_inspection_is_using_is_retired_only_after_it_finishes(
 
     with inspection.locked(previous.parent, fcntl.LOCK_SH):
         assert inspection.inspect_repository(repository).findings == []
-        assert (previous / "Contents" / "bin" / "inspect.sh").is_file()
+        assert (previous / inspection.THIS_MACHINE.inspector).is_file()
 
     assert inspection.inspect_repository(repository).findings == []
     assert not previous.exists()
@@ -1391,7 +1402,7 @@ def inspections(request: pytest.FixtureRequest) -> Generator[Inspections]:
 
 @contextmanager
 def held_launches(pycharm: Path) -> Generator[None]:
-    gate = pycharm / "Contents" / "bin" / "gate"
+    gate = (pycharm / inspection.THIS_MACHINE.inspector).with_name("gate")
     gate.touch()
     with inspection.locked(gate, fcntl.LOCK_EX):
         yield
@@ -1449,7 +1460,7 @@ def test_a_signal_during_the_launch_answers_unknown_and_keeps_no_license_in_the_
         driver.send_signal(stopping)
 
     assert wait_for_exit(driver) == inspection.UNKNOWN_EXIT
-    assert Path(f"{calls}-license").exists()
+    assert Path(f"{calls}-license").exists() is (machine.THIS_MACHINE.users_jetbrains_config is not None)
     assert not (only_kept_folder() / "config" / inspection.LICENSE).exists()
 
 
@@ -1677,7 +1688,7 @@ def test_a_build_another_home_inspects_with_is_kept_until_that_inspection_ends(
         wait_for_launches(calls, 1, lambda: other.poll() is None)
 
         assert inspection.inspect_repository(repository).findings == []
-        assert (borrowed / "Contents" / "bin" / "inspect.sh").is_file()
+        assert (borrowed / inspection.THIS_MACHINE.inspector).is_file()
 
     assert wait_for_exit(other) == 0
     assert inspection.inspect_repository(repository).findings == []
@@ -2006,7 +2017,7 @@ def test_a_build_with_another_file_system_mounted_inside_it_stays_in_place_and_i
 ) -> None:
     install_fake_pycharm(tmp_path, monkeypatch, pinned=True)
     previous = copy_build(inspection.INSPECTOR_HOME / "ides", "1.0")
-    mounted = previous / "Contents" / "mounted"
+    mounted = previous / "mounted"
     (mounted / "data").mkdir(parents=True)
     mount_another_device_at(mounted, monkeypatch)
 
@@ -2118,8 +2129,8 @@ def test_each_earlier_build_is_retired_on_its_own_whatever_happens_to_another(
 
     said = capsys.readouterr().err
     assert not unused.exists()
-    assert (in_use / "Contents" / "bin" / "inspect.sh").is_file()
-    assert (unreadable / "Contents" / "bin" / "inspect.sh").is_file()
+    assert (in_use / inspection.THIS_MACHINE.inspector).is_file()
+    assert (unreadable / inspection.THIS_MACHINE.inspector).is_file()
     assert "Keeping PyCharm build 1.1 while another inspection uses it." in said
     assert "Could not remove PyCharm build 1.0" in said
 
@@ -2277,15 +2288,15 @@ def test_retiring_cached_builds_preserves_unrelated_files_and_linked_directories
     (ides / "1.2").symlink_to(outside.parent, target_is_directory=True)
     foreign = copy_build(tmp_path / "elsewhere", "1.3")
     (ides / "1.3").mkdir()
-    (ides / "1.3" / "PyCharm.app").symlink_to(foreign, target_is_directory=True)
+    (ides / "1.3" / inspection.THIS_MACHINE.app).symlink_to(foreign, target_is_directory=True)
 
     inspection.inspect_repository(make_repository(tmp_path / "repo", {"app.py": "x = 1\n"}))
 
     assert not previous.exists()
     assert sibling.is_file()
     assert mismatch.is_dir()
-    assert (ides / "1.2" / "PyCharm.app").is_dir()
-    assert (ides / "1.3" / "PyCharm.app").is_dir()
+    assert (ides / "1.2" / inspection.THIS_MACHINE.app).is_dir()
+    assert (ides / "1.3" / inspection.THIS_MACHINE.app).is_dir()
 
 
 def test_an_explicit_application_leaves_cached_builds_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2982,23 +2993,23 @@ idea = project / ".idea"
 )
 """
 UNCONFINED_SANDBOX = (
-    "#!/bin/sh\n# Stands in for sandbox-exec: drops '-p <profile>' and runs the command unconfined.\nshift 2\nexec \"$@\"\n"
+    "#!/bin/sh\n# Stands in for the sandbox: drops its own arguments and runs the command unconfined.\n"
+    'while [ "$1" != /bin/sh ]; do shift; done\nexec "$@"\n'
 )
 
 
 def sandbox_applies() -> bool:
-    if not inspection.SANDBOX_EXEC.is_file():
+    if not inspection.SANDBOX.is_file():
         return False
-    probe = [inspection.SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"]
-    return subprocess.run(probe, capture_output=True, check=False).returncode == 0  # noqa: S603 fixed probe
+    return subprocess.run(inspection.confined("true", []), capture_output=True, check=False).returncode == 0  # noqa: S603 fixed probe
 
 
 @pytest.fixture
 def unconfined_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = tmp_path / "sandbox-exec"
+    fake = tmp_path / "sandbox"
     fake.write_text(UNCONFINED_SANDBOX)
     fake.chmod(0o755)
-    monkeypatch.setattr(inspection, "SANDBOX_EXEC", fake)
+    monkeypatch.setattr(inspection, "SANDBOX", fake)
     monkeypatch.setattr(inspection, "process_is_sandboxed", lambda: False)
     monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
     monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path / "callers-docker"))
@@ -3062,7 +3073,7 @@ def test_a_preparation_changes_only_a_private_copy_of_the_callers_docker_setting
     assert json.loads((run.folder / "docker-config" / "config.json").read_text()) == {"currentContext": "changed"}
 
 
-@pytest.mark.skipif(not sandbox_applies(), reason="macOS sandbox-exec cannot be applied here")
+@pytest.mark.skipif(not sandbox_applies(), reason="this machine's sandbox cannot be applied here")
 def test_the_sandbox_refuses_a_preparation_write_outside_the_copy_its_home_and_the_shared_caches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3071,10 +3082,84 @@ def test_the_sandbox_refuses_a_preparation_write_outside_the_copy_its_home_and_t
     outside.mkdir()
     escaping = preparing(f"echo escaped > {shlex.quote(str(outside / 'escaped.txt'))}")
 
-    with pytest.raises(InspectionUnknownError, match=r"exited 1[^$]*(Operation not permitted|not permitted)"):
+    with pytest.raises(InspectionUnknownError, match=r"exited [12][^$]*(not permitted|Read-only file system)"):
         prepared_copy(tmp_path, escaping)
     assert not (outside / "escaped.txt").exists()
     assert (tmp_path / "inspector-home" / "prepared" / "odoo" / "odoo" / "__init__.py").is_file()
+
+
+@pytest.mark.skipif(not sandbox_applies(), reason="this machine's sandbox cannot be applied here")
+@pytest.mark.parametrize(
+    "change",
+    [
+        "echo changed > {outside}/kept.txt",
+        "chmod 600 {outside}/kept.txt",
+        "touch -t 200001010000 {outside}/kept.txt",
+        "rm -f {outside}/kept.txt",
+        "mv {outside}/kept.txt {outside}/moved.txt",
+        "mv app.py {outside}/brought.py",
+        "ln -s app.py {outside}/linked.py",
+        "mkdir {outside}/folder",
+    ],
+    ids=lambda change: str(change).split(maxsplit=1)[0],
+)
+def test_the_sandbox_refuses_every_kind_of_change_outside_its_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
+    kept = tmp_path / "outside" / "kept.txt"
+    kept.parent.mkdir()
+    kept.write_text("kept")
+    kept.chmod(0o644)
+    before = kept.stat()
+
+    with pytest.raises(InspectionUnknownError, match=r"not permitted|Read-only file system"):
+        prepared_copy(tmp_path, change.format(outside=shlex.quote(str(kept.parent))))
+
+    assert [path.name for path in kept.parent.iterdir()] == ["kept.txt"]
+    assert kept.read_text() == "kept"
+    assert (kept.stat().st_mode, kept.stat().st_mtime_ns) == (before.st_mode, before.st_mtime_ns)
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not sandbox_applies(), reason="these ways around a sandbox are Linux's")
+@pytest.mark.parametrize(
+    "way_around",
+    [
+        "echo escaped > /proc/{unconfined}/root{outside}/escaped.txt",
+        "unshare --user --map-root-user --mount sh -c 'mount -o remount,rw,bind / && echo escaped > {outside}/escaped.txt'",
+        "/usr/bin/bwrap --dev-bind / / sh -c 'echo escaped > {outside}/escaped.txt'",
+    ],
+    ids=["another process's view", "a remount", "a sandbox inside"],
+)
+def test_linux_offers_a_preparation_no_way_around_its_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, way_around: str
+) -> None:
+    monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    with pytest.raises(InspectionUnknownError, match="preparation exited"):
+        prepared_copy(tmp_path, way_around.format(unconfined=os.getpid(), outside=outside))
+
+    assert list(outside.iterdir()) == []
+
+
+def test_a_linux_machine_that_refuses_the_sandbox_answers_unknown_with_its_reason_and_never_runs_the_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refusing = tmp_path / "bwrap"
+    refusing.write_text("#!/bin/sh\necho 'bwrap: No permissions to create a new namespace' >&2\nexit 1\n")
+    refusing.chmod(0o755)
+    monkeypatch.setattr(inspection, "THIS_MACHINE", machine.LINUX)
+    monkeypatch.setattr(inspection, "SANDBOX", refusing)
+    monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
+    repository, _ = repository_declaring(tmp_path, f"touch {shlex.quote(str(tmp_path / 'ran'))}")
+
+    with pytest.raises(InspectionUnknownError, match="No permissions to create a new namespace"):
+        inspection.inspect_repository(repository)
+
+    assert not (tmp_path / "ran").exists()
+    assert not (tmp_path / "inspector-home" / "runs").exists()
 
 
 @pytest.mark.usefixtures("unconfined_sandbox")
@@ -3089,16 +3174,16 @@ def test_a_preparation_answers_unknown_before_running_when_this_process_is_alrea
     assert not marker.exists()
 
 
-@pytest.mark.skipif(not inspection.SANDBOX_EXEC.is_file(), reason="macOS sandbox-exec is missing")
+@pytest.mark.skipif(sys.platform != "darwin", reason="sandbox_check is macOS's")
 def test_the_sandbox_probe_agrees_with_whether_sandbox_exec_can_apply_a_profile() -> None:
     assert inspection.process_is_sandboxed() is not sandbox_applies()
 
 
-def test_a_preparation_answers_unknown_where_the_macos_sandbox_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(inspection, "SANDBOX_EXEC", tmp_path / "no-sandbox-exec")
+def test_a_preparation_answers_unknown_where_the_sandbox_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inspection, "SANDBOX", tmp_path / "no-sandbox")
     monkeypatch.setattr(inspection, "INSPECTOR_HOME", tmp_path / "inspector-home")
 
-    with pytest.raises(InspectionUnknownError, match=r"only inside macOS"):
+    with pytest.raises(InspectionUnknownError, match=r"runs only inside .*no-sandbox, which this machine does not have"):
         prepared_copy(tmp_path, preparing())
 
 
@@ -5051,8 +5136,8 @@ FAKE_DOWNLOADS = """#!/bin/bash
 while [[ $# -gt 0 ]]; do case $1 in -o) out=$2; shift 2 ;; https://*) url=$1; shift ;; *) shift ;; esac; done
 case $url in
     *products/releases*) printf '%s' '{release}' >"$out" ;;
-    *checksum*) printf '%s  PyCharm.dmg\\n' {checksum} >"$out" ;;
-    *) printf 'disk image' >"$out" ;;
+    *checksum*) printf '%s  PyCharm\\n' {checksum} >"$out" ;;
+    *) cat {archive} >"$out" ;;
 esac
 """
 FAKE_DISK_IMAGES = """#!/bin/bash
@@ -5081,21 +5166,28 @@ def ejected(tools: Path) -> list[Path]:
     return [Path(line) for line in (tools / "ejected").read_text().splitlines()] if (tools / "ejected").exists() else []
 
 
-def downloadable_pycharm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    home, tools, prepared = tmp_path / "inspector-home", tmp_path / "tools", tmp_path / "prepared" / "PyCharm.app"
+def downloadable_pycharm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str = "macM1") -> Path:
+    home, tools, prepared = tmp_path / "inspector-home", tmp_path / "tools", tmp_path / "prepared" / inspection.THIS_MACHINE.app
     (home / "runs").mkdir(parents=True)
     write_build(prepared, inspection.PYCHARM_BUILD)
-    (prepared / "Contents" / "bin").mkdir()
-    (prepared / "Contents" / "bin" / "inspect.sh").write_text("#!/bin/sh\n")
-    (prepared / "Contents" / "bin" / "inspect.sh").chmod(0o755)
-    link = {"link": "https://download.invalid/PyCharm.dmg", "checksumLink": "https://download.invalid/checksum"}
-    release = json.dumps({"PCP": [{"build": inspection.PYCHARM_BUILD, "downloads": {"macM1": link, "mac": link}}]})
+    inspector = prepared / inspection.THIS_MACHINE.inspector
+    inspector.parent.mkdir()
+    inspector.write_text("#!/bin/sh\n")
+    inspector.chmod(0o755)
+    archive = tmp_path / "archive"
+    if inspection.THIS_MACHINE is machine.LINUX:
+        subprocess.run(["tar", "-czf", archive, "-C", prepared.parent, prepared.name], check=True)  # noqa: S603, S607 the test's own files
+    else:
+        archive.write_bytes(b"disk image")
+    link = {"link": "https://download.invalid/PyCharm", "checksumLink": "https://download.invalid/checksum"}
+    release = json.dumps({"PCP": [{"build": inspection.PYCHARM_BUILD, "downloads": {platform: link}}]})
     tools.mkdir(exist_ok=True)
     fakes = {
         "curl": FAKE_DOWNLOADS.format(
             failing=shlex.quote(str(tmp_path / "offline")),
             release=release,
-            checksum=hashlib.sha256(b"disk image").hexdigest(),
+            archive=shlex.quote(str(archive)),
+            checksum=hashlib.sha256(archive.read_bytes()).hexdigest(),
         ),
     }
     fake_disk_images(tools, prepared, monkeypatch)
@@ -5105,11 +5197,11 @@ def downloadable_pycharm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
     monkeypatch.delenv("INSPECT_PYTHON_PYCHARM", raising=False)
     monkeypatch.setattr(inspection, "INSPECTOR_HOME", home)
-    monkeypatch.setattr(inspection, "PYCHARM", home / "ides" / inspection.PYCHARM_BUILD / "PyCharm.app")
+    monkeypatch.setattr(inspection, "PYCHARM", home / "ides" / inspection.PYCHARM_BUILD / inspection.THIS_MACHINE.app)
     return home
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
+@pytest.mark.skipif(sys.platform != "darwin", reason="disk images are macOS's")
 def test_an_install_ejects_its_disk_image_once_and_leaves_no_staging_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = downloadable_pycharm(tmp_path, monkeypatch)
 
@@ -5121,7 +5213,7 @@ def test_an_install_ejects_its_disk_image_once_and_leaves_no_staging_behind(tmp_
     assert [path.name for path in ejected(tmp_path / "tools")] == ["mount"]
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
+@pytest.mark.skipif(sys.platform != "darwin", reason="disk images are macOS's")
 @pytest.mark.parametrize("ending", ["exit 1", "kill -TERM $PPID"], ids=["a failed copy", "a stop signal"])
 def test_an_installer_that_ends_early_while_its_image_is_mounted_ejects_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
@@ -5136,7 +5228,7 @@ def test_an_installer_that_ends_early_while_its_image_is_mounted_ejects_it(
     assert ejected(tmp_path / "tools") == [staging / "mount"]
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="the PyCharm installer runs on macOS only")
+@pytest.mark.skipif(sys.platform != "darwin", reason="disk images are macOS's")
 def test_a_failed_download_answers_unknown_and_leaves_no_staging_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = downloadable_pycharm(tmp_path, monkeypatch)
     (tmp_path / "offline").touch()
@@ -5146,6 +5238,43 @@ def test_a_failed_download_answers_unknown_and_leaves_no_staging_behind(tmp_path
 
     assert not os.path.lexists(inspection.PYCHARM)
     assert list((home / "runs").iterdir()) == []
+
+
+def downloadable_linux_pycharm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processor: str, platform: str) -> Path:
+    monkeypatch.setattr(inspection, "THIS_MACHINE", machine.LINUX)
+    home = downloadable_pycharm(tmp_path, monkeypatch, platform)
+    (tmp_path / "tools" / "uname").write_text(f"#!/bin/sh\necho Linux {processor}\n")
+    (tmp_path / "tools" / "uname").chmod(0o755)
+    return home
+
+
+@pytest.mark.parametrize(("processor", "platform"), [("aarch64", "linuxARM64"), ("x86_64", "linux")])
+def test_a_linux_machine_installs_the_archive_for_its_processor_and_leaves_no_staging_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processor: str, platform: str
+) -> None:
+    home = downloadable_linux_pycharm(tmp_path, monkeypatch, processor, platform)
+
+    with inspection.exclusive_setup() as install_lock:
+        inspection.install_pinned_inspector(install_lock)
+
+    assert inspection.is_pycharm_build(home / "ides" / inspection.PYCHARM_BUILD / "PyCharm", inspection.PYCHARM_BUILD)
+    assert list((home / "runs").iterdir()) == []
+
+
+def test_a_linux_archive_that_does_not_match_the_vendors_checksum_is_never_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloadable_linux_pycharm(tmp_path, monkeypatch, "aarch64", "linuxARM64")
+    with (tmp_path / "archive").open("ab") as archive:
+        archive.write(b"changed on the way")
+
+    with (
+        inspection.exclusive_setup() as install_lock,
+        pytest.raises(InspectionUnknownError, match="Could not prepare PyCharm build"),
+    ):
+        inspection.install_pinned_inspector(install_lock)
+
+    assert not os.path.lexists(inspection.PYCHARM)
 
 
 def test_an_app_at_the_pinned_path_that_is_not_the_pinned_build_answers_unknown(

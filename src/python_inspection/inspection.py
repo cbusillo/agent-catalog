@@ -27,14 +27,16 @@ from urllib.parse import urlencode
 from xml.etree.ElementTree import Element, ElementTree, ParseError, SubElement, parse
 from xml.parsers import expat
 
+from python_inspection.machine import LINUX, THIS_MACHINE
+
 PACKAGE: Final = Path(__file__).resolve().parent
 # Wrong arguments exit with the same status, as argparse does.
 UNKNOWN_EXIT: Final = 2
 PYCHARM_BUILD: Final = "263.9005.85"
 INSPECTOR_HOME: Final = Path(os.environ.get("INSPECT_PYTHON_HOME", Path.home() / ".cache" / "inspect-python")).absolute()
-PYCHARM: Final = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / "PyCharm.app")
-INSPECTOR: Final = PYCHARM / "Contents" / "bin" / "inspect.sh"
-USERS_JETBRAINS_CONFIG: Final = Path.home() / "Library" / "Application Support" / "JetBrains"
+PYCHARM: Final = Path(os.environ.get("INSPECT_PYTHON_PYCHARM") or INSPECTOR_HOME / "ides" / PYCHARM_BUILD / THIS_MACHINE.app)
+INSPECTOR: Final = PYCHARM / THIS_MACHINE.inspector
+USERS_JETBRAINS_CONFIG: Final = THIS_MACHINE.users_jetbrains_config
 LICENSE: Final = "pycharm.key"
 STOPPING_SIGNALS: Final = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 PASSED_ENVIRONMENT: Final = ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
@@ -48,7 +50,7 @@ PY_93208_FIX_BUILD: Final = "271.4559"
 FEWEST_SHARED_POOL_WORKERS: Final = 64
 MOST_SHARED_POOL_WORKERS: Final = 128
 SPARE_SHARED_POOL_WORKERS: Final = 24
-THREAD_DUMP: Final = PYCHARM / "Contents" / "jbr" / "Contents" / "Home" / "bin" / "jstack"
+THREAD_DUMP: Final = PYCHARM / THIS_MACHINE.thread_dump
 THREAD_DUMP_TIMEOUT_SECONDS: Final = 60
 THREAD_DUMP_FILE: Final = "threads-at-time-limit.txt"
 THREAD_START: Final = re.compile(r'\n(?=")')
@@ -101,7 +103,8 @@ PROFILES_FOLDER: Final = Path(".idea") / "inspectionProfiles"
 WHOLE_COPY_BUT_ENVIRONMENT: Final = ("-scope", "!file:.venv//*")
 FROM_PROJECT_ROOT: Final = "projectPath:"
 DEFAULT_BASE: Final = "origin/HEAD"
-SANDBOX_EXEC: Final = Path("/usr/bin/sandbox-exec")
+SANDBOX: Final = THIS_MACHINE.sandbox
+SANDBOX_TRIAL_SECONDS: Final = 30
 SYSTEM_LIBRARY: Final = "/usr/lib/libSystem.B.dylib"
 # A few UNKNOWN or --keep runs keep their folders for their logs; the oldest go first.
 KEPT_RUNS: Final = 3
@@ -1068,7 +1071,7 @@ def install_in_fresh_staging(install_lock: int) -> None:
             raise InspectionUnknownError(message)
         if result.stderr.strip():
             say(result.stderr.strip())
-        move_into_place(staging / "PyCharm.app")
+        move_into_place(staging / THIS_MACHINE.app)
     finally:
         sweep_after_a_run(staging)
 
@@ -1252,7 +1255,9 @@ def lend_users_license(lent: Path) -> None:
 
 
 def users_license() -> Path | None:
-    metadata = PYCHARM / "Contents" / "Resources" / "product-info.json"
+    if USERS_JETBRAINS_CONFIG is None:
+        return None
+    metadata = PYCHARM / THIS_MACHINE.product_info
     try:
         return USERS_JETBRAINS_CONFIG / json.loads(metadata.read_text())["dataDirectoryName"] / LICENSE
     except OSError, ValueError, KeyError, TypeError:
@@ -1526,33 +1531,33 @@ def retire_unless_in_use(build: Path, runs: int) -> None:
 
 def is_this_homes_pinned_build(ides: Path) -> bool:
     linked = any(path.is_symlink() for path in (ides, PYCHARM.parent, PYCHARM))
-    return not linked and ides / PYCHARM_BUILD / "PyCharm.app" == PYCHARM and is_pycharm_build(PYCHARM, PYCHARM_BUILD)
+    return not linked and ides / PYCHARM_BUILD / THIS_MACHINE.app == PYCHARM and is_pycharm_build(PYCHARM, PYCHARM_BUILD)
 
 
 def is_earlier_build(build: Path) -> bool:
-    app = build / "PyCharm.app"
+    app = build / THIS_MACHINE.app
     return build.name != PYCHARM_BUILD and not build.is_symlink() and not app.is_symlink() and is_pycharm_build(app, build.name)
 
 
 def is_pycharm_build(app: Path, number: str) -> bool:
-    inspector = app / "Contents" / "bin" / "inspect.sh"
+    inspector = app / THIS_MACHINE.inspector
     if BUILD_NUMBER.fullmatch(number) is None or not inspector.is_file() or not os.access(inspector, os.X_OK):
         return False
     try:
-        product = json.loads((app / "Contents" / "Resources" / "product-info.json").read_text())
+        product = json.loads((app / THIS_MACHINE.product_info).read_text())
         return bool(product["productCode"] == "PY" and product["buildNumber"] == number)
     except OSError, ValueError, KeyError, TypeError:
         return False
 
 
 def retire_build(build: Path, runs: int) -> None:
-    mounts = mounts_inside(build / "PyCharm.app")
+    mounts = mounts_inside(build / THIS_MACHINE.app)
     if mounts:
         say(f"Leaving PyCharm build {build.name} in place: another file system is mounted at {', '.join(mounts)}.")
         return
     retired = made_run_folder("retired.")
     try:
-        (build / "PyCharm.app").rename(retired / "PyCharm.app")
+        (build / THIS_MACHINE.app).rename(retired / THIS_MACHINE.app)
     except OSError as error:
         say(f"Could not move PyCharm build {build.name} out of {build} to remove it: {error.strerror}")
         remove_each_unless_in_use(runs, [RunFolder(retired.name, None)])
@@ -1812,17 +1817,15 @@ def copy_docker_config(destination: Path) -> None:
             shutil.copy2(source / part, destination / part)
 
 
-def sandbox_profile(writable: list[Path]) -> str:
-    def literal(path: Path) -> str:
-        return '"' + str(path.resolve()).replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-    allowed = " ".join(f"(subpath {literal(path)})" for path in writable)
-    return f'(version 1)(allow default)(deny file-write*)(allow file-write* {allowed} (subpath "/dev"))'
+def confined(command: str, writable: Sequence[Path]) -> list[str | Path]:
+    return [SANDBOX, *THIS_MACHINE.sandbox_arguments(writable), "/bin/sh", "-c", command]
 
 
 def require_own_sandbox() -> None:
-    if not SANDBOX_EXEC.is_file():
-        message = f"A declared preparation runs only inside macOS {SANDBOX_EXEC}, which this machine does not have."
+    if not SANDBOX.is_file():
+        message = (
+            f"A declared preparation runs only inside {THIS_MACHINE.sandbox_maker} {SANDBOX}, which this machine does not have."
+        )
         raise InspectionUnknownError(message)
     if process_is_sandboxed():
         message = (
@@ -1831,6 +1834,33 @@ def require_own_sandbox() -> None:
             "the rebuild launcher, or macOS CI."
         )
         raise InspectionUnknownError(message)
+    if THIS_MACHINE is LINUX:
+        require_sandbox_allowed()
+
+
+def require_sandbox_allowed() -> None:
+    # Containers and some distributions refuse the user namespace bubblewrap needs, which only trying it shows.
+    try:
+        tried = subprocess.run(  # noqa: S603 the system's own sandbox around a command that does nothing
+            confined("true", []),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SANDBOX_TRIAL_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        refused = str(error)
+    else:
+        if tried.returncode == 0:
+            return
+        refused = " ".join(tried.stderr.split())
+    message = (
+        f"This repository declares a preparation, and {SANDBOX} cannot confine it on this machine: {refused} "
+        "A preparation never runs unconfined. Let this process make user namespaces, as docs/python-inspection.md "
+        "describes, or run the inspection on a Mac."
+    )
+    raise InspectionUnknownError(message)
 
 
 def process_is_sandboxed() -> bool:
@@ -1846,13 +1876,12 @@ def process_is_sandboxed() -> bool:
 
 
 def run_sandboxed(command: str, project: Path, environment: dict[str, str], writable: list[Path], run: Run) -> tuple[int, str]:
-    sandboxed = [SANDBOX_EXEC, "-p", sandbox_profile(writable), "/bin/sh", "-c", command]
     log = run.folder / "preparation.log"
     # Output goes to a file, so a child left holding it open cannot delay the wait for the command itself.
     try:
         with log.open("w") as output:
             process = subprocess.Popen(  # noqa: S603 the repository's own declared setup, confined by the sandbox
-                sandboxed,
+                confined(command, writable),
                 cwd=project,
                 env=environment,
                 pass_fds=run.locks,
