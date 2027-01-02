@@ -5320,7 +5320,7 @@ def test_an_unbound_local_variable_pycharm_did_find_stays_a_finding() -> None:
 
 
 def test_pycharm_runs_behind_what_the_person_is_using(tmp_path: Path) -> None:
-    asks = ["/bin/sh", "-c", "ps -o pri= -p $$"]
+    asks: list[str | Path] = ["/bin/sh", "-c", "ps -o pri= -p $$"]
     usual = int(subprocess.run(asks, capture_output=True, text=True, check=True).stdout)  # noqa: S603 a shell that asks about itself
 
     assert int(inspection.run_pycharm(asks, run_in(tmp_path / "run"), {}).stdout) < usual
