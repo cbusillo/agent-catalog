@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal
 
@@ -64,9 +65,20 @@ SEATS: Final = ".config/agent-catalog/seats.toml"
 CHATS: Final = ".config/launchplane-next/agent"
 EXAMPLE: Final = '[example]\nfolder = "/Users/example/code/project"\ntool = "claude"\ncatalog = "new"'
 OLD_CATALOG: Final = {
-    "claude": ("--allow-dangerously-skip-permissions", "--channels", f"plugin:{PLUGIN}", "--autocompact", "1M"),
+    "claude": ("--allow-dangerously-skip-permissions", "--autocompact", "1M"),
     "codex": (),
 }
+
+
+@dataclass(frozen=True)
+class ChatProgram:
+    plugin: str
+    reads: str
+
+
+OLD_CHAT: Final = ChatProgram(PLUGIN, WHICH_FILE_TO_READ)
+NEW_CHAT: Final = ChatProgram("chat@launchplane", "LAUNCHPLANE_CHAT_CONFIG")
+SEATS_ON_THE_NEW_CHAT: Final = frozenset({"launchplane"})
 READ_BEFORE_EACH_COMMAND: Final = "CLAUDE_ENV_FILE"
 TAKES_THE_LABEL_OUT: Final = SEAT / "shell" / "claude-env.sh"
 FIRST_MESSAGE: Final = (
@@ -244,28 +256,50 @@ def why_it_has_no_chat(file: Path, sign: str | None) -> str | None:
     return None if file.is_file() else f"there is no {file}"
 
 
-def give_it_its_chat(name: str, folder: Path, sign: str | None) -> None:
+def has_plugin(claude: str, plugin: str) -> bool:
+    try:
+        installed = json.loads(said_by("claude plugin list", [claude, "plugin", "list", "--json"], CHECK_SECONDS))
+        return any(found["id"] == plugin and found["enabled"] for found in installed)
+    except UnavailableError, ValueError, KeyError, TypeError:
+        return False
+
+
+def chat_program_for(options: argparse.Namespace, claude: str) -> ChatProgram:
+    if options.old_chat or options.name not in SEATS_ON_THE_NEW_CHAT:
+        return OLD_CHAT
+    if has_plugin(claude, NEW_CHAT.plugin):
+        say(f"Chat program: {NEW_CHAT.plugin}. To go back: seat {options.name} --old-chat")
+        return NEW_CHAT
+    say(f"Chat program: the old one, since {NEW_CHAT.plugin} is not ready on this account.")
+    return OLD_CHAT
+
+
+def give_it_its_chat(name: str, folder: Path, sign: str | None, program: ChatProgram) -> None:
+    for known in (OLD_CHAT, NEW_CHAT):
+        os.environ.pop(known.reads, None)
     file = Path.home() / CHATS / f"{name}-seat.chat.toml"
     problem = why_it_has_no_chat(file, sign)
     if problem is None:
-        label = {WHICH_FILE_TO_READ: str(file), WHO_STARTED_IT: kind_of(sign, is_trial=False)}
+        label = {program.reads: str(file), WHO_STARTED_IT: kind_of(sign, is_trial=False)}
         os.environ |= label | {STARTED_BY: str(folder), READ_BEFORE_EACH_COMMAND: str(TAKES_THE_LABEL_OUT)}
         return
     say(f"Launchplane's chat is not connected: {problem}.")
-    os.environ.pop(WHICH_FILE_TO_READ, None)
     if sign:
         os.environ[WHO_STARTED_IT] = kind_of(sign, is_trial=True)
 
 
-def start_on_the_old_catalog(seat: SeatLine, begins_with: list[str], account: str | None, name: str) -> int:
+def start_on_the_old_catalog(seat: SeatLine, begins_with: list[str], options: argparse.Namespace, account: str | None) -> int:
     sign = sign_of_an_agent()
     login = chosen_login(argparse.Namespace(account=account, resume=None), HARNESSES[f"{seat.tool}-catalog"])
     say(f"Account: {login.name}. {login.why.removesuffix('.')}.")
     use_only_this_login(seat.tool, login.profile)
+    agent, channel = installed_agent(seat.tool), []
     if seat.tool == "claude":
-        give_it_its_chat(name, seat.folder, sign)
-    exit_code = ended_by_the_person([installed_agent(seat.tool), *OLD_CATALOG[seat.tool], *begins_with], login.pick)
-    say(f"To come back, run: seat {name}")
+        program = chat_program_for(options, agent)
+        give_it_its_chat(options.name, seat.folder, sign, program)
+        channel = ["--channels", f"plugin:{program.plugin}"]
+    exit_code = ended_by_the_person([agent, *channel, *OLD_CATALOG[seat.tool], *begins_with], login.pick)
+    say(f"To come back, run: seat {options.name}")
     return exit_code
 
 
@@ -287,7 +321,7 @@ def opened(options: argparse.Namespace) -> int:
         begins_with = ["--resume", resumed.id] if resumed else ["--first-message", first_message] if first_message else []
         start_on_this_catalog(command, begins_with, account)
     begins_with = [HARNESSES[command].resume, resumed.id] if resumed else [first_message] if first_message else []
-    return start_on_the_old_catalog(seat, begins_with, account, options.name)
+    return start_on_the_old_catalog(seat, begins_with, options, account)
 
 
 def parsed_arguments() -> argparse.Namespace:
@@ -298,6 +332,7 @@ def parsed_arguments() -> argparse.Namespace:
     which.add_argument("--new", action="store_true", help="start a fresh conversation that takes over from the last one")
     which.add_argument("--list", action="store_true", help="choose from every conversation in its folder, helpers' too")
     parser.add_argument("--account", metavar="NAME", help="the account to run on this once (default: Context Panel's Use next)")
+    parser.add_argument("--old-chat", action="store_true", help="use the chat program from before the move to Launchplane")
     parser.add_argument("--names", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--folder", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
