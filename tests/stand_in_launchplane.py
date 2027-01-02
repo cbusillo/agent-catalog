@@ -141,9 +141,15 @@ class Launchplane:
 
     def close(self, decided: dict[str, Any]) -> Answer:
         number = decided["question_id"]
-        if self.rows[number]["current_id"]:
+        question = self.rows[number]
+        if ("replaces" in decided) != bool(question.get("older_id")) or type(decided.get("replaces", False)) is not bool:
+            return 422, {"message": "Send replaces, true or false, only when the question names an older decision."}
+        if question["current_id"]:
             return 422, {"message": "Nothing counted: it already has an answer."}
-        if not any(decided["words"] in line for line in self.typed):
+        lines: list[dict[str, Any]] = question["lines"]
+        latest = next((line for line in reversed(lines) if line["from"] == "director" or line["kind"] == "retraction"), None)
+        on_the_page = latest is not None and latest["from"] == "director" and decided["words"] in latest["text"]
+        if not on_the_page and not any(decided["words"] in line for line in self.typed):
             return 422, {
                 "message": "Nothing counted: the Director wrote no line with these words in your chat "
                 "since the question last changed. Copy the words exactly."

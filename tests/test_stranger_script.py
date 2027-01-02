@@ -41,7 +41,15 @@ if "(states: OPEN" in asked:
     print(json.dumps([{{"data": {{"viewer": {{"login": "seat-app[bot]"}}, "repository": {{kind: page}}}}}}]))
 elif "graphql" in asked:
     numbers = re.findall(r"(n\\d+): .*?number: (\\d+)", asked)
-    print(json.dumps({{"data": {{name: {{"issueOrPullRequest": items.get(int(number))}} for name, number in numbers}}}}))
+    if world.get("lost_repository"):
+        lost = [{{"type": "NOT_FOUND", "path": [name]}} for name, _ in numbers]
+        print(json.dumps({{"data": {{name: None for name, _ in numbers}}, "errors": lost}}))
+        sys.exit("Could not resolve to a Repository")
+    data = {{name: {{"issueOrPullRequest": items.get(int(number))}} for name, number in numbers}}
+    error_type = world.get("missing_item_error", "NOT_FOUND")
+    errors = [{{"type": error_type, "path": [name, "issueOrPullRequest"]}} for name, number in numbers if int(number) not in items]
+    print(json.dumps({{"data": data, "errors": errors}}))
+    sys.exit(error_type if errors else 0)
 elif "issues/comments/" in asked:
     print(json.dumps({{"html_url": asked, "created_at": "{LONG_AGO}", "body": world["comments"][asked.rsplit("/", 1)[1]]}}))
 elif asked.startswith("api repos/") and asked.count("/") == 2:
@@ -317,6 +325,18 @@ def test_a_thread_with_a_secret_is_named_as_left_out_and_never_reaches_the_reade
     assert verdicts(found) == {2: "keep"}
 
 
+@pytest.mark.parametrize("touched_at", [LONG_AGO, JUST_NOW], ids=["untouched", "just-touched"])
+def test_a_title_with_a_secret_does_not_reach_the_reader_even_without_its_thread(desk: Desk, touched_at: str) -> None:
+    desk.has(item(1, title=f"Example {LOOKS_PRIVATE}", updatedAt=touched_at), item(2), n2=answer("keep"))
+
+    found = desk.round()
+
+    assert "the list of open titles was left out: it seems to hold a secret" in found["problems"]
+    [saw] = desk.reader_saw()
+    assert LOOKS_PRIVATE not in json.dumps(saw)
+    assert verdicts(found) == {2: "keep"}
+
+
 def test_nothing_is_sent_when_no_thread_can_be_checked_for_secrets(desk: Desk) -> None:
     (desk.tools / "gitleaks").write_text(f"#!{sys.executable}\nimport sys\nsys.exit('no rules found')\n")
     desk.has(item(1), n1=answer("keep"))
@@ -571,6 +591,34 @@ def test_the_question_is_taken_back_once_the_seat_answered_and_a_new_silence_is_
     desk.has_waited(n2=3)
     desk.runs("silence", "launchplane")
     assert launchplane.rows[15]["waiting_on"] == "you"
+
+
+def test_a_gone_item_no_longer_waits_for_the_seats_answer(desk: Desk) -> None:
+    desk.has(item(2))
+    desk.has_waited(n1=10, n2=3)
+
+    assert for_look(desk)["since"] == [days_ago(3)]
+
+
+@pytest.mark.parametrize(
+    ("trouble", "said"),
+    [({"missing_item_error": "FORBIDDEN"}, "FORBIDDEN"), ({"lost_repository": True}, "Could not resolve to a Repository")],
+    ids=["item-not-shown", "repository-not-shown"],
+)
+def test_an_incomplete_github_answer_cannot_end_a_silence(
+    desk: Desk, launchplane: Launchplane, trouble: dict[str, Any], said: str
+) -> None:
+    desk.has(item(1), item(2))
+    desk.has_waited(n1=4, n2=2)
+    assert desk.runs("silence", "launchplane").returncode == 0
+    desk.has(item(2))
+    desk.world |= trouble
+
+    result = desk.runs("silence", "launchplane")
+
+    assert result.returncode == 1
+    assert f"GitHub did not say what the named items are: {said}" in result.stdout
+    assert launchplane.rows[14]["waiting_on"] == "you"
 
 
 def test_a_failed_round_is_not_taken_for_the_seats_answer(desk: Desk, launchplane: Launchplane) -> None:

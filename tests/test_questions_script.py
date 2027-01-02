@@ -174,7 +174,7 @@ def test_a_withdrawn_question_lets_the_next_one_reach_chris_and_an_answered_one_
 
 def test_a_question_chris_answered_in_the_terminal_is_never_withdrawn_but_closed_with_his_words(desk: Desk) -> None:
     desk.ask()
-    desk.run("reply", "Q14", desk.file("only in june"), "--said")
+    desk.run("reply", "Q14", desk.file("only in june"), "--said", "--answer", "Open in June only.")
 
     code, said = desk.run("withdraw", "Q14", desk.file("Answered."))
 
@@ -196,7 +196,7 @@ def test_his_own_words_close_the_question_and_it_waits_for_the_seats_report(desk
     assert desk.glance() == {"lines": [], "for_chris": []}
 
 
-def test_what_he_adds_to_an_answer_he_pressed_is_kept_and_waits_for_the_seat(desk: Desk, launchplane: Launchplane) -> None:
+def test_a_change_of_mind_in_the_terminal_counts_at_once_over_the_answer_he_pressed(desk: Desk, launchplane: Launchplane) -> None:
     desk.ask()
     launchplane.chris_presses(14, "Keep")
     desk.run("reply", "Q14", desk.file("Kept."))
@@ -204,6 +204,8 @@ def test_what_he_adds_to_an_answer_he_pressed_is_kept_and_waits_for_the_seat(des
     said = desk.run("reply", "Q14", desk.file("keep, but only until june"), "--said", "--answer", "Keep")[1]
 
     assert "already has an answer: Keep" in said
+    assert "His words count at once: act on them" in said
+    assert "still shows the answer before it" in said
     assert "keep, but only until june" in desk.run("read")[1]
 
 
@@ -216,8 +218,65 @@ def test_words_launchplane_does_not_count_are_kept_and_the_seat_is_told_the_ques
 
     assert code == questions.DONE
     assert "Nothing counted: the Director wrote no line with these words" in said
-    assert "Q14 is NOT closed" in said
+    assert "This did not close Q14" in said
+    assert "His words count at once" in said
     assert "only in june" in launchplane.posts[0][1]
+    assert desk.glance()["for_chris"] == []
+
+
+def test_a_refused_retry_after_a_retraction_keeps_the_words_and_the_question_waits(desk: Desk, launchplane: Launchplane) -> None:
+    desk.ask()
+    launchplane.chris_writes(14, "only in june")
+    closing = ("reply", "Q14", desk.file("only in june"), "--said", "--answer", "Open in June only.")
+    assert "Q14 is closed" in desk.run(*closing)[1]
+    launchplane.chris_retracts(14)
+
+    code, said = desk.run(*closing)
+
+    assert code == questions.DONE
+    assert "His words are kept. The question still waits for him." in said
+    assert "act on them" not in said
+    assert "only in june" in launchplane.posts[-1][1]
+    assert desk.glance()["for_chris"] == [14]
+    launchplane.chris_writes(14, "make that july")
+    said = desk.run("reply", "Q14", desk.file("make that july"), "--said", "--answer", "Open in July only.")[1]
+    assert "Q14 is closed" in said
+
+
+@pytest.mark.parametrize("replaces", [True, False, None])
+def test_his_words_close_a_replacement_question_with_the_choice_launchplane_expects(
+    desk: Desk, launchplane: Launchplane, *, replaces: bool | None
+) -> None:
+    launchplane.asks("Which color?", replaces_id=1, older_id=False if replaces is None else [1, "Use green."])
+    words = "keep green" if replaces is False else "use blue"
+    launchplane.chris_writes(14, words)
+    given = ("reply", "Q14", desk.file(words), "--said", "--answer", "Set the color.")
+    flags = () if replaces is None else ("--replaces", str(replaces).lower())
+
+    code, said = desk.run(*given, *flags)
+
+    assert code == questions.DONE
+    assert "Q14 is closed" in said
+    [sent] = [body["vals_list"][0] for path, body in launchplane.calls if path.endswith("decision/create")]
+    assert ("replaces" in sent, sent.get("replaces")) == (replaces is not None, replaces)
+
+
+@pytest.mark.parametrize(
+    ("older_id", "flags", "prompt"),
+    [([1, "Use green."], (), "Add --replaces true"), (False, ("--replaces", "false"), "Run again without --replaces")],
+)
+def test_the_replacement_choice_is_required_only_while_an_older_decision_stands(
+    desk: Desk, launchplane: Launchplane, older_id: object, flags: tuple[str, ...], prompt: str
+) -> None:
+    launchplane.asks("Which color?", replaces_id=1, older_id=older_id)
+
+    code, said = desk.run("reply", "Q14", desk.file("use blue"), "--said", "--answer", "Use blue.", *flags)
+
+    assert code == questions.REFUSED
+    assert prompt in said
+    assert not launchplane.decided
+    assert not launchplane.posts
+    assert not any(path.endswith("decision/create") for path, _ in launchplane.calls)
 
 
 def test_words_given_on_standard_input_are_kept_when_launchplane_does_not_count_them(
@@ -536,25 +595,24 @@ def test_look_gets_what_waits_for_the_seat_as_lines_and_what_waits_for_chris_as_
     }
 
 
-def test_what_chris_said_in_the_terminal_is_kept_whole_and_not_called_decided_in_launchplane(
-    desk: Desk, launchplane: Launchplane
-) -> None:
+def test_a_terminal_remark_is_kept_whole_and_the_question_still_waits_for_an_answer(desk: Desk, launchplane: Launchplane) -> None:
     launchplane.asks("Which one?")
 
     code, said = desk.run("reply", "14", desk.file("ya drop it, i gues\n"), "--said")
 
     assert code == questions.DONE
-    assert launchplane.posts == [(14, "Chris said in the terminal, word for word:\nya drop it, i gues")]
+    assert launchplane.posts == [(14, "Chris's words, recorded as a remark:\nya drop it, i gues")]
     assert launchplane.rows[14]["waiting_on"] == "you"
     assert not any(path.endswith("decision/create") for path, _ in launchplane.calls)
-    assert "His words count at once" in said
-    assert "Launchplane shows it open until he presses it there" in said
+    assert "His words are kept. The question still waits for him." in said
+    assert "act on them" not in said
+    assert desk.glance()["for_chris"] == [14]
 
 
 def test_a_question_he_answered_here_gives_the_next_one_its_turn(desk: Desk, launchplane: Launchplane) -> None:
     launchplane.asks("Which color?")
     launchplane.asks("Which size?")
-    assert "Q15" not in desk.run("reply", "14", desk.file("keep it"), "--said")[1]
+    launchplane.post(14, "Chris said in the terminal, word for word:\nkeep it")
     assert "\nQ15: Which size?\nIt matters.\n" in desk.run("reply", "14", desk.file("Kept it."))[1]
 
     said = desk.run("read")[1]
@@ -562,7 +620,7 @@ def test_a_question_he_answered_here_gives_the_next_one_its_turn(desk: Desk, lau
     assert "FOR CHRIS, the one to bring him now unless he already has it:\nQ15: Which size?" in said
     assert "\nQ14 ANSWERED in the terminal, still open in Launchplane, " in said
     assert desk.glance() == {"lines": [], "for_chris": [15]}
-    desk.run("reply", "15", desk.file("the big one"), "--said")
+    desk.run("reply", "15", desk.file("the big one"), "--said", "--answer", "Use the big one.")
     assert desk.ask()[1].endswith(WHOLE_QUESTION.replace("Q14", "Q16"))
 
 
@@ -570,7 +628,7 @@ def test_a_question_he_answered_here_and_then_wrote_on_waits_for_the_seat_and_th
     desk: Desk, launchplane: Launchplane
 ) -> None:
     launchplane.asks("Which color?")
-    desk.run("reply", "14", desk.file("keep it"), "--said")
+    desk.run("reply", "14", desk.file("keep it"), "--said", "--answer", "Keep it.")
     launchplane.chris_writes(14, "No, which colors are there?")
 
     assert desk.glance()["for_chris"] == []
@@ -584,7 +642,8 @@ def test_an_answer_kept_from_the_terminal_is_not_lost_when_the_session_ends_befo
 ) -> None:
     launchplane.asks("Which color?")
     launchplane.asks("Which size?")
-    desk.run("reply", "14", desk.file('keep "it" & <the> rest\n\n\n  50% of it'), "--said")
+    words = desk.file('keep "it" & <the> rest\n\n\n  50% of it')
+    desk.run("reply", "14", words, "--said", "--answer", "Keep half of it.")
 
     assert "FOR YOU" in (said := desk.run("read")[1])
     assert 'still open in Launchplane, Dec 30, 12:05 PM ET: Which color?\n    keep "it" & <the> rest\n' in said
@@ -663,7 +722,7 @@ def test_an_answer_in_the_terminal_is_not_lost_when_the_seat_spoke_last_in_launc
     launchplane.asks("Which color?")
     launchplane.chris_writes(14, "Which are there?")
     desk.run("reply", "14", desk.file("Blue and red."))
-    desk.run("reply", "14", desk.file("blue"), "--said")
+    desk.run("reply", "14", desk.file("blue"), "--said", "--answer", "Use blue.")
 
     assert launchplane.posts[-1] == (14, "Chris said in the terminal, word for word:\nblue")
     assert desk.glance()["for_chris"] == []
@@ -681,7 +740,7 @@ def test_a_question_he_answered_here_is_not_filed_again_while_launchplane_shows_
     desk: Desk, launchplane: Launchplane
 ) -> None:
     desk.ask()
-    desk.run("reply", "14", desk.file("drop it"), "--said")
+    desk.run("reply", "14", desk.file("drop it"), "--said", "--answer", "Drop it.")
 
     assert "already asked" in desk.ask()[1]
     assert len(launchplane.rows) == 1
@@ -695,7 +754,7 @@ def test_the_same_message_run_twice_is_on_the_question_once_until_he_says_someth
         for _ in range(2):
             desk.run("reply", "14", desk.file(text), *flags)
 
-    mark = "Chris said in the terminal, word for word:\n"
+    mark = "Chris's words, recorded as a remark:\n"
     assert [body for _, body in launchplane.posts] == [f"{mark}drop\n\n\n it & <go>", "Done.", f"{mark}no, keep it", "Done."]
 
 
