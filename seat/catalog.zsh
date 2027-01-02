@@ -67,7 +67,7 @@ _agent_catalog_seats() {
 
 _agent_catalog_seat_words() {
   _arguments '1:seat:_agent_catalog_seats' \
-    '(--list)--new[start a fresh conversation]' \
+    '(--list)--new[start a fresh conversation that takes over from the last one]' \
     "(--new)--list[choose from every conversation in its folder, helpers' too]" \
     '--account[run on this account this once]:account: ' \
     '--help[show what the command does]'

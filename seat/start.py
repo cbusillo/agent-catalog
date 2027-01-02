@@ -707,7 +707,9 @@ def checkout_with_an_origin() -> Path:
     return Path(checkout).resolve()
 
 
-def resumed(options: argparse.Namespace) -> list[str]:
+def begins_with(options: argparse.Namespace) -> list[str]:
+    if options.first_message is not None:
+        return [options.first_message]
     return [] if options.resume is None else [HARNESSES[options.command].resume, *filter(None, [options.resume])]
 
 
@@ -732,7 +734,7 @@ def run_to_its_end(command: list[str], login: Login, options: argparse.Namespace
     with tempfile.TemporaryDirectory() as folder:
         report = Path(folder) / "ended.json"
         os.environ[ENDED] = str(report)
-        exit_code = ended_by_the_person([*command, *resumed(options)], login.pick)
+        exit_code = ended_by_the_person([*command, *begins_with(options)], login.pick)
         session = only_conversation_left(command) if "--remote" in command else session_that_ended(report) or options.resume
     again = shlex.join([options.command, "--account", login.name, "--resume", *filter(None, [session])])
     plain = f"{harness.agent} {harness.resume}"
@@ -784,7 +786,8 @@ def parsed_arguments() -> argparse.Namespace:
         options.add_argument("--account-names", action="store_true", help=argparse.SUPPRESS)
         if harness.agent == "claude":
             options.add_argument("--trial", action="store_true", help="a session an agent starts to try: never counts as Chris's")
-        options.set_defaults(refuse=options.error, trial=False)
+            options.add_argument("--first-message", help=argparse.SUPPRESS)
+        options.set_defaults(refuse=options.error, trial=False, first_message=None)
     given, unknown = parser.parse_known_args()
     if unknown:
         given.refuse(f"unrecognized arguments: {' '.join(unknown)}")

@@ -51,7 +51,7 @@ The start stops, and shows a file to paste, when the file is missing or not JSON
 ```sh
 seat                 # the seats
 seat example         # open that seat in its folder, with its last conversation
-seat example --new   # a fresh conversation
+seat example --new   # a fresh conversation that takes over from the last one
 seat example --list  # choose from every conversation there, helpers' too
 ```
 
@@ -74,10 +74,18 @@ catalog = "new"
 **The last conversation** is looked up each time and stored nowhere. Builders, trials and other sessions keep their transcripts in the same folder, so `seat` reads the two ends of each:
 
 - One that a program started is never the seat's. Its `entrypoint` is not `cli`.
-- One that begins with a prompt of 1,000 characters or more, and shows no sign of bypassed permissions, looks like a helper's. Only `--list` shows it.
+- One that begins with a prompt of 1,000 characters or more, and shows no sign of bypassed permissions, looks like a helper's. Only `--list` shows it, which lists up to 20, helpers last.
 - The newest of the rest opens at once when it is the only one, or when it spans a day or more and no other was used within a day of it. Otherwise `seat` shows up to nine, with time and title, and asks.
 
 It names the conversation it opens. On January 1, 2027 the seven seats then open were each the newest of their folder's 11 to 179 transcripts. Six would have opened at once. The seventh's folder had others used that day, so it would have asked. The slowest folder took a second.
+
+**`--new` hands the seat over.** It finds the last conversation in the same way, asking when it is not sure, and stops while that one is open. Then it starts a fresh Claude Code session, on either catalog, whose first message says which seat it is, where the conversation before it is saved and how to look things up there. Chris carries nothing over. `--account` names only the account to run on: the last conversation is looked for on every account. With none there, the session starts empty and says so.
+
+That first message is also how `seat` knows the new conversation. From then on, whatever began before it no longer counts as the seat's, even when it is used again, and only `--list` shows it. A later session of Chris's own in the folder still counts, under the rules above. Nothing about a handover is stored anywhere else.
+
+There is no handoff note. On January 1, 2027, on three real handoffs with 26 facts each, a fresh session knew 46% of them from the note, 86% from the old conversation and 87% from both. Looking things up fills about 170,000 tokens. Telling it to read only what was said, and at most 200,000 characters, cut that to 67,000, but it then missed 8% instead of 5% and fully knew 78% instead of 84%, mostly losing open work. So the message sets no limit.
+
+A new Codex seat also stops while the last one is open, but starts empty: Codex saves its conversations in another form, for which no instruction has been tested.
 
 **An open conversation is not opened twice.** `claude agents --json` names the open sessions of each account. When it gives no clear answer, nothing opens. For Codex, `seat` looks at which transcripts a running Codex has open. Codex itself lists the conversations each account began, and one resumes there.
 

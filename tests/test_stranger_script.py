@@ -4,7 +4,7 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Final
 
@@ -18,11 +18,13 @@ OPW: Final = "cbusillo/odoo-tenant-opw"
 CELL_MECHANIC: Final = "cbusillo/odoo-tenant-cm"
 LONG_AGO: Final = "2026-01-01T00:00:00Z"
 JUST_NOW: Final = f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}"
-TODAY: Final = f"{datetime.now().astimezone():%Y-%m-%d}"
+HOURS_TO_NOON: Final = 12 - datetime.now(UTC).hour
+WHERE_IT_IS_NOON: Final = timezone(timedelta(hours=HOURS_TO_NOON))
+TODAY: Final = f"{datetime.now(WHERE_IT_IS_NOON):%Y-%m-%d}"
 KEY: Final = "made-up-key-of-the-catalogs-seat"
 NOBODY_ASKED: Final = "waits for Chris, and nobody asked him"
 ASKS_CHRIS: Final = "Next action: ask Chris to name the first Client."
-YESTERDAY: Final = f"{datetime.now().astimezone() - timedelta(days=1):%Y-%m-%d}"
+YESTERDAY: Final = f"{datetime.now(WHERE_IT_IS_NOON) - timedelta(days=1):%Y-%m-%d}"
 LOOKS_PRIVATE: Final = "made-up-key"
 GH: Final = f"""#!{sys.executable}
 import json, os, re, sys
@@ -153,6 +155,7 @@ class Desk:
         (self.folder / "world.json").write_text(json.dumps(self.world))
         env = {
             "PATH": f"{self.tools}:{os.environ['PATH']}",
+            "TZ": f"NOON{-HOURS_TO_NOON:+d}",
             "HOME": str(self.folder),
             "WORLD": str(self.folder / "world.json"),
             "SAW": str(self.folder / "saw"),
@@ -239,7 +242,7 @@ def launchplane(desk: Desk) -> Iterator[Launchplane]:
 
 
 def days_ago(days: int) -> str:
-    return f"{datetime.now().astimezone() - timedelta(days=days):%Y-%m-%d}"
+    return f"{datetime.now(WHERE_IT_IS_NOON) - timedelta(days=days):%Y-%m-%d}"
 
 
 def verdicts(found: dict[str, Any]) -> dict[int, str]:

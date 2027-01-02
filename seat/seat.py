@@ -27,12 +27,13 @@ sys.path.insert(0, str(SEAT))
 
 from chat import PLUGIN, WHICH_FILE_TO_READ, WHO_STARTED_IT, kind_of, sign_of_an_agent  # noqa: E402 found above
 from conversations import (  # noqa: E402 found through the line above
+    TAKES_OVER,
     Conversation,
     claude_conversations,
     codex_conversations,
     could_be_the_seats,
     is_open_in_codex,
-    newest_first,
+    seats_before_helpers,
     surely_the_last,
 )
 from launch import (  # noqa: E402 start puts the launch skill's scripts on the path
@@ -68,7 +69,23 @@ OLD_CATALOG: Final = {
 }
 READ_BEFORE_EACH_COMMAND: Final = "CLAUDE_ENV_FILE"
 TAKES_THE_LABEL_OUT: Final = SEAT / "shell" / "claude-env.sh"
+FIRST_MESSAGE: Final = (
+    TAKES_OVER
+    + """{name}.
+
+You are the {name} seat, the session Chris talks to about that work. Chris opened this session to take over from the one before it.
+
+{file} is the saved conversation of the session before you, one JSON record a line. \
+Read how it ended, then what Chris typed in it (records with promptSource "typed"), \
+and search it for whatever you still need to know.
+
+It says what was true then, so check it against GitHub and Launchplane before you act on it. \
+It may hold secrets: never print or copy one. Its timers and background waits ended with it.
+
+First tell Chris where things stand."""
+)
 LISTED: Final = 9
+LISTED_WHEN_ASKED: Final = 20
 TITLE_CHARACTERS: Final = 70
 
 
@@ -175,8 +192,7 @@ def described(conversation: Conversation) -> str:
     return f"{conversation.last_used.astimezone():%a %b %-d, %-I:%M %p}  {title or '(no title)'}"
 
 
-def chosen_by_the_person(conversations: list[Conversation], is_open: set[str]) -> Conversation:
-    shown = conversations[:LISTED]
+def chosen_by_the_person(shown: list[Conversation], is_open: set[str]) -> Conversation:
     say("Which conversation? Each with when it was last used:")
     for number, conversation in enumerate(shown, 1):
         say(f"  {number}  {described(conversation)}{'  (open now)' if conversation.id in is_open else ''}")
@@ -192,21 +208,34 @@ def chosen_by_the_person(conversations: list[Conversation], is_open: set[str]) -
     return shown[int(answer) - 1]
 
 
-def last_conversation(options: argparse.Namespace, seat: SeatLine) -> Conversation:
-    found = conversations_of(seat, accounts_to_look_in(seat.tool, options.account))
-    likely = newest_first(found) if options.list else could_be_the_seats(found)
+def last_conversation(options: argparse.Namespace, seat: SeatLine) -> Conversation | None:
+    found = conversations_of(seat, accounts_to_look_in(seat.tool, None if options.new else options.account))
+    likely = seats_before_helpers(found)[:LISTED_WHEN_ASKED] if options.list else could_be_the_seats(found)[:LISTED]
     if not likely:
         other = f" {len(found)} there look like helpers': seat {options.name} --list shows them." if found else ""
-        message = f"no conversation of {options.name} was found in {seat.folder}.{other} seat {options.name} --new starts one"
-        raise RefusedError(message)
-    is_open = are_open(seat.tool, likely[:LISTED])
+        nothing = f"no conversation of {options.name} was found in {seat.folder}.{other}"
+        if not options.new:
+            message = f"{nothing} seat {options.name} --new starts one"
+            raise RefusedError(message)
+        say(f"This one starts empty: {nothing}")
+        return None
+    is_open = are_open(seat.tool, likely)
     newest, *older = likely
     chosen = newest if not options.list and surely_the_last(newest, older) else chosen_by_the_person(likely, is_open)
     if chosen.id in is_open:
         message = f"{options.name} is open already, in another window: {described(chosen)}"
         raise RefusedError(message)
-    say(f"Conversation: {described(chosen)}. Not the one? seat {options.name} --list shows all.")
+    if not options.new:
+        say(f"Conversation: {described(chosen)}. Not the one? seat {options.name} --list shows all.")
     return chosen
+
+
+def first_message_after(last: Conversation, name: str) -> str | None:
+    if last.file is None:
+        say(f"Last conversation: {described(last)}. Codex is not told of it: this one starts empty.")
+        return None
+    say(f"Taking over from: {described(last)}.")
+    return FIRST_MESSAGE.format(name=name, file=last.file)
 
 
 def why_it_has_no_chat(file: Path, sign: str | None) -> str | None:
@@ -228,20 +257,20 @@ def give_it_its_chat(name: str, folder: Path, sign: str | None) -> None:
         os.environ[WHO_STARTED_IT] = kind_of(sign, is_trial=True)
 
 
-def start_on_the_old_catalog(seat: SeatLine, resumed: list[str], account: str | None, name: str) -> int:
+def start_on_the_old_catalog(seat: SeatLine, begins_with: list[str], account: str | None, name: str) -> int:
     sign = sign_of_an_agent()
     login = chosen_login(argparse.Namespace(account=account, resume=None), HARNESSES[f"{seat.tool}-catalog"])
     say(f"Account: {login.name}. {login.why.removesuffix('.')}.")
     use_only_this_login(seat.tool, login.profile)
     if seat.tool == "claude":
         give_it_its_chat(name, seat.folder, sign)
-    exit_code = ended_by_the_person([installed_agent(seat.tool), *OLD_CATALOG[seat.tool], *resumed], login.pick)
+    exit_code = ended_by_the_person([installed_agent(seat.tool), *OLD_CATALOG[seat.tool], *begins_with], login.pick)
     say(f"To come back, run: seat {name}")
     return exit_code
 
 
-def start_on_this_catalog(command: str, resumed: str | None, account: str | None) -> None:
-    words = [command, *(["--account", account] if account else []), *(["--resume", resumed] if resumed else [])]
+def start_on_this_catalog(command: str, begins_with: list[str], account: str | None) -> None:
+    words = [command, *(["--account", account] if account else []), *begins_with]
     sys.stdout.flush()
     os.execv(SEAT / "start.py", [str(SEAT / "start.py"), *words])  # noqa: S606 this catalog's own start
 
@@ -249,13 +278,16 @@ def start_on_this_catalog(command: str, resumed: str | None, account: str | None
 def opened(options: argparse.Namespace) -> int:
     seat = seat_named(options.name)
     os.chdir(seat.folder)
-    conversation = None if options.new else last_conversation(options, seat)
-    account = options.account or (conversation.account if conversation else None)
+    last = last_conversation(options, seat)
+    resumed = None if options.new else last
+    first_message = first_message_after(last, options.name) if options.new and last else None
+    account = options.account or (resumed.account if resumed else None)
     command = f"{seat.tool}-catalog"
     if seat.catalog == "new":
-        start_on_this_catalog(command, conversation.id if conversation else None, account)
-    resumed = [HARNESSES[command].resume, conversation.id] if conversation else []
-    return start_on_the_old_catalog(seat, resumed, account, options.name)
+        begins_with = ["--resume", resumed.id] if resumed else ["--first-message", first_message] if first_message else []
+        start_on_this_catalog(command, begins_with, account)
+    begins_with = [HARNESSES[command].resume, resumed.id] if resumed else [first_message] if first_message else []
+    return start_on_the_old_catalog(seat, begins_with, account, options.name)
 
 
 def parsed_arguments() -> argparse.Namespace:
@@ -263,7 +295,7 @@ def parsed_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="seat", description=about, allow_abbrev=False)
     parser.add_argument("name", nargs="?", metavar="NAME", help="the seat to open")
     which = parser.add_mutually_exclusive_group()
-    which.add_argument("--new", action="store_true", help="start a fresh conversation")
+    which.add_argument("--new", action="store_true", help="start a fresh conversation that takes over from the last one")
     which.add_argument("--list", action="store_true", help="choose from every conversation in its folder, helpers' too")
     parser.add_argument("--account", metavar="NAME", help="the account to run on this once (default: Context Panel's Use next)")
     parser.add_argument("--names", action="store_true", help=argparse.SUPPRESS)

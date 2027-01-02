@@ -743,6 +743,17 @@ def test_a_resumed_session_gets_the_same_flags_and_todays_direction_not_the_reco
     assert "The project's newer direction." in again["prompt"]
 
 
+def test_a_first_message_reaches_claude_whole_and_as_its_prompt(desk: Desk) -> None:
+    message = "Take over the seat.\n\nRead `the old one` first."
+
+    desk.first_start("--first-message", message)
+
+    *_, option, value, prompt = desk.session()["words"]
+    assert option == "--plugin-dir"
+    assert Path(value).is_dir()
+    assert prompt == message
+
+
 def test_the_last_line_names_the_checked_way_to_resume_after_claude_code_named_the_old_one(desk: Desk) -> None:
     done = desk.first_start()
 
