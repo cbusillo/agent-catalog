@@ -70,6 +70,7 @@ _agent_catalog_seat_words() {
     '(--list)--new[start a fresh conversation that takes over from the last one]' \
     "(--new)--list[choose from every conversation in its folder, helpers' too]" \
     '--account[run on this account this once]:account: ' \
+    "--old-chat[use the chat program from before the move to Launchplane]" \
     '--help[show what the command does]'
 }
 

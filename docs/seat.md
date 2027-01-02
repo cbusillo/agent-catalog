@@ -91,6 +91,8 @@ A new Codex seat also stops while the last one is open, but starts empty: Codex 
 
 **A Claude Code seat on the old catalog** gets its chat from `~/.config/launchplane-next/agent/NAME-seat.chat.toml`, under [the same rule](#the-chat) for who started it. It also gets `AGENT_SEAT`, its folder, so that the commands it finds there, such as `person.py`, use its own Launchplane login. Opened by an agent, it says `spawned` and gets no chat file.
 
+**Moving to Launchplane's own chat program.** The program behind the chat moves out of Discord Blue (Chris, January 1, 2027: "Yes, move it"). One seat goes first: `SEATS_ON_THE_NEW_CHAT` in `seat/seat.py` names it. It starts with the plugin `chat@launchplane`, which reads `LAUNCHPLANE_CHAT_CONFIG`, and without the old program's variable, so only one of the two connects. Where the new plugin is not installed and switched on, the seat starts with the old one and says so. `seat NAME --old-chat` goes back. Once every session has moved, the old program, the list and that option go.
+
 ## A session of his own
 
 `claude` runs what it always did. `seat/catalog.zsh` adds two things to a session typed in a terminal window with [no sign of an agent](#the-chat): the account, and the label for Launchplane's chat. Pipes, `-p`, subcommands and agents' shells get neither. When the check cannot run, `claude` starts without them and says so. The commands for one account, such as `claude-work`, call the program directly and get neither.

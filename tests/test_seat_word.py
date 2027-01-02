@@ -39,7 +39,10 @@ state, words = Path(os.environ["STATE"]), sys.argv[1:]
 if words == ["agents", "--json"]:
     print((state / "open.json").read_text())
     sys.exit()
-names = {(*LABELS, "CLAUDE_CONFIG_DIR", "AGENT_SEAT")!r}
+if words == ["plugin", "list", "--json"]:
+    print((state / "plugins.json").read_text())
+    sys.exit()
+names = {(*LABELS, "CLAUDE_CONFIG_DIR", "AGENT_SEAT", "LAUNCHPLANE_CHAT_CONFIG")!r}
 seen = {{"words": words, "folder": os.getcwd(), "environment": {{name: os.environ.get(name) for name in names}}}}
 seen["key"] = os.environ.get("ANTHROPIC_API_KEY")
 seen["piped"] = None if sys.stdin.isatty() else sys.stdin.read()
@@ -137,7 +140,7 @@ def test_a_seat_opens_in_its_folder_on_the_picked_account_with_its_last_conversa
 
     session = mac.session()
     assert code == SESSIONS_OWN_EXIT
-    flags = ["--allow-dangerously-skip-permissions", "--channels", "plugin:dui@discord-blue", "--autocompact", "1M"]
+    flags = ["--channels", "plugin:dui@discord-blue", "--allow-dangerously-skip-permissions", "--autocompact", "1M"]
     assert session["words"] == [*flags, "--resume", "the-seats"]
     assert session["folder"] == str(mac.checkout)
     assert session["environment"] == {
@@ -146,9 +149,40 @@ def test_a_seat_opens_in_its_folder_on_the_picked_account_with_its_last_conversa
         "DISCORD_BLUE_SESSION_KIND": "director",
         "CLAUDE_ENV_FILE": str(CATALOG / "seat/shell/claude-env.sh"),
         "AGENT_SEAT": str(mac.checkout),
+        "LAUNCHPLANE_CHAT_CONFIG": None,
     }
     assert "Context Panel's Use next picked it" in said
     assert len(mac.receipts()) == 1
+
+
+@pytest.mark.parametrize(
+    ("words", "plugins", "program", "reads"),
+    [
+        ((), [{"id": "chat@launchplane", "enabled": True}], "chat@launchplane", "LAUNCHPLANE_CHAT_CONFIG"),
+        (("--old-chat",), [{"id": "chat@launchplane", "enabled": True}], "dui@discord-blue", "DISCORD_BLUE_CHANNEL_CONFIG"),
+        ((), [{"id": "chat@launchplane", "enabled": False}], "dui@discord-blue", "DISCORD_BLUE_CHANNEL_CONFIG"),
+        ((), [], "dui@discord-blue", "DISCORD_BLUE_CHANNEL_CONFIG"),
+    ],
+    ids=["new", "way-back", "switched-off", "not-installed"],
+)
+def test_the_first_seat_on_the_new_chat_gets_exactly_one_program_and_only_that_ones_settings(
+    mac: Desk, words: tuple[str, ...], plugins: list[dict[str, object]], program: str, reads: str
+) -> None:
+    write_seats(mac, one_seat(mac).replace("[example]", "[launchplane]"))
+    (mac.folder / CHATS / "launchplane-seat.chat.toml").write_text("")
+    (mac.state / "plugins.json").write_text(json.dumps(plugins))
+    transcript(mac, "the-seats", began=90, last_used=1)
+
+    code, said = seat(mac, "launchplane", *words, LAUNCHPLANE_CHAT_CONFIG="/left", DISCORD_BLUE_CHANNEL_CONFIG="/over")
+
+    session = mac.session()
+    assert (code, session["words"][:2]) == (SESSIONS_OWN_EXIT, ["--channels", f"plugin:{program}"])
+    both = ("LAUNCHPLANE_CHAT_CONFIG", "DISCORD_BLUE_CHANNEL_CONFIG")
+    assert {name: session["environment"][name] for name in both} == dict.fromkeys(both) | {
+        reads: str(mac.folder / CHATS / "launchplane-seat.chat.toml")
+    }
+    assert session["environment"]["DISCORD_BLUE_SESSION_KIND"] == "director"
+    assert ("seat launchplane --old-chat" in said) is (program == "chat@launchplane")
 
 
 def test_an_account_he_names_is_used_for_that_start(mac: Desk) -> None:
