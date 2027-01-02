@@ -321,7 +321,7 @@ def test_a_thread_with_a_secret_is_named_as_left_out_and_never_reaches_the_reade
     assert verdicts(found) == {2: "keep"}
 
 
-@pytest.mark.parametrize("touched_at", [LONG_AGO, JUST_NOW])
+@pytest.mark.parametrize("touched_at", [LONG_AGO, JUST_NOW], ids=["untouched", "just-touched"])
 def test_a_title_with_a_secret_does_not_reach_the_reader_even_without_its_thread(desk: Desk, touched_at: str) -> None:
     desk.has(item(1, title=f"Example {LOOKS_PRIVATE}", updatedAt=touched_at), item(2), n2=answer("keep"))
 
