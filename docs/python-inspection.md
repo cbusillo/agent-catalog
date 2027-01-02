@@ -194,6 +194,23 @@ The original headless measurements used PyCharm build PY-263.7307.206. The track
   More workers cost processor time, because more files work out the same types at once: agent-catalog's launches used 442 to 506 s of it with 64 workers, 512 and 545 s with 80, 780 and 817 s with 128, and 799 and 916 s with 256. So the pool is not larger than the files need.
 - CI runs this repository's inspection and the small-project proofs with the tests as two jobs at once, because PyCharm's work is bound by the processors of a runner. The inspection runs on Linux, and the proofs on macOS too, since only they show the disk image's install, the Mac's sandbox and cloned copies. On January 2, 2027, a Mac and a Linux runner gave the same answer on this repository, in 8.6 and 3.9 minutes. The tests run on Linux in the `checks` job. `inspect-python` is the required check that passes only when all of them have. CI prints the inspection's processor time and peak memory beside its wall time, so a run shows whether the runner was short of processors or memory.
 
+## As a job in another repository
+
+`.github/actions/inspect` runs `--backlog` on a pull request, with the inspector of the version the repository pins. Its job needs only this:
+
+```yaml
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@SHA
+        with:
+          fetch-depth: 0
+      - uses: cbusillo/agent-catalog/.github/actions/inspect@SHA
+```
+
+Chris, January 2, 2027, on moving the inspections off his Mac: "yes". A private repository runs it on a lane of its own on his build server. That lasting runner brings [what Linux needs](#on-linux) and the limit of cores and memory, and keeps PyCharm between runs. The step brings `uv`, and installs the sandbox only on GitHub's own machines. Runs on one machine share PyCharm under the tool's own locks. Two real Odoo repositories gave the Mac's answer there with no license, in 5 to 8 minutes with 6 cores. One with a preparation needs up to 11 GB, one without about 6.
+
 ## On Linux
 
 - **The sandbox.** A preparation runs under bubblewrap (`/usr/bin/bwrap`), with every file system mounted read-only except the folders the Mac's profile also lets it write. A create, write, rename, link, removal, `chmod` or `touch` elsewhere is refused. The tests that prove this are the Mac's own. Two things differ from the Mac, both stricter: `/dev` is a small private one, so nothing written to `/dev/shm` reaches other programs, and `/proc` cannot be written. Landlock would need no user namespace, but it does not refuse `chmod` or `touch`. The sandbox has its own user namespace and no capabilities, so a preparation cannot reach the files through `/proc/PID/root` of a program outside it, mount them writable again or start a looser sandbox inside. As on the Mac, it confines files only: a service the preparation can reach, such as Docker, acts outside it.
