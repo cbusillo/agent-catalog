@@ -1670,15 +1670,16 @@ def test_the_settings_that_enable_the_client_name_its_file_so_it_never_falls_bac
     assert not file.exists()
 
 
-@pytest.mark.parametrize(("file", "left"), [("/a/seats/chat.toml", "unset unset"), (None, "spawned unset")])
+@pytest.mark.parametrize("variable", ["DISCORD_BLUE_CHANNEL_CONFIG", "LAUNCHPLANE_CHAT_CONFIG"])
+@pytest.mark.parametrize(("file", "left"), [("/a/seats/chat.toml", "unset unset unset"), (None, "spawned unset unset")])
 def test_no_command_of_a_session_inherits_who_started_it_from_the_chat_and_a_builder_keeps_its_own_label(
-    file: str | None, left: str
+    file: str | None, left: str, variable: str
 ) -> None:
     environment = {"PATH": os.environ["PATH"], "DISCORD_BLUE_SESSION_KIND": "director" if file else "spawned"}
-    asks = '. "$0"; echo "${DISCORD_BLUE_SESSION_KIND-unset} ${DISCORD_BLUE_CHANNEL_CONFIG-unset}"'
+    asks = '. "$0"; echo "${DISCORD_BLUE_SESSION_KIND-unset} ${DISCORD_BLUE_CHANNEL_CONFIG-unset} ${LAUNCHPLANE_CHAT_CONFIG-unset}"'
     done = subprocess.run(  # noqa: S603 this catalog's own file, read by the system's shell
         ["/bin/sh", "-c", asks, str(CATALOG / "seat/shell/claude-env.sh")],
-        env=environment | ({"DISCORD_BLUE_CHANNEL_CONFIG": file} if file else {}),
+        env=environment | ({variable: file} if file else {}),
         capture_output=True,
         text=True,
         check=True,
